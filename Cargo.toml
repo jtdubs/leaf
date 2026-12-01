@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/leaf-core",
+    "crates/leaf-ipc",
+    "crates/leaf-config",
+    "crates/leafctl",
+    "crates/leaf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+leaf-core = { path = "crates/leaf-core" }
+leaf-ipc = { path = "crates/leaf-ipc" }
+leaf-config = { path = "crates/leaf-config" }
+proptest = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slotmap = "1"
+thiserror = "2"

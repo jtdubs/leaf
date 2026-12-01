@@ -1,0 +1,276 @@
+//! Pure BSP, monocle, floating, and fullscreen layout geometry computation.
+
+use serde::{Deserialize, Serialize};
+use slotmap::SlotMap;
+
+use crate::geometry::Rect;
+use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
+use crate::state::State;
+use crate::tree::{LeafContent, Node, NodeKind, collect_leaves, node_rect_in_tree};
+use crate::types::{LayoutMode, SplitAxis};
+
+/// Computed geometry for a single BSP leaf (window or receptacle).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafLayout {
+    pub node_id: NodeId,
+    pub content: LeafContent,
+    /// Exact zero-gap integer partition rect within `workarea`.
+    pub raw_rect: Rect,
+    /// Outer frame rect (after applying inner/outer gaps, including border).
+    pub frame_rect: Rect,
+    /// Inner surface configure rect (after subtracting border, always `width >= 1 && height >= 1`).
+    pub content_rect: Rect,
+    pub border_width: i32,
+}
+
+/// Computed hit-test rectangle for an internal BSP `Split` divider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitDivider {
+    pub node_id: NodeId,
+    pub axis: SplitAxis,
+    pub rect: Rect,
+}
+
+/// Computed geometry for a floating window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloatingLayout {
+    pub window_id: WindowId,
+    /// Outer frame rect in global logical coordinates.
+    pub frame_rect: Rect,
+    /// Inner surface configure rect (always `width >= 1 && height >= 1`).
+    pub content_rect: Rect,
+    pub border_width: i32,
+    /// True when this floating window is a transient dialog of the workspace's fullscreen window.
+    pub above_fullscreen: bool,
+}
+
+/// Complete layout snapshot for a workspace on a specific output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkspaceLayout {
+    pub leaves: Vec<LeafLayout>,
+    pub dividers: Vec<SplitDivider>,
+    pub floating: Vec<FloatingLayout>,
+    pub fullscreen: Option<(WindowId, Rect)>,
+    pub monocle_window: Option<(WindowId, Rect)>,
+    pub preselect_rect: Option<Rect>,
+}
+
+/// Compute the layout for the workspace currently displayed on `monitor_id`.
+#[must_use]
+pub fn compute_layout(state: &State, monitor_id: MonitorId) -> Option<WorkspaceLayout> {
+    let monitor = state.monitors.get(monitor_id)?;
+    Some(compute_workspace_layout(
+        state,
+        monitor.active_workspace,
+        monitor.geometry,
+        monitor.workarea,
+    ))
+}
+
+/// Compute the layout for `ws_id` given an output's full `geometry` and usable `workarea`.
+#[must_use]
+pub fn compute_workspace_layout(
+    state: &State,
+    ws_id: WorkspaceId,
+    geometry: Rect,
+    workarea: Rect,
+) -> WorkspaceLayout {
+    let mut layout = WorkspaceLayout::default();
+    let Some(ws) = state.workspaces.get(ws_id) else {
+        return layout;
+    };
+
+    let workarea = workarea.clamp_min_one();
+    let geometry = geometry.clamp_min_one();
+
+    // Tiled BSP tree partition (always computed so raw rects and dividers are available).
+    if let Some(root) = ws.root {
+        let leaf_count = collect_leaves(&state.nodes, root).len();
+        let single_leaf = leaf_count == 1;
+
+        let effective_outer_gap = if state.config.smart_gaps && single_leaf {
+            0
+        } else {
+            state.config.outer_gap.max(0)
+        };
+        let effective_inner_gap = if state.config.smart_gaps && single_leaf {
+            0
+        } else {
+            state.config.inner_gap.max(0)
+        };
+        let effective_border = if state.config.smart_borders && single_leaf {
+            0
+        } else {
+            state.config.border_width.max(0)
+        };
+
+        let mut raw_leaves = Vec::with_capacity(leaf_count);
+        partition_tree(
+            &state.nodes,
+            root,
+            workarea,
+            effective_inner_gap,
+            &mut raw_leaves,
+            &mut layout.dividers,
+        );
+
+        // Apply outer/inner gaps to compute frame_rect and content_rect.
+        let half_inner = effective_inner_gap / 2;
+        let rem_inner = effective_inner_gap - half_inner;
+
+        for (node_id, content, raw_rect) in raw_leaves {
+            let gap_l = if raw_rect.x == workarea.x {
+                effective_outer_gap
+            } else {
+                half_inner
+            };
+            let gap_r = if raw_rect.right() == workarea.right() {
+                effective_outer_gap
+            } else {
+                rem_inner
+            };
+            let gap_t = if raw_rect.y == workarea.y {
+                effective_outer_gap
+            } else {
+                half_inner
+            };
+            let gap_b = if raw_rect.bottom() == workarea.bottom() {
+                effective_outer_gap
+            } else {
+                rem_inner
+            };
+
+            let frame_rect = raw_rect.inset_sides_clamped(gap_l, gap_t, gap_r, gap_b);
+            let content_rect = frame_rect.inset_clamped(effective_border);
+
+            layout.leaves.push(LeafLayout {
+                node_id,
+                content,
+                raw_rect,
+                frame_rect,
+                content_rect,
+                border_width: effective_border,
+            });
+        }
+
+        // Preselection overlay preview rect.
+        if let Some((target_id, presel)) = ws.preselect
+            && let Some(target_rect) = node_rect_in_tree(&state.nodes, root, workarea, target_id)
+        {
+            let (first, second) = match presel.direction.split_axis() {
+                SplitAxis::Horizontal => target_rect.split_horizontal(presel.ratio),
+                SplitAxis::Vertical => target_rect.split_vertical(presel.ratio),
+            };
+            let preview = if presel.direction.is_first_child() {
+                first
+            } else {
+                second
+            };
+            layout.preselect_rect = Some(preview.clamp_min_one());
+        }
+
+        // Monocle window rect.
+        if ws.layout == LayoutMode::Monocle
+            && let Some(monocle_wid) = state.derived_monocle_window(ws_id)
+        {
+            let monocle_border = if state.config.smart_borders {
+                0
+            } else {
+                state.config.border_width.max(0)
+            };
+            let content_rect = workarea.inset_clamped(monocle_border);
+            layout.monocle_window = Some((monocle_wid, content_rect));
+        }
+    }
+
+    // Floating windows (workspace-local coords translated to workarea and clamped).
+    let float_border = state.config.border_width.max(0);
+    for &wid in &ws.floating {
+        if let Some(win) = state.windows.get(wid) {
+            let local = clamp_floating_to_workarea(win.floating_rect, workarea);
+            let frame_rect = Rect::new(
+                workarea.x + local.x,
+                workarea.y + local.y,
+                local.width,
+                local.height,
+            )
+            .clamp_min_one();
+            let content_rect = frame_rect.inset_clamped(float_border);
+            let above_fullscreen = ws
+                .fullscreen
+                .is_some_and(|fs_wid| win.meta.transient_for == Some(fs_wid));
+            layout.floating.push(FloatingLayout {
+                window_id: wid,
+                frame_rect,
+                content_rect,
+                border_width: float_border,
+                above_fullscreen,
+            });
+        }
+    }
+
+    // Fullscreen window covers full monitor geometry.
+    if let Some(fs_wid) = ws.fullscreen {
+        layout.fullscreen = Some((fs_wid, geometry));
+    }
+
+    layout
+}
+
+fn partition_tree(
+    nodes: &SlotMap<NodeId, Node>,
+    node_id: NodeId,
+    area: Rect,
+    inner_gap: i32,
+    leaves: &mut Vec<(NodeId, LeafContent, Rect)>,
+    dividers: &mut Vec<SplitDivider>,
+) {
+    let Some(node) = nodes.get(node_id) else {
+        return;
+    };
+    match node.kind {
+        NodeKind::Leaf(content) => {
+            leaves.push((node_id, content, area));
+        }
+        NodeKind::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let (r1, r2) = match axis {
+                SplitAxis::Horizontal => area.split_horizontal(ratio),
+                SplitAxis::Vertical => area.split_vertical(ratio),
+            };
+            let thickness = inner_gap.max(1);
+            let half = thickness / 2;
+            let div_rect = match axis {
+                SplitAxis::Horizontal => {
+                    Rect::new(r1.right() - half, area.y, thickness, area.height.max(1))
+                }
+                SplitAxis::Vertical => {
+                    Rect::new(area.x, r1.bottom() - half, area.width.max(1), thickness)
+                }
+            };
+            dividers.push(SplitDivider {
+                node_id,
+                axis,
+                rect: div_rect,
+            });
+            partition_tree(nodes, first, r1, inner_gap, leaves, dividers);
+            partition_tree(nodes, second, r2, inner_gap, leaves, dividers);
+        }
+    }
+}
+
+/// Clamp a workspace-local floating rect so it fits reasonably within `workarea` when
+/// viewed on a smaller monitor, while preserving its dimensions when it already fits.
+fn clamp_floating_to_workarea(local: Rect, workarea: Rect) -> Rect {
+    let w = local.width.max(1).min(workarea.width.max(1));
+    let h = local.height.max(1).min(workarea.height.max(1));
+    let max_x = (workarea.width - w).max(0);
+    let max_y = (workarea.height - h).max(0);
+    let x = local.x.clamp(0, max_x);
+    let y = local.y.clamp(0, max_y);
+    Rect::new(x, y, w, h)
+}

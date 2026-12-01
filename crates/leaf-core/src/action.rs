@@ -1,0 +1,184 @@
+//! Core commands (`CoreAction`), shell lifecycle events (`CoreEvent`), and error types.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::geometry::Rect;
+use crate::id::{MonitorId, NodeId, WindowId};
+use crate::rules::WindowRule;
+use crate::types::{
+    CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, LayoutSelection, MonitorTarget,
+    RotationAngle, SwapTarget, WindowMeta,
+};
+
+/// Optional explicit target override for node/window commands (`--node <id>` or `--window <id>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "kebab-case")]
+pub enum NodeSelector {
+    Node(NodeId),
+    Window(WindowId),
+}
+
+/// Pure, synchronous user/IPC actions handled by `leaf-core`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum CoreAction {
+    Focus {
+        direction: FocusDirection,
+    },
+    Preselect {
+        direction: Direction,
+        ratio: Option<f32>,
+        target: Option<NodeSelector>,
+    },
+    PreselectCancel,
+    InsertReceptacle,
+    KillReceptacles,
+    Swap {
+        target: SwapTarget,
+        source: Option<NodeSelector>,
+    },
+    Move {
+        direction: Direction,
+        target: Option<NodeSelector>,
+    },
+    Rotate {
+        angle: RotationAngle,
+        target: Option<NodeSelector>,
+    },
+    Flip {
+        axis: FlipAxis,
+        target: Option<NodeSelector>,
+    },
+    Balance {
+        target: Option<NodeSelector>,
+    },
+    Equalize {
+        target: Option<NodeSelector>,
+    },
+    Resize {
+        direction: Direction,
+        delta_px: i32,
+        target: Option<NodeSelector>,
+    },
+    SetSplitRatio {
+        split_id: NodeId,
+        ratio: f32,
+    },
+    RepositionNode {
+        source: NodeId,
+        target: NodeId,
+        placement: DropPlacement,
+    },
+    MoveFloating {
+        window_id: WindowId,
+        dx: i32,
+        dy: i32,
+    },
+    SetFloatingRect {
+        window_id: WindowId,
+        rect: Rect,
+    },
+    Close {
+        target: Option<NodeSelector>,
+    },
+    ToggleFloating {
+        target: Option<NodeSelector>,
+    },
+    ToggleFullscreen {
+        target: Option<NodeSelector>,
+    },
+    FocusWorkspace {
+        name: String,
+    },
+    MoveToWorkspace {
+        name: String,
+        target: Option<NodeSelector>,
+    },
+    SetLayout {
+        selection: LayoutSelection,
+    },
+    FocusMonitor {
+        target: MonitorTarget,
+    },
+    AddOneShotRule {
+        rule: WindowRule,
+    },
+    ClearOneShotRules,
+}
+
+/// Shell-to-core lifecycle and environment events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CoreEvent {
+    MonitorAdded {
+        output_name: String,
+        geometry: Rect,
+        workarea: Rect,
+    },
+    MonitorRemoved {
+        monitor_id: MonitorId,
+    },
+    MonitorGeometryChanged {
+        monitor_id: MonitorId,
+        geometry: Rect,
+        workarea: Rect,
+    },
+    WindowPending {
+        meta: WindowMeta,
+    },
+    WindowActivated {
+        window_id: WindowId,
+    },
+    WindowUnmapped {
+        window_id: WindowId,
+    },
+    WindowMetaUpdated {
+        window_id: WindowId,
+        meta: WindowMeta,
+    },
+    PointerFocusWindow {
+        window_id: WindowId,
+    },
+    ConfigUpdated {
+        config: CoreConfig,
+        static_rules: Vec<WindowRule>,
+    },
+    WorkspacePreferredOutputUpdated {
+        name: String,
+        preferred_output: Option<String>,
+    },
+}
+
+/// Unified input message for [`State::apply`](crate::state::State::apply).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CoreMessage {
+    Action(CoreAction),
+    Event(CoreEvent),
+}
+
+impl From<CoreAction> for CoreMessage {
+    fn from(action: CoreAction) -> Self {
+        Self::Action(action)
+    }
+}
+
+impl From<CoreEvent> for CoreMessage {
+    fn from(event: CoreEvent) -> Self {
+        Self::Event(event)
+    }
+}
+
+/// Errors returned by `leaf-core` when an explicit operation cannot be satisfied.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CoreError {
+    #[error("unknown node id {0:?}")]
+    UnknownNode(NodeId),
+    #[error("unknown window id {0:?}")]
+    UnknownWindow(WindowId),
+    #[error("unknown monitor id {0:?}")]
+    UnknownMonitor(MonitorId),
+    #[error("node {0:?} is not an internal split")]
+    NotASplit(NodeId),
+    #[error("operation would create a cycle (ancestor/descendant swap or reposition forbidden)")]
+    CycleDetected,
+}

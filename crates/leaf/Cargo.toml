@@ -1,0 +1,10 @@
+[package]
+name = "leaf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leaf-config.workspace = true
+leaf-core.workspace = true
+leaf-ipc.workspace = true

@@ -1,0 +1,44 @@
+//! Managed window representation and two-stage Wayland lifecycle.
+
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{Rect, Size};
+use crate::id::{WindowId, WorkspaceId};
+use crate::types::WindowMeta;
+
+/// Two-stage lifecycle matching `xdg_toplevel` initial-configure -> first-buffer-commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowLifecycle {
+    /// Initial empty commit received: placed in layout for initial `configure`, not yet visible/focused.
+    Pending,
+    /// First non-null buffer committed: visible, focusable, and interactive.
+    Active,
+}
+
+/// A managed window in `leaf-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub id: WindowId,
+    pub meta: WindowMeta,
+    pub workspace: WorkspaceId,
+    pub lifecycle: WindowLifecycle,
+    pub floating: bool,
+    /// Workspace-local floating rect relative to the hosting monitor's `workarea` origin.
+    pub floating_rect: Rect,
+    /// Saved floating rect when toggled to tiled and back.
+    pub last_floating_rect: Option<Rect>,
+    /// Optional size requested by a window rule.
+    pub requested_size: Option<Size>,
+    /// Whether this window should take focus when promoted from `Pending` to `Active`.
+    pub focus_on_activate: bool,
+    /// Whether this window should enter fullscreen when promoted from `Pending` to `Active`.
+    pub fullscreen_on_activate: bool,
+}
+
+impl Window {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.lifecycle == WindowLifecycle::Active
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "leafctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leaf-config.workspace = true
+leaf-ipc.workspace = true

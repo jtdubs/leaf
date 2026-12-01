@@ -1,0 +1,40 @@
+//! `leaf-core`: 100% pure, deterministic BSP window-management state machine.
+//!
+//! This crate intentionally has zero dependencies on Smithay, Wayland, DRM, input,
+//! or async/IO runtimes.
+
+pub mod action;
+pub mod effect;
+pub mod focus;
+pub mod geometry;
+pub mod id;
+pub mod layers;
+pub mod layout;
+pub mod monitor;
+pub mod rules;
+pub mod state;
+pub mod tree;
+pub mod tree_ops;
+pub mod types;
+pub mod window;
+pub mod workspace;
+
+pub use action::{CoreAction, CoreError, CoreEvent, CoreMessage, NodeSelector};
+pub use effect::{CoreIpcEvent, Effect};
+pub use geometry::{MAX_RATIO, MIN_RATIO, Point, Rect, Size, clamp_ratio};
+pub use id::{MonitorId, NodeId, WindowId, WorkspaceId};
+pub use layout::{
+    FloatingLayout, LeafLayout, SplitDivider, WorkspaceLayout, compute_layout,
+    compute_workspace_layout,
+};
+pub use monitor::Monitor;
+pub use rules::{RuleAction, RuleMatcher, WindowRule, evaluate_rules};
+pub use state::State;
+pub use tree::{LeafContent, Node, NodeKind, Preselect};
+pub use types::{
+    AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,
+    LayoutMode, LayoutSelection, MonitorTarget, RotationAngle, SplitAxis, SwapTarget, WindowMeta,
+    WindowType,
+};
+pub use window::{Window, WindowLifecycle};
+pub use workspace::Workspace;

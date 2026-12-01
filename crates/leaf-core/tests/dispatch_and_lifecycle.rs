@@ -1,0 +1,557 @@
+//! Unit & integration tests covering the BSP dispatch matrix, two-stage window lifecycle,
+//! monitor hotplug, 0-monitor fallback, ad-hoc workspace GC, rules, and layout edge cases.
+
+use leaf_core::{
+    AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, Direction, DropPlacement,
+    Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection, MIN_RATIO,
+    NodeKind, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher, Size, State, SwapTarget,
+    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
+};
+
+fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
+    let mut state = State::new(CoreConfig::default());
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 32, 1920, 1048),
+    );
+    (state, mid)
+}
+
+fn map_active_window(state: &mut State, app_id: &str) -> leaf_core::WindowId {
+    let (wid, _) = state.on_window_pending(WindowMeta {
+        app_id: Some(app_id.to_string()),
+        ..Default::default()
+    });
+    state.apply_event(CoreEvent::WindowActivated { window_id: wid });
+    wid
+}
+
+#[test]
+fn two_stage_lifecycle_pending_does_not_steal_focus_and_unmap_cleans_up() {
+    let (mut state, _) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "alacritty");
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // Stage 1: Pending window receives initial ConfigureWindow without stealing focus.
+    let (w2, pending_effects) = state.on_window_pending(WindowMeta {
+        app_id: Some("firefox".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(state.windows[w2].lifecycle, WindowLifecycle::Pending);
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert!(pending_effects.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow { id, tiled: true, rect, .. }
+            if *id == w2 && rect.width >= 1 && rect.height >= 1
+    )));
+
+    // Unmapping while still Pending leaves no ghost slot.
+    state.apply_event(CoreEvent::WindowUnmapped { window_id: w2 });
+    assert!(!state.windows.contains_key(w2));
+    assert_eq!(state.nodes.len(), 1);
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state.check_invariants().unwrap();
+
+    // Stage 1 -> Stage 2: Activating promotes to Active and takes focus.
+    let (w3, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("foot".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state.apply_event(CoreEvent::WindowActivated { window_id: w3 });
+    assert_eq!(state.windows[w3].lifecycle, WindowLifecycle::Active);
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn dispatch_matrix_leaf_receptacle_split_floating() {
+    let (mut state, mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "a");
+    let w2 = map_active_window(&mut state, "b");
+    let ws_id = state.monitors[mid].active_workspace;
+
+    // Focus parent -> internal Split.
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Parent,
+        })
+        .unwrap();
+    let split_nid = match state.workspaces[ws_id].focused_target {
+        Some(FocusTarget::TiledNode(nid)) => nid,
+        other => panic!("expected TiledNode(Split), got {other:?}"),
+    };
+    assert!(matches!(
+        state.nodes[split_nid].kind,
+        NodeKind::Split { .. }
+    ));
+    // Derived focused window on Split uses focus_history (w2 is most recent).
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Close on Split is a no-op (prevents accidental subtree loss).
+    let close_eff = state
+        .apply_action(CoreAction::Close { target: None })
+        .unwrap();
+    assert!(close_eff.is_empty());
+    assert_eq!(state.windows.len(), 2);
+
+    // ToggleFloating / ToggleFullscreen / MoveToWorkspace on Split are no-ops.
+    state
+        .apply_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    state
+        .apply_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    state
+        .apply_action(CoreAction::MoveToWorkspace {
+            name: "2".to_string(),
+            target: None,
+        })
+        .unwrap();
+    assert_eq!(state.windows[w1].workspace, ws_id);
+    assert_eq!(state.windows[w2].workspace, ws_id);
+    assert!(!state.windows[w2].floating);
+    assert_eq!(state.workspaces[ws_id].fullscreen, None);
+
+    // Preselect on internal Split works!
+    state
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: Some(0.3),
+            target: None,
+        })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws_id]
+            .preselect
+            .map(|(n, p)| (n, p.direction)),
+        Some((split_nid, Direction::South))
+    );
+    // Cancel preselect works regardless of focus.
+    state.apply_action(CoreAction::PreselectCancel).unwrap();
+    assert!(state.workspaces[ws_id].preselect.is_none());
+
+    // Focus child steps toward most recent focus_history descendant (w2).
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Child,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Insert receptacle and focus it.
+    state.apply_action(CoreAction::InsertReceptacle).unwrap();
+    let rec_nid = state
+        .nodes
+        .iter()
+        .find_map(|(nid, n)| n.is_receptacle().then_some(nid))
+        .expect("receptacle inserted");
+    state
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::North,
+            ratio: None,
+            target: Some(NodeSelector::Node(rec_nid)),
+        })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws_id].preselect.map(|(n, _)| n),
+        Some(rec_nid)
+    );
+    state.apply_action(CoreAction::PreselectCancel).unwrap();
+
+    // ToggleFloating / ToggleFullscreen on receptacle are no-ops.
+    state
+        .apply_action(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Node(rec_nid)),
+        })
+        .unwrap();
+    state
+        .apply_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Node(rec_nid)),
+        })
+        .unwrap();
+    assert!(state.nodes.contains_key(rec_nid));
+
+    // Close on receptacle deletes it immediately without emitting CloseWindow.
+    let eff = state
+        .apply_action(CoreAction::Close {
+            target: Some(NodeSelector::Node(rec_nid)),
+        })
+        .unwrap();
+    assert!(!state.nodes.contains_key(rec_nid));
+    assert!(!eff.iter().any(|e| matches!(e, Effect::CloseWindow { .. })));
+
+    // Floating window dispatch: toggle-floating, close emits CloseWindow, focus-layer-toggle switches back to tiled.
+    state
+        .apply_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    assert!(state.windows[w2].floating);
+    assert_eq!(
+        state.workspaces[ws_id].focused_target,
+        Some(FocusTarget::Floating(w2))
+    );
+    let close_float = state
+        .apply_action(CoreAction::Close { target: None })
+        .unwrap();
+    assert!(
+        close_float
+            .iter()
+            .any(|e| matches!(e, Effect::CloseWindow { id } if *id == w2))
+    );
+
+    // focus-layer-toggle switches from floating -> tiled -> floating.
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::ToggleLayer,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::ToggleLayer,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn fullscreen_auto_exit_and_transient_sublayer() {
+    let (mut state, mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "game");
+    let w2 = map_active_window(&mut state, "term");
+    let ws_id = state.monitors[mid].active_workspace;
+
+    // Focus w1 and make it fullscreen.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    state
+        .apply_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].fullscreen, Some(w1));
+
+    // Map a transient floating dialog of w1: should NOT exit fullscreen and renders above_fullscreen.
+    let (dlg, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("game-dialog".to_string()),
+        window_type: WindowType::Dialog,
+        transient_for: Some(w1),
+        ..Default::default()
+    });
+    state.apply_event(CoreEvent::WindowActivated { window_id: dlg });
+    assert_eq!(state.workspaces[ws_id].fullscreen, Some(w1));
+    let layout = compute_layout(&state, mid).unwrap();
+    let dlg_layout = layout
+        .floating
+        .iter()
+        .find(|f| f.window_id == dlg)
+        .expect("dialog in floating layout");
+    assert!(dlg_layout.above_fullscreen);
+
+    // Focusing non-transient w2 automatically exits fullscreen.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w2 });
+    assert_eq!(state.workspaces[ws_id].fullscreen, None);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn monitor_hotplug_bijection_swap_and_zero_monitor_fallback() {
+    let mut state = State::new(CoreConfig::default());
+
+    // 0-monitor fallback: map a window before any monitor connects.
+    let w0 = map_active_window(&mut state, "headless-app");
+    assert_eq!(state.focused_monitor, None);
+    assert_eq!(
+        state.windows[w0].workspace,
+        state.workspace_by_name("1").unwrap()
+    );
+    state.check_invariants().unwrap();
+
+    // Configure workspace "2" preferred_output = "eDP-1".
+    state.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+        name: "2".to_string(),
+        preferred_output: Some("eDP-1".to_string()),
+    });
+
+    // Connect DP-1 (gets lowest-numbered unviewed: "1") and eDP-1 (gets preferred: "2").
+    let (dp1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (edp1, _) = state.on_monitor_added(
+        "eDP-1".to_string(),
+        Rect::new(1920, 0, 1504, 1003),
+        Rect::new(1920, 0, 1504, 1003),
+    );
+    let ws1 = state.workspace_by_name("1").unwrap();
+    let ws2 = state.workspace_by_name("2").unwrap();
+    assert_eq!(state.monitors[dp1].active_workspace, ws1);
+    assert_eq!(state.monitors[edp1].active_workspace, ws2);
+
+    // Switch focused monitor (DP-1) to "2" (viewed on eDP-1) -> swaps workspaces!
+    state
+        .apply_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    assert_eq!(state.monitors[dp1].active_workspace, ws2);
+    assert_eq!(state.monitors[edp1].active_workspace, ws1);
+
+    // Disconnect eDP-1 -> records last_workspace_by_output["eDP-1"] = ws1.
+    state.apply_event(CoreEvent::MonitorRemoved { monitor_id: edp1 });
+    assert_eq!(state.last_workspace_by_output.get("eDP-1"), Some(&ws1));
+
+    // Reconnect eDP-1 -> restores ws1 via Priority 1!
+    let (edp1_reconnected, _) = state.on_monitor_added(
+        "eDP-1".to_string(),
+        Rect::new(1920, 0, 1504, 1003),
+        Rect::new(1920, 0, 1504, 1003),
+    );
+    assert_eq!(state.monitors[edp1_reconnected].active_workspace, ws1);
+
+    // Ad-hoc named workspace GC: switch to "scratch", then switch away while empty -> pruned.
+    state
+        .apply_action(CoreAction::FocusWorkspace {
+            name: "scratch".to_string(),
+        })
+        .unwrap();
+    assert!(state.workspace_by_name("scratch").is_some());
+    state
+        .apply_action(CoreAction::FocusWorkspace {
+            name: "3".to_string(),
+        })
+        .unwrap();
+    assert!(state.workspace_by_name("scratch").is_none());
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn tree_ops_swap_cycle_guard_rotate_flip_balance_equalize_resize_reposition() {
+    let (mut state, mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "w1");
+    let w2 = map_active_window(&mut state, "w2");
+    let w3 = map_active_window(&mut state, "w3");
+    let ws_id = state.monitors[mid].active_workspace;
+    let root = state.workspaces[ws_id].root.unwrap();
+
+    // Find leaf for w1.
+    let n1 = state
+        .nodes
+        .iter()
+        .find_map(|(nid, n)| (n.window_id() == Some(w1)).then_some(nid))
+        .unwrap();
+    let n3 = state
+        .nodes
+        .iter()
+        .find_map(|(nid, n)| (n.window_id() == Some(w3)).then_some(nid))
+        .unwrap();
+
+    // Cycle guard: cannot reposition root onto its own descendant n1.
+    let err = state.apply_action(CoreAction::RepositionNode {
+        source: root,
+        target: n1,
+        placement: DropPlacement::Swap,
+    });
+    assert_eq!(err, Err(CoreError::CycleDetected));
+
+    // Set split ratio directly (clamped).
+    state
+        .apply_action(CoreAction::SetSplitRatio {
+            split_id: root,
+            ratio: 0.001,
+        })
+        .unwrap();
+    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
+        assert_eq!(ratio, MIN_RATIO);
+    } else {
+        panic!("root should be Split");
+    }
+
+    // Equalize resets to 0.5; Balance sets proportional to leaf counts (1 vs 2 -> 1/3 or 2/3).
+    state
+        .apply_action(CoreAction::Equalize {
+            target: Some(NodeSelector::Node(root)),
+        })
+        .unwrap();
+    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
+        assert!((ratio - 0.5).abs() < 1e-6);
+    }
+    state
+        .apply_action(CoreAction::Balance {
+            target: Some(NodeSelector::Node(root)),
+        })
+        .unwrap();
+    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
+        assert!((ratio - (1.0 / 3.0)).abs() < 1e-4 || (ratio - (2.0 / 3.0)).abs() < 1e-4);
+    }
+
+    // Rotate 90 cancels preselect inside subtree.
+    state
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::East,
+            ratio: Some(0.5),
+            target: Some(NodeSelector::Node(n1)),
+        })
+        .unwrap();
+    assert!(state.workspaces[ws_id].preselect.is_some());
+    state
+        .apply_action(CoreAction::Rotate {
+            angle: RotationAngle::Deg90,
+            target: Some(NodeSelector::Node(root)),
+        })
+        .unwrap();
+    assert!(state.workspaces[ws_id].preselect.is_none());
+
+    // Flip horizontal & vertical.
+    state
+        .apply_action(CoreAction::Flip {
+            axis: FlipAxis::Horizontal,
+            target: Some(NodeSelector::Node(root)),
+        })
+        .unwrap();
+    state
+        .apply_action(CoreAction::Flip {
+            axis: FlipAxis::Vertical,
+            target: Some(NodeSelector::Node(root)),
+        })
+        .unwrap();
+
+    // Reposition n3 to Split(North) of n1.
+    state
+        .apply_action(CoreAction::RepositionNode {
+            source: n3,
+            target: n1,
+            placement: DropPlacement::Split(Direction::North),
+        })
+        .unwrap();
+
+    // Swap with Biggest and Last.
+    state
+        .apply_action(CoreAction::Swap {
+            target: SwapTarget::Biggest,
+            source: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    state
+        .apply_action(CoreAction::Swap {
+            target: SwapTarget::Last,
+            source: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+
+    // Resize edge in logical pixels.
+    state
+        .apply_action(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: 100,
+            target: Some(NodeSelector::Window(w1)),
+        })
+        .unwrap();
+
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn one_shot_target_receptacle_rule_and_monocle_skips_receptacles() {
+    let (mut state, mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "w1");
+    state.apply_action(CoreAction::InsertReceptacle).unwrap();
+    let rec_nid = state
+        .nodes
+        .iter()
+        .find_map(|(nid, n)| n.is_receptacle().then_some(nid))
+        .unwrap();
+
+    // Add one-shot rule targeting that receptacle.
+    state
+        .apply_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("targeted".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    target_receptacle: Some(rec_nid),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+
+    let w2 = map_active_window(&mut state, "targeted");
+    // Receptacle was replaced in place by w2!
+    assert_eq!(state.nodes[rec_nid].window_id(), Some(w2));
+    assert!(state.one_shot_rules.is_empty());
+
+    // Insert another receptacle and switch to Monocle: focus next cycles w2 -> w1 -> w2 skipping receptacle.
+    state.apply_action(CoreAction::InsertReceptacle).unwrap();
+    state
+        .apply_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    let ws_id = state.monitors[mid].active_workspace;
+    assert_eq!(state.workspaces[ws_id].layout, LayoutMode::Monocle);
+
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Next,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Next,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn layout_smart_gaps_smart_borders_dividers_and_tiny_workarea_clamping() {
+    let mut state = State::new(CoreConfig {
+        automatic_scheme: AutomaticScheme::Spiral,
+        inner_gap: 12,
+        outer_gap: 16,
+        border_width: 4,
+        smart_gaps: true,
+        smart_borders: true,
+        default_floating_size: Size::new(400, 300),
+    });
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1000, 800),
+        Rect::new(0, 0, 1000, 800),
+    );
+
+    // Single leaf: smart_gaps & smart_borders activate -> zero gap, zero border.
+    let _w1 = map_active_window(&mut state, "a");
+    let layout1 = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout1.leaves.len(), 1);
+    assert_eq!(layout1.dividers.len(), 0);
+    assert_eq!(layout1.leaves[0].border_width, 0);
+    assert_eq!(layout1.leaves[0].content_rect, Rect::new(0, 0, 1000, 800));
+
+    // Two leaves: gaps, borders, and 1 split divider appear.
+    let _w2 = map_active_window(&mut state, "b");
+    let layout2 = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout2.leaves.len(), 2);
+    assert_eq!(layout2.dividers.len(), 1);
+    assert_eq!(layout2.leaves[0].border_width, 4);
+    assert!(layout2.leaves[0].content_rect.width < layout2.leaves[0].raw_rect.width);
+
+    // Tiny workarea (5x5) with huge gaps/borders still clamps configure rects to >= 1x1.
+    state.apply_event(CoreEvent::MonitorGeometryChanged {
+        monitor_id: mid,
+        geometry: Rect::new(0, 0, 5, 5),
+        workarea: Rect::new(0, 0, 5, 5),
+    });
+    let tiny_layout = compute_layout(&state, mid).unwrap();
+    for leaf in &tiny_layout.leaves {
+        assert!(leaf.content_rect.width >= 1 && leaf.content_rect.height >= 1);
+    }
+    state.check_invariants().unwrap();
+}

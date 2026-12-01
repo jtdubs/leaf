@@ -6,7 +6,7 @@ Operational work plan for **Phase 0** of [docs/roadmap.md](../roadmap.md): estab
 
 ---
 
-- [ ] **Batch 1: Cargo Workspace Scaffold + Complete Pure `leaf-core` & `proptest` Suite**
+- [x] **Batch 1: Cargo Workspace Scaffold + Complete Pure `leaf-core` & `proptest` Suite**
   - **Scope & Primary Files**:
     - Workspace root: `Cargo.toml`, `Justfile` (`presubmit` running `fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `test --workspace`), `.rustfmt.toml`, `clippy.toml`.
     - Stub crates so the workspace compiles end-to-end: `crates/leaf-ipc/`, `crates/leaf-config/`, `crates/leafctl/`, `crates/leaf/` (no Smithay dependency yet; pinned in Phase 1).
