@@ -7,7 +7,7 @@ use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{LeafContent, Node, NodeKind, collect_leaves, node_rect_in_tree};
-use crate::types::{LayoutMode, SplitAxis};
+use crate::types::{FocusTarget, LayoutMode, SplitAxis};
 
 /// Computed geometry for a single BSP leaf (window or receptacle).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +53,8 @@ pub struct WorkspaceLayout {
     pub fullscreen: Option<(WindowId, Rect)>,
     pub monocle_window: Option<(WindowId, Rect)>,
     pub preselect_rect: Option<Rect>,
+    /// Bounding rect of the currently focused internal `NodeKind::Split` node, if any.
+    pub selected_split_rect: Option<Rect>,
 }
 
 /// Compute the layout for the workspace currently displayed on `monitor_id`.
@@ -169,6 +171,17 @@ pub fn compute_workspace_layout(
             layout.preselect_rect = Some(preview.clamp_min_one());
         }
 
+        // Selected internal split bounding-box rect.
+        if let Some(FocusTarget::TiledNode(focused_nid)) = ws.focused_target
+            && matches!(
+                state.nodes.get(focused_nid).map(|n| &n.kind),
+                Some(NodeKind::Split { .. })
+            )
+            && let Some(split_rect) = node_rect_in_tree(&state.nodes, root, workarea, focused_nid)
+        {
+            layout.selected_split_rect = Some(split_rect.clamp_min_one());
+        }
+
         // Monocle window rect.
         if ws.layout == LayoutMode::Monocle
             && let Some(monocle_wid) = state.derived_monocle_window(ws_id)
@@ -273,4 +286,42 @@ fn clamp_floating_to_workarea(local: Rect, workarea: Rect) -> Rect {
     let x = local.x.clamp(0, max_x);
     let y = local.y.clamp(0, max_y);
     Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::action::{CoreAction, CoreEvent};
+    use crate::geometry::Rect;
+    use crate::layout::compute_layout;
+    use crate::state::State;
+    use crate::types::{FocusDirection, WindowMeta};
+
+    #[test]
+    fn selected_split_rect_populated_only_when_internal_split_focused() {
+        let mut state = State::default();
+        let area = Rect::new(0, 0, 1000, 800);
+        let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+
+        let (w1, _) = state.on_window_pending(WindowMeta::default());
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w1 })
+            .unwrap();
+        let (w2, _) = state.on_window_pending(WindowMeta::default());
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w2 })
+            .unwrap();
+
+        // Focused on a leaf window -> selected_split_rect is None.
+        let layout = compute_layout(&state, mid).unwrap();
+        assert_eq!(layout.selected_split_rect, None);
+
+        // Move focus to parent internal split -> selected_split_rect covers the split's bounding rect.
+        state
+            .apply(CoreAction::Focus {
+                direction: FocusDirection::Parent,
+            })
+            .unwrap();
+        let layout = compute_layout(&state, mid).unwrap();
+        assert_eq!(layout.selected_split_rect, Some(area));
+    }
 }

@@ -6,7 +6,7 @@ Operational work plan for **Phase 1** of [docs/roadmap.md](../roadmap.md): build
 
 ---
 
-- [ ] **Batch 1: Smithay Shell Foundation, Core Wayland Protocols & Headless Harness**
+- [x] **Batch 1: Smithay Shell Foundation, Core Wayland Protocols & Headless Harness**
   - **Scope & Primary Files**:
     - Workspace root: `Cargo.toml` — pin `smithay` to a specific git `rev` with Phase 1 features (`backend_winit`, `backend_egl`, `renderer_gl`, `wayland_frontend`, `xkbcommon`), plus `calloop`, `tracing`, `tracing-subscriber`, and dev-dependencies (`wayland-client`, `wayland-protocols`) for headless tests.
     - `crates/leaf-core/src/layout.rs` — add `selected_split_rect: Option<Rect>` to `WorkspaceLayout` (populated when `ws.focused_target` points to an internal `NodeKind::Split` node).

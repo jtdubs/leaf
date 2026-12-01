@@ -1,0 +1,474 @@
+//! Top-level Smithay compositor state (`LeafState`), protocol registries,
+//! output management, effect execution, and shell-level focus arbitration.
+
+use std::collections::{HashMap, HashSet};
+
+use calloop::LoopHandle;
+use leaf_config::Config;
+use leaf_core::{
+    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, LeafContent, MonitorId, Rect, State,
+    WindowId, compute_layout,
+};
+use smithay::desktop::PopupManager;
+use smithay::input::keyboard::XkbConfig;
+use smithay::input::pointer::CursorImageStatus;
+use smithay::input::{Seat, SeatState};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::backend::{
+    ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::utils::{SERIAL_COUNTER, Transform};
+use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
+use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::viewporter::ViewporterState;
+use tracing::{debug, warn};
+
+/// Per-client Wayland state attached to every connected `wayland_server::Client`.
+#[derive(Debug, Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// An `xdg_toplevel` tracked before its first non-null buffer commit.
+#[derive(Debug, Clone)]
+pub struct PendingToplevel {
+    pub surface: ToplevelSurface,
+    /// `None` until the client performs its initial empty commit; `Some(id)` once
+    /// registered as `WindowLifecycle::Pending` in `leaf-core` and sent its initial configure.
+    pub core_window_id: Option<WindowId>,
+}
+
+/// Shell-level Wayland keyboard focus arbiter.
+///
+/// Priority order (highest first, matching `docs/architecture.md` Section 4):
+/// 1. Active `ext-session-lock-v1` lock surface (Phase 3)
+/// 2. Active `xdg_popup` keyboard grab
+/// 3. Highest-layer `wlr-layer-shell` surface with `Exclusive` interactivity (Phase 3)
+/// 4. Focused `wlr-layer-shell` surface with `OnDemand` interactivity (Phase 3)
+/// 5. `leaf-core`'s derived `focused_window`
+#[derive(Debug, Clone, Default)]
+pub struct ShellFocusArbiter {
+    pub session_lock_surface: Option<WlSurface>,
+    pub popup_grab_surface: Option<WlSurface>,
+    pub exclusive_layer_surface: Option<WlSurface>,
+    pub on_demand_layer_surface: Option<WlSurface>,
+}
+
+impl ShellFocusArbiter {
+    /// Resolve the effective Wayland keyboard focus target from all shell tiers.
+    #[must_use]
+    pub fn resolve(&self, core_focused_surface: Option<WlSurface>) -> Option<WlSurface> {
+        self.session_lock_surface
+            .clone()
+            .or_else(|| self.popup_grab_surface.clone())
+            .or_else(|| self.exclusive_layer_surface.clone())
+            .or_else(|| self.on_demand_layer_surface.clone())
+            .or(core_focused_surface)
+    }
+}
+
+/// Main Smithay compositor state bridging Wayland protocols and pure `leaf-core`.
+pub struct LeafState {
+    pub core: State,
+    pub config: Config,
+    pub display_handle: DisplayHandle,
+    pub loop_handle: LoopHandle<'static, Self>,
+
+    // Smithay protocol states
+    pub compositor_state: CompositorState,
+    pub shm_state: ShmState,
+    pub seat_state: SeatState<Self>,
+    pub seat: Seat<Self>,
+    pub output_manager_state: OutputManagerState,
+    pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub data_device_state: DataDeviceState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub fractional_scale_manager_state: FractionalScaleManagerState,
+    pub viewporter_state: ViewporterState,
+    pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub popups: PopupManager,
+
+    // Window & surface tracking
+    pub pending_toplevels: HashMap<ObjectId, PendingToplevel>,
+    pub mapped_windows: HashMap<WindowId, ToplevelSurface>,
+    pub surface_to_window: HashMap<ObjectId, WindowId>,
+
+    // Output registry (`MonitorId <-> Output`)
+    pub outputs: HashMap<MonitorId, Output>,
+    pub output_globals: HashMap<MonitorId, GlobalId>,
+
+    // Shell focus arbitration & runtime bookkeeping
+    pub focus_arbiter: ShellFocusArbiter,
+    pub cursor_status: CursorImageStatus,
+    pub redraw_requested: HashSet<MonitorId>,
+    pub ipc_events: Vec<CoreIpcEvent>,
+    pub running: bool,
+}
+
+impl LeafState {
+    /// Create a new `LeafState` with all Phase 1 Wayland protocol globals registered.
+    #[must_use]
+    pub fn new(
+        display_handle: DisplayHandle,
+        loop_handle: LoopHandle<'static, Self>,
+        config: Config,
+    ) -> Self {
+        let mut core = State::new(config.to_core_config());
+        core.static_rules = config.static_window_rules();
+        for ws in &config.workspaces {
+            core.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+                name: ws.name.clone(),
+                preferred_output: ws.output.clone(),
+            });
+        }
+
+        let compositor_state = CompositorState::new::<Self>(&display_handle);
+        let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
+        if let Err(err) = seat.add_keyboard(XkbConfig::default(), 200, 25) {
+            warn!("failed to initialize seat keyboard: {err}");
+        }
+        seat.add_pointer();
+
+        let output_manager_state = OutputManagerState::new();
+        let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let data_device_state = DataDeviceState::new::<Self>(&display_handle);
+        let dmabuf_state = DmabufState::new();
+        let fractional_scale_manager_state =
+            FractionalScaleManagerState::new::<Self>(&display_handle);
+        let viewporter_state = ViewporterState::new::<Self>(&display_handle);
+        let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
+
+        Self {
+            core,
+            config,
+            display_handle,
+            loop_handle,
+            compositor_state,
+            shm_state,
+            seat_state,
+            seat,
+            output_manager_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            data_device_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            fractional_scale_manager_state,
+            viewporter_state,
+            cursor_shape_manager_state,
+            popups: PopupManager::default(),
+            pending_toplevels: HashMap::new(),
+            mapped_windows: HashMap::new(),
+            surface_to_window: HashMap::new(),
+            outputs: HashMap::new(),
+            output_globals: HashMap::new(),
+            focus_arbiter: ShellFocusArbiter::default(),
+            cursor_status: CursorImageStatus::default_named(),
+            redraw_requested: HashSet::new(),
+            ipc_events: Vec::new(),
+            running: true,
+        }
+    }
+
+    /// Compute the logical output size for a physical mode and fractional scale:
+    /// `ceil(physical / scale)` (clamped to `>= 1`).
+    #[must_use]
+    pub fn logical_output_size(physical_size: (i32, i32), scale: f64) -> (i32, i32) {
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let w = ((f64::from(physical_size.0.max(1)) / safe_scale).ceil() as i32).max(1);
+        let h = ((f64::from(physical_size.1.max(1)) / safe_scale).ceil() as i32).max(1);
+        (w, h)
+    }
+
+    /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
+    pub fn add_output(
+        &mut self,
+        name: String,
+        physical_size: (i32, i32),
+        scale: f64,
+        position: (i32, i32),
+    ) -> MonitorId {
+        let output = Output::new(
+            name.clone(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "leaf".into(),
+                model: "virtual".into(),
+                serial_number: "unknown".into(),
+            },
+        );
+        let mode = Mode {
+            size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Fractional(scale)),
+            Some(position.into()),
+        );
+        output.set_preferred(mode);
+        let global_id = output.create_global::<Self>(&self.display_handle);
+
+        let (logical_w, logical_h) = Self::logical_output_size(physical_size, scale);
+        let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
+
+        let (monitor_id, effects) = self.core.on_monitor_added(name, geometry, geometry);
+        self.outputs.insert(monitor_id, output);
+        self.output_globals.insert(monitor_id, global_id);
+        self.execute_effects(effects);
+        monitor_id
+    }
+
+    /// Disconnect a Wayland output (removing its `wl_output` global) and detach it from `leaf-core`.
+    pub fn remove_output(&mut self, monitor_id: MonitorId) -> bool {
+        let removed_output = self.outputs.remove(&monitor_id);
+        if let Some(global_id) = self.output_globals.remove(&monitor_id) {
+            self.display_handle.remove_global::<Self>(global_id);
+        }
+        if removed_output.is_none() {
+            return false;
+        }
+        let effects = self
+            .core
+            .apply_event(CoreEvent::MonitorRemoved { monitor_id });
+        self.execute_effects(effects);
+        true
+    }
+
+    /// Update an existing output's mode, scale, or position and re-configure its workspace.
+    pub fn update_output_geometry(
+        &mut self,
+        monitor_id: MonitorId,
+        physical_size: (i32, i32),
+        scale: f64,
+        position: (i32, i32),
+    ) {
+        if let Some(output) = self.outputs.get(&monitor_id) {
+            let mode = Mode {
+                size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                Some(Scale::Fractional(scale)),
+                Some(position.into()),
+            );
+            output.set_preferred(mode);
+        }
+        let (logical_w, logical_h) = Self::logical_output_size(physical_size, scale);
+        let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
+        let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
+            monitor_id,
+            geometry,
+            workarea: geometry,
+        });
+        self.execute_effects(effects);
+    }
+
+    /// Apply a pure `CoreAction` and execute all resulting shell effects.
+    pub fn apply_core_action(&mut self, action: CoreAction) -> Result<(), CoreError> {
+        let effects = self.core.apply(action)?;
+        self.execute_effects(effects);
+        Ok(())
+    }
+
+    /// Apply a pure `CoreEvent` and execute all resulting shell effects.
+    pub fn apply_core_event(&mut self, event: CoreEvent) {
+        let effects = self.core.apply_event(event);
+        self.execute_effects(effects);
+    }
+
+    /// Translate synchronous `leaf-core` [`Effect`]s into Smithay protocol operations.
+    pub fn execute_effects(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::ConfigureWindow {
+                    id,
+                    rect,
+                    tiled,
+                    fullscreen,
+                    activated,
+                } => {
+                    self.configure_window(id, rect, tiled, fullscreen, activated);
+                }
+                Effect::CloseWindow { id } => {
+                    if let Some(toplevel) = self.mapped_windows.get(&id) {
+                        toplevel.send_close();
+                    }
+                }
+                Effect::ReevaluateFocus => {
+                    self.reevaluate_focus();
+                }
+                Effect::EmitIpcEvent(event) => {
+                    self.ipc_events.push(event);
+                }
+                Effect::RequestRedraw { monitor_id } => {
+                    self.redraw_requested.insert(monitor_id);
+                }
+            }
+        }
+    }
+
+    /// Apply a `ConfigureWindow` effect to the corresponding `xdg_toplevel`.
+    fn configure_window(
+        &mut self,
+        id: WindowId,
+        rect: Rect,
+        tiled: bool,
+        fullscreen: bool,
+        activated: bool,
+    ) {
+        let Some(toplevel) = self.mapped_windows.get(&id).cloned() else {
+            return;
+        };
+
+        let host_monitor = self
+            .core
+            .windows
+            .get(id)
+            .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+        let bounds = host_monitor
+            .and_then(|mid| self.core.monitors.get(mid))
+            .map(|m| m.workarea.clamp_min_one());
+
+        // Sync output membership and `wp_fractional_scale_v1` preferred scale.
+        self.sync_surface_output(toplevel.wl_surface(), host_monitor);
+
+        let clamped = rect.clamp_min_one();
+        toplevel.with_pending_state(|state| {
+            state.size = Some((clamped.width, clamped.height).into());
+            state.bounds = bounds.map(|b| (b.width, b.height).into());
+            if state.decoration_mode.is_none() {
+                state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            }
+            if tiled {
+                state.states.set(xdg_toplevel::State::TiledLeft);
+                state.states.set(xdg_toplevel::State::TiledRight);
+                state.states.set(xdg_toplevel::State::TiledTop);
+                state.states.set(xdg_toplevel::State::TiledBottom);
+            } else {
+                state.states.unset(xdg_toplevel::State::TiledLeft);
+                state.states.unset(xdg_toplevel::State::TiledRight);
+                state.states.unset(xdg_toplevel::State::TiledTop);
+                state.states.unset(xdg_toplevel::State::TiledBottom);
+            }
+            if fullscreen {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+            } else {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            }
+            if activated {
+                state.states.set(xdg_toplevel::State::Activated);
+            } else {
+                state.states.unset(xdg_toplevel::State::Activated);
+            }
+        });
+
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        } else {
+            toplevel.send_configure();
+        }
+    }
+
+    /// Update `wl_surface.enter`/`leave` and `wp_fractional_scale_v1` for a surface on `monitor_id`.
+    pub fn sync_surface_output(&self, surface: &WlSurface, monitor_id: Option<MonitorId>) {
+        for (&mid, output) in &self.outputs {
+            if Some(mid) == monitor_id {
+                output.enter(surface);
+                let scale = output.current_scale().fractional_scale();
+                compositor::with_states(surface, |states| {
+                    fractional_scale::with_fractional_scale(states, |fs| {
+                        fs.set_preferred_scale(scale);
+                    });
+                });
+            } else {
+                output.leave(surface);
+            }
+        }
+    }
+
+    /// Re-evaluate Wayland keyboard focus via [`ShellFocusArbiter`].
+    pub fn reevaluate_focus(&mut self) {
+        let core_focused_surface = self
+            .core
+            .derived_focused_window()
+            .and_then(|wid| self.mapped_windows.get(&wid))
+            .map(|toplevel| toplevel.wl_surface().clone());
+
+        let target = self.focus_arbiter.resolve(core_focused_surface);
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+
+        if keyboard.current_focus() != target {
+            debug!(
+                "keyboard focus changed to {:?}",
+                target.as_ref().map(Resource::id)
+            );
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Look up the full monitor geometry and window content rect (in global logical coords)
+    /// for a managed toplevel surface, used to constrain `xdg_popup` positioners against the
+    /// full monitor `geometry` rather than the parent's tiled slot.
+    #[must_use]
+    pub fn monitor_and_window_rect_for_surface(&self, surface: &WlSurface) -> Option<(Rect, Rect)> {
+        let &win_id = self.surface_to_window.get(&surface.id())?;
+        let win = self.core.windows.get(win_id)?;
+        let mid = self.core.monitor_for_workspace(win.workspace)?;
+        let monitor = self.core.monitors.get(mid)?;
+        let layout = compute_layout(&self.core, mid)?;
+
+        if let Some((fs_wid, fs_rect)) = layout.fullscreen
+            && fs_wid == win_id
+        {
+            return Some((monitor.geometry, fs_rect));
+        }
+        if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
+            && monocle_wid == win_id
+        {
+            return Some((monitor.geometry, monocle_rect));
+        }
+        for fl in &layout.floating {
+            if fl.window_id == win_id {
+                return Some((monitor.geometry, fl.content_rect));
+            }
+        }
+        for leaf in &layout.leaves {
+            if leaf.content == LeafContent::Window(win_id) {
+                return Some((monitor.geometry, leaf.content_rect));
+            }
+        }
+        Some((monitor.geometry, monitor.workarea))
+    }
+}
