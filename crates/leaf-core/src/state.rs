@@ -11,8 +11,11 @@ use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::{compute_layout, compute_workspace_layout};
 use crate::monitor::Monitor;
 use crate::rules::{WindowRule, evaluate_rules};
-use crate::tree::{LeafContent, Node, NodeKind, find_window_node, is_ancestor};
-use crate::types::{CoreConfig, FocusTarget, LayoutMode, WindowMeta, WindowType};
+use crate::tree::{
+    LeafContent, Node, NodeKind, PreselectTarget, find_window_node, is_ancestor,
+    is_valid_canonical_slice,
+};
+use crate::types::{CoreConfig, FocusTarget, LayoutMode, SplitAxis, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
 use crate::workspace::Workspace;
 
@@ -346,13 +349,36 @@ impl State {
                     }
                 }
             }
+            CoreAction::SelectExtend { direction } => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.select_extend(ws_id, direction) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::SelectShrink => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.select_shrink(ws_id) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
             CoreAction::Preselect {
                 direction,
                 ratio,
                 target,
             } => {
-                if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
-                    && self.set_preselect(ws_id, nid, direction, ratio.unwrap_or(0.5))
+                if let Some((ws_id, ft)) = self.resolve_target(target)?
+                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && self.set_preselect(ws_id, pt, direction, ratio)
                     && let Some(mid) = self.monitor_for_workspace(ws_id)
                 {
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -414,8 +440,9 @@ impl State {
                 }
             }
             CoreAction::Rotate { angle, target } => {
-                if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
-                    && self.rotate_subtree(ws_id, nid, angle)
+                if let Some((ws_id, ft)) = self.resolve_target(target)?
+                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && self.rotate_subtree(ws_id, pt, angle)
                 {
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
@@ -424,8 +451,9 @@ impl State {
                 }
             }
             CoreAction::Flip { axis, target } => {
-                if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
-                    && self.flip_subtree(ws_id, nid, axis)
+                if let Some((ws_id, ft)) = self.resolve_target(target)?
+                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && self.flip_subtree(ws_id, pt, axis)
                 {
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
@@ -434,8 +462,9 @@ impl State {
                 }
             }
             CoreAction::Balance { target } => {
-                if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
-                    && self.balance_subtree(nid)
+                if let Some((ws_id, ft)) = self.resolve_target(target)?
+                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && self.balance_subtree(pt)
                 {
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
@@ -444,8 +473,9 @@ impl State {
                 }
             }
             CoreAction::Equalize { target } => {
-                if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
-                    && self.equalize_subtree(nid)
+                if let Some((ws_id, ft)) = self.resolve_target(target)?
+                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && self.equalize_subtree(pt)
                 {
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
@@ -460,9 +490,18 @@ impl State {
             } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     let changed = match ft {
-                        FocusTarget::TiledNode(nid) => {
-                            self.resize_tiled_edge(ws_id, nid, direction, delta_px)
-                        }
+                        FocusTarget::TiledNode(nid) => self.resize_tiled_edge(
+                            ws_id,
+                            PreselectTarget::Node(nid),
+                            direction,
+                            delta_px,
+                        ),
+                        FocusTarget::TiledSlice { parent, start, end } => self.resize_tiled_edge(
+                            ws_id,
+                            PreselectTarget::Slice { parent, start, end },
+                            direction,
+                            delta_px,
+                        ),
                         FocusTarget::Floating(wid) => {
                             self.resize_floating_edge(wid, direction, delta_px)
                         }
@@ -475,8 +514,12 @@ impl State {
                     }
                 }
             }
-            CoreAction::SetSplitRatio { split_id, ratio } => {
-                let ws_id = self.set_split_ratio(split_id, ratio)?;
+            CoreAction::SetSplitDivider {
+                split_id,
+                divider_index,
+                ratio,
+            } => {
+                let ws_id = self.set_split_divider(split_id, divider_index, ratio)?;
                 self.emit_workspace_configures(ws_id, &mut effects);
                 if let Some(mid) = self.monitor_for_workspace(ws_id) {
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -554,6 +597,8 @@ impl State {
                                 }
                             }
                         }
+                        // TiledSlice: explicit no-op to prevent accidental subtree loss.
+                        FocusTarget::TiledSlice { .. } => {}
                     }
                 }
             }
@@ -705,7 +750,7 @@ impl State {
     }
 
     /// Resolve a target only when it is a concrete window (`Leaf(Window)` or `Floating(Window)`).
-    /// Receptacles and internal `Split` nodes return `Ok(None)` per the dispatch matrix.
+    /// Receptacles, internal `Split` nodes, and `TiledSlice` selections return `Ok(None)` per the dispatch matrix.
     fn resolve_concrete_window(
         &self,
         selector: Option<NodeSelector>,
@@ -719,6 +764,7 @@ impl State {
                 Some(NodeKind::Leaf(LeafContent::Window(wid))) => Ok(Some((ws_id, *wid))),
                 _ => Ok(None),
             },
+            FocusTarget::TiledSlice { .. } => Ok(None),
         }
     }
 
@@ -828,14 +874,15 @@ impl State {
             }
         }
 
-        // Invariant 1, 2, 3: Tree validity, window exclusivity, ratio bounds.
+        // Invariant 1 & 2: Canonical N-ary tree validity and window exclusivity.
         let mut visited_nodes = HashSet::new();
         let mut window_locations: HashMap<WindowId, (WorkspaceId, bool)> = HashMap::new();
 
         for (ws_id, ws) in &self.workspaces {
             if let Some(root) = ws.root {
-                let mut stack = vec![(root, None::<NodeId>)];
-                while let Some((nid, expected_parent)) = stack.pop() {
+                let mut stack: Vec<(NodeId, Option<NodeId>, Option<SplitAxis>)> =
+                    vec![(root, None, None)];
+                while let Some((nid, expected_parent, parent_axis)) = stack.pop() {
                     if !visited_nodes.insert(nid) {
                         return Err(format!(
                             "Invariant 1 violated: cycle or shared node {nid:?} in workspace {ws_id:?}"
@@ -852,28 +899,36 @@ impl State {
                             node.parent
                         ));
                     }
-                    match node.kind {
-                        NodeKind::Split {
-                            ratio,
-                            first,
-                            second,
-                            ..
-                        } => {
-                            if !ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
+                    match &node.kind {
+                        NodeKind::Split { axis, children } => {
+                            if children.len() < 2 {
                                 return Err(format!(
-                                    "Invariant 3 violated: split {nid:?} has out-of-bounds ratio {ratio}"
+                                    "Invariant 1 violated: split {nid:?} has {} children (must be >= 2)",
+                                    children.len()
                                 ));
                             }
-                            stack.push((first, Some(nid)));
-                            stack.push((second, Some(nid)));
+                            if parent_axis == Some(*axis) {
+                                return Err(format!(
+                                    "Invariant 1 violated: split {nid:?} has same axis {axis:?} as parent {expected_parent:?}"
+                                ));
+                            }
+                            for ch in children {
+                                if !ch.weight.is_finite() || ch.weight <= 0.0 {
+                                    return Err(format!(
+                                        "Invariant 1 violated: split {nid:?} child {:?} has invalid weight {}",
+                                        ch.node, ch.weight
+                                    ));
+                                }
+                                stack.push((ch.node, Some(nid), Some(*axis)));
+                            }
                         }
                         NodeKind::Leaf(LeafContent::Window(wid)) => {
-                            if !self.windows.contains_key(wid) {
+                            if !self.windows.contains_key(*wid) {
                                 return Err(format!(
                                     "Invariant 2 violated: leaf {nid:?} references unknown window {wid:?}"
                                 ));
                             }
-                            if window_locations.insert(wid, (ws_id, false)).is_some() {
+                            if window_locations.insert(*wid, (ws_id, false)).is_some() {
                                 return Err(format!(
                                     "Invariant 2 violated: window {wid:?} appears more than once"
                                 ));
@@ -898,50 +953,78 @@ impl State {
                 }
             }
 
-            // Invariant 6: Referential workspace integrity.
+            // Invariant 5: Referential workspace integrity.
             let non_empty = ws.root.is_some() || !ws.floating.is_empty();
             match ws.focused_target {
                 None if non_empty => {
                     return Err(format!(
-                        "Invariant 6 violated: workspace {ws_id:?} is non-empty but focused_target is None"
+                        "Invariant 5 violated: workspace {ws_id:?} is non-empty but focused_target is None"
                     ));
                 }
                 Some(_) if !non_empty => {
                     return Err(format!(
-                        "Invariant 6 violated: workspace {ws_id:?} is empty but focused_target is Some"
+                        "Invariant 5 violated: workspace {ws_id:?} is empty but focused_target is Some"
                     ));
                 }
                 Some(FocusTarget::TiledNode(nid)) => {
                     let root = ws.root.ok_or_else(|| {
-                        format!("Invariant 6 violated: TiledNode focused on {ws_id:?} with no root")
+                        format!("Invariant 5 violated: TiledNode focused on {ws_id:?} with no root")
                     })?;
                     if !is_ancestor(&self.nodes, root, nid) {
                         return Err(format!(
-                            "Invariant 6 violated: focused TiledNode {nid:?} not reachable from root {root:?}"
+                            "Invariant 5 violated: focused TiledNode {nid:?} not reachable from root {root:?}"
+                        ));
+                    }
+                }
+                Some(FocusTarget::TiledSlice { parent, start, end }) => {
+                    let root = ws.root.ok_or_else(|| {
+                        format!(
+                            "Invariant 5 violated: TiledSlice focused on {ws_id:?} with no root"
+                        )
+                    })?;
+                    if !is_ancestor(&self.nodes, root, parent)
+                        || !is_valid_canonical_slice(&self.nodes, parent, start, end)
+                    {
+                        return Err(format!(
+                            "Invariant 5 violated: focused TiledSlice ({parent:?}, {start}..{end}) invalid on {ws_id:?}"
                         ));
                     }
                 }
                 Some(FocusTarget::Floating(wid)) if !ws.floating.contains(&wid) => {
                     return Err(format!(
-                        "Invariant 6 violated: focused Floating({wid:?}) not in ws.floating"
+                        "Invariant 5 violated: focused Floating({wid:?}) not in ws.floating"
                     ));
                 }
                 Some(FocusTarget::Floating(_)) | None => {}
             }
 
-            if let Some((presel_nid, presel)) = ws.preselect {
+            if let Some((presel_target, presel)) = ws.preselect {
                 let root = ws.root.ok_or_else(|| {
-                    format!("Invariant 6 violated: preselect set on {ws_id:?} with no root")
+                    format!("Invariant 5 violated: preselect set on {ws_id:?} with no root")
                 })?;
-                if !is_ancestor(&self.nodes, root, presel_nid) {
-                    return Err(format!(
-                        "Invariant 6 violated: preselect node {presel_nid:?} not reachable from root {root:?}"
-                    ));
+                match presel_target {
+                    PreselectTarget::Node(presel_nid) => {
+                        if !is_ancestor(&self.nodes, root, presel_nid) {
+                            return Err(format!(
+                                "Invariant 5 violated: preselect node {presel_nid:?} not reachable from root {root:?}"
+                            ));
+                        }
+                    }
+                    PreselectTarget::Slice { parent, start, end } => {
+                        if !is_ancestor(&self.nodes, root, parent)
+                            || !is_valid_canonical_slice(&self.nodes, parent, start, end)
+                        {
+                            return Err(format!(
+                                "Invariant 5 violated: preselect slice ({parent:?}, {start}..{end}) invalid on {ws_id:?}"
+                            ));
+                        }
+                    }
                 }
-                if !presel.ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&presel.ratio) {
+                if let Some(r) = presel.ratio
+                    && (!r.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&r))
+                {
                     return Err(format!(
-                        "Invariant 3 violated: preselect ratio {} out of bounds",
-                        presel.ratio
+                        "Invariant 5 violated: preselect ratio {r} out of bounds"
                     ));
                 }
             }
@@ -1059,5 +1142,15 @@ impl State {
         }
 
         Ok(())
+    }
+}
+
+const fn focus_target_to_preselect_target(ft: FocusTarget) -> Option<PreselectTarget> {
+    match ft {
+        FocusTarget::TiledNode(nid) => Some(PreselectTarget::Node(nid)),
+        FocusTarget::TiledSlice { parent, start, end } => {
+            Some(PreselectTarget::Slice { parent, start, end })
+        }
+        FocusTarget::Floating(_) => None,
     }
 }

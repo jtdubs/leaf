@@ -39,9 +39,11 @@ enum Op {
         idx: usize,
     },
     Focus(FocusDirection),
+    SelectExtend(Direction),
+    SelectShrink,
     Preselect {
         dir: Direction,
-        ratio: f32,
+        ratio: Option<f32>,
     },
     PreselectCancel,
     InsertReceptacle,
@@ -56,8 +58,9 @@ enum Op {
         dir: Direction,
         delta: i32,
     },
-    SetSplitRatio {
+    SetSplitDivider {
         idx: usize,
+        divider_index: usize,
         ratio: f32,
     },
     Reposition {
@@ -160,7 +163,9 @@ fn arb_op() -> impl Strategy<Value = Op> {
         4 => (0usize..12).prop_map(|idx| Op::WindowUnmap { idx }),
         2 => (0usize..12).prop_map(|idx| Op::PointerFocus { idx }),
         5 => arb_focus_direction().prop_map(Op::Focus),
-        3 => (arb_direction(), -0.5f32..1.5f32).prop_map(|(dir, ratio)| Op::Preselect { dir, ratio }),
+        4 => arb_direction().prop_map(Op::SelectExtend),
+        3 => Just(Op::SelectShrink),
+        3 => (arb_direction(), option::of(-0.5f32..1.5f32)).prop_map(|(dir, ratio)| Op::Preselect { dir, ratio }),
         2 => Just(Op::PreselectCancel),
         3 => Just(Op::InsertReceptacle),
         2 => Just(Op::KillReceptacles),
@@ -171,7 +176,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Balance),
         2 => Just(Op::Equalize),
         3 => (arb_direction(), -500i32..500i32).prop_map(|(dir, delta)| Op::Resize { dir, delta }),
-        2 => (0usize..16, prop_oneof![-1.0f32..2.0f32, Just(f32::NAN)]).prop_map(|(idx, ratio)| Op::SetSplitRatio { idx, ratio }),
+        2 => (0usize..16, 0usize..6, prop_oneof![-1.0f32..2.0f32, Just(f32::NAN)]).prop_map(|(idx, divider_index, ratio)| Op::SetSplitDivider { idx, divider_index, ratio }),
         3 => (0usize..16, 0usize..16, arb_placement()).prop_map(|(src_idx, dst_idx, placement)| Op::Reposition { src_idx, dst_idx, placement }),
         2 => (any::<bool>(), 0usize..16).prop_map(|(use_explicit_node, idx)| Op::Close { use_explicit_node, idx }),
         3 => Just(Op::ToggleFloating),
@@ -286,10 +291,16 @@ fn apply_op(state: &mut State, op: Op) {
         Op::Focus(direction) => {
             let _ = state.apply_action(CoreAction::Focus { direction });
         }
+        Op::SelectExtend(direction) => {
+            let _ = state.apply_action(CoreAction::SelectExtend { direction });
+        }
+        Op::SelectShrink => {
+            let _ = state.apply_action(CoreAction::SelectShrink);
+        }
         Op::Preselect { dir, ratio } => {
             let _ = state.apply_action(CoreAction::Preselect {
                 direction: dir,
-                ratio: Some(ratio),
+                ratio,
                 target: None,
             });
         }
@@ -336,11 +347,16 @@ fn apply_op(state: &mut State, op: Op) {
                 target: None,
             });
         }
-        Op::SetSplitRatio { idx, ratio } => {
+        Op::SetSplitDivider {
+            idx,
+            divider_index,
+            ratio,
+        } => {
             if !node_ids.is_empty() {
                 let nid = node_ids[idx % node_ids.len()];
-                let _ = state.apply_action(CoreAction::SetSplitRatio {
+                let _ = state.apply_action(CoreAction::SetSplitDivider {
                     split_id: nid,
+                    divider_index,
                     ratio,
                 });
             }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
-use crate::tree::{Preselect, find_window_node};
+use crate::tree::{Preselect, PreselectTarget, find_window_node};
 use crate::types::{FocusTarget, LayoutMode, LayoutSelection};
 
 /// A workspace in the global pool, independent of any specific monitor.
@@ -21,7 +21,7 @@ pub struct Workspace {
     pub floating: Vec<WindowId>,
     pub layout: LayoutMode,
     pub fullscreen: Option<WindowId>,
-    pub preselect: Option<(NodeId, Preselect)>,
+    pub preselect: Option<(PreselectTarget, Preselect)>,
     pub focused_target: Option<FocusTarget>,
     /// Workspace-scoped MRU list of concrete windows (most recent last, deduplicated).
     pub focus_history: Vec<WindowId>,

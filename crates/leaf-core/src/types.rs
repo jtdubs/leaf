@@ -104,9 +104,16 @@ pub enum FlipAxis {
 
 /// Selected target within a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "kebab-case")]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum FocusTarget {
     TiledNode(NodeId),
+    /// Contiguous slice `start..end` of `parent`'s children.
+    /// Canonical invariant: `2 <= end - start < parent.children.len()`.
+    TiledSlice {
+        parent: NodeId,
+        start: usize,
+        end: usize,
+    },
     Floating(WindowId),
 }
 

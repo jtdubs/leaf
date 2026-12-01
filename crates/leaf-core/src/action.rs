@@ -26,6 +26,10 @@ pub enum CoreAction {
     Focus {
         direction: FocusDirection,
     },
+    SelectExtend {
+        direction: Direction,
+    },
+    SelectShrink,
     Preselect {
         direction: Direction,
         ratio: Option<f32>,
@@ -61,8 +65,9 @@ pub enum CoreAction {
         delta_px: i32,
         target: Option<NodeSelector>,
     },
-    SetSplitRatio {
+    SetSplitDivider {
         split_id: NodeId,
+        divider_index: usize,
         ratio: f32,
     },
     RepositionNode {
@@ -179,6 +184,8 @@ pub enum CoreError {
     UnknownMonitor(MonitorId),
     #[error("node {0:?} is not an internal split")]
     NotASplit(NodeId),
+    #[error("divider index {1} out of bounds for split {0:?}")]
+    InvalidDividerIndex(NodeId, usize),
     #[error("operation would create a cycle (ancestor/descendant swap or reposition forbidden)")]
     CycleDetected,
 }

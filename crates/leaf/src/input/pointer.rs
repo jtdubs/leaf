@@ -53,7 +53,8 @@ pub struct DropPreview {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TiledAxisResize {
     pub split_id: NodeId,
-    pub split_rect: Rect,
+    pub divider_index: usize,
+    pub pair_rect: Rect,
     pub start_ratio: f32,
 }
 
@@ -80,11 +81,12 @@ pub enum PointerGrab {
         source_node_id: NodeId,
         drop_target: Option<DropPreview>,
     },
-    /// Directly dragging a BSP split divider (left-drag on a divider).
+    /// Directly dragging an N-ary split divider (left-drag on a divider).
     SplitDivider {
         split_id: NodeId,
+        divider_index: usize,
         axis: SplitAxis,
-        split_rect: Rect,
+        pair_rect: Rect,
     },
     /// Resizing tiled split ancestor(s) (`Mod4 + right-drag` on a tiled window).
     ResizeTiled {
@@ -710,7 +712,8 @@ fn try_start_divider_drag(state: &mut LeafState, pos: Point<f64, Logical>) -> bo
     let Some(divider) = hit_test_divider(&layout, pos) else {
         return false;
     };
-    let split_id = divider.node_id;
+    let split_id = divider.split_id;
+    let divider_index = divider.divider_index;
     let axis = divider.axis;
 
     let Some(monitor) = state.core.monitors.get(monitor_id) else {
@@ -725,17 +728,24 @@ fn try_start_divider_drag(state: &mut LeafState, pos: Point<f64, Logical>) -> bo
     else {
         return false;
     };
-    let Some(split_rect) = tree::node_rect_in_tree(&state.core.nodes, root, workarea, split_id)
-    else {
+    let Some(pair_rect) = tree::slice_rect_in_tree(
+        &state.core.nodes,
+        root,
+        workarea,
+        split_id,
+        divider_index,
+        divider_index + 2,
+    ) else {
         return false;
     };
 
-    debug!("starting direct split-divider drag on {split_id:?} ({axis:?})");
+    debug!("starting direct split-divider drag on {split_id:?}[{divider_index}] ({axis:?})");
     state.interactive_resize_active = true;
     state.pointer.grab = Some(PointerGrab::SplitDivider {
         split_id,
+        divider_index,
         axis,
-        split_rect,
+        pair_rect,
     });
     let icon = match axis {
         SplitAxis::Horizontal => CursorIcon::ColResize,
@@ -874,19 +884,46 @@ fn find_ancestor_split(
     node_id: NodeId,
     target_axis: SplitAxis,
 ) -> Option<TiledAxisResize> {
+    let mut child = node_id;
     let mut cur = state.core.nodes.get(node_id)?.parent;
     while let Some(pid) = cur {
         let node = state.core.nodes.get(pid)?;
-        if let NodeKind::Split { axis, ratio, .. } = node.kind
-            && axis == target_axis
+        if let NodeKind::Split { axis, children } = &node.kind
+            && *axis == target_axis
+            && let Some(idx) = children.iter().position(|ch| ch.node == child)
         {
-            let split_rect = tree::node_rect_in_tree(&state.core.nodes, root, workarea, pid)?;
+            let divider_index = if idx + 1 < children.len() {
+                idx
+            } else {
+                idx.saturating_sub(1)
+            };
+            if divider_index + 1 >= children.len() {
+                return None;
+            }
+            let pair_rect = tree::slice_rect_in_tree(
+                &state.core.nodes,
+                root,
+                workarea,
+                pid,
+                divider_index,
+                divider_index + 2,
+            )?;
+            let w_left = children[divider_index].weight;
+            let w_right = children[divider_index + 1].weight;
+            let pair_weight = w_left + w_right;
+            let start_ratio = if pair_weight > 0.0 {
+                w_left / pair_weight
+            } else {
+                0.5
+            };
             return Some(TiledAxisResize {
                 split_id: pid,
-                split_rect,
-                start_ratio: ratio,
+                divider_index,
+                pair_rect,
+                start_ratio,
             });
         }
+        child = pid;
         cur = node.parent;
     }
     None
@@ -965,21 +1002,25 @@ fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>) {
         }
         PointerGrab::SplitDivider {
             split_id,
+            divider_index,
             axis,
-            split_rect,
+            pair_rect,
         } => {
             let raw_ratio = match axis {
                 SplitAxis::Horizontal => {
-                    (pos.x - f64::from(split_rect.x)) / f64::from(split_rect.width.max(1))
+                    (pos.x - f64::from(pair_rect.x)) / f64::from(pair_rect.width.max(1))
                 }
                 SplitAxis::Vertical => {
-                    (pos.y - f64::from(split_rect.y)) / f64::from(split_rect.height.max(1))
+                    (pos.y - f64::from(pair_rect.y)) / f64::from(pair_rect.height.max(1))
                 }
             };
             let ratio = geometry::clamp_ratio(raw_ratio as f32);
-            if let Err(err) = state.apply_core_action(CoreAction::SetSplitRatio { split_id, ratio })
-            {
-                warn!("SetSplitRatio divider grab failed: {err}");
+            if let Err(err) = state.apply_core_action(CoreAction::SetSplitDivider {
+                split_id,
+                divider_index,
+                ratio,
+            }) {
+                warn!("SetSplitDivider divider grab failed: {err}");
             }
         }
         PointerGrab::ResizeTiled {
@@ -988,18 +1029,20 @@ fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>) {
             start_pos,
         } => {
             if let Some(h) = h_split {
-                let delta = (pos.x - start_pos.x) / f64::from(h.split_rect.width.max(1));
+                let delta = (pos.x - start_pos.x) / f64::from(h.pair_rect.width.max(1));
                 let ratio = geometry::clamp_ratio(h.start_ratio + delta as f32);
-                let _ = state.apply_core_action(CoreAction::SetSplitRatio {
+                let _ = state.apply_core_action(CoreAction::SetSplitDivider {
                     split_id: h.split_id,
+                    divider_index: h.divider_index,
                     ratio,
                 });
             }
             if let Some(v) = v_split {
-                let delta = (pos.y - start_pos.y) / f64::from(v.split_rect.height.max(1));
+                let delta = (pos.y - start_pos.y) / f64::from(v.pair_rect.height.max(1));
                 let ratio = geometry::clamp_ratio(v.start_ratio + delta as f32);
-                let _ = state.apply_core_action(CoreAction::SetSplitRatio {
+                let _ = state.apply_core_action(CoreAction::SetSplitDivider {
                     split_id: v.split_id,
+                    divider_index: v.divider_index,
                     ratio,
                 });
             }
@@ -1076,7 +1119,7 @@ pub fn cancel_active_grab(state: &mut LeafState) {
     update_hover_cursor(state, state.pointer.location);
 }
 
-/// Cancel the active pointer grab if its target window or BSP node no longer exists in `leaf-core`.
+/// Cancel the active pointer grab if its target window or tree node no longer exists in `leaf-core`.
 pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
     let invalid = match &state.pointer.grab {
         None => return,
@@ -1091,9 +1134,13 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
         Some(PointerGrab::RepositionTiled { source_node_id, .. }) => {
             !state.core.nodes.contains_key(*source_node_id)
         }
-        Some(PointerGrab::SplitDivider { split_id, .. }) => !matches!(
+        Some(PointerGrab::SplitDivider {
+            split_id,
+            divider_index,
+            ..
+        }) => !matches!(
             state.core.nodes.get(*split_id).map(|n| &n.kind),
-            Some(NodeKind::Split { .. })
+            Some(NodeKind::Split { children, .. }) if *divider_index + 1 < children.len()
         ),
         Some(PointerGrab::ResizeTiled {
             h_split, v_split, ..
@@ -1101,13 +1148,13 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
             let h_invalid = h_split.is_some_and(|s| {
                 !matches!(
                     state.core.nodes.get(s.split_id).map(|n| &n.kind),
-                    Some(NodeKind::Split { .. })
+                    Some(NodeKind::Split { children, .. }) if s.divider_index + 1 < children.len()
                 )
             });
             let v_invalid = v_split.is_some_and(|s| {
                 !matches!(
                     state.core.nodes.get(s.split_id).map(|n| &n.kind),
-                    Some(NodeKind::Split { .. })
+                    Some(NodeKind::Split { children, .. }) if s.divider_index + 1 < children.len()
                 )
             });
             h_invalid || v_invalid

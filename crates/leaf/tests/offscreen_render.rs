@@ -879,6 +879,122 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
 }
 
 #[test]
+fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+    config.theme.focused_border = Color::from_rgba(255, 0, 0, 255);
+    config.theme.preselect_color = Color::from_rgba(0, 0, 255, 0x80); // ~50% translucent blue
+
+    let mut comp = HeadlessCompositor::new(config);
+    // Wide 300x100 output so 3 mapped windows auto-tile horizontally into H([A, B, C]) at 100px each.
+    let mid = comp.add_output("DP-1", (300, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+    let mut c3 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 255, 255, 255]); // white [0..100)
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 255, 0, 255]); // green [100..200)
+    let mut w3 = c3.map_solid_window(&mut comp, [255, 255, 0, 255]); // yellow [200..300)
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    c3.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    let w3_cfg = c3.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [255, 255, 255, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [0, 255, 0, 255],
+    );
+    c3.reattach_solid(
+        &mut comp,
+        &mut w3,
+        w3_cfg.width,
+        w3_cfg.height,
+        [255, 255, 0, 255],
+    );
+
+    // Focus A (west twice from C) and select-extend east to form TiledSlice [A, B] ([0..200, 0..100)).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SelectExtend {
+            direction: Direction::East,
+        })
+        .unwrap();
+
+    let img_slice = render_output_to_rgba(&mut renderer, &comp, mid);
+    // Slice highlight (red alpha 0x66 = 0.4) covers A (white) and B (green), NOT C (yellow)!
+    assert_rgb_near(
+        img_slice.pixel(50, 50),
+        [255, 153, 153],
+        3,
+        "slice highlight over A",
+    );
+    assert_rgb_near(
+        img_slice.pixel(150, 50),
+        [102, 153, 0],
+        3,
+        "slice highlight over B",
+    );
+    assert_rgb_near(
+        img_slice.pixel(250, 50),
+        [255, 255, 0],
+        1,
+        "C outside slice remains pure yellow",
+    );
+
+    // Preselect South on the slice [A, B] -> preselect overlay covers bottom half [0..200, 50..100).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    let img_presel = render_output_to_rgba(&mut renderer, &comp, mid);
+    // Top half of slice (y=25) has only slice highlight; bottom half (y=75) has blue 50% preselect over it.
+    let top_b = img_presel.pixel(150, 25);
+    let bot_b = img_presel.pixel(150, 75);
+    assert!(
+        bot_b[2] > 100 && top_b[2] < 10,
+        "expected blue preselect overlay on bottom half of slice: top={top_b:?}, bot={bot_b:?}"
+    );
+    // C remains completely untouched by both slice highlight and slice preselect overlay.
+    assert_rgb_near(
+        img_presel.pixel(250, 75),
+        [255, 255, 0],
+        1,
+        "C outside slice preselect remains pure yellow",
+    );
+}
+
+#[test]
 fn xdg_popup_renders_unclipped_above_sibling_tiled_window() {
     let mut renderer = create_offscreen_renderer();
 

@@ -4,8 +4,9 @@
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, Direction, DropPlacement,
     Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection, MIN_RATIO,
-    NodeKind, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher, Size, State, SwapTarget,
-    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
+    NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
+    SplitAxis, State, SwapTarget, WindowLifecycle, WindowMeta, WindowRule, WindowType,
+    compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -125,8 +126,8 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
     assert_eq!(
         state.workspaces[ws_id]
             .preselect
-            .map(|(n, p)| (n, p.direction)),
-        Some((split_nid, Direction::South))
+            .map(|(t, p)| (t, p.direction)),
+        Some((PreselectTarget::Node(split_nid), Direction::South))
     );
     // Cancel preselect works regardless of focus.
     state.apply_action(CoreAction::PreselectCancel).unwrap();
@@ -155,8 +156,8 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
         })
         .unwrap();
     assert_eq!(
-        state.workspaces[ws_id].preselect.map(|(n, _)| n),
-        Some(rec_nid)
+        state.workspaces[ws_id].preselect.map(|(t, _)| t),
+        Some(PreselectTarget::Node(rec_nid))
     );
     state.apply_action(CoreAction::PreselectCancel).unwrap();
 
@@ -355,35 +356,40 @@ fn tree_ops_swap_cycle_guard_rotate_flip_balance_equalize_resize_reposition() {
     });
     assert_eq!(err, Err(CoreError::CycleDetected));
 
-    // Set split ratio directly (clamped).
+    // Set split divider directly (clamped).
     state
-        .apply_action(CoreAction::SetSplitRatio {
+        .apply_action(CoreAction::SetSplitDivider {
             split_id: root,
+            divider_index: 0,
             ratio: 0.001,
         })
         .unwrap();
-    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
-        assert_eq!(ratio, MIN_RATIO);
+    if let NodeKind::Split { children, .. } = &state.nodes[root].kind {
+        let pair_sum = children[0].weight + children[1].weight;
+        assert!((children[0].weight / pair_sum - MIN_RATIO).abs() < 1e-5);
     } else {
         panic!("root should be Split");
     }
 
-    // Equalize resets to 0.5; Balance sets proportional to leaf counts (1 vs 2 -> 1/3 or 2/3).
+    // Equalize resets all weights to 1.0; Balance sets weights proportional to leaf counts (1 vs 2 -> 1/3 or 2/3).
     state
         .apply_action(CoreAction::Equalize {
             target: Some(NodeSelector::Node(root)),
         })
         .unwrap();
-    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
-        assert!((ratio - 0.5).abs() < 1e-6);
+    if let NodeKind::Split { children, .. } = &state.nodes[root].kind {
+        let sum: f32 = children.iter().map(|c| c.weight).sum();
+        assert!((children[0].weight / sum - 0.5).abs() < 1e-6);
     }
     state
         .apply_action(CoreAction::Balance {
             target: Some(NodeSelector::Node(root)),
         })
         .unwrap();
-    if let NodeKind::Split { ratio, .. } = state.nodes[root].kind {
-        assert!((ratio - (1.0 / 3.0)).abs() < 1e-4 || (ratio - (2.0 / 3.0)).abs() < 1e-4);
+    if let NodeKind::Split { children, .. } = &state.nodes[root].kind {
+        let sum: f32 = children.iter().map(|c| c.weight).sum();
+        let share = children[0].weight / sum;
+        assert!((share - (1.0 / 3.0)).abs() < 1e-4 || (share - (2.0 / 3.0)).abs() < 1e-4);
     }
 
     // Rotate 90 cancels preselect inside subtree.
@@ -553,5 +559,133 @@ fn layout_smart_gaps_smart_borders_dividers_and_tiny_workarea_clamping() {
     for leaf in &tiny_layout.leaves {
         assert!(leaf.content_rect.width >= 1 && leaf.content_rect.height >= 1);
     }
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn nary_canonical_strip_slice_preselect_and_local_divider_drag() {
+    let mut state = State::new(CoreConfig {
+        inner_gap: 0,
+        outer_gap: 0,
+        border_width: 0,
+        smart_gaps: false,
+        smart_borders: false,
+        ..Default::default()
+    });
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 900, 300),
+        Rect::new(0, 0, 900, 300),
+    );
+    let ws_id = state.monitors[mid].active_workspace;
+
+    // 1. Canonical uniqueness: opening 3 windows horizontally produces H([A, B, C]) with equal [1/3, 1/3, 1/3] widths.
+    let wa = map_active_window(&mut state, "A");
+    let wb = map_active_window(&mut state, "B");
+    let wc = map_active_window(&mut state, "C");
+
+    let root = state.workspaces[ws_id].root.unwrap();
+    match &state.nodes[root].kind {
+        NodeKind::Split { axis, children } => {
+            assert_eq!(*axis, SplitAxis::Horizontal);
+            assert_eq!(children.len(), 3);
+            assert_eq!(state.nodes[children[0].node].window_id(), Some(wa));
+            assert_eq!(state.nodes[children[1].node].window_id(), Some(wb));
+            assert_eq!(state.nodes[children[2].node].window_id(), Some(wc));
+        }
+        other => panic!("expected 3-child horizontal Split, got {other:?}"),
+    }
+    let layout3 = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout3.leaves[0].raw_rect, Rect::new(0, 0, 300, 300));
+    assert_eq!(layout3.leaves[1].raw_rect, Rect::new(300, 0, 300, 300));
+    assert_eq!(layout3.leaves[2].raw_rect, Rect::new(600, 0, 300, 300));
+    assert_eq!(layout3.dividers.len(), 2);
+
+    // 2. Local divider drag: dragging divider 0 in H([A, B, C]) modifies only A and B, leaving C untouched.
+    state
+        .apply_action(CoreAction::SetSplitDivider {
+            split_id: root,
+            divider_index: 0,
+            ratio: 0.25,
+        })
+        .unwrap();
+    let layout_after_drag = compute_layout(&state, mid).unwrap();
+    assert_eq!(
+        layout_after_drag.leaves[0].raw_rect,
+        Rect::new(0, 0, 150, 300)
+    );
+    assert_eq!(
+        layout_after_drag.leaves[1].raw_rect,
+        Rect::new(150, 0, 450, 300)
+    );
+    assert_eq!(
+        layout_after_drag.leaves[2].raw_rect,
+        Rect::new(600, 0, 300, 300)
+    );
+
+    // 3. Slice preselection: select [A, B] via `select-extend east`, preselect `south`, map D
+    //    -> yields H([V([H([A, B]), D]), C]).
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: wa });
+    state
+        .apply_action(CoreAction::SelectExtend {
+            direction: Direction::East,
+        })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledSlice {
+            parent: root,
+            start: 0,
+            end: 2,
+        })
+    );
+    state
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    let wd = map_active_window(&mut state, "D");
+
+    let root = state.workspaces[ws_id].root.unwrap();
+    let NodeKind::Split {
+        axis: root_axis,
+        children: root_children,
+    } = &state.nodes[root].kind
+    else {
+        panic!("expected root Split");
+    };
+    assert_eq!(*root_axis, SplitAxis::Horizontal);
+    assert_eq!(root_children.len(), 2);
+    // Right child of root is C.
+    assert_eq!(state.nodes[root_children[1].node].window_id(), Some(wc));
+
+    // Left child of root is V([H([A, B]), D]).
+    let v_id = root_children[0].node;
+    let NodeKind::Split {
+        axis: v_axis,
+        children: v_children,
+    } = &state.nodes[v_id].kind
+    else {
+        panic!("expected vertical Split");
+    };
+    assert_eq!(*v_axis, SplitAxis::Vertical);
+    assert_eq!(v_children.len(), 2);
+    assert_eq!(state.nodes[v_children[1].node].window_id(), Some(wd));
+
+    let inner_h_id = v_children[0].node;
+    let NodeKind::Split {
+        axis: ih_axis,
+        children: ih_children,
+    } = &state.nodes[inner_h_id].kind
+    else {
+        panic!("expected inner horizontal Split");
+    };
+    assert_eq!(*ih_axis, SplitAxis::Horizontal);
+    assert_eq!(ih_children.len(), 2);
+    assert_eq!(state.nodes[ih_children[0].node].window_id(), Some(wa));
+    assert_eq!(state.nodes[ih_children[1].node].window_id(), Some(wb));
+
     state.check_invariants().unwrap();
 }

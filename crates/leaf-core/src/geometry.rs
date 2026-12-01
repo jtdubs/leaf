@@ -182,6 +182,22 @@ impl Rect {
         }
     }
 
+    /// Bounding rectangle enclosing both `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        let x1 = if self.x < other.x { self.x } else { other.x };
+        let y1 = if self.y < other.y { self.y } else { other.y };
+        let r1 = self.right();
+        let r2 = other.right();
+        let x2 = if r1 > r2 { r1 } else { r2 };
+        let b1 = self.bottom();
+        let b2 = other.bottom();
+        let y2 = if b1 > b2 { b1 } else { b2 };
+        let w = x2 - x1;
+        let h = y2 - y1;
+        Self::new(x1, y1, if w > 0 { w } else { 0 }, if h > 0 { h } else { 0 })
+    }
+
     /// Partition horizontally (`left | right`) with exact integer arithmetic:
     /// `first.width + second.width == self.width`.
     #[must_use]
@@ -219,6 +235,88 @@ impl Rect {
             Self::new(self.x, self.y + first_h, self.width, second_h),
         )
     }
+
+    /// Partition horizontally into `weights.len()` contiguous rectangles whose widths sum
+    /// strictly to `self.width` with zero rounding drift.
+    #[must_use]
+    pub fn partition_horizontal(self, weights: &[f32]) -> Vec<Self> {
+        let spans = partition_span(self.width.max(0), weights);
+        let mut out = Vec::with_capacity(spans.len());
+        let mut x = self.x;
+        for w in spans {
+            out.push(Self::new(x, self.y, w, self.height));
+            x += w;
+        }
+        out
+    }
+
+    /// Partition vertically into `weights.len()` contiguous rectangles whose heights sum
+    /// strictly to `self.height` with zero rounding drift.
+    #[must_use]
+    pub fn partition_vertical(self, weights: &[f32]) -> Vec<Self> {
+        let spans = partition_span(self.height.max(0), weights);
+        let mut out = Vec::with_capacity(spans.len());
+        let mut y = self.y;
+        for h in spans {
+            out.push(Self::new(self.x, y, self.width, h));
+            y += h;
+        }
+        out
+    }
+}
+
+/// Partition an integer `span` proportionally according to positive `weights` with zero drift.
+fn partition_span(span: i32, weights: &[f32]) -> Vec<i32> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![span];
+    }
+
+    let total_w: f64 = weights
+        .iter()
+        .map(|&w| {
+            if w.is_finite() && w > 0.0 {
+                f64::from(w)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let use_uniform = !total_w.is_finite() || total_w <= 0.0;
+    let denom = if use_uniform { n as f64 } else { total_w };
+
+    let mut out = Vec::with_capacity(n);
+    let mut prev_pos: i32 = 0;
+    let mut cum_w: f64 = 0.0;
+
+    for (i, &w) in weights.iter().enumerate() {
+        let next_pos = if i + 1 == n {
+            span
+        } else {
+            cum_w += if use_uniform {
+                1.0
+            } else if w.is_finite() && w > 0.0 {
+                f64::from(w)
+            } else {
+                0.0
+            };
+            let raw = (f64::from(span) * (cum_w / denom)).round() as i32;
+            if span >= n as i32 {
+                let min_pos = prev_pos + 1;
+                let max_pos = span - (n - 1 - i) as i32;
+                raw.clamp(min_pos, max_pos)
+            } else {
+                raw.clamp(prev_pos, span)
+            }
+        };
+        out.push(next_pos - prev_pos);
+        prev_pos = next_pos;
+    }
+
+    out
 }
 
 #[cfg(test)]

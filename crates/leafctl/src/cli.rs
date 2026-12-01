@@ -117,6 +117,10 @@ pub struct NodeArgs {
 pub enum NodeCommand {
     /// Move focus spatially, hierarchically, or between tiled/floating layers.
     Focus { direction: FocusDirectionArg },
+    /// Extend the current selection along its parent split axis to form a contiguous slice.
+    SelectExtend { direction: DirectionArg },
+    /// Shrink the current slice or split selection toward the most recently used child.
+    SelectShrink,
     /// Set or cancel a workspace preselection split direction.
     Preselect {
         /// Direction to split (`west`, `south`, `north`, `east`) or `cancel`.
@@ -524,6 +528,16 @@ pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
             CoreAction::Focus {
                 direction: direction.into(),
             }
+        }
+        NodeCommand::SelectExtend { direction } => {
+            reject_selector("select-extend")?;
+            CoreAction::SelectExtend {
+                direction: direction.into(),
+            }
+        }
+        NodeCommand::SelectShrink => {
+            reject_selector("select-shrink")?;
+            CoreAction::SelectShrink
         }
         NodeCommand::Preselect { direction, ratio } => match direction {
             PreselectArg::Cancel => {

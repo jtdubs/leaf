@@ -85,6 +85,11 @@ binds {
     Mod4+l { focus-direction "east" }
     Mod4+a { focus-parent }
     Mod4+Shift+a { focus-child }
+    Mod4+Alt+h { select-extend "west" }
+    Mod4+Alt+j { select-extend "south" }
+    Mod4+Alt+k { select-extend "north" }
+    Mod4+Alt+l { select-extend "east" }
+    Mod4+Alt+Space { select-shrink }
 
     // Preselection
     Mod4+Ctrl+h { preselect "west" }

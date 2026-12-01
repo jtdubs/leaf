@@ -952,6 +952,23 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                 direction: FocusDirection::Child,
             }))
         }
+        "select-extend" => {
+            let (s, span) = expect_single_str(node, ctx)?;
+            let Some(direction) = parse_direction(s) else {
+                ctx.error_with_help(
+                    format!("unknown select-extend direction '{s}'"),
+                    "invalid direction",
+                    span,
+                    "expected \"west\", \"south\", \"north\", or \"east\"",
+                );
+                return None;
+            };
+            Some(ShellAction::Core(CoreAction::SelectExtend { direction }))
+        }
+        "select-shrink" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::SelectShrink))
+        }
         "preselect" => {
             let mut dir: Option<Direction> = None;
             let mut ratio: Option<f32> = None;

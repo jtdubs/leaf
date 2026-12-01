@@ -817,7 +817,7 @@ fn direct_split_divider_drag_updates_ratio_cursor_and_coalesces_configures() {
     let layout = compute_layout(&comp.state().core, mid).unwrap();
     assert_eq!(layout.dividers.len(), 1);
     let div = &layout.dividers[0];
-    let split_id = div.node_id;
+    let split_id = div.split_id;
 
     // Hover over divider -> cursor becomes ColResize.
     let div_pos = Point::<f64, Logical>::from((
@@ -861,8 +861,11 @@ fn direct_split_divider_drag_updates_ratio_cursor_and_coalesces_configures() {
     );
 
     // Verify core split ratio updated to ~0.7 immediately.
-    let ratio = match comp.state().core.nodes[split_id].kind {
-        NodeKind::Split { ratio, .. } => ratio,
+    let ratio = match &comp.state().core.nodes[split_id].kind {
+        NodeKind::Split { children, .. } => {
+            let total = children[0].weight + children[1].weight;
+            children[0].weight / total
+        }
         NodeKind::Leaf(_) => panic!("expected split"),
     };
     assert!(

@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use leaf_core::{
-    Direction, FocusTarget, LayoutMode, Rect, SplitAxis, WindowLifecycle, WindowRule, WindowType,
+    Direction, FocusTarget, LayoutMode, PreselectTarget, Rect, SplitAxis, WindowLifecycle,
+    WindowRule, WindowType,
 };
 use leaf_ipc::{
     FocusedSnapshot, IpcEvent, MonitorSnapshot, ResponseData, RulesSnapshot, TreeNodeKindSnapshot,
@@ -166,19 +167,27 @@ fn format_tree(tree: &TreeSnapshot) -> String {
         format_layout(tree.layout),
     );
     if let Some(pre) = &tree.preselect {
+        let target_str = match pre.target {
+            PreselectTarget::Node(id) => format!("node={}", id.to_ffi()),
+            PreselectTarget::Slice { parent, start, end } => {
+                format!("slice={}@{start}..{end}", parent.to_ffi())
+            }
+        };
+        let ratio_str = pre
+            .preselect
+            .ratio
+            .map_or_else(|| "auto".to_string(), |r| format!("{r:.2}"));
         let _ = write!(
             out,
-            " [preselect node={} dir={} ratio={:.2}]",
-            pre.node_id.to_ffi(),
+            " [preselect {target_str} dir={} ratio={ratio_str}]",
             format_direction(pre.preselect.direction),
-            pre.preselect.ratio,
         );
     }
 
     match &tree.root {
         Some(root) => {
             out.push('\n');
-            write_tree_node(&mut out, root, "", true);
+            write_tree_node(&mut out, root, "", true, None);
         }
         None => {
             out.push_str("\n  (empty)");
@@ -205,7 +214,13 @@ fn format_tree(tree: &TreeSnapshot) -> String {
     out
 }
 
-fn write_tree_node(out: &mut String, node: &TreeNodeSnapshot, prefix: &str, is_last: bool) {
+fn write_tree_node(
+    out: &mut String,
+    node: &TreeNodeSnapshot,
+    prefix: &str,
+    is_last: bool,
+    share_pct: Option<f32>,
+) {
     let branch = if prefix.is_empty() {
         ""
     } else if is_last {
@@ -216,22 +231,19 @@ fn write_tree_node(out: &mut String, node: &TreeNodeSnapshot, prefix: &str, is_l
     let rect_str = node
         .rect
         .map_or_else(String::new, |r| format!(" {}", format_rect(r)));
+    let share_str = share_pct.map_or_else(String::new, |pct| format!(" ({pct:.0}%)"));
 
     match &node.kind {
-        TreeNodeKindSnapshot::Split {
-            axis,
-            ratio,
-            first,
-            second,
-        } => {
+        TreeNodeKindSnapshot::Split { axis, children } => {
             let axis_str = match axis {
                 SplitAxis::Horizontal => "horizontal",
                 SplitAxis::Vertical => "vertical",
             };
             let _ = write!(
                 out,
-                "{prefix}{branch}Split id={} ({axis_str}, ratio={ratio:.2}){rect_str}",
+                "{prefix}{branch}Split id={} ({axis_str}, {} children){share_str}{rect_str}",
                 node.id.to_ffi(),
+                children.len(),
             );
             let child_prefix = if prefix.is_empty() {
                 "  ".to_string()
@@ -240,10 +252,17 @@ fn write_tree_node(out: &mut String, node: &TreeNodeSnapshot, prefix: &str, is_l
             } else {
                 format!("{prefix}│   ")
             };
-            out.push('\n');
-            write_tree_node(out, first, &child_prefix, false);
-            out.push('\n');
-            write_tree_node(out, second, &child_prefix, true);
+            let total_w: f32 = children.iter().map(|ch| ch.weight).sum();
+            let last_idx = children.len().saturating_sub(1);
+            for (idx, child) in children.iter().enumerate() {
+                let pct = if total_w > 0.0 {
+                    Some((child.weight / total_w) * 100.0)
+                } else {
+                    None
+                };
+                out.push('\n');
+                write_tree_node(out, &child.node, &child_prefix, idx == last_idx, pct);
+            }
         }
         TreeNodeKindSnapshot::Window {
             window_id,
@@ -262,13 +281,13 @@ fn write_tree_node(out: &mut String, node: &TreeNodeSnapshot, prefix: &str, is_l
             if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
                 let _ = write!(out, " \"{t}\"");
             }
-            let _ = write!(out, "{rect_str}{focus_tag}");
+            let _ = write!(out, "{share_str}{rect_str}{focus_tag}");
         }
         TreeNodeKindSnapshot::Receptacle { focused } => {
             let focus_tag = if *focused { " *" } else { "" };
             let _ = write!(
                 out,
-                "{prefix}{branch}Receptacle node={}{rect_str}{focus_tag}",
+                "{prefix}{branch}Receptacle node={}{share_str}{rect_str}{focus_tag}",
                 node.id.to_ffi(),
             );
         }
@@ -286,6 +305,9 @@ fn format_focused(focused: &FocusedSnapshot) -> String {
     };
     let target = match focused.target {
         Some(FocusTarget::TiledNode(id)) => format!("tiled-node {}", id.to_ffi()),
+        Some(FocusTarget::TiledSlice { parent, start, end }) => {
+            format!("tiled-slice {}[{start}..{end}]", parent.to_ffi())
+        }
         Some(FocusTarget::Floating(id)) => format!("floating-window {}", id.to_ffi()),
         None => "none".to_string(),
     };

@@ -1,35 +1,36 @@
-//! BSP tree manipulation primitives: preselect, swap, move, rotate, flip, balance, equalize,
-//! edge resize, direct split ratio, and atomic pointer drag-and-drop reposition.
+//! N-ary split tree manipulation primitives: preselect, swap, move, rotate, flip,
+//! balance, equalize, edge resize, local N-ary split divider set, and atomic drag-and-drop reposition.
 
 use std::cmp::Reverse;
-use std::mem;
 
 use crate::action::CoreError;
 use crate::geometry::{Rect, clamp_ratio};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{
-    LeafContent, Node, NodeKind, Preselect, collect_leaves, collect_subtree, collect_window_leaves,
-    find_window_node, is_ancestor, node_rect_in_tree, replace_child_link, subtree_leaf_count,
+    LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild, child_index_in_parent,
+    collect_leaves, collect_subtree, collect_window_leaves, find_window_node, is_ancestor,
+    node_rect_in_tree, replace_child_link, slice_rect_in_tree, stabilize_weights,
+    subtree_leaf_count,
 };
 use crate::types::{
     Direction, DropPlacement, FlipAxis, FocusTarget, RotationAngle, SplitAxis, SwapTarget,
 };
 
 impl State {
-    /// Arm workspace preselection on `target_nid` (leaf, receptacle, or internal `Split`).
+    /// Arm workspace preselection on `target` (leaf, receptacle, internal `Split`, or `TiledSlice`).
     pub(crate) fn set_preselect(
         &mut self,
         ws_id: WorkspaceId,
-        target_nid: NodeId,
+        target: PreselectTarget,
         direction: Direction,
-        ratio: f32,
+        ratio: Option<f32>,
     ) -> bool {
-        if !self.node_belongs_to_workspace(ws_id, target_nid) {
+        if !self.target_belongs_to_workspace(ws_id, target) {
             return false;
         }
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.preselect = Some((target_nid, Preselect::new(direction, ratio)));
+            ws.preselect = Some((target, Preselect::new(direction, ratio)));
             return true;
         }
         false
@@ -90,13 +91,20 @@ impl State {
             && parent_a == parent_b
             && let Some(parent_id) = parent_a
         {
-            // Direct siblings under the same Split: just swap first and second.
+            // Direct siblings under the same Split: swap their node references in place
+            // (preserving each slot's weight).
             if let Some(Node {
-                kind: NodeKind::Split { first, second, .. },
+                kind: NodeKind::Split { children, .. },
                 ..
             }) = self.nodes.get_mut(parent_id)
             {
-                mem::swap(first, second);
+                let idx_a = children.iter().position(|ch| ch.node == node_a);
+                let idx_b = children.iter().position(|ch| ch.node == node_b);
+                if let (Some(ia), Some(ib)) = (idx_a, idx_b) {
+                    let tmp = children[ia].node;
+                    children[ia].node = children[ib].node;
+                    children[ib].node = tmp;
+                }
             }
         } else {
             // General case: update both parents / workspace roots and both parent pointers.
@@ -119,6 +127,12 @@ impl State {
             self.migrate_subtree_metadata(node_b, ws_b, ws_a);
             self.repair_workspace_after_subtree_swap(ws_a, node_b);
             self.repair_workspace_after_subtree_swap(ws_b, node_a);
+        }
+
+        // Normalize in case a swapped Split now matches its new parent's axis.
+        self.normalize_workspace(ws_a);
+        if ws_b != ws_a {
+            self.normalize_workspace(ws_b);
         }
 
         Ok((ws_a, ws_b))
@@ -157,7 +171,7 @@ impl State {
             .workspaces
             .get(ws_id)
             .and_then(|ws| ws.preselect)
-            .is_some_and(|(nid, _)| !self.node_belongs_to_workspace(ws_id, nid));
+            .is_some_and(|(target, _)| !self.target_belongs_to_workspace(ws_id, target));
         if needs_presel_clear && let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.preselect = None;
         }
@@ -168,6 +182,11 @@ impl State {
             .and_then(|ws| ws.focused_target)
             .is_some_and(|ft| match ft {
                 FocusTarget::TiledNode(nid) => !self.node_belongs_to_workspace(ws_id, nid),
+                FocusTarget::TiledSlice { parent, start, end } => !self
+                    .target_belongs_to_workspace(
+                        ws_id,
+                        PreselectTarget::Slice { parent, start, end },
+                    ),
                 FocusTarget::Floating(wid) => self
                     .workspaces
                     .get(ws_id)
@@ -274,7 +293,7 @@ impl State {
             return true;
         }
 
-        // Otherwise detach and wrap target on side `dir`.
+        // Otherwise detach and insert next to target on side `dir`.
         self.reposition_node(leaf_id, target_nid, DropPlacement::Split(dir))
             .is_ok()
     }
@@ -305,18 +324,39 @@ impl State {
         match placement {
             DropPlacement::Swap => self.swap_nodes(source_nid, target_nid),
             DropPlacement::Split(dir) => {
-                // Detach source_nid (collapsing its parent Split if any) without deleting source_nid.
+                // Detach source_nid (collapsing/normalizing its source workspace) without deleting source_nid.
                 self.detach_subtree_for_reposition(ws_src, source_nid);
 
                 if ws_src != ws_dst {
                     self.migrate_subtree_metadata(source_nid, ws_src, ws_dst);
                 }
 
-                // Wrap target_nid on side `dir` with source_nid.
-                self.wrap_node_with_split(ws_dst, target_nid, source_nid, dir, 0.5);
+                // Target might have been a Split that collapsed/spliced if ws_src == ws_dst,
+                // though target_nid is guaranteed not to be an ancestor of source_nid.
+                if self.node_belongs_to_workspace(ws_dst, target_nid) {
+                    self.insert_node_at_target(
+                        ws_dst,
+                        PreselectTarget::Node(target_nid),
+                        source_nid,
+                        dir,
+                        None,
+                    );
+                } else if let Some(root) = self.workspaces.get(ws_dst).and_then(|ws| ws.root) {
+                    self.insert_node_at_target(
+                        ws_dst,
+                        PreselectTarget::Node(root),
+                        source_nid,
+                        dir,
+                        None,
+                    );
+                } else if let Some(ws) = self.workspaces.get_mut(ws_dst) {
+                    ws.root = Some(source_nid);
+                }
 
-                // Focus the repositioned node on destination workspace.
-                self.set_focus_target(ws_dst, FocusTarget::TiledNode(source_nid));
+                // Focus the repositioned node on destination workspace (if it wasn't spliced).
+                if self.node_belongs_to_workspace(ws_dst, source_nid) {
+                    self.set_focus_target(ws_dst, FocusTarget::TiledNode(source_nid));
+                }
 
                 if ws_src != ws_dst {
                     self.gc_workspace_if_eligible(ws_src);
@@ -327,12 +367,43 @@ impl State {
         }
     }
 
-    /// Detach `subtree_root` from `ws_id` (collapsing its parent `Split` and promoting its sibling),
-    /// leaving `subtree_root` and all its descendants intact in `self.nodes` with `parent = None`.
+    /// Detach `subtree_root` from `ws_id`, leaving `subtree_root` and all its descendants
+    /// intact in `self.nodes` with `parent = None`, and normalize `ws_id`.
     fn detach_subtree_for_reposition(&mut self, ws_id: WorkspaceId, subtree_root: NodeId) {
         let parent_opt = self.nodes.get(subtree_root).and_then(|n| n.parent);
         if let Some(node) = self.nodes.get_mut(subtree_root) {
             node.parent = None;
+        }
+
+        // Clear preselect if it pointed into the detached subtree.
+        let clear_presel = self
+            .workspaces
+            .get(ws_id)
+            .and_then(|ws| ws.preselect)
+            .is_some_and(|(target, _)| match target {
+                PreselectTarget::Node(nid) => is_ancestor(&self.nodes, subtree_root, nid),
+                PreselectTarget::Slice { parent, .. } => {
+                    is_ancestor(&self.nodes, subtree_root, parent)
+                }
+            });
+        if clear_presel && let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.preselect = None;
+        }
+
+        // Check if focus pointed into the detached subtree before mutating parent.
+        let focus_in_detached = self
+            .workspaces
+            .get(ws_id)
+            .and_then(|ws| ws.focused_target)
+            .is_some_and(|ft| match ft {
+                FocusTarget::TiledNode(nid) => is_ancestor(&self.nodes, subtree_root, nid),
+                FocusTarget::TiledSlice { parent, .. } => {
+                    is_ancestor(&self.nodes, subtree_root, parent)
+                }
+                FocusTarget::Floating(_) => false,
+            });
+        if focus_in_detached && let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.focused_target = None;
         }
 
         let mut surviving_sibling = None;
@@ -344,57 +415,47 @@ impl State {
                     ws.root = None;
                 }
             }
-            Some(split_id) => {
-                if let Some(split_node) = self.nodes.remove(split_id) {
-                    let grandparent_opt = split_node.parent;
-                    if let NodeKind::Split { first, second, .. } = split_node.kind {
-                        let sibling_id = if first == subtree_root { second } else { first };
-                        surviving_sibling = Some(sibling_id);
-                        if let Some(sib) = self.nodes.get_mut(sibling_id) {
-                            sib.parent = grandparent_opt;
-                        }
-                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
-                            replace_child_link(
-                                &mut self.nodes,
-                                &mut ws.root,
-                                grandparent_opt,
-                                split_id,
-                                sibling_id,
-                            );
-                            if ws.focused_target == Some(FocusTarget::TiledNode(split_id)) {
-                                ws.focused_target = Some(FocusTarget::TiledNode(sibling_id));
-                            }
-                            if let Some((presel_nid, presel)) = ws.preselect
-                                && presel_nid == split_id
-                            {
-                                ws.preselect = Some((sibling_id, presel));
-                            }
-                        }
+            Some(parent_id) => {
+                let removed_idx = if let Some(Node {
+                    kind: NodeKind::Split { children, .. },
+                    ..
+                }) = self.nodes.get_mut(parent_id)
+                {
+                    if let Some(idx) = children.iter().position(|ch| ch.node == subtree_root) {
+                        children.remove(idx);
+                        surviving_sibling = children
+                            .get(idx)
+                            .or_else(|| children.last())
+                            .map(|ch| ch.node);
+                        Some(idx)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+
+                if let Some(idx) = removed_idx {
+                    self.repair_targets_for_child_removal(ws_id, parent_id, idx, subtree_root);
                 }
+                self.normalize_workspace(ws_id);
             }
         }
 
-        // Clear preselect if it pointed into the detached subtree.
-        let clear_presel = self
-            .workspaces
-            .get(ws_id)
-            .and_then(|ws| ws.preselect)
-            .is_some_and(|(nid, _)| is_ancestor(&self.nodes, subtree_root, nid));
-        if clear_presel && let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.preselect = None;
-        }
-
-        // Repair focus if it pointed into the detached subtree.
-        let repair_focus = self
-            .workspaces
-            .get(ws_id)
-            .and_then(|ws| ws.focused_target)
-            .is_some_and(|ft| match ft {
-                FocusTarget::TiledNode(nid) => is_ancestor(&self.nodes, subtree_root, nid),
-                FocusTarget::Floating(_) => false,
-            });
-        if repair_focus {
+        let needs_focus_repair = self.workspaces.get(ws_id).is_some_and(|ws| {
+            let non_empty = ws.root.is_some() || !ws.floating.is_empty();
+            match ws.focused_target {
+                None => non_empty,
+                Some(FocusTarget::TiledNode(nid)) => !self.node_belongs_to_workspace(ws_id, nid),
+                Some(FocusTarget::TiledSlice { parent, start, end }) => !self
+                    .target_belongs_to_workspace(
+                        ws_id,
+                        PreselectTarget::Slice { parent, start, end },
+                    ),
+                Some(FocusTarget::Floating(_)) => false,
+            }
+        });
+        if needs_focus_repair {
             self.repair_workspace_focus(ws_id, surviving_sibling);
         }
     }
@@ -409,17 +470,98 @@ impl State {
         }
     }
 
-    /// Rotate the target `Split` subtree clockwise by `angle`.
+    /// Wrap a contiguous slice `parent.children[start..end]` into a temporary `Split` node
+    /// so structural transforms (`rotate` / `flip`) can operate on it uniformly before `normalize_workspace`.
+    fn wrap_slice_into_split(
+        &mut self,
+        ws_id: WorkspaceId,
+        parent: NodeId,
+        start: usize,
+        end: usize,
+    ) -> Option<NodeId> {
+        let (parent_axis, slice_children) = match self.nodes.get_mut(parent) {
+            Some(Node {
+                kind: NodeKind::Split { axis, children },
+                ..
+            }) if start < end && end <= children.len() && (end - start) >= 2 => {
+                (*axis, children.drain(start..end).collect::<Vec<_>>())
+            }
+            _ => return None,
+        };
+        let w_slice: f32 = slice_children
+            .iter()
+            .map(|ch| ch.weight)
+            .sum::<f32>()
+            .max(1e-4);
+
+        let wrapped = self.nodes.insert(Node {
+            parent: Some(parent),
+            kind: NodeKind::Split {
+                axis: parent_axis,
+                children: slice_children,
+            },
+        });
+        if let Some(Node {
+            kind: NodeKind::Split { children, .. },
+            ..
+        }) = self.nodes.get(wrapped)
+        {
+            let child_ids: Vec<NodeId> = children.iter().map(|ch| ch.node).collect();
+            for cid in child_ids {
+                if let Some(cn) = self.nodes.get_mut(cid) {
+                    cn.parent = Some(wrapped);
+                }
+            }
+        }
+        if let Some(Node {
+            kind: NodeKind::Split { children, .. },
+            ..
+        }) = self.nodes.get_mut(parent)
+        {
+            children.insert(
+                start,
+                SplitChild {
+                    node: wrapped,
+                    weight: w_slice,
+                },
+            );
+        }
+
+        // Update focused_target / preselect if they pointed to this exact slice.
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            if ws.focused_target == Some(FocusTarget::TiledSlice { parent, start, end }) {
+                ws.focused_target = Some(FocusTarget::TiledNode(wrapped));
+            }
+            if let Some((PreselectTarget::Slice { parent: p, .. }, _)) = ws.preselect
+                && p == parent
+            {
+                ws.preselect = None;
+            }
+        }
+        Some(wrapped)
+    }
+
+    /// Rotate the target `Split` (or `TiledSlice`) subtree clockwise by `angle`, then normalize.
     /// Cancels `ws.preselect` if its target lies inside the transformed subtree.
     pub(crate) fn rotate_subtree(
         &mut self,
         ws_id: WorkspaceId,
-        target_nid: NodeId,
+        target: PreselectTarget,
         angle: RotationAngle,
     ) -> bool {
-        let Some(split_root) = self.target_split_for_transform(target_nid) else {
-            return false;
+        let split_root = match target {
+            PreselectTarget::Node(nid) => match self.target_split_for_transform(nid) {
+                Some(s) => s,
+                None => return false,
+            },
+            PreselectTarget::Slice { parent, start, end } => {
+                match self.wrap_slice_into_split(ws_id, parent, start, end) {
+                    Some(s) => s,
+                    None => return false,
+                }
+            }
         };
+
         let steps = match angle {
             RotationAngle::Deg90 => 1,
             RotationAngle::Deg180 => 2,
@@ -429,13 +571,7 @@ impl State {
         for _ in 0..steps {
             for &nid in &subtree {
                 if let Some(Node {
-                    kind:
-                        NodeKind::Split {
-                            axis,
-                            ratio,
-                            first,
-                            second,
-                        },
+                    kind: NodeKind::Split { axis, children },
                     ..
                 }) = self.nodes.get_mut(nid)
                 {
@@ -445,28 +581,38 @@ impl State {
                         }
                         SplitAxis::Vertical => {
                             *axis = SplitAxis::Horizontal;
-                            mem::swap(first, second);
-                            *ratio = clamp_ratio(1.0 - *ratio);
+                            children.reverse();
                         }
                     }
                 }
             }
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
+        self.normalize_workspace(ws_id);
         true
     }
 
-    /// Flip (mirror) the target `Split` subtree across `flip_axis`.
+    /// Flip (mirror) the target `Split` (or `TiledSlice`) subtree across `flip_axis`, then normalize.
     /// Cancels `ws.preselect` if its target lies inside the transformed subtree.
     pub(crate) fn flip_subtree(
         &mut self,
         ws_id: WorkspaceId,
-        target_nid: NodeId,
+        target: PreselectTarget,
         flip_axis: FlipAxis,
     ) -> bool {
-        let Some(split_root) = self.target_split_for_transform(target_nid) else {
-            return false;
+        let split_root = match target {
+            PreselectTarget::Node(nid) => match self.target_split_for_transform(nid) {
+                Some(s) => s,
+                None => return false,
+            },
+            PreselectTarget::Slice { parent, start, end } => {
+                match self.wrap_slice_into_split(ws_id, parent, start, end) {
+                    Some(s) => s,
+                    None => return false,
+                }
+            }
         };
+
         let match_axis = match flip_axis {
             FlipAxis::Horizontal => SplitAxis::Horizontal,
             FlipAxis::Vertical => SplitAxis::Vertical,
@@ -474,22 +620,16 @@ impl State {
         let subtree = collect_subtree(&self.nodes, split_root);
         for &nid in &subtree {
             if let Some(Node {
-                kind:
-                    NodeKind::Split {
-                        axis,
-                        ratio,
-                        first,
-                        second,
-                    },
+                kind: NodeKind::Split { axis, children },
                 ..
             }) = self.nodes.get_mut(nid)
                 && *axis == match_axis
             {
-                mem::swap(first, second);
-                *ratio = clamp_ratio(1.0 - *ratio);
+                children.reverse();
             }
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
+        self.normalize_workspace(ws_id);
         true
     }
 
@@ -498,103 +638,230 @@ impl State {
             .workspaces
             .get(ws_id)
             .and_then(|ws| ws.preselect)
-            .is_some_and(|(nid, _)| is_ancestor(&self.nodes, split_root, nid));
+            .is_some_and(|(target, _)| match target {
+                PreselectTarget::Node(nid) => is_ancestor(&self.nodes, split_root, nid),
+                PreselectTarget::Slice { parent, .. } => {
+                    is_ancestor(&self.nodes, split_root, parent)
+                }
+            });
         if in_subtree && let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.preselect = None;
         }
     }
 
-    /// Set ratios in the target `Split` subtree proportionally to child leaf counts.
-    pub(crate) fn balance_subtree(&mut self, target_nid: NodeId) -> bool {
-        let Some(split_root) = self.target_split_for_transform(target_nid) else {
-            return false;
-        };
-        let subtree = collect_subtree(&self.nodes, split_root);
-        for nid in subtree {
-            let Some((first, second)) = self.nodes.get(nid).and_then(|n| match n.kind {
-                NodeKind::Split { first, second, .. } => Some((first, second)),
-                NodeKind::Leaf(_) => None,
-            }) else {
-                continue;
-            };
-            let c1 = subtree_leaf_count(&self.nodes, first);
-            let c2 = subtree_leaf_count(&self.nodes, second);
-            let total = c1 + c2;
-            if total > 0
-                && let Some(Node {
-                    kind: NodeKind::Split { ratio, .. },
+    /// Set weights in the target `Split` subtree (or within a `TiledSlice`) proportionally
+    /// to child leaf counts.
+    pub(crate) fn balance_subtree(&mut self, target: PreselectTarget) -> bool {
+        match target {
+            PreselectTarget::Node(nid) => {
+                let Some(split_root) = self.target_split_for_transform(nid) else {
+                    return false;
+                };
+                self.balance_split_subtree(split_root);
+                true
+            }
+            PreselectTarget::Slice { parent, start, end } => {
+                let slice_nodes: Vec<(NodeId, f32)> = match self.nodes.get(parent) {
+                    Some(Node {
+                        kind: NodeKind::Split { children, .. },
+                        ..
+                    }) => match children.get(start..end) {
+                        Some(s) => s.iter().map(|ch| (ch.node, ch.weight)).collect(),
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                let slice_weight_sum: f64 = slice_nodes.iter().map(|&(_, w)| f64::from(w)).sum();
+                let leaf_counts: Vec<usize> = slice_nodes
+                    .iter()
+                    .map(|&(cid, _)| subtree_leaf_count(&self.nodes, cid).max(1))
+                    .collect();
+                let total_leaves: usize = leaf_counts.iter().sum();
+                if total_leaves == 0 {
+                    return false;
+                }
+                if let Some(Node {
+                    kind: NodeKind::Split { children, .. },
                     ..
-                }) = self.nodes.get_mut(nid)
-            {
-                *ratio = clamp_ratio((c1 as f32) / (total as f32));
+                }) = self.nodes.get_mut(parent)
+                {
+                    for (offset, &count) in leaf_counts.iter().enumerate() {
+                        let w = (slice_weight_sum * (count as f64) / (total_leaves as f64)) as f32;
+                        children[start + offset].weight = w.max(1e-4);
+                    }
+                    stabilize_weights(children);
+                }
+                for (cid, _) in slice_nodes {
+                    if self.nodes.get(cid).is_some_and(Node::is_split) {
+                        self.balance_split_subtree(cid);
+                    }
+                }
+                true
             }
         }
-        true
     }
 
-    /// Reset all split ratios in the target `Split` subtree to `0.5`.
-    pub(crate) fn equalize_subtree(&mut self, target_nid: NodeId) -> bool {
-        let Some(split_root) = self.target_split_for_transform(target_nid) else {
-            return false;
-        };
+    fn balance_split_subtree(&mut self, split_root: NodeId) {
         let subtree = collect_subtree(&self.nodes, split_root);
         for nid in subtree {
+            let child_ids: Vec<NodeId> = match self.nodes.get(nid) {
+                Some(Node {
+                    kind: NodeKind::Split { children, .. },
+                    ..
+                }) => children.iter().map(|ch| ch.node).collect(),
+                _ => continue,
+            };
+            let counts: Vec<f32> = child_ids
+                .iter()
+                .map(|&cid| subtree_leaf_count(&self.nodes, cid).max(1) as f32)
+                .collect();
             if let Some(Node {
-                kind: NodeKind::Split { ratio, .. },
+                kind: NodeKind::Split { children, .. },
                 ..
             }) = self.nodes.get_mut(nid)
             {
-                *ratio = 0.5;
+                for (ch, count) in children.iter_mut().zip(counts) {
+                    ch.weight = count;
+                }
             }
         }
-        true
     }
 
-    /// Resize a tiled node's `dir` edge by `delta_px` logical pixels.
-    /// Finds the nearest ancestor `Split` of matching axis where `node_id` is in
-    /// `first` (`East`/`South`) or `second` (`West`/`North`).
+    /// Reset all child weights in the target `Split` subtree to `1.0`, or equalize weights
+    /// within a `TiledSlice` (and its nested splits) while preserving the slice's combined weight.
+    pub(crate) fn equalize_subtree(&mut self, target: PreselectTarget) -> bool {
+        match target {
+            PreselectTarget::Node(nid) => {
+                let Some(split_root) = self.target_split_for_transform(nid) else {
+                    return false;
+                };
+                self.equalize_split_subtree(split_root);
+                true
+            }
+            PreselectTarget::Slice { parent, start, end } => {
+                let slice_ids: Vec<NodeId> = {
+                    let Some(Node {
+                        kind: NodeKind::Split { children, .. },
+                        ..
+                    }) = self.nodes.get_mut(parent)
+                    else {
+                        return false;
+                    };
+                    let Some(slice) = children.get_mut(start..end) else {
+                        return false;
+                    };
+                    if slice.is_empty() {
+                        return false;
+                    }
+                    let sum: f64 = slice.iter().map(|ch| f64::from(ch.weight)).sum();
+                    let avg = (sum / (slice.len() as f64)) as f32;
+                    let avg = if avg.is_finite() && avg > 0.0 {
+                        avg
+                    } else {
+                        1.0
+                    };
+                    for ch in slice.iter_mut() {
+                        ch.weight = avg;
+                    }
+                    let ids = slice.iter().map(|ch| ch.node).collect();
+                    stabilize_weights(children);
+                    ids
+                };
+                for cid in slice_ids {
+                    if self.nodes.get(cid).is_some_and(Node::is_split) {
+                        self.equalize_split_subtree(cid);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn equalize_split_subtree(&mut self, split_root: NodeId) {
+        let subtree = collect_subtree(&self.nodes, split_root);
+        for snid in subtree {
+            if let Some(Node {
+                kind: NodeKind::Split { children, .. },
+                ..
+            }) = self.nodes.get_mut(snid)
+            {
+                for ch in children.iter_mut() {
+                    ch.weight = 1.0;
+                }
+            }
+        }
+    }
+
+    /// Resize a tiled target's `dir` edge by `delta_px` logical pixels.
+    /// Finds the nearest ancestor `Split` of matching axis where the target has an adjacent
+    /// sibling on the `dir` side, and transfers weight strictly between that pair.
     pub(crate) fn resize_tiled_edge(
         &mut self,
         ws_id: WorkspaceId,
-        node_id: NodeId,
+        target: PreselectTarget,
         dir: Direction,
         delta_px: i32,
     ) -> bool {
         let desired_axis = dir.split_axis();
-        let want_in_first = matches!(dir, Direction::East | Direction::South);
+        let want_after = matches!(dir, Direction::East | Direction::South);
 
-        let mut child = node_id;
-        let mut cur_parent = self.nodes.get(node_id).and_then(|n| n.parent);
-        let mut chosen_split = None;
+        let mut chosen: Option<(NodeId, usize)> = None;
 
-        while let Some(pid) = cur_parent {
-            if let Some(Node {
-                parent,
-                kind:
-                    NodeKind::Split {
-                        axis,
-                        first,
-                        second,
-                        ..
-                    },
-            }) = self.nodes.get(pid)
-            {
-                if *axis == desired_axis {
-                    let is_first = *first == child;
-                    let is_second = *second == child;
-                    if (want_in_first && is_first) || (!want_in_first && is_second) {
-                        chosen_split = Some(pid);
-                        break;
+        // First check if target is a slice on a matching-axis Split with a neighbor on `dir`.
+        let mut child: NodeId;
+        let mut cur_parent: Option<NodeId>;
+
+        match target {
+            PreselectTarget::Slice { parent, start, end } => {
+                if let Some(Node {
+                    kind: NodeKind::Split { axis, children },
+                    ..
+                }) = self.nodes.get(parent)
+                    && *axis == desired_axis
+                {
+                    if want_after && end < children.len() {
+                        chosen = Some((parent, end - 1));
+                    } else if !want_after && start > 0 {
+                        chosen = Some((parent, start - 1));
                     }
                 }
-                child = pid;
-                cur_parent = *parent;
-            } else {
-                break;
+                child = parent;
+                cur_parent = self.nodes.get(parent).and_then(|n| n.parent);
+            }
+            PreselectTarget::Node(nid) => {
+                child = nid;
+                cur_parent = self.nodes.get(nid).and_then(|n| n.parent);
             }
         }
 
-        let Some(split_id) = chosen_split else {
+        if chosen.is_none() {
+            while let Some(pid) = cur_parent {
+                if let Some(Node {
+                    parent,
+                    kind: NodeKind::Split { axis, children },
+                }) = self.nodes.get(pid)
+                {
+                    if *axis == desired_axis
+                        && let Some(idx) = child_index_in_parent(&self.nodes, pid, child)
+                    {
+                        if want_after && idx + 1 < children.len() {
+                            chosen = Some((pid, idx));
+                            break;
+                        }
+                        if !want_after && idx > 0 {
+                            chosen = Some((pid, idx - 1));
+                            break;
+                        }
+                    }
+                    child = pid;
+                    cur_parent = *parent;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let Some((split_id, divider_index)) = chosen else {
             return false;
         };
 
@@ -602,40 +869,60 @@ impl State {
             .monitor_for_workspace(ws_id)
             .and_then(|mid| self.monitors.get(mid))
             .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
-        let root = match self.workspaces.get(ws_id).and_then(|ws| ws.root) {
-            Some(r) => r,
-            None => return false,
+        let Some(root) = self.workspaces.get(ws_id).and_then(|ws| ws.root) else {
+            return false;
         };
-        let split_rect = node_rect_in_tree(&self.nodes, root, workarea, split_id)
-            .unwrap_or(workarea)
-            .clamp_min_one();
-        let span = match desired_axis {
-            SplitAxis::Horizontal => split_rect.width.max(1) as f32,
-            SplitAxis::Vertical => split_rect.height.max(1) as f32,
+        let pair_rect = slice_rect_in_tree(
+            &self.nodes,
+            root,
+            workarea,
+            split_id,
+            divider_index,
+            divider_index + 2,
+        )
+        .unwrap_or(workarea)
+        .clamp_min_one();
+
+        let pair_span = match desired_axis {
+            SplitAxis::Horizontal => pair_rect.width.max(1) as f32,
+            SplitAxis::Vertical => pair_rect.height.max(1) as f32,
         };
-        let delta_ratio = (delta_px as f32) / span;
-        let signed_delta = if want_in_first {
+        let delta_ratio = (delta_px as f32) / pair_span;
+        let signed_delta = if want_after {
             delta_ratio
         } else {
             -delta_ratio
         };
 
         if let Some(Node {
-            kind: NodeKind::Split { ratio, .. },
+            kind: NodeKind::Split { children, .. },
             ..
         }) = self.nodes.get_mut(split_id)
+            && divider_index + 1 < children.len()
         {
-            *ratio = clamp_ratio(*ratio + signed_delta);
+            let w_left = children[divider_index].weight;
+            let w_right = children[divider_index + 1].weight;
+            let pair_weight = w_left + w_right;
+            if !pair_weight.is_finite() || pair_weight <= 0.0 {
+                return false;
+            }
+            let cur_ratio = w_left / pair_weight;
+            let new_ratio = clamp_ratio(cur_ratio + signed_delta);
+            children[divider_index].weight = pair_weight * new_ratio;
+            children[divider_index + 1].weight = pair_weight * (1.0 - new_ratio);
+            stabilize_weights(children);
             return true;
         }
         false
     }
 
-    /// Directly set a `Split` node's ratio (clamped to `[MIN_RATIO, MAX_RATIO]`).
-    /// Powers pointer `Mod4 + right-drag` and direct split-divider dragging.
-    pub(crate) fn set_split_ratio(
+    /// Directly set the ratio of divider `divider_index` inside an N-ary `Split`, strictly
+    /// transferring weight between `children[divider_index]` and `children[divider_index + 1]`
+    /// while leaving all other siblings untouched.
+    pub(crate) fn set_split_divider(
         &mut self,
         split_id: NodeId,
+        divider_index: usize,
         new_ratio: f32,
     ) -> Result<WorkspaceId, CoreError> {
         let ws_id = self
@@ -646,8 +933,16 @@ impl State {
             .get_mut(split_id)
             .ok_or(CoreError::UnknownNode(split_id))?;
         match &mut node.kind {
-            NodeKind::Split { ratio, .. } => {
-                *ratio = clamp_ratio(new_ratio);
+            NodeKind::Split { children, .. } => {
+                if divider_index + 1 >= children.len() {
+                    return Err(CoreError::InvalidDividerIndex(split_id, divider_index));
+                }
+                let pair_weight =
+                    children[divider_index].weight + children[divider_index + 1].weight;
+                let r = clamp_ratio(new_ratio);
+                children[divider_index].weight = pair_weight * r;
+                children[divider_index + 1].weight = pair_weight * (1.0 - r);
+                stabilize_weights(children);
                 Ok(ws_id)
             }
             NodeKind::Leaf(_) => Err(CoreError::NotASplit(split_id)),

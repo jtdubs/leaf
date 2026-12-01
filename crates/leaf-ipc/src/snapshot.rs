@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use leaf_core::{
-    FocusTarget, LayoutMode, LeafContent, MonitorId, NodeId, NodeKind, Preselect, Rect, SplitAxis,
-    State, WindowId, WindowLifecycle, WindowMeta, WindowRule, WorkspaceId, layout, tree,
+    FocusTarget, LayoutMode, LeafContent, MonitorId, NodeId, NodeKind, Preselect, PreselectTarget,
+    Rect, SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule, WorkspaceId, layout,
+    tree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,15 +53,20 @@ pub struct WindowSnapshot {
     pub meta: WindowMeta,
 }
 
+/// A weighted child inside an N-ary [`TreeNodeKindSnapshot::Split`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeSplitChildSnapshot {
+    pub weight: f32,
+    pub node: TreeNodeSnapshot,
+}
+
 /// Discriminant for a node in [`TreeNodeSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum TreeNodeKindSnapshot {
     Split {
         axis: SplitAxis,
-        ratio: f32,
-        first: Box<TreeNodeSnapshot>,
-        second: Box<TreeNodeSnapshot>,
+        children: Vec<TreeSplitChildSnapshot>,
     },
     Window {
         window_id: WindowId,
@@ -73,7 +79,7 @@ pub enum TreeNodeKindSnapshot {
     },
 }
 
-/// Recursive snapshot of a BSP tree node.
+/// Recursive snapshot of a tiling tree node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeNodeSnapshot {
     pub id: NodeId,
@@ -85,7 +91,7 @@ pub struct TreeNodeSnapshot {
 /// Snapshot of an active workspace preselection.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PreselectSnapshot {
-    pub node_id: NodeId,
+    pub target: PreselectTarget,
     pub preselect: Preselect,
 }
 
@@ -319,7 +325,7 @@ pub fn snapshot_tree(state: &State, workspace: Option<&str>) -> Option<TreeSnaps
 
     let preselect = ws
         .preselect
-        .map(|(node_id, preselect)| PreselectSnapshot { node_id, preselect });
+        .map(|(target, preselect)| PreselectSnapshot { target, preselect });
 
     Some(TreeSnapshot {
         workspace_id: ws_id,
@@ -421,45 +427,41 @@ fn build_tree_node(
     focused_window: Option<WindowId>,
 ) -> Option<TreeNodeSnapshot> {
     let node = state.nodes.get(nid)?;
-    match node.kind {
-        NodeKind::Split {
-            axis,
-            ratio,
-            first,
-            second,
-        } => {
-            let first_snap = build_tree_node(
-                state,
-                first,
-                workarea,
-                leaf_rects,
-                focused_node,
-                focused_window,
-            )?;
-            let second_snap = build_tree_node(
-                state,
-                second,
-                workarea,
-                leaf_rects,
-                focused_node,
-                focused_window,
-            )?;
-            let rect = match (first_snap.rect, second_snap.rect) {
-                (Some(a), Some(b)) => Some(union_rect(a, b)),
-                _ => workarea,
-            };
+    match &node.kind {
+        NodeKind::Split { axis, children } => {
+            let mut child_snaps = Vec::with_capacity(children.len());
+            let mut combined_rect: Option<Rect> = None;
+            for ch in children {
+                let child_node = build_tree_node(
+                    state,
+                    ch.node,
+                    workarea,
+                    leaf_rects,
+                    focused_node,
+                    focused_window,
+                )?;
+                if let Some(r) = child_node.rect {
+                    combined_rect = Some(match combined_rect {
+                        Some(acc) => acc.union(r),
+                        None => r,
+                    });
+                }
+                child_snaps.push(TreeSplitChildSnapshot {
+                    weight: ch.weight,
+                    node: child_node,
+                });
+            }
             Some(TreeNodeSnapshot {
                 id: nid,
-                rect,
+                rect: combined_rect.or(workarea),
                 kind: TreeNodeKindSnapshot::Split {
-                    axis,
-                    ratio,
-                    first: Box::new(first_snap),
-                    second: Box::new(second_snap),
+                    axis: *axis,
+                    children: child_snaps,
                 },
             })
         }
         NodeKind::Leaf(LeafContent::Window(wid)) => {
+            let wid = *wid;
             let (app_id, title) = state
                 .windows
                 .get(wid)
@@ -484,12 +486,4 @@ fn build_tree_node(
             },
         }),
     }
-}
-
-fn union_rect(a: Rect, b: Rect) -> Rect {
-    let x1 = a.x.min(b.x);
-    let y1 = a.y.min(b.y);
-    let x2 = (a.x + a.width).max(b.x + b.width);
-    let y2 = (a.y + a.height).max(b.y + b.height);
-    Rect::new(x1, y1, (x2 - x1).max(0), (y2 - y1).max(0))
 }

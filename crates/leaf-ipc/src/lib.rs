@@ -14,8 +14,9 @@ pub use protocol::{
 };
 pub use snapshot::{
     FocusedSnapshot, MonitorSnapshot, PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot,
-    TreeNodeSnapshot, TreeSnapshot, WindowSnapshot, WorkspaceSnapshot, snapshot_focused,
-    snapshot_monitors, snapshot_rules, snapshot_tree, snapshot_windows, snapshot_workspaces,
+    TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    snapshot_focused, snapshot_monitors, snapshot_rules, snapshot_tree, snapshot_windows,
+    snapshot_workspaces,
 };
 
 #[cfg(test)]

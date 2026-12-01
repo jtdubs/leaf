@@ -1,4 +1,4 @@
-//! Pure BSP, monocle, floating, and fullscreen layout geometry computation.
+//! Pure N-ary split, monocle, floating, and fullscreen layout geometry computation.
 
 use serde::{Deserialize, Serialize};
 use slotmap::SlotMap;
@@ -6,10 +6,13 @@ use slotmap::SlotMap;
 use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::state::State;
-use crate::tree::{LeafContent, Node, NodeKind, collect_leaves, node_rect_in_tree};
+use crate::tree::{
+    LeafContent, Node, NodeKind, collect_leaves, node_rect_in_tree, partition_split_children,
+    slice_rect_in_tree, target_rect_in_tree,
+};
 use crate::types::{FocusTarget, LayoutMode, SplitAxis};
 
-/// Computed geometry for a single BSP leaf (window or receptacle).
+/// Computed geometry for a single tiling leaf (window or receptacle).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafLayout {
     pub node_id: NodeId,
@@ -23,10 +26,12 @@ pub struct LeafLayout {
     pub border_width: i32,
 }
 
-/// Computed hit-test rectangle for an internal BSP `Split` divider.
+/// Computed hit-test rectangle for a divider between `children[divider_index]` and
+/// `children[divider_index + 1]` inside an internal N-ary `Split`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitDivider {
-    pub node_id: NodeId,
+    pub split_id: NodeId,
+    pub divider_index: usize,
     pub axis: SplitAxis,
     pub rect: Rect,
 }
@@ -53,7 +58,7 @@ pub struct WorkspaceLayout {
     pub fullscreen: Option<(WindowId, Rect)>,
     pub monocle_window: Option<(WindowId, Rect)>,
     pub preselect_rect: Option<Rect>,
-    /// Bounding rect of the currently focused internal `NodeKind::Split` node, if any.
+    /// Bounding rect of the currently focused internal `NodeKind::Split` or `TiledSlice`, if any.
     pub selected_split_rect: Option<Rect>,
 }
 
@@ -85,7 +90,7 @@ pub fn compute_workspace_layout(
     let workarea = workarea.clamp_min_one();
     let geometry = geometry.clamp_min_one();
 
-    // Tiled BSP tree partition (always computed so raw rects and dividers are available).
+    // Tiled tree partition (always computed so raw rects and dividers are available).
     if let Some(root) = ws.root {
         let leaf_count = collect_leaves(&state.nodes, root).len();
         let single_leaf = leaf_count == 1;
@@ -155,13 +160,14 @@ pub fn compute_workspace_layout(
             });
         }
 
-        // Preselection overlay preview rect.
-        if let Some((target_id, presel)) = ws.preselect
-            && let Some(target_rect) = node_rect_in_tree(&state.nodes, root, workarea, target_id)
+        // Preselection overlay preview rect (for both Node and Slice targets).
+        if let Some((target, presel)) = ws.preselect
+            && let Some(target_rect) = target_rect_in_tree(&state.nodes, root, workarea, target)
         {
+            let ratio = presel.ratio.unwrap_or(0.5);
             let (first, second) = match presel.direction.split_axis() {
-                SplitAxis::Horizontal => target_rect.split_horizontal(presel.ratio),
-                SplitAxis::Vertical => target_rect.split_vertical(presel.ratio),
+                SplitAxis::Horizontal => target_rect.split_horizontal(ratio),
+                SplitAxis::Vertical => target_rect.split_vertical(ratio),
             };
             let preview = if presel.direction.is_first_child() {
                 first
@@ -171,15 +177,28 @@ pub fn compute_workspace_layout(
             layout.preselect_rect = Some(preview.clamp_min_one());
         }
 
-        // Selected internal split bounding-box rect.
-        if let Some(FocusTarget::TiledNode(focused_nid)) = ws.focused_target
-            && matches!(
-                state.nodes.get(focused_nid).map(|n| &n.kind),
-                Some(NodeKind::Split { .. })
-            )
-            && let Some(split_rect) = node_rect_in_tree(&state.nodes, root, workarea, focused_nid)
-        {
-            layout.selected_split_rect = Some(split_rect.clamp_min_one());
+        // Selected internal split or contiguous slice bounding-box rect.
+        match ws.focused_target {
+            Some(FocusTarget::TiledNode(focused_nid))
+                if matches!(
+                    state.nodes.get(focused_nid).map(|n| &n.kind),
+                    Some(NodeKind::Split { .. })
+                ) =>
+            {
+                if let Some(split_rect) =
+                    node_rect_in_tree(&state.nodes, root, workarea, focused_nid)
+                {
+                    layout.selected_split_rect = Some(split_rect.clamp_min_one());
+                }
+            }
+            Some(FocusTarget::TiledSlice { parent, start, end }) => {
+                if let Some(slice_rect) =
+                    slice_rect_in_tree(&state.nodes, root, workarea, parent, start, end)
+                {
+                    layout.selected_split_rect = Some(slice_rect.clamp_min_one());
+                }
+            }
+            _ => {}
         }
 
         // Monocle window rect.
@@ -241,37 +260,35 @@ fn partition_tree(
     let Some(node) = nodes.get(node_id) else {
         return;
     };
-    match node.kind {
+    match &node.kind {
         NodeKind::Leaf(content) => {
-            leaves.push((node_id, content, area));
+            leaves.push((node_id, *content, area));
         }
-        NodeKind::Split {
-            axis,
-            ratio,
-            first,
-            second,
-        } => {
-            let (r1, r2) = match axis {
-                SplitAxis::Horizontal => area.split_horizontal(ratio),
-                SplitAxis::Vertical => area.split_vertical(ratio),
-            };
+        NodeKind::Split { axis, children } => {
+            let rects = partition_split_children(area, *axis, children);
             let thickness = inner_gap.max(1);
             let half = thickness / 2;
-            let div_rect = match axis {
-                SplitAxis::Horizontal => {
-                    Rect::new(r1.right() - half, area.y, thickness, area.height.max(1))
-                }
-                SplitAxis::Vertical => {
-                    Rect::new(area.x, r1.bottom() - half, area.width.max(1), thickness)
-                }
-            };
-            dividers.push(SplitDivider {
-                node_id,
-                axis,
-                rect: div_rect,
-            });
-            partition_tree(nodes, first, r1, inner_gap, leaves, dividers);
-            partition_tree(nodes, second, r2, inner_gap, leaves, dividers);
+
+            for (divider_index, r) in rects.iter().enumerate().take(rects.len().saturating_sub(1)) {
+                let div_rect = match axis {
+                    SplitAxis::Horizontal => {
+                        Rect::new(r.right() - half, area.y, thickness, area.height.max(1))
+                    }
+                    SplitAxis::Vertical => {
+                        Rect::new(area.x, r.bottom() - half, area.width.max(1), thickness)
+                    }
+                };
+                dividers.push(SplitDivider {
+                    split_id: node_id,
+                    divider_index,
+                    axis: *axis,
+                    rect: div_rect,
+                });
+            }
+
+            for (ch, r) in children.iter().zip(rects) {
+                partition_tree(nodes, ch.node, r, inner_gap, leaves, dividers);
+            }
         }
     }
 }
@@ -294,7 +311,7 @@ mod tests {
     use crate::geometry::Rect;
     use crate::layout::compute_layout;
     use crate::state::State;
-    use crate::types::{FocusDirection, WindowMeta};
+    use crate::types::{Direction, FocusDirection, WindowMeta};
 
     #[test]
     fn selected_split_rect_populated_only_when_internal_split_focused() {
@@ -323,5 +340,41 @@ mod tests {
             .unwrap();
         let layout = compute_layout(&state, mid).unwrap();
         assert_eq!(layout.selected_split_rect, Some(area));
+    }
+
+    #[test]
+    fn selected_split_rect_covers_contiguous_slice() {
+        let mut state = State::default();
+        let area = Rect::new(0, 0, 900, 300);
+        let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+
+        for _ in 0..3 {
+            let (w, _) = state.on_window_pending(WindowMeta::default());
+            state
+                .apply(CoreEvent::WindowActivated { window_id: w })
+                .unwrap();
+        }
+        // Focus leftmost leaf and extend east to select [A, B] of H([A, B, C]).
+        state
+            .apply(CoreAction::Focus {
+                direction: FocusDirection::West,
+            })
+            .unwrap();
+        state
+            .apply(CoreAction::Focus {
+                direction: FocusDirection::West,
+            })
+            .unwrap();
+        state
+            .apply(CoreAction::SelectExtend {
+                direction: Direction::East,
+            })
+            .unwrap();
+
+        let layout = compute_layout(&state, mid).unwrap();
+        assert_eq!(layout.selected_split_rect, Some(Rect::new(0, 0, 600, 300)));
+        assert_eq!(layout.dividers.len(), 2);
+        assert_eq!(layout.dividers[0].divider_index, 0);
+        assert_eq!(layout.dividers[1].divider_index, 1);
     }
 }

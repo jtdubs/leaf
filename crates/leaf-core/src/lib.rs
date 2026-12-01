@@ -30,7 +30,7 @@ pub use layout::{
 pub use monitor::Monitor;
 pub use rules::{RuleAction, RuleMatcher, WindowRule, evaluate_rules};
 pub use state::State;
-pub use tree::{LeafContent, Node, NodeKind, Preselect};
+pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};
 pub use types::{
     AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,
     LayoutMode, LayoutSelection, MonitorTarget, RotationAngle, SplitAxis, SwapTarget, WindowMeta,

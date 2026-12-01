@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [nary-pivot-plan.md](nary-pivot-plan.md) | Canonical Alternating N-ary Split Tree & Contiguous Slice Selection Pivot | Pending (0/1) |
+| *(None active)* | — | — |
