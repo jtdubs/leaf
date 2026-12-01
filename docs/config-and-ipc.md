@@ -16,11 +16,11 @@ KDL provides clean block nesting similar to `sway`/`niri`, with a battle-tested 
 ```kdl
 // General behavior
 general {
-    focus-follows-mouse false
+    focus-follows-mouse #false
     floating-modifier "Mod4"
     automatic-scheme "longest-side" // or "spiral"
-    smart-borders true
-    smart-gaps true
+    smart-borders #true
+    smart-gaps #true
     inner-gap 0
     outer-gap 0
     background "#161920"
@@ -39,11 +39,11 @@ theme {
 input {
     keyboard {
         xkb-options "caps:escape"
-        numlock true
+        numlock #true
     }
     touchpad {
-        tap true
-        dwt false
+        tap #true
+        dwt #false
     }
 }
 
@@ -83,12 +83,12 @@ switches {
 // Static window rules (evaluated once at initial window placement)
 window-rule {
     match app-id="polkit-gnome-authentication-agent-1"
-    floating true
+    floating #true
 }
 
 window-rule {
     match window-type="dialog"
-    floating true
+    floating #true
 }
 
 // Keybindings (see Section 3 for mode/leader support)
@@ -121,7 +121,7 @@ binds {
     Mod4+Shift+1 { move-to-workspace "1" }
 
     // Locked-screen media / brightness / screenshot keys
-    XF86AudioRaiseVolume allow-when-locked=true { spawn "sh" "-c" "..." }
+    XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "..." }
 }
 ```
 
@@ -142,10 +142,10 @@ binds {
 
 The ergonomic question of **modifier chords** vs. **vim-style persistent modes** vs. **tmux-style one-shot leader keys** is intentionally deferred until `leaf` is usable enough to experiment with in practice.
 
-To keep all three options effortless without rewriting input handling later, the keybinding engine is built around **named modes** with an optional `one-shot=true` flag:
+To keep all three options effortless without rewriting input handling later, the keybinding engine is built around **named modes** with an optional `one-shot=#true` flag:
 - **Standard chords**: Live in the `"default"` mode (`Mod4+h`, `Mod4+Shift+1`, etc.).
 - **Vim-style modal**: `Mod4+p { enter-mode "preselect" }` enters a persistent mode until `Escape` returns to `"default"`.
-- **Tmux-style leader**: `mode "leader" one-shot=true { ... }` executes a single matching action and automatically returns to `"default"`.
+- **Tmux-style leader**: `mode "leader" one-shot=#true { ... }` executes a single matching action and automatically returns to `"default"`.
 
 Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping `leaf_core::CoreAction`), internal bindings execute with **zero fork/exec latency**.
 

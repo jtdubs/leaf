@@ -1,4 +1,240 @@
-//! Declarative KDL configuration parser and validator (implemented in Phase 0 Batch 2).
+//! `leaf-config`: 100% pure declarative KDL configuration parser and semantic validator.
+//!
+//! Depends only on `leaf-core`, `leaf-ipc`, `kdl`, and `miette` (zero Smithay/Wayland dependencies).
+
+pub mod parser;
+pub mod schema;
+pub mod validate;
 
 pub use leaf_core;
 pub use leaf_ipc;
+pub use miette;
+pub use parser::{load_from_path, parse_and_validate};
+pub use schema::{
+    Color, ColorParseError, Config, GeneralConfig, InputConfig, KeyChord, KeyChordParseError,
+    Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode, OutputModeParseError,
+    OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, WorkspaceConfig,
+};
+pub use validate::{
+    ConfigDiagnostic, ConfigError, SpanTable, ValidationIssue, validate_config,
+    validate_config_standalone,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use leaf_core::{AutomaticScheme, CoreAction, Direction, FocusDirection, Point, WindowType};
+    use leaf_ipc::ShellAction;
+    use miette::Report;
+
+    use super::*;
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn parse_and_validate_daily_driver_fixture() {
+        let path = fixture_path("daily-driver.kdl");
+        let cfg = load_from_path(&path).expect("daily-driver.kdl should parse and validate");
+
+        // General & theme -> CoreConfig conversion
+        assert!(!cfg.general.focus_follows_mouse);
+        assert_eq!(cfg.general.floating_modifier, Modifier::Super);
+        assert_eq!(cfg.general.automatic_scheme, AutomaticScheme::LongestSide);
+        assert!(cfg.general.smart_borders);
+        assert!(cfg.general.smart_gaps);
+        assert_eq!(cfg.general.inner_gap, 0);
+        assert_eq!(cfg.general.outer_gap, 0);
+        assert_eq!(
+            cfg.general.background,
+            Color::from_rgba(0x16, 0x19, 0x20, 0xFF)
+        );
+        assert_eq!(cfg.theme.border_width, 2);
+        assert_eq!(
+            cfg.theme.preselect_color,
+            Color::from_rgba(0x4C, 0x56, 0x6A, 0x80)
+        );
+
+        let core_cfg = cfg.to_core_config();
+        assert_eq!(core_cfg.border_width, 2);
+        assert_eq!(core_cfg.automatic_scheme, AutomaticScheme::LongestSide);
+        assert!(core_cfg.smart_gaps);
+        assert!(core_cfg.smart_borders);
+
+        // Input
+        assert_eq!(
+            cfg.input.keyboard.xkb_options.as_deref(),
+            Some("caps:escape")
+        );
+        assert!(cfg.input.keyboard.numlock);
+        assert!(cfg.input.touchpad.tap);
+        assert!(!cfg.input.touchpad.dwt);
+
+        // Outputs
+        assert_eq!(cfg.outputs.len(), 3);
+        assert_eq!(cfg.outputs[0].name, "eDP-1");
+        assert_eq!(cfg.outputs[0].position, Some(Point::new(1920, 0)));
+        assert_eq!(cfg.outputs[0].scale, Some(1.5));
+        let edp_mode = cfg.outputs[0].mode.unwrap();
+        assert_eq!(edp_mode.width, 2256);
+        assert_eq!(edp_mode.height, 1504);
+        assert!((edp_mode.refresh_hz.unwrap() - 59.999).abs() < 1e-6);
+
+        // Workspaces
+        assert_eq!(cfg.workspaces.len(), 2);
+        assert_eq!(cfg.workspaces[0].name, "1");
+        assert_eq!(cfg.workspaces[0].output.as_deref(), Some("DP-1"));
+
+        // Startup commands
+        assert_eq!(cfg.spawn_at_startup.len(), 2);
+        assert_eq!(cfg.spawn_at_startup[0], vec!["waybar"]);
+
+        // Switches
+        assert_eq!(
+            cfg.switches.lid_close,
+            Some(ShellAction::OutputDisable {
+                name: "eDP-1".to_string()
+            })
+        );
+        assert_eq!(
+            cfg.switches.lid_open,
+            Some(ShellAction::OutputEnable {
+                name: "eDP-1".to_string()
+            })
+        );
+
+        // Static window rules
+        let rules = cfg.static_window_rules();
+        assert_eq!(rules.len(), 2);
+        assert!(!rules[0].one_shot);
+        assert_eq!(
+            rules[0].matcher.app_id.as_deref(),
+            Some("polkit-gnome-authentication-agent-1")
+        );
+        assert_eq!(rules[0].action.floating, Some(true));
+        assert_eq!(rules[1].matcher.window_type, Some(WindowType::Dialog));
+
+        // Modes & binds
+        let default_mode = cfg.default_mode().unwrap();
+        assert!(!default_mode.one_shot);
+        assert!(default_mode.binds.iter().any(|b| {
+            b.chord.raw == "XF86AudioRaiseVolume"
+                && b.allow_when_locked
+                && matches!(&b.action, ShellAction::Spawn { argv } if argv.len() == 3)
+        }));
+        assert!(default_mode.binds.iter().any(|b| {
+            b.chord.raw == "Mod4+h"
+                && b.action
+                    == ShellAction::Core(CoreAction::Focus {
+                        direction: FocusDirection::West,
+                    })
+        }));
+
+        let preselect_mode = cfg.modes.get("preselect").unwrap();
+        assert!(!preselect_mode.one_shot);
+        assert!(preselect_mode.binds.iter().any(|b| {
+            b.chord.key == "h"
+                && b.action
+                    == ShellAction::Core(CoreAction::Preselect {
+                        direction: Direction::West,
+                        ratio: Some(0.4),
+                        target: None,
+                    })
+        }));
+
+        let leader_mode = cfg.modes.get("leader").unwrap();
+        assert!(leader_mode.one_shot);
+        assert_eq!(leader_mode.binds.len(), 4);
+    }
+
+    #[test]
+    fn invalid_kdl_syntax_produces_miette_diagnostic() {
+        let bad_kdl = "general {\n    inner-gap 10\n";
+        let err = parse_and_validate("broken.kdl", bad_kdl).unwrap_err();
+        assert!(matches!(err, ConfigError::Syntax(_)));
+        let rendered = format!("{:?}", Report::new(err));
+        assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn semantic_validation_errors_report_with_miette() {
+        let bad_cfg = r##"
+            general {
+                inner-gap -5
+                background "not-a-color"
+            }
+            output "DP-1" {
+                scale -1.0
+            }
+            output "DP-1" {
+                scale 2.0
+            }
+            window-rule {
+                match app-id="[unclosed"
+                floating #true
+            }
+            binds {
+                Mod4+p { enter-mode "does-not-exist" }
+                Mod4+r { preselect "west" ratio=0.99 }
+            }
+        "##;
+        let err = parse_and_validate("invalid.kdl", bad_cfg).unwrap_err();
+        let ConfigError::Validation { count, errors } = &err else {
+            panic!("expected validation error, got {err:?}");
+        };
+        assert!(
+            *count >= 6,
+            "expected at least 6 validation errors, got {count}"
+        );
+        assert_eq!(*count, errors.len());
+
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("inner-gap")));
+        assert!(messages.iter().any(|m| m.contains("invalid hex color")));
+        assert!(messages.iter().any(|m| m.contains("scale")));
+        assert!(messages.iter().any(|m| m.contains("duplicate output")));
+        assert!(messages.iter().any(|m| m.contains("invalid regex")));
+        assert!(messages.iter().any(|m| m.contains("does-not-exist")));
+        assert!(messages.iter().any(|m| m.contains("preselect ratio")));
+
+        let rendered = format!("{:?}", Report::new(err));
+        assert!(rendered.contains("invalid.kdl"));
+    }
+
+    #[test]
+    fn standalone_validation_catches_invalid_programmatic_config() {
+        let mut cfg = Config::default();
+        cfg.general.inner_gap = -1;
+        let errs = validate_config_standalone(&cfg).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("inner-gap"));
+    }
+
+    #[test]
+    fn color_and_chord_parsing_edge_cases() {
+        let c = Color::parse_hex("#112233").unwrap();
+        assert_eq!(c, Color::from_rgba(0x11, 0x22, 0x33, 0xFF));
+        assert_eq!(c.to_string(), "#112233");
+
+        let c_alpha = Color::parse_hex("#11223380").unwrap();
+        assert_eq!(c_alpha.a, 0x80);
+        assert_eq!(c_alpha.to_string(), "#11223380");
+
+        assert!(Color::parse_hex("#123").is_err());
+        assert!(Color::parse_hex("112233").is_err());
+        assert!(Color::parse_hex("#🔥ab").is_err());
+        assert!(Color::parse_hex("#🔥🔥").is_err());
+        assert!(Color::parse_hex("#+1+2+3").is_err());
+
+        let chord = KeyChord::parse("Mod4+Shift+Return").unwrap();
+        assert_eq!(chord.modifiers, vec![Modifier::Shift, Modifier::Super]);
+        assert_eq!(chord.key, "Return");
+        assert!(KeyChord::parse("Bogus+a").is_err());
+        assert!(KeyChord::parse("Mod4+").is_err());
+    }
+}

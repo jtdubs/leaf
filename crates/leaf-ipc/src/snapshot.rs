@@ -1,0 +1,495 @@
+//! Serializable state snapshots constructed from `&leaf_core::State`.
+
+use std::collections::HashMap;
+
+use leaf_core::{
+    FocusTarget, LayoutMode, LeafContent, MonitorId, NodeId, NodeKind, Preselect, Rect, SplitAxis,
+    State, WindowId, WindowLifecycle, WindowMeta, WindowRule, WorkspaceId, layout, tree,
+};
+use serde::{Deserialize, Serialize};
+
+/// Snapshot of a connected monitor viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSnapshot {
+    pub id: MonitorId,
+    pub output_name: String,
+    pub geometry: Rect,
+    pub workarea: Rect,
+    pub active_workspace: WorkspaceId,
+    pub active_workspace_name: String,
+    pub focused: bool,
+}
+
+/// Snapshot of a workspace in the global pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub persistent: bool,
+    pub preferred_output: Option<String>,
+    pub layout: LayoutMode,
+    pub monitor_id: Option<MonitorId>,
+    pub monitor_name: Option<String>,
+    pub focused: bool,
+    pub window_count: usize,
+    pub tiled_count: usize,
+    pub floating_count: usize,
+    pub fullscreen: Option<WindowId>,
+}
+
+/// Snapshot of a managed window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSnapshot {
+    pub id: WindowId,
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub node_id: Option<NodeId>,
+    pub lifecycle: WindowLifecycle,
+    pub floating: bool,
+    pub fullscreen: bool,
+    pub focused: bool,
+    pub rect: Option<Rect>,
+    pub meta: WindowMeta,
+}
+
+/// Discriminant for a node in [`TreeNodeSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TreeNodeKindSnapshot {
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<TreeNodeSnapshot>,
+        second: Box<TreeNodeSnapshot>,
+    },
+    Window {
+        window_id: WindowId,
+        app_id: Option<String>,
+        title: Option<String>,
+        focused: bool,
+    },
+    Receptacle {
+        focused: bool,
+    },
+}
+
+/// Recursive snapshot of a BSP tree node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeNodeSnapshot {
+    pub id: NodeId,
+    pub rect: Option<Rect>,
+    #[serde(flatten)]
+    pub kind: TreeNodeKindSnapshot,
+}
+
+/// Snapshot of an active workspace preselection.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PreselectSnapshot {
+    pub node_id: NodeId,
+    pub preselect: Preselect,
+}
+
+/// Snapshot of a workspace's BSP tree and floating layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeSnapshot {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub layout: LayoutMode,
+    pub root: Option<TreeNodeSnapshot>,
+    pub floating: Vec<WindowSnapshot>,
+    pub preselect: Option<PreselectSnapshot>,
+}
+
+/// Snapshot of current focus state across monitor, workspace, target, and derived window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusedSnapshot {
+    pub monitor_id: Option<MonitorId>,
+    pub monitor_name: Option<String>,
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_name: Option<String>,
+    pub target: Option<FocusTarget>,
+    pub window_id: Option<WindowId>,
+}
+
+/// Snapshot of configured static rules and active ephemeral one-shot rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesSnapshot {
+    pub static_rules: Vec<WindowRule>,
+    pub one_shot_rules: Vec<WindowRule>,
+}
+
+/// Build a sorted snapshot of all connected monitors.
+#[must_use]
+pub fn snapshot_monitors(state: &State) -> Vec<MonitorSnapshot> {
+    let mut monitors: Vec<MonitorSnapshot> = state
+        .monitors
+        .iter()
+        .map(|(id, mon)| {
+            let active_workspace_name = state
+                .workspaces
+                .get(mon.active_workspace)
+                .map(|ws| ws.name.clone())
+                .unwrap_or_default();
+            MonitorSnapshot {
+                id,
+                output_name: mon.output_name.clone(),
+                geometry: mon.geometry,
+                workarea: mon.workarea,
+                active_workspace: mon.active_workspace,
+                active_workspace_name,
+                focused: state.focused_monitor == Some(id),
+            }
+        })
+        .collect();
+    monitors.sort_by_key(|m| (m.geometry.x, m.geometry.y, m.id.to_ffi()));
+    monitors
+}
+
+/// Build a snapshot of all workspaces in creation/config order.
+#[must_use]
+pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
+    let focused_ws = state
+        .focused_monitor
+        .and_then(|mid| state.monitors.get(mid))
+        .map(|m| m.active_workspace);
+
+    state
+        .workspace_order
+        .iter()
+        .filter_map(|&ws_id| {
+            let ws = state.workspaces.get(ws_id)?;
+            let monitor_id = state.monitor_for_workspace(ws_id);
+            let monitor_name = monitor_id
+                .and_then(|mid| state.monitors.get(mid))
+                .map(|m| m.output_name.clone());
+            let tiled_count = ws.root.map_or(0, |root| {
+                tree::collect_window_leaves(&state.nodes, root).len()
+            });
+            let floating_count = ws.floating.len();
+            Some(WorkspaceSnapshot {
+                id: ws_id,
+                name: ws.name.clone(),
+                persistent: ws.persistent,
+                preferred_output: ws.preferred_output.clone(),
+                layout: ws.layout,
+                monitor_id,
+                monitor_name,
+                focused: focused_ws == Some(ws_id),
+                window_count: tiled_count + floating_count,
+                tiled_count,
+                floating_count,
+                fullscreen: ws.fullscreen,
+            })
+        })
+        .collect()
+}
+
+/// Build a snapshot of managed windows, optionally filtered by workspace name and/or floating status.
+#[must_use]
+pub fn snapshot_windows(
+    state: &State,
+    workspace: Option<&str>,
+    floating_only: bool,
+) -> Vec<WindowSnapshot> {
+    let focused_window = state.derived_focused_window();
+    let window_rects = compute_window_rects(state);
+
+    let target_ws_id = match workspace {
+        Some(name) => match state.workspace_by_name(name) {
+            Some(id) => Some(id),
+            None => return Vec::new(),
+        },
+        None => None,
+    };
+
+    let mut out = Vec::new();
+    for &ws_id in &state.workspace_order {
+        if let Some(filter_ws) = target_ws_id
+            && ws_id != filter_ws
+        {
+            continue;
+        }
+        let Some(ws) = state.workspaces.get(ws_id) else {
+            continue;
+        };
+
+        if !floating_only && let Some(root) = ws.root {
+            for (nid, wid) in tree::collect_window_leaves(&state.nodes, root) {
+                if let Some(snap) = build_window_snapshot(
+                    state,
+                    wid,
+                    Some(nid),
+                    ws_id,
+                    &ws.name,
+                    ws.fullscreen,
+                    focused_window,
+                    &window_rects,
+                ) {
+                    out.push(snap);
+                }
+            }
+        }
+
+        for &wid in &ws.floating {
+            if let Some(snap) = build_window_snapshot(
+                state,
+                wid,
+                None,
+                ws_id,
+                &ws.name,
+                ws.fullscreen,
+                focused_window,
+                &window_rects,
+            ) {
+                out.push(snap);
+            }
+        }
+    }
+    out
+}
+
+/// Build a recursive tree snapshot for the named workspace (or the currently active workspace).
+/// Returns `None` if an explicit workspace name does not exist.
+#[must_use]
+pub fn snapshot_tree(state: &State, workspace: Option<&str>) -> Option<TreeSnapshot> {
+    let ws_id = match workspace {
+        Some(name) => state.workspace_by_name(name)?,
+        None => state.active_or_fallback_workspace(),
+    };
+    let ws = state.workspaces.get(ws_id)?;
+    let focused_window = state.derived_focused_window();
+    let is_focused_ws = state
+        .focused_monitor
+        .and_then(|mid| state.monitors.get(mid))
+        .is_some_and(|m| m.active_workspace == ws_id);
+    let focused_node = if is_focused_ws {
+        match ws.focused_target {
+            Some(FocusTarget::TiledNode(nid)) => Some(nid),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let monitor_id = state.monitor_for_workspace(ws_id);
+    let workarea = monitor_id
+        .and_then(|mid| state.monitors.get(mid))
+        .map(|m| m.workarea);
+
+    let leaf_rects: HashMap<NodeId, Rect> = monitor_id
+        .and_then(|mid| layout::compute_layout(state, mid))
+        .map(|computed| {
+            computed
+                .leaves
+                .into_iter()
+                .map(|leaf| (leaf.node_id, leaf.frame_rect))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let window_rects = compute_window_rects(state);
+
+    let root = ws.root.and_then(|root_id| {
+        build_tree_node(
+            state,
+            root_id,
+            workarea,
+            &leaf_rects,
+            focused_node,
+            focused_window,
+        )
+    });
+
+    let floating = ws
+        .floating
+        .iter()
+        .filter_map(|&wid| {
+            build_window_snapshot(
+                state,
+                wid,
+                None,
+                ws_id,
+                &ws.name,
+                ws.fullscreen,
+                focused_window,
+                &window_rects,
+            )
+        })
+        .collect();
+
+    let preselect = ws
+        .preselect
+        .map(|(node_id, preselect)| PreselectSnapshot { node_id, preselect });
+
+    Some(TreeSnapshot {
+        workspace_id: ws_id,
+        workspace_name: ws.name.clone(),
+        layout: ws.layout,
+        root,
+        floating,
+        preselect,
+    })
+}
+
+/// Build a snapshot of the current focus state.
+#[must_use]
+pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
+    let monitor_id = state.focused_monitor;
+    let monitor = monitor_id.and_then(|mid| state.monitors.get(mid));
+    let monitor_name = monitor.map(|m| m.output_name.clone());
+    let workspace_id = monitor.map(|m| m.active_workspace);
+    let workspace = workspace_id.and_then(|ws_id| state.workspaces.get(ws_id));
+    let workspace_name = workspace.map(|ws| ws.name.clone());
+    let target = workspace.and_then(|ws| ws.focused_target);
+    let window_id = state.derived_focused_window();
+
+    FocusedSnapshot {
+        monitor_id,
+        monitor_name,
+        workspace_id,
+        workspace_name,
+        target,
+        window_id,
+    }
+}
+
+/// Build a snapshot of static and ephemeral one-shot window rules.
+#[must_use]
+pub fn snapshot_rules(state: &State) -> RulesSnapshot {
+    RulesSnapshot {
+        static_rules: state.static_rules.clone(),
+        one_shot_rules: state.one_shot_rules.clone(),
+    }
+}
+
+fn compute_window_rects(state: &State) -> HashMap<WindowId, Rect> {
+    let mut rects = HashMap::new();
+    for mid in state.monitors.keys() {
+        let Some(computed) = layout::compute_layout(state, mid) else {
+            continue;
+        };
+        for leaf in computed.leaves {
+            if let LeafContent::Window(wid) = leaf.content {
+                rects.insert(wid, leaf.content_rect);
+            }
+        }
+        for fl in computed.floating {
+            rects.insert(fl.window_id, fl.content_rect);
+        }
+        if let Some((wid, rect)) = computed.monocle_window {
+            rects.insert(wid, rect);
+        }
+        if let Some((wid, rect)) = computed.fullscreen {
+            rects.insert(wid, rect);
+        }
+    }
+    rects
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_window_snapshot(
+    state: &State,
+    wid: WindowId,
+    node_id: Option<NodeId>,
+    workspace_id: WorkspaceId,
+    workspace_name: &str,
+    ws_fullscreen: Option<WindowId>,
+    focused_window: Option<WindowId>,
+    window_rects: &HashMap<WindowId, Rect>,
+) -> Option<WindowSnapshot> {
+    let win = state.windows.get(wid)?;
+    Some(WindowSnapshot {
+        id: wid,
+        workspace_id,
+        workspace_name: workspace_name.to_string(),
+        node_id,
+        lifecycle: win.lifecycle,
+        floating: win.floating,
+        fullscreen: ws_fullscreen == Some(wid),
+        focused: focused_window == Some(wid),
+        rect: window_rects.get(&wid).copied(),
+        meta: win.meta.clone(),
+    })
+}
+
+fn build_tree_node(
+    state: &State,
+    nid: NodeId,
+    workarea: Option<Rect>,
+    leaf_rects: &HashMap<NodeId, Rect>,
+    focused_node: Option<NodeId>,
+    focused_window: Option<WindowId>,
+) -> Option<TreeNodeSnapshot> {
+    let node = state.nodes.get(nid)?;
+    match node.kind {
+        NodeKind::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let first_snap = build_tree_node(
+                state,
+                first,
+                workarea,
+                leaf_rects,
+                focused_node,
+                focused_window,
+            )?;
+            let second_snap = build_tree_node(
+                state,
+                second,
+                workarea,
+                leaf_rects,
+                focused_node,
+                focused_window,
+            )?;
+            let rect = match (first_snap.rect, second_snap.rect) {
+                (Some(a), Some(b)) => Some(union_rect(a, b)),
+                _ => workarea,
+            };
+            Some(TreeNodeSnapshot {
+                id: nid,
+                rect,
+                kind: TreeNodeKindSnapshot::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(first_snap),
+                    second: Box::new(second_snap),
+                },
+            })
+        }
+        NodeKind::Leaf(LeafContent::Window(wid)) => {
+            let (app_id, title) = state
+                .windows
+                .get(wid)
+                .map(|w| (w.meta.app_id.clone(), w.meta.title.clone()))
+                .unwrap_or((None, None));
+            Some(TreeNodeSnapshot {
+                id: nid,
+                rect: leaf_rects.get(&nid).copied(),
+                kind: TreeNodeKindSnapshot::Window {
+                    window_id: wid,
+                    app_id,
+                    title,
+                    focused: focused_window == Some(wid) || focused_node == Some(nid),
+                },
+            })
+        }
+        NodeKind::Leaf(LeafContent::Receptacle) => Some(TreeNodeSnapshot {
+            id: nid,
+            rect: leaf_rects.get(&nid).copied(),
+            kind: TreeNodeKindSnapshot::Receptacle {
+                focused: focused_node == Some(nid),
+            },
+        }),
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x1 = a.x.min(b.x);
+    let y1 = a.y.min(b.y);
+    let x2 = (a.x + a.width).max(b.x + b.width);
+    let y2 = (a.y + a.height).max(b.y + b.height);
+    Rect::new(x1, y1, (x2 - x1).max(0), (y2 - y1).max(0))
+}

@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+kdl.workspace = true
 leaf-core.workspace = true
 leaf-ipc.workspace = true
+miette.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -24,7 +24,7 @@ Operational work plan for **Phase 0** of [docs/roadmap.md](../roadmap.md): estab
   - **Verification Tier**: Tier 1: Pure Host Logic (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/phase0-leaf-core`
 
-- [ ] **Batch 2: `leaf-ipc` NDJSON Wire Protocol & `leaf-config` Declarative KDL Parser/Validator**
+- [x] **Batch 2: `leaf-ipc` NDJSON Wire Protocol & `leaf-config` Declarative KDL Parser/Validator**
   - **Scope & Primary Files**:
     - `crates/leaf-ipc/`: `Cargo.toml`, `src/lib.rs`, `src/action.rs` (`ShellAction` wrapping `Core(CoreAction)` + `Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `OutputEnable`, `OutputDisable`, rule ops), `src/protocol.rs` (`Request`, `Response`, `Query`, `EventKind`, `IpcEvent`, NDJSON encode/decode, `Request::is_mutating()`), `src/snapshot.rs` (state snapshot builders from `&leaf_core::State`).
     - `crates/leaf-config/`: `Cargo.toml`, `src/lib.rs`, `src/schema.rs` (`Config`, `GeneralConfig`, `ThemeConfig`, `InputConfig`, `OutputConfig`, `WorkspaceConfig`, `SwitchConfig`, `Keybind`, `ModeConfig`, `Color`, conversion to `CoreConfig` + static `Vec<WindowRule>`), `src/parser.rs` (KDL parsing for all blocks in [docs/config-and-ipc.md](../config-and-ipc.md#2-declarative-kdl-configuration), including named `mode` + `one-shot` + `allow-when-locked`), `src/validate.rs` (side-effect-free semantic validation with `miette` diagnostics), `tests/fixtures/daily-driver.kdl`.

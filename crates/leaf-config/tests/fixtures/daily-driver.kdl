@@ -1,0 +1,124 @@
+// Realistic daily-driver configuration for `leaf` (desktop 4K + HiDPI laptop).
+
+general {
+    focus-follows-mouse #false
+    floating-modifier "Mod4"
+    automatic-scheme "longest-side"
+    smart-borders #true
+    smart-gaps #true
+    inner-gap 0
+    outer-gap 0
+    background "#161920"
+}
+
+theme {
+    border-width 2
+    focused-border "#28303D"
+    focused-inactive-border "#161920"
+    unfocused-border "#161920"
+    preselect-color "#4C566A80"
+}
+
+input {
+    keyboard {
+        xkb-options "caps:escape"
+        numlock #true
+    }
+    touchpad {
+        tap #true
+        dwt #false
+    }
+}
+
+output "eDP-1" {
+    mode "2256x1504@59.999"
+    position x=1920 y=0
+    scale 1.5
+}
+
+output "DP-1" {
+    mode "3840x2160@60"
+    position x=0 y=0
+    scale 2.0
+}
+
+output "HDMI-A-1" {
+    mode "3840x2160@60"
+    position x=0 y=0
+    scale 1.0
+}
+
+workspace "1" output="DP-1"
+workspace "2" output="eDP-1"
+
+spawn-at-startup "waybar"
+spawn-at-startup "/usr/libexec/hyprpolkitagent"
+
+switches {
+    lid-close { output-disable "eDP-1" }
+    lid-open  { output-enable  "eDP-1" }
+}
+
+window-rule {
+    match app-id="polkit-gnome-authentication-agent-1"
+    floating #true
+}
+
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+
+binds {
+    Mod4+Return  { spawn "alacritty" }
+    Mod4+w       { close-window }
+    Mod4+f       { toggle-fullscreen }
+    Mod4+m       { toggle-monocle }
+    Mod4+Shift+t { toggle-floating }
+    Mod4+t       { focus-layer-toggle }
+    Mod4+Shift+c { reload-config }
+
+    // Spatial & tree navigation
+    Mod4+h { focus-direction "west" }
+    Mod4+j { focus-direction "south" }
+    Mod4+k { focus-direction "north" }
+    Mod4+l { focus-direction "east" }
+    Mod4+a { focus-parent }
+    Mod4+Shift+a { focus-child }
+
+    // Preselection
+    Mod4+Ctrl+h { preselect "west" }
+    Mod4+Ctrl+j { preselect "south" }
+    Mod4+Ctrl+k { preselect "north" }
+    Mod4+Ctrl+l { preselect "east" }
+    Mod4+Ctrl+Space { preselect-cancel }
+
+    // Workspaces
+    Mod4+1 { workspace "1" }
+    Mod4+Shift+1 { move-to-workspace "1" }
+    Mod4+2 { workspace "2" }
+    Mod4+Shift+2 { move-to-workspace "2" }
+
+    // Modal & one-shot leader entry
+    Mod4+p { enter-mode "preselect" }
+    Mod4+Space { enter-mode "leader" }
+
+    // Locked-screen media / brightness / screenshot keys
+    XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
+    XF86AudioLowerVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
+}
+
+mode "preselect" {
+    h { preselect "west" ratio=0.4 }
+    j { preselect "south" }
+    k { preselect "north" }
+    l { preselect "east" }
+    Escape { enter-mode "default" }
+}
+
+mode "leader" one-shot=#true {
+    r { insert-receptacle }
+    b { balance }
+    e { equalize }
+    Escape { enter-mode "default" }
+}

@@ -1,0 +1,467 @@
+//! Declarative configuration schema types and conversions to `leaf-core`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use leaf_core::{AutomaticScheme, CoreConfig, Point, Size, WindowRule};
+use leaf_ipc::ShellAction;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// RGBA color parsed from `#RRGGBB` or `#RRGGBBAA` hex strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid hex color '{input}': expected #RRGGBB or #RRGGBBAA")]
+pub struct ColorParseError {
+    pub input: String,
+}
+
+impl Color {
+    #[must_use]
+    pub const fn from_rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parse `#RRGGBB` (opaque) or `#RRGGBBAA` hex color string.
+    pub fn parse_hex(input: &str) -> Result<Self, ColorParseError> {
+        let err = || ColorParseError {
+            input: input.to_string(),
+        };
+        let hex = input.strip_prefix('#').ok_or_else(err)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(err());
+        }
+        match hex.len() {
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| err())?;
+                let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| err())?;
+                let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| err())?;
+                Ok(Self { r, g, b, a: 0xFF })
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| err())?;
+                let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| err())?;
+                let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| err())?;
+                let a = u8::from_str_radix(&hex[6..8], 16).map_err(|_| err())?;
+                Ok(Self { r, g, b, a })
+            }
+            _ => Err(err()),
+        }
+    }
+
+    /// Convert to normalized `[r, g, b, a]` floats in `0.0..=1.0`.
+    #[must_use]
+    pub fn to_f32_rgba(self) -> [f32; 4] {
+        [
+            f32::from(self.r) / 255.0,
+            f32::from(self.g) / 255.0,
+            f32::from(self.b) / 255.0,
+            f32::from(self.a) / 255.0,
+        ]
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.a == 0xFF {
+            write!(f, "#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            write!(
+                f,
+                "#{:02X}{:02X}{:02X}{:02X}",
+                self.r, self.g, self.b, self.a
+            )
+        }
+    }
+}
+
+/// Logical keyboard modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Modifier {
+    Shift,
+    Ctrl,
+    Alt,
+    Super,
+}
+
+impl Modifier {
+    /// Parse modifier aliases (`Mod4`/`Super`/`Logo`, `Mod1`/`Alt`, `Ctrl`/`Control`, `Shift`).
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.to_ascii_lowercase().as_str() {
+            "shift" => Some(Self::Shift),
+            "ctrl" | "control" => Some(Self::Ctrl),
+            "alt" | "mod1" => Some(Self::Alt),
+            "super" | "mod4" | "logo" => Some(Self::Super),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed keybinding chord (e.g. `Mod4+Shift+t` or `XF86AudioRaiseVolume`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyChord {
+    pub modifiers: Vec<Modifier>,
+    pub key: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum KeyChordParseError {
+    #[error("empty keybinding chord")]
+    Empty,
+    #[error("unknown modifier '{modifier}' in keybinding '{raw}'")]
+    UnknownModifier { modifier: String, raw: String },
+    #[error("missing key name in keybinding '{raw}'")]
+    MissingKey { raw: String },
+}
+
+impl KeyChord {
+    /// Parse a `+`-delimited key chord string like `"Mod4+Shift+1"` or `"Escape"`.
+    pub fn parse(raw: &str) -> Result<Self, KeyChordParseError> {
+        if raw.is_empty() {
+            return Err(KeyChordParseError::Empty);
+        }
+        let parts: Vec<&str> = raw.split('+').collect();
+        let (mod_parts, key_part) = parts.split_at(parts.len() - 1);
+        let key = key_part[0].trim();
+        if key.is_empty() {
+            return Err(KeyChordParseError::MissingKey {
+                raw: raw.to_string(),
+            });
+        }
+
+        let mut modifiers = Vec::with_capacity(mod_parts.len());
+        for part in mod_parts {
+            let trimmed = part.trim();
+            let Some(m) = Modifier::parse(trimmed) else {
+                return Err(KeyChordParseError::UnknownModifier {
+                    modifier: trimmed.to_string(),
+                    raw: raw.to_string(),
+                });
+            };
+            if !modifiers.contains(&m) {
+                modifiers.push(m);
+            }
+        }
+        modifiers.sort();
+
+        Ok(Self {
+            modifiers,
+            key: key.to_string(),
+            raw: raw.to_string(),
+        })
+    }
+}
+
+/// A single keybinding mapping a [`KeyChord`] to a [`ShellAction`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Keybind {
+    pub chord: KeyChord,
+    pub action: ShellAction,
+    pub allow_when_locked: bool,
+}
+
+/// Named keybinding mode (supporting chords in `"default"`, persistent modes, and one-shot leaders).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModeConfig {
+    pub name: String,
+    pub one_shot: bool,
+    pub binds: Vec<Keybind>,
+}
+
+/// General compositor behavior settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    pub focus_follows_mouse: bool,
+    pub floating_modifier: Modifier,
+    pub automatic_scheme: AutomaticScheme,
+    pub smart_borders: bool,
+    pub smart_gaps: bool,
+    pub inner_gap: i32,
+    pub outer_gap: i32,
+    pub background: Color,
+    pub default_floating_size: Size,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            focus_follows_mouse: false,
+            floating_modifier: Modifier::Super,
+            automatic_scheme: AutomaticScheme::LongestSide,
+            smart_borders: true,
+            smart_gaps: true,
+            inner_gap: 0,
+            outer_gap: 0,
+            background: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
+            default_floating_size: Size::new(800, 600),
+        }
+    }
+}
+
+/// Minimalist border & preselection overlay styling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeConfig {
+    pub border_width: i32,
+    pub focused_border: Color,
+    pub focused_inactive_border: Color,
+    pub unfocused_border: Color,
+    pub preselect_color: Color,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            border_width: 2,
+            focused_border: Color::from_rgba(0x28, 0x30, 0x3D, 0xFF),
+            focused_inactive_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
+            unfocused_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
+            preselect_color: Color::from_rgba(0x4C, 0x56, 0x6A, 0x80),
+        }
+    }
+}
+
+/// Keyboard input settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardConfig {
+    pub xkb_layout: Option<String>,
+    pub xkb_variant: Option<String>,
+    pub xkb_model: Option<String>,
+    pub xkb_options: Option<String>,
+    pub numlock: bool,
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+}
+
+impl Default for KeyboardConfig {
+    fn default() -> Self {
+        Self {
+            xkb_layout: None,
+            xkb_variant: None,
+            xkb_model: None,
+            xkb_options: None,
+            numlock: false,
+            repeat_delay: 250,
+            repeat_rate: 35,
+        }
+    }
+}
+
+/// Touchpad input settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TouchpadConfig {
+    pub tap: bool,
+    pub dwt: bool,
+    pub natural_scroll: bool,
+    pub accel_speed: Option<f64>,
+    pub middle_emulation: bool,
+}
+
+impl Default for TouchpadConfig {
+    fn default() -> Self {
+        Self {
+            tap: true,
+            dwt: false,
+            natural_scroll: false,
+            accel_speed: None,
+            middle_emulation: false,
+        }
+    }
+}
+
+/// Input device configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputConfig {
+    pub keyboard: KeyboardConfig,
+    pub touchpad: TouchpadConfig,
+}
+
+/// Output display mode (`WxH` or `WxH@Hz`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OutputMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid output mode '{input}': expected <width>x<height>[@<refresh_hz>]")]
+pub struct OutputModeParseError {
+    pub input: String,
+}
+
+impl OutputMode {
+    pub fn parse(input: &str) -> Result<Self, OutputModeParseError> {
+        let err = || OutputModeParseError {
+            input: input.to_string(),
+        };
+        let (dims, refresh_hz) = match input.split_once('@') {
+            Some((d, hz_str)) => {
+                let hz: f64 = hz_str.parse().map_err(|_| err())?;
+                if !hz.is_finite() || hz <= 0.0 {
+                    return Err(err());
+                }
+                (d, Some(hz))
+            }
+            None => (input, None),
+        };
+        let (w_str, h_str) = dims.split_once('x').ok_or_else(err)?;
+        let width: u32 = w_str.parse().map_err(|_| err())?;
+        let height: u32 = h_str.parse().map_err(|_| err())?;
+        if width == 0 || height == 0 {
+            return Err(err());
+        }
+        Ok(Self {
+            width,
+            height,
+            refresh_hz,
+        })
+    }
+}
+
+/// Output rotation/reflection transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputTransform {
+    #[default]
+    Normal,
+    Rot90,
+    Rot180,
+    Rot270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+impl OutputTransform {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "90" => Some(Self::Rot90),
+            "180" => Some(Self::Rot180),
+            "270" => Some(Self::Rot270),
+            "flipped" => Some(Self::Flipped),
+            "flipped-90" => Some(Self::Flipped90),
+            "flipped-180" => Some(Self::Flipped180),
+            "flipped-270" => Some(Self::Flipped270),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative per-output configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputConfig {
+    pub name: String,
+    pub mode: Option<OutputMode>,
+    pub position: Option<Point>,
+    pub scale: Option<f64>,
+    pub enabled: bool,
+    pub transform: OutputTransform,
+}
+
+impl OutputConfig {
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            mode: None,
+            position: None,
+            scale: None,
+            enabled: true,
+            transform: OutputTransform::Normal,
+        }
+    }
+}
+
+/// Declarative workspace monitor affinity hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfig {
+    pub name: String,
+    pub output: Option<String>,
+}
+
+/// Hardware switch bindings (e.g. laptop lid open/close).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SwitchConfig {
+    pub lid_close: Option<ShellAction>,
+    pub lid_open: Option<ShellAction>,
+}
+
+/// Top-level validated `leaf` configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub general: GeneralConfig,
+    pub theme: ThemeConfig,
+    pub input: InputConfig,
+    pub outputs: Vec<OutputConfig>,
+    pub workspaces: Vec<WorkspaceConfig>,
+    pub spawn_at_startup: Vec<Vec<String>>,
+    pub switches: SwitchConfig,
+    pub window_rules: Vec<WindowRule>,
+    pub modes: BTreeMap<String, ModeConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            "default".to_string(),
+            ModeConfig {
+                name: "default".to_string(),
+                one_shot: false,
+                binds: Vec::new(),
+            },
+        );
+        Self {
+            general: GeneralConfig::default(),
+            theme: ThemeConfig::default(),
+            input: InputConfig::default(),
+            outputs: Vec::new(),
+            workspaces: Vec::new(),
+            spawn_at_startup: Vec::new(),
+            switches: SwitchConfig::default(),
+            window_rules: Vec::new(),
+            modes,
+        }
+    }
+}
+
+impl Config {
+    /// Convert general & theme layout fields into `leaf_core::CoreConfig`.
+    #[must_use]
+    pub fn to_core_config(&self) -> CoreConfig {
+        CoreConfig {
+            automatic_scheme: self.general.automatic_scheme,
+            inner_gap: self.general.inner_gap,
+            outer_gap: self.general.outer_gap,
+            border_width: self.theme.border_width,
+            smart_gaps: self.general.smart_gaps,
+            smart_borders: self.general.smart_borders,
+            default_floating_size: self.general.default_floating_size,
+        }
+    }
+
+    /// Clone static window rules for `leaf_core::CoreEvent::ConfigUpdated`.
+    #[must_use]
+    pub fn static_window_rules(&self) -> Vec<WindowRule> {
+        self.window_rules.clone()
+    }
+
+    /// Look up the `"default"` keybinding mode.
+    #[must_use]
+    pub fn default_mode(&self) -> Option<&ModeConfig> {
+        self.modes.get("default")
+    }
+}

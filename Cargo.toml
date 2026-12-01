@@ -15,9 +15,11 @@ license = "MIT"
 rust-version = "1.85"
 
 [workspace.dependencies]
+kdl = "6"
 leaf-core = { path = "crates/leaf-core" }
 leaf-ipc = { path = "crates/leaf-ipc" }
 leaf-config = { path = "crates/leaf-config" }
+miette = { version = "7", features = ["fancy"] }
 proptest = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
