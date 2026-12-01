@@ -108,6 +108,11 @@ binds {
     Mod4+l { focus-direction "east" }
     Mod4+a { focus-parent }
     Mod4+Shift+a { focus-child }
+    Mod4+Alt+h { select-extend "west" }
+    Mod4+Alt+j { select-extend "south" }
+    Mod4+Alt+k { select-extend "north" }
+    Mod4+Alt+l { select-extend "east" }
+    Mod4+Alt+Space { select-shrink }
 
     // Preselection
     Mod4+Ctrl+h { preselect "west" }
@@ -175,6 +180,8 @@ leafctl query focused [--json]
 
 # Tree & window manipulation (all accept optional --node <id> or --window <id>)
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
+leafctl node select-extend <west|south|north|east>
+leafctl node select-shrink
 leafctl node preselect <west|south|north|east> [--ratio <0.05..0.95>]
 leafctl node preselect cancel
 leafctl node insert-receptacle
