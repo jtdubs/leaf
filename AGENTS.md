@@ -4,7 +4,7 @@ Guidance for coding agents and contributors working on `leaf`.
 
 ## Project Vision
 
-`leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (binary space partitioning, preselection, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC interface (`leaf msg`).
+`leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (binary space partitioning, preselection, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC CLI (`leafctl`).
 
 The initial goal is to replace `sway` as a reliable daily driver on both a desktop (NVIDIA RTX 4070 Ti, 4K outputs) and a HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), before expanding to broader hardware and XWayland support.
 
@@ -13,7 +13,7 @@ The initial goal is to replace `sway` as a reliable daily driver on both a deskt
 - **Documentation Map**: [docs/README.md](docs/README.md) — Documentation layout and lifecycle.
 - **System Architecture**: [docs/architecture.md](docs/architecture.md) — Crate boundaries, async Wayland boundary, rendering, NVIDIA/HiDPI, XWayland extension point.
 - **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, BSP tree, preselection, receptacles, monocle, floating, and core invariants.
-- **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leaf msg` CLI, and JSON IPC protocol.
+- **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
 - **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.
 - **Agent Skills**: `.agents/skills/` — `/plan-work`, `/implement`, and `/land`.
@@ -25,10 +25,10 @@ The initial goal is to replace `sway` as a reliable daily driver on both a deskt
    - All window-management logic (BSP tree, preselection, receptacles, workspaces, monitor viewports, floating layer, monocle mode, focus history, window rules, layout geometry) lives in `leaf-core` as a synchronous, deterministic state machine (`State + Command/Event -> Effects`).
    - `leaf-core` owns *desired* layout geometry. The Smithay shell (`leaf`) owns the asynchronous Wayland `configure` / `commit` handshake and rendering.
 
-2. **Shared wire & config types.**
-   - `leaf-ipc` holds the JSON IPC request/response/event protocol types and query/selector AST.
-   - `leaf-config` holds the KDL schema, parser, and semantic validator (no Smithay dependencies).
-   - `leaf` is the single binary entrypoint (`leaf` to run the compositor, `leaf msg ...` for IPC, `leaf validate` for config checking).
+2. **Shared pure crates & lightweight `leafctl` CLI.**
+   - `leaf-ipc` depends on `leaf-core` (staying 100% pure/Smithay-free) and holds the JSON IPC request/response/event protocol types and `ShellAction` wrapper around `leaf_core::CoreAction`.
+   - `leaf-config` depends on `leaf-core` and `leaf-ipc` (no Smithay dependencies) and holds the KDL schema, parser, and semantic validator.
+   - `leaf` is the Smithay compositor binary; `leafctl` is a tiny zero-Smithay CLI binary (`leafctl ...` for IPC, `leafctl validate` for offline config checking) so CLI invocations and CI validation never link GPU/DRM/seat libraries.
 
 3. **XWayland readiness.**
    - Never leak `xdg-shell`-specific types into `leaf-core`. Windows are opaque `WindowId`s with normalized metadata (`app_id`, `title`, `class`, `instance`, `role`, `window_type`, `transient_for`, `is_xwayland`) so XWayland can be added later as a surface adapter.

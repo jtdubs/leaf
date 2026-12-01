@@ -2,8 +2,8 @@
 
 ## 1. Division of Responsibility
 
-- **Declarative KDL Config (`~/.config/leaf/config.kdl`)**: Owns persistent setup — inputs, outputs, keybindings/modes, appearance/borders, startup commands, workspace preferences, and static window rules. Reloaded atomically (`leaf msg reload` or keybind).
-- **IPC (`leaf msg ...`)**: Owns live state interrogation, tree/window/workspace manipulation, event subscriptions (e.g., for `waybar`), and ephemeral runtime commands (like one-shot window rules). It does **not** mutate or persist the config file.
+- **Declarative KDL Config (`~/.config/leaf/config.kdl`)**: Owns persistent setup — inputs, outputs, keybindings/modes, appearance/borders, startup commands, workspace preferences, and static window rules. Reloaded atomically (`leafctl reload` or keybind).
+- **IPC (`leafctl ...`)**: A tiny, zero-Smithay CLI binary that owns live state interrogation, tree/window/workspace manipulation, event subscriptions (e.g., for `waybar`), ephemeral runtime commands (like one-shot window rules), and offline config validation (`leafctl validate`). It does **not** mutate or persist the config file.
 
 ---
 
@@ -70,7 +70,7 @@ output "HDMI-A-1" {
 workspace "1" output="DP-1"
 workspace "2" output="eDP-1"
 
-// Startup commands
+// Startup commands (run once at startup, never on reload)
 spawn-at-startup "waybar"
 spawn-at-startup "/usr/libexec/hyprpolkitagent"
 
@@ -80,7 +80,7 @@ switches {
     lid-open  { output-enable  "eDP-1" }
 }
 
-// Static window rules
+// Static window rules (evaluated once at initial window placement)
 window-rule {
     match app-id="polkit-gnome-authentication-agent-1"
     floating true
@@ -93,18 +93,21 @@ window-rule {
 
 // Keybindings (see Section 3 for mode/leader support)
 binds {
-    Mod4+Return { spawn "alacritty" }
-    Mod4+w      { close-window }
-    Mod4+f      { toggle-fullscreen }
-    Mod4+m      { toggle-monocle }
+    Mod4+Return  { spawn "alacritty" }
+    Mod4+w       { close-window }
+    Mod4+f       { toggle-fullscreen }
+    Mod4+m       { toggle-monocle }
     Mod4+Shift+t { toggle-floating }
+    Mod4+t       { focus-layer-toggle }
     Mod4+Shift+c { reload-config }
 
-    // Focus & move
+    // Spatial & tree navigation
     Mod4+h { focus-direction "west" }
     Mod4+j { focus-direction "south" }
     Mod4+k { focus-direction "north" }
     Mod4+l { focus-direction "east" }
+    Mod4+a { focus-parent }
+    Mod4+Shift+a { focus-child }
 
     // Preselection
     Mod4+Ctrl+h { preselect "west" }
@@ -122,11 +125,16 @@ binds {
 }
 ```
 
-### Atomic Reload Semantics
+### Atomic Reload & Live-State Reconciliation
 1. Read and parse `config.kdl` in `leaf-config`.
-2. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes).
-3. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leaf msg reload` / desktop notification).
-4. If valid: diff and apply updated settings, bindings, outputs, and rules to `leaf-core` and the Smithay shell.
+2. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes, valid mode references).
+3. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leafctl reload`).
+4. If valid, apply updates with explicit reconciliation rules:
+   - **`general`, `theme`, `input`, `switches`, `binds`**: Applied immediately; `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
+   - **`output` blocks**: Diffed and applied (mode/position/scale); outputs whose block was removed fall back to preferred/auto mode.
+   - **`workspace ... output=...`**: Updates `preferred_output` metadata only; never forcibly shuffles currently viewed workspaces.
+   - **`window-rule`**: Applies to newly mapped windows only; never retroactively moves/floats existing windows.
+   - **`spawn-at-startup`**: Startup only; never re-run on reload.
 
 ---
 
@@ -134,66 +142,72 @@ binds {
 
 The ergonomic question of **modifier chords** vs. **vim-style persistent modes** vs. **tmux-style one-shot leader keys** is intentionally deferred until `leaf` is usable enough to experiment with in practice.
 
-To keep all three options effortless without rewriting input handling later, the keybinding engine will be built around **named modes** with an optional `one-shot=true` flag:
+To keep all three options effortless without rewriting input handling later, the keybinding engine is built around **named modes** with an optional `one-shot=true` flag:
 - **Standard chords**: Live in the `"default"` mode (`Mod4+h`, `Mod4+Shift+1`, etc.).
 - **Vim-style modal**: `Mod4+p { enter-mode "preselect" }` enters a persistent mode until `Escape` returns to `"default"`.
 - **Tmux-style leader**: `mode "leader" one-shot=true { ... }` executes a single matching action and automatically returns to `"default"`.
 
-Because all actions in `binds` map directly to the same `Action` enum used by `leaf-core`, internal bindings execute with **zero fork/exec latency**.
+Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping `leaf_core::CoreAction`), internal bindings execute with **zero fork/exec latency**.
 
 ---
 
-## 4. `leaf msg` Subcommand CLI & IPC Protocol
+## 4. `leafctl` Subcommand CLI & IPC Protocol
 
-### Transport
+### Transport & Framing
 - Unix domain socket at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` (exported to child processes as `$LEAF_SOCKET`).
 - **Newline-delimited JSON** (NDJSON) framing:
   - Request: one JSON line → Response: one JSON line (`{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`).
-  - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server streams one JSON event per line until disconnect.
+  - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
+  - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
+- **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `monitor`, `rule`, `reload`, `exit`) are rejected with an error.
 
-### CLI Design (`leaf msg ...`)
+### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and `waybar` integration.
 
 ```text
 # State interrogation
-leaf msg query monitors [--json]
-leaf msg query workspaces [--json]
-leaf msg query windows [--workspace <name>] [--floating] [--json]
-leaf msg query tree [--workspace <name>] [--json]
-leaf msg query focused [--json]
+leafctl query monitors [--json]
+leafctl query workspaces [--json]
+leafctl query windows [--workspace <name>] [--floating] [--json]
+leafctl query tree [--workspace <name>] [--json]
+leafctl query focused [--json]
 
-# Tree & window manipulation
-leaf msg node focus <west|south|north|east|next|prev|parent|child>
-leaf msg node preselect <west|south|north|east> [--ratio <0.1..0.9>]
-leaf msg node preselect cancel
-leaf msg node insert-receptacle
-leaf msg node kill-receptacles
-leaf msg node swap <west|south|north|east|biggest|last>
-leaf msg node rotate <90|180|270>
-leaf msg node flip <horizontal|vertical>
-leaf msg node balance
-leaf msg node equalize
-leaf msg node resize <west|south|north|east> <delta>
-leaf msg node close
-leaf msg node toggle-floating
-leaf msg node toggle-fullscreen
+# Tree & window manipulation (all accept optional --node <id> or --window <id>)
+leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
+leafctl node preselect <west|south|north|east> [--ratio <0.05..0.95>]
+leafctl node preselect cancel
+leafctl node insert-receptacle
+leafctl node kill-receptacles
+leafctl node swap <west|south|north|east|biggest|last>
+leafctl node move <west|south|north|east>
+leafctl node rotate <90|180|270>
+leafctl node flip <horizontal|vertical>
+leafctl node balance
+leafctl node equalize
+leafctl node resize <west|south|north|east> <delta-px>
+leafctl node close
+leafctl node toggle-floating
+leafctl node toggle-fullscreen
 
 # Workspaces & monitors
-leaf msg workspace focus <name>
-leaf msg workspace send-window <name>
-leaf msg workspace layout <tiled|monocle|toggle>
-leaf msg monitor focus <west|south|north|east|next|prev|name>
+leafctl workspace focus <name>
+leafctl workspace send-window <name>
+leafctl workspace layout <tiled|monocle|toggle>
+leafctl monitor focus <west|south|north|east|next|prev|name>
 
 # Ephemeral runtime rules
-leaf msg rule add --one-shot [--app-id <re>] [--title <re>] [--floating] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--floating] [--fullscreen] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
+leafctl rule list [--json]
+leafctl rule clear
 
 # Session & config
-leaf msg reload
-leaf msg exit
-leaf msg subscribe <event-types...>   # Streams NDJSON events for waybar/scripts
+leafctl reload
+leafctl exit
+leafctl subscribe <event-types...>   # Streams NDJSON events for waybar/scripts
 
-# Offline config validation (no running compositor needed)
-leaf validate [--config <path>]
+# Offline config validation (zero-Smithay, no running compositor needed)
+leafctl validate [--config <path>]
 ```
 
 ### Event Stream (for `waybar` & Scripting)
