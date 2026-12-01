@@ -152,9 +152,11 @@ Additional tree operation rules:
   - `<dir>` specifies the **edge** to move, `<delta_px>` is in **logical pixels**.
   - For tiled nodes: finds the nearest ancestor `Split` of the matching axis where the focused node is in `first` (`east`/`south`) or `second` (`west`/`north`), converts `delta_px` to a ratio delta against that split's current rect, and clamps to `[MIN_RATIO, MAX_RATIO]`.
   - For floating windows: adjusts the floating rect's corresponding edge directly.
-- **Pointer resize**:
-  - `Mod4 + right-drag` resizes both **floating windows** and **tiled BSP splits** (adjusting the nearest ancestor horizontal/vertical split edges matching the pointer quadrant).
-  - **Direct split-divider drag**: Hovering within a small hit-slop band along any visible `Split` divider shows a resize cursor; dragging directly adjusts that `Split.ratio` in real time.
+- **Pointer interaction primitives** *(exact gesture feel & thresholds are deferred for hands-on experimentation; the shell owns interactive `PointerGrab` state while `leaf-core` exposes four pure primitives)*:
+  - **Rich layout geometry**: `compute_layout` returns every visible leaf `(NodeId, LeafContent, Rect)` (so drags can target receptacles too) and every visible `Split` divider `(NodeId, SplitAxis, Rect)` for direct divider hover/drag.
+  - **Direct split ratio set (`set_split_ratio(split_id, ratio)`)**: Sets a `Split`'s ratio directly from pointer position along the split's span (clamped to `[MIN_RATIO, MAX_RATIO]`), powering both `Mod4 + right-drag` (floating and tiled splits) and direct split-divider dragging.
+  - **Atomic reposition (`reposition_node(source, target, DropPlacement)`)**: Supports `DropPlacement::Swap` (center drop: swap in place) and `DropPlacement::Split(Direction)` (edge drop: detach `source` with collapse repair and wrap `target` on that side, including across monitors/workspaces), with ancestor/descendant cycle guards.
+  - **Commit-on-drop preview**: During tiled left-drags, the shell hit-tests `(x, y)` to classify the target zone (`Center` vs edge band) and renders a translucent drop preview reusing the `preselect` overlay pass, committing the tree mutation only on mouse-up to avoid mid-drag configure thrashing.
 
 ---
 

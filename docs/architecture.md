@@ -103,7 +103,7 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
 ### Backends
 - **Nested (`winit`)**: Primary development backend — runs `leaf` in a window inside `sway` (supports `--config <path>` / alternate modifier so host `sway` doesn't intercept `Mod4`).
 - **Native TTY (`drm` / `gbm` / `udev` / `libinput` / `libseat`)**: Daily-driver backend for bare-metal sessions.
-- **Headless**: Minimal backend for automated end-to-end integration tests with real `wayland-client` connections (including simulated 2+ multi-output and hotplug topologies).
+- **Headless**: Minimal backend for automated end-to-end integration tests with real `wayland-client` connections (including simulated 2+ multi-output and hotplug topologies, synthetic keyboard/pointer/switch input injection, and **offscreen `GlesRenderer` FBO / `llvmpipe` pixel-assertion render tests** for fractional-scaling seams, border uniformity, CSD alignment, overlays, and session-lock opacity).
 
 ### Rendering, Borders & Fractional Scaling
 - Smithay `GlesRenderer` (with `zwp_linux_dmabuf_v1` enabled from Phase 1 for `alacritty`/`google-chrome-stable`).

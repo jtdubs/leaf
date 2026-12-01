@@ -31,7 +31,7 @@ The roadmap is structured to prove out the pure BSP/workspace core first, then g
 - Render solid background, basic window borders (snapped to integer physical px), preselection preview overlay, and internal-`Split` selection highlight.
 - Wire up keyboard/pointer input, KDL keybindings (including mode/one-shot support), `Mod4` floating & tiled split move/resize, and direct split-divider dragging.
 - Wire up Unix socket IPC server (non-blocking bounded subscriber queues) + `leafctl` subcommands + `leafctl subscribe` + atomic `reload`.
-- Add headless integration tests with `wayland-client` simulating **2+ outputs and output hotplug**, verifying initial-configure → tile → preselect → split → swap → IPC query end-to-end.
+- Add headless integration tests with `wayland-client` simulating **2+ outputs and output hotplug** + synthetic input, verifying initial-configure → tile → preselect → split → swap/reposition → IPC query end-to-end, plus **offscreen pixel-assertion render tests** (verifying zero fractional-scaling seams at `1.5x`, uniform borders, CSD alignment, and preselect overlays).
 
 **Exit criteria:** Comfortable interactive tiling session inside a `winit` window with GPU-accelerated apps, crisp fractional scaling, preselection, receptacles, monocle, floating, workspaces, and `leafctl` working cleanly.
 

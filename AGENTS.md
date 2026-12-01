@@ -75,7 +75,7 @@ Every change must pass its designated Verification Tier before handing off to `/
   - *Criteria*: `just presubmit` (`cargo test` including `proptest` invariants, `clippy`, `fmt --check`).
   - Maintain property-based tests asserting BSP tree validity (no orphans/cycles, ratios in bounds), non-overlapping workarea partition, monitor-to-workspace bijection, and focus consistency.
 - **Tier 2 (Headless & Nested Wayland)**: Smithay protocol wiring, rendering, IPC server, input/keybinding engine.
-  - *Criteria*: Tier 1 checks + headless `wayland-client` integration tests (and nested `winit` smoke verification where visual/interactive behavior changed).
+  - *Criteria*: Tier 1 checks + headless `wayland-client` integration tests (protocol, synthetic input, multi-output/hotplug, IPC) + **headless offscreen pixel-assertion render tests** (verifying fractional-scaling seams, uniform borders, CSD offsets, preselect/drop overlays, layer ordering, and session-lock opacity via offscreen `GlesRenderer` / `llvmpipe` FBO readback), plus nested `winit` smoke verification where interactive feel changed.
   - **Non-Blocking Rule**: Interactive `winit` compositor runs never exit on their own; never launch an interactive compositor and wait passively for it to terminate.
 - **Tier 3 (Bare-Metal TTY / Hardware Gate)**: DRM/GBM/udev backend, NVIDIA `linux-drm-syncobj-v1` explicit sync, hardware cursor planes, `libinput` laptop touchpad/lid-switch, VT switching.
   - *Criteria*: Tier 1 & 2 checks **plus explicit functional validation on real hardware (desktop/laptop TTY)** confirmed by the user (or explicitly waived by the user) before landing.
