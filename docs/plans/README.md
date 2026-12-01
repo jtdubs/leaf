@@ -6,4 +6,3 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [phase-0-plan.md](phase-0-plan.md) | Phase 0: Workspace Scaffold & Pure `leaf-core`, `leaf-ipc`, `leaf-config`, `leafctl` | In Progress (0/3) |
