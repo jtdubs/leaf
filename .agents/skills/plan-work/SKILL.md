@@ -12,7 +12,7 @@ Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](file:///h
 
 ## Planning Rules
 
-1. **Right-Sized Batches**: Target roughly **200–800 net LOC** and **3–8 primary files** per batch, focused on a single cohesive invariant or subsystem boundary.
+1. **Cohesive Subsystem Batches**: Partition along **natural crate or subsystem boundaries** rather than artificial LOC quotas. Prefer fewer, well-integrated batches (e.g., an entire pure crate + its `proptest` suite, or tightly coupled protocol + config crates together) over slicing a single state machine across multiple worktrees and losing context between commits. Keep unit/property/integration tests in the same batch as the code they verify.
 2. **Incremental Integrability**: Every batch must leave the workspace compiling and all tests green when landed on `main`.
 3. **Topological Ordering**: Foundational types, `leaf-core` state/invariants, and wire/config schemas come before Smithay shell consumers.
 4. **Explicit Verification Tier**: Tag every batch with its Verification Tier from [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md) (`Tier 1: Host`, `Tier 2: Headless/Nested Wayland`, or `Tier 3: Bare-Metal TTY Hardware Gate`).
