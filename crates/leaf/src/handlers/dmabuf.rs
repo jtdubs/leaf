@@ -13,11 +13,14 @@ impl DmabufHandler for LeafState {
     fn dmabuf_imported(
         &mut self,
         _global: &DmabufGlobal,
-        _dmabuf: Dmabuf,
+        dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
-        // Phase 1 Batch 1 (headless): accept metadata import without a GL renderer;
-        // Batch 2 wires EGL dmabuf import via GlesRenderer.
-        let _ = notifier.successful::<Self>();
+        if self.defer_dmabuf_import {
+            self.pending_dmabuf_imports.push((dmabuf, notifier));
+        } else {
+            // Headless mode without a GL renderer: accept metadata import directly.
+            let _ = notifier.successful::<Self>();
+        }
     }
 }

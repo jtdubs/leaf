@@ -1,0 +1,146 @@
+//! Nested Wayland (`winit`) backend with `GlesRenderer`, `zwp_linux_dmabuf_v1`
+//! EGL import, `OutputDamageTracker`, and `wl_surface.frame` callbacks.
+
+use std::error::Error;
+use std::mem;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use calloop::generic::Generic;
+use calloop::{EventLoop, Interest, Mode, PostAction};
+use leaf_config::{Config, Modifier};
+use smithay::backend::renderer::ImportDma;
+use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::winit::{self, WinitEvent};
+use smithay::reexports::wayland_server::Display;
+use smithay::reexports::winit::dpi::LogicalSize;
+use smithay::reexports::winit::window::WindowAttributes;
+use smithay::wayland::socket::ListeningSocketSource;
+use tracing::{debug, info, warn};
+
+use crate::render;
+use crate::state::{ClientState, LeafState};
+
+/// Run `leaf` nested inside an existing Wayland/X11 session using the `winit` backend.
+pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box<dyn Error>> {
+    let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
+    let mut display: Display<LeafState> = Display::new()?;
+    let display_handle = display.handle();
+
+    let mut state = LeafState::new(display_handle.clone(), event_loop.handle(), config);
+    state.nested_mod = nested_mod;
+
+    // Bind Wayland listening socket (`WAYLAND_DISPLAY`).
+    let socket_source = ListeningSocketSource::new_auto()?;
+    let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
+    info!("listening on WAYLAND_DISPLAY={socket_name}");
+
+    let mut accept_dh = display_handle.clone();
+    event_loop
+        .handle()
+        .insert_source(socket_source, move |client_stream, _, _| {
+            if let Err(err) =
+                accept_dh.insert_client(client_stream, Arc::new(ClientState::default()))
+            {
+                warn!("failed to accept Wayland client: {err}");
+            }
+        })?;
+
+    // Wake calloop whenever Wayland clients send requests on the display socket.
+    let display_poll_fd = display.backend().poll_fd().try_clone_to_owned()?;
+    event_loop.handle().insert_source(
+        Generic::new(display_poll_fd, Interest::READ, Mode::Level),
+        |_, _, _| Ok(PostAction::Continue),
+    )?;
+
+    // Initialize winit window + GlesRenderer.
+    let attrs = WindowAttributes::default()
+        .with_title(format!("leaf ({socket_name})"))
+        .with_surface_size(LogicalSize::new(1280.0, 800.0))
+        .with_visible(true);
+    let (mut backend, winit_event_loop) = winit::init_from_attributes::<GlesRenderer>(attrs)?;
+
+    // Advertise `zwp_linux_dmabuf_v1` with GL-supported formats and enable EGL validation.
+    let dmabuf_formats = backend.renderer().dmabuf_formats();
+    state.init_dmabuf_global(dmabuf_formats);
+
+    // Register the nested winit output in `LeafState` and `leaf-core`.
+    let initial_size = backend.window_size();
+    let initial_scale = backend.scale_factor();
+    let monitor_id = state.add_output(
+        "winit-1".to_string(),
+        (initial_size.w, initial_size.h),
+        initial_scale,
+        (0, 0),
+    );
+    state.redraw_requested.insert(monitor_id);
+
+    let mut damage_tracker = OutputDamageTracker::from_output(
+        state
+            .outputs
+            .get(&monitor_id)
+            .expect("winit output must exist"),
+    );
+
+    event_loop
+        .handle()
+        .insert_source(winit_event_loop, move |event, _, state| match event {
+            WinitEvent::Resized { size, scale_factor } => {
+                debug!("winit resized: {}x{} @ {scale_factor}", size.w, size.h);
+                state.update_output_geometry(monitor_id, (size.w, size.h), scale_factor, (0, 0));
+                state.redraw_requested.insert(monitor_id);
+            }
+            WinitEvent::Redraw => {
+                state.redraw_requested.insert(monitor_id);
+            }
+            WinitEvent::CloseRequested => {
+                info!("winit close requested; exiting leaf");
+                state.running = false;
+            }
+            WinitEvent::Focus(_) | WinitEvent::Input(_) => {
+                // Wired into the unified input/keybinding pipeline in Phase 1 Batch 3.
+            }
+        })?;
+
+    let start_time = Instant::now();
+
+    while state.running {
+        event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
+        display.dispatch_clients(&mut state)?;
+
+        // Validate any queued `zwp_linux_dmabuf_v1` buffer imports against EGL/GlesRenderer.
+        if !state.pending_dmabuf_imports.is_empty() {
+            let pending = mem::take(&mut state.pending_dmabuf_imports);
+            for (dmabuf, notifier) in pending {
+                match backend.renderer().import_dmabuf(&dmabuf, None) {
+                    Ok(_) => {
+                        let _ = notifier.successful::<LeafState>();
+                    }
+                    Err(err) => {
+                        warn!("EGL dmabuf import failed: {err}");
+                        notifier.failed();
+                    }
+                }
+            }
+        }
+
+        if state.redraw_requested.remove(&monitor_id) {
+            let age = backend.buffer_age().unwrap_or(0);
+            let render_damage = {
+                let (renderer, mut fb) = backend.bind()?;
+                let elements = render::assemble_output_elements(renderer, &state, monitor_id);
+                let clear_color = render::background_clear_color(&state.config.general);
+                let res =
+                    damage_tracker.render_output(renderer, &mut fb, age, &elements, clear_color)?;
+                res.damage.cloned()
+            };
+            backend.submit(render_damage.as_deref())?;
+            render::send_output_frame_callbacks(&state, monitor_id, start_time.elapsed());
+        }
+
+        display.flush_clients()?;
+    }
+
+    Ok(())
+}

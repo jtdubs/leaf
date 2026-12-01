@@ -1,0 +1,596 @@
+//! `GlesRenderer` render element assembly, borders, CSD alignment, clipping,
+//! preselection/split overlays, and unclipped `xdg_popup` passes.
+
+pub mod geometry;
+
+use std::time::Duration;
+
+use leaf_config::{Color, GeneralConfig, ThemeConfig};
+use leaf_core::{FocusTarget, LeafContent, MonitorId, Rect, WindowId, WorkspaceId, compute_layout};
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+};
+use smithay::backend::renderer::element::utils::CropRenderElement;
+use smithay::backend::renderer::element::{Id, Kind};
+use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer};
+use smithay::desktop::PopupManager;
+use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::wayland::compositor;
+use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
+
+use crate::render::geometry::{
+    PhysicalWindowFrame, round_rect_edges_in_output, sanitize_scale, surface_render_location,
+};
+use crate::state::LeafState;
+
+smithay::backend::renderer::element::render_elements! {
+    /// Unified render element enum for `leaf` compositor outputs.
+    pub LeafRenderElement<R> where R: ImportAll + ImportMem;
+    Surface = WaylandSurfaceRenderElement<R>,
+    CroppedSurface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
+    Solid = SolidColorRenderElement,
+}
+
+/// Convert a straight-alpha [`Color`] (`#RRGGBBAA`) to Smithay's premultiplied [`Color32F`].
+///
+/// `GlesRenderer` blends with `(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`, so RGB channels must be
+/// premultiplied by alpha.
+#[must_use]
+pub fn color_to_premultiplied_f32(color: Color) -> Color32F {
+    let [r, g, b, a] = color.to_f32_rgba();
+    Color32F::new(r * a, g * a, b * a, a)
+}
+
+/// Convert `general.background` into an opaque clear color for `OutputDamageTracker`.
+#[must_use]
+pub fn background_clear_color(general: &GeneralConfig) -> Color32F {
+    let [r, g, b, _] = general.background.to_f32_rgba();
+    Color32F::new(r, g, b, 1.0)
+}
+
+/// Translucent highlight color used for the selected internal `NodeKind::Split` bounding box.
+#[must_use]
+pub fn selected_split_overlay_color(theme: &ThemeConfig) -> Color32F {
+    let fb = theme.focused_border;
+    color_to_premultiplied_f32(Color::from_rgba(fb.r, fb.g, fb.b, 0x66))
+}
+
+/// Read the client-committed `xdg_surface.window_geometry.loc` (defaulting to `(0, 0)`).
+#[must_use]
+pub fn window_geometry_loc(surface: &WlSurface) -> Point<i32, Logical> {
+    compositor::with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .map_or(Point::from((0, 0)), |g| g.loc)
+    })
+}
+
+/// Assemble all render elements for `monitor_id` in **front-to-back** order
+/// (index 0 is topmost, as required by Smithay's `OutputDamageTracker::render_output`).
+pub fn assemble_output_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    monitor_id: MonitorId,
+) -> Vec<LeafRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    let Some(monitor) = state.core.monitors.get(monitor_id) else {
+        return Vec::new();
+    };
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return Vec::new();
+    };
+    let Some(layout) = compute_layout(&state.core, monitor_id) else {
+        return Vec::new();
+    };
+
+    let scale = sanitize_scale(output.current_scale().fractional_scale());
+    let output_origin = (monitor.geometry.x, monitor.geometry.y);
+    let phys_size: Size<i32, Physical> = output
+        .current_mode()
+        .map_or(Size::from((1, 1)), |mode| mode.size);
+    let output_phys_bounds = Rectangle::from_size(phys_size);
+
+    let ws_id = monitor.active_workspace;
+    let is_focused_monitor = state.core.focused_monitor == Some(monitor_id);
+    let ws_focused_window = state.core.derived_focused_window_in_workspace(ws_id);
+    let ws_focused_target = state
+        .core
+        .workspaces
+        .get(ws_id)
+        .and_then(|ws| ws.focused_target);
+
+    let mut elements: Vec<LeafRenderElement<R>> = Vec::new();
+
+    // Case A: Fullscreen window active on this workspace.
+    if let Some((fs_wid, fs_rect)) = layout.fullscreen {
+        let above_fs: Vec<_> = layout
+            .floating
+            .iter()
+            .filter(|f| f.above_fullscreen)
+            .collect();
+
+        // 1. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
+        for fl in above_fs.iter().rev() {
+            let frame = PhysicalWindowFrame::from_logical(
+                fl.frame_rect,
+                output_origin,
+                fl.border_width,
+                scale,
+            );
+            push_window_popups(
+                renderer,
+                state,
+                fl.window_id,
+                frame.content_phys.loc,
+                scale,
+                &mut elements,
+            );
+        }
+
+        // 2. `above_fullscreen` transient dialogs (topmost first).
+        for fl in above_fs.iter().rev() {
+            let frame = PhysicalWindowFrame::from_logical(
+                fl.frame_rect,
+                output_origin,
+                fl.border_width,
+                scale,
+            );
+            let border_color = window_border_color(
+                &state.config.theme,
+                fl.window_id,
+                ws_focused_window,
+                is_focused_monitor,
+            );
+            push_window_elements(
+                renderer,
+                state,
+                fl.window_id,
+                &frame,
+                output_phys_bounds,
+                border_color,
+                scale,
+                &mut elements,
+            );
+        }
+
+        // 3. Unclipped popups for the fullscreen window.
+        let fs_frame = PhysicalWindowFrame::from_logical(fs_rect, output_origin, 0, scale);
+        push_window_popups(
+            renderer,
+            state,
+            fs_wid,
+            fs_frame.content_phys.loc,
+            scale,
+            &mut elements,
+        );
+
+        // 4. Fullscreen window surface (borderless, clipped to output bounds).
+        push_window_elements(
+            renderer,
+            state,
+            fs_wid,
+            &fs_frame,
+            output_phys_bounds,
+            None,
+            scale,
+            &mut elements,
+        );
+
+        return elements;
+    }
+
+    // Case B: Normal (non-fullscreen) composition.
+
+    // 1. Unclipped popups for floating windows (topmost floating window first).
+    for fl in layout.floating.iter().rev() {
+        let frame =
+            PhysicalWindowFrame::from_logical(fl.frame_rect, output_origin, fl.border_width, scale);
+        push_window_popups(
+            renderer,
+            state,
+            fl.window_id,
+            frame.content_phys.loc,
+            scale,
+            &mut elements,
+        );
+    }
+
+    // 2. Floating windows (topmost floating window first).
+    for fl in layout.floating.iter().rev() {
+        let frame =
+            PhysicalWindowFrame::from_logical(fl.frame_rect, output_origin, fl.border_width, scale);
+        let border_color = window_border_color(
+            &state.config.theme,
+            fl.window_id,
+            ws_focused_window,
+            is_focused_monitor,
+        );
+        push_window_elements(
+            renderer,
+            state,
+            fl.window_id,
+            &frame,
+            output_phys_bounds,
+            border_color,
+            scale,
+            &mut elements,
+        );
+    }
+
+    // 3. Translucent preselection preview overlay (above tiled/monocle windows).
+    if let Some(presel_rect) = layout.preselect_rect {
+        push_solid_overlay(
+            presel_rect,
+            output_origin,
+            output_phys_bounds,
+            scale,
+            color_to_premultiplied_f32(state.config.theme.preselect_color),
+            &mut elements,
+        );
+    }
+
+    // 4. Translucent internal-Split selection bounding-box highlight.
+    if let Some(split_rect) = layout.selected_split_rect {
+        push_solid_overlay(
+            split_rect,
+            output_origin,
+            output_phys_bounds,
+            scale,
+            selected_split_overlay_color(&state.config.theme),
+            &mut elements,
+        );
+    }
+
+    // 5. Unclipped popups for tiled/monocle windows, followed by the tiled/monocle layer.
+    if let Some((monocle_wid, _monocle_content_rect)) = layout.monocle_window {
+        let monocle_border = if state.core.config.smart_borders {
+            0
+        } else {
+            state.core.config.border_width.max(0)
+        };
+        let frame = PhysicalWindowFrame::from_logical(
+            monitor.workarea,
+            output_origin,
+            monocle_border,
+            scale,
+        );
+
+        push_window_popups(
+            renderer,
+            state,
+            monocle_wid,
+            frame.content_phys.loc,
+            scale,
+            &mut elements,
+        );
+
+        let border_color = window_border_color(
+            &state.config.theme,
+            monocle_wid,
+            ws_focused_window,
+            is_focused_monitor,
+        );
+        push_window_elements(
+            renderer,
+            state,
+            monocle_wid,
+            &frame,
+            output_phys_bounds,
+            border_color,
+            scale,
+            &mut elements,
+        );
+    } else {
+        // Dedicated unclipped popup pass for all tiled windows (above sibling tiled windows).
+        for leaf in &layout.leaves {
+            if let LeafContent::Window(wid) = leaf.content {
+                let frame = PhysicalWindowFrame::from_logical(
+                    leaf.frame_rect,
+                    output_origin,
+                    leaf.border_width,
+                    scale,
+                );
+                push_window_popups(
+                    renderer,
+                    state,
+                    wid,
+                    frame.content_phys.loc,
+                    scale,
+                    &mut elements,
+                );
+            }
+        }
+
+        // Tiled windows and receptacles.
+        for leaf in &layout.leaves {
+            let frame = PhysicalWindowFrame::from_logical(
+                leaf.frame_rect,
+                output_origin,
+                leaf.border_width,
+                scale,
+            );
+            match leaf.content {
+                LeafContent::Window(wid) => {
+                    let border_color = window_border_color(
+                        &state.config.theme,
+                        wid,
+                        ws_focused_window,
+                        is_focused_monitor,
+                    );
+                    push_window_elements(
+                        renderer,
+                        state,
+                        wid,
+                        &frame,
+                        output_phys_bounds,
+                        border_color,
+                        scale,
+                        &mut elements,
+                    );
+                }
+                LeafContent::Receptacle => {
+                    let is_ws_focused =
+                        ws_focused_target == Some(FocusTarget::TiledNode(leaf.node_id));
+                    let color = border_color_for_focus(
+                        &state.config.theme,
+                        is_ws_focused,
+                        is_focused_monitor,
+                    );
+                    push_border_strips(&frame, output_phys_bounds, color, &mut elements);
+                }
+            }
+        }
+    }
+
+    elements
+}
+
+/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) on `monitor_id`.
+pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return;
+    };
+    let Some(layout) = compute_layout(&state.core, monitor_id) else {
+        return;
+    };
+
+    let mut visible_windows: Vec<WindowId> = Vec::new();
+    if let Some((fs_wid, _)) = layout.fullscreen {
+        visible_windows.push(fs_wid);
+        for fl in &layout.floating {
+            if fl.above_fullscreen {
+                visible_windows.push(fl.window_id);
+            }
+        }
+    } else {
+        for fl in &layout.floating {
+            visible_windows.push(fl.window_id);
+        }
+        if let Some((monocle_wid, _)) = layout.monocle_window {
+            visible_windows.push(monocle_wid);
+        } else {
+            for leaf in &layout.leaves {
+                if let LeafContent::Window(wid) = leaf.content {
+                    visible_windows.push(wid);
+                }
+            }
+        }
+    }
+
+    for wid in visible_windows {
+        if let Some(toplevel) = state.mapped_windows.get(&wid) {
+            send_toplevel_frames(toplevel, output, elapsed);
+        }
+    }
+}
+
+fn send_toplevel_frames(toplevel: &ToplevelSurface, output: &Output, elapsed: Duration) {
+    let surface = toplevel.wl_surface();
+    send_frames_surface_tree(surface, output, elapsed, Some(Duration::ZERO), |_, _| {
+        Some(output.clone())
+    });
+    for (popup, _) in PopupManager::popups_for_surface(surface) {
+        send_frames_surface_tree(
+            popup.wl_surface(),
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
+}
+
+fn window_border_color(
+    theme: &ThemeConfig,
+    wid: WindowId,
+    ws_focused_window: Option<WindowId>,
+    is_focused_monitor: bool,
+) -> Option<Color32F> {
+    let is_ws_focused = ws_focused_window == Some(wid);
+    Some(border_color_for_focus(
+        theme,
+        is_ws_focused,
+        is_focused_monitor,
+    ))
+}
+
+fn border_color_for_focus(
+    theme: &ThemeConfig,
+    is_ws_focused: bool,
+    is_focused_monitor: bool,
+) -> Color32F {
+    let color = if is_ws_focused && is_focused_monitor {
+        theme.focused_border
+    } else if is_ws_focused {
+        theme.focused_inactive_border
+    } else {
+        theme.unfocused_border
+    };
+    color_to_premultiplied_f32(color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_window_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    frame: &PhysicalWindowFrame,
+    output_phys_bounds: Rectangle<i32, Physical>,
+    border_color: Option<Color32F>,
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    if let Some(color) = border_color {
+        push_border_strips(frame, output_phys_bounds, color, out);
+    }
+
+    let Some(toplevel) = state.mapped_windows.get(&window_id) else {
+        return;
+    };
+    let Some(clip_rect) = frame.content_phys.intersection(output_phys_bounds) else {
+        return;
+    };
+    if clip_rect.is_empty() {
+        return;
+    }
+
+    let surface = toplevel.wl_surface();
+    let geo_loc = window_geometry_loc(surface);
+    let render_loc = surface_render_location(frame.content_phys.loc, geo_loc, scale);
+
+    let surface_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        renderer,
+        surface,
+        render_loc,
+        Scale::from(scale),
+        1.0,
+        Kind::Unspecified,
+    );
+
+    for elem in surface_elements {
+        if let Some(cropped) = CropRenderElement::from_element(elem, Scale::from(scale), clip_rect)
+        {
+            out.push(LeafRenderElement::CroppedSurface(cropped));
+        }
+    }
+}
+
+fn push_window_popups<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    parent_content_origin: Point<i32, Physical>,
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    let Some(toplevel) = state.mapped_windows.get(&window_id) else {
+        return;
+    };
+    let parent_surface = toplevel.wl_surface();
+
+    // Collect popups so later (nested) popups are emitted front-most (index 0).
+    let popups: Vec<_> = PopupManager::popups_for_surface(parent_surface).collect();
+    for (popup, popup_rel_loc) in popups.into_iter().rev() {
+        let popup_surface = popup.wl_surface();
+        let popup_geo_loc = popup.geometry().loc;
+        let rel_x = (f64::from(popup_rel_loc.x - popup_geo_loc.x) * scale).round() as i32;
+        let rel_y = (f64::from(popup_rel_loc.y - popup_geo_loc.y) * scale).round() as i32;
+        let render_loc = Point::from((
+            parent_content_origin.x + rel_x,
+            parent_content_origin.y + rel_y,
+        ));
+
+        let popup_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+            renderer,
+            popup_surface,
+            render_loc,
+            Scale::from(scale),
+            1.0,
+            Kind::Unspecified,
+        );
+        for elem in popup_elements {
+            out.push(LeafRenderElement::Surface(elem));
+        }
+    }
+}
+
+fn push_border_strips<R>(
+    frame: &PhysicalWindowFrame,
+    output_phys_bounds: Rectangle<i32, Physical>,
+    color: Color32F,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+{
+    for strip in frame.border_strips() {
+        if let Some(clipped) = strip.intersection(output_phys_bounds)
+            && !clipped.is_empty()
+        {
+            // TODO: Cache stable element `Id`s + `CommitCounter`s per window edge so
+            // `OutputDamageTracker` skips unchanged border repaints on idle frames.
+            out.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
+                Id::new(),
+                clipped,
+                CommitCounter::default(),
+                color,
+                Kind::Unspecified,
+            )));
+        }
+    }
+}
+
+fn push_solid_overlay<R>(
+    rect: Rect,
+    output_origin: (i32, i32),
+    output_phys_bounds: Rectangle<i32, Physical>,
+    scale: f64,
+    color: Color32F,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+{
+    let phys = round_rect_edges_in_output(rect, output_origin, scale);
+    if let Some(clipped) = phys.intersection(output_phys_bounds)
+        && !clipped.is_empty()
+    {
+        // TODO: Cache stable overlay `Id`s + `CommitCounter`s per monitor/overlay kind
+        // so `OutputDamageTracker` does not treat static overlays as damaged every frame.
+        out.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
+            Id::new(),
+            clipped,
+            CommitCounter::default(),
+            color,
+            Kind::Unspecified,
+        )));
+    }
+}
+
+/// Helper to look up the active workspace for `monitor_id` (used by tests and backends).
+#[must_use]
+pub fn active_workspace_for_monitor(
+    state: &LeafState,
+    monitor_id: MonitorId,
+) -> Option<WorkspaceId> {
+    state
+        .core
+        .monitors
+        .get(monitor_id)
+        .map(|m| m.active_workspace)
+}

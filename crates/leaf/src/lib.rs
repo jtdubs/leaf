@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod handlers;
+pub mod render;
 pub mod state;
 
 pub use backend::headless::HeadlessCompositor;

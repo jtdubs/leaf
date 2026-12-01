@@ -28,7 +28,7 @@ Operational work plan for **Phase 1** of [docs/roadmap.md](../roadmap.md): build
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/leaf-wayland-shell`
 
-- [ ] **Batch 2: `GlesRenderer`, Fractional-Scale Geometry, Borders/Overlays & `winit` Backend**
+- [x] **Batch 2: `GlesRenderer`, Fractional-Scale Geometry, Borders/Overlays & `winit` Backend**
   - **Scope & Primary Files**:
     - `crates/leaf/src/render/geometry.rs` — exact fractional-scale math: logical output size `ceil(physical / scale)`, edge-based physical rounding (`p_x0 = round(x * s)`, `p_x1 = round((x + w) * s)`, `p_w = p_x1 - p_x0`), and integer-snapped uniform border thickness `max(1, round(border_width * scale))`.
     - `crates/leaf/src/render/mod.rs` — `GlesRenderer` render element assembly from `WorkspaceLayout` + `ThemeConfig` + `GeneralConfig`:

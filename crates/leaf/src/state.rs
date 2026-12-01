@@ -4,11 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use calloop::LoopHandle;
-use leaf_config::Config;
+use leaf_config::{Config, Modifier};
 use leaf_core::{
     CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, LeafContent, MonitorId, Rect, State,
     WindowId, compute_layout,
 };
+use smithay::backend::allocator::Format;
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::desktop::PopupManager;
 use smithay::input::keyboard::XkbConfig;
 use smithay::input::pointer::CursorImageStatus;
@@ -24,7 +26,7 @@ use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{SERIAL_COUNTER, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -33,6 +35,8 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use tracing::{debug, warn};
+
+use crate::render::geometry;
 
 /// Per-client Wayland state attached to every connected `wayland_server::Client`.
 #[derive(Debug, Default)]
@@ -120,6 +124,11 @@ pub struct LeafState {
     pub cursor_status: CursorImageStatus,
     pub redraw_requested: HashSet<MonitorId>,
     pub ipc_events: Vec<CoreIpcEvent>,
+    pub nested_mod: Option<Modifier>,
+    /// When `true` (active GL backend), `zwp_linux_dmabuf_v1` imports are queued in
+    /// `pending_dmabuf_imports` so the backend can validate them via `GlesRenderer::import_dmabuf`.
+    pub defer_dmabuf_import: bool,
+    pub pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
     pub running: bool,
 }
 
@@ -187,22 +196,28 @@ impl LeafState {
             cursor_status: CursorImageStatus::default_named(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),
+            nested_mod: None,
+            defer_dmabuf_import: false,
+            pending_dmabuf_imports: Vec::new(),
             running: true,
         }
+    }
+
+    /// Advertise `zwp_linux_dmabuf_v1` with the given renderer-supported formats and enable
+    /// deferred EGL import validation.
+    pub fn init_dmabuf_global(&mut self, formats: impl IntoIterator<Item = Format>) {
+        let global = self
+            .dmabuf_state
+            .create_global::<Self>(&self.display_handle, formats);
+        self.dmabuf_global = Some(global);
+        self.defer_dmabuf_import = true;
     }
 
     /// Compute the logical output size for a physical mode and fractional scale:
     /// `ceil(physical / scale)` (clamped to `>= 1`).
     #[must_use]
     pub fn logical_output_size(physical_size: (i32, i32), scale: f64) -> (i32, i32) {
-        let safe_scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        let w = ((f64::from(physical_size.0.max(1)) / safe_scale).ceil() as i32).max(1);
-        let h = ((f64::from(physical_size.1.max(1)) / safe_scale).ceil() as i32).max(1);
-        (w, h)
+        geometry::logical_output_size(physical_size, scale)
     }
 
     /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.

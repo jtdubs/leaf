@@ -1,0 +1,252 @@
+//! Exact fractional-scale geometry math for rendering and damage tracking.
+//!
+//! All logical-to-physical conversions follow the rules in `docs/architecture.md`:
+//! - Logical output size: `ceil(physical / scale)` (clamped to `>= 1`).
+//! - Rects: round edges (`p_x0 = round(x * s)`, `p_x1 = round((x + w) * s)`, `p_w = p_x1 - p_x0`),
+//!   never `(x, w)` independently — guaranteeing zero 1-physical-px seams or overlaps between
+//!   adjacent tiled windows at fractional scales such as `1.5x`.
+//! - Borders: snap thickness once to an integer physical pixel count
+//!   `max(1, round(border_width * scale))` (or `0` if `border_width <= 0`) so all four edges
+//!   have identical physical thickness.
+
+use leaf_core::Rect;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
+
+/// Sanitize an output scale factor, falling back to `1.0` for non-finite or non-positive values.
+#[must_use]
+pub fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Compute the logical output size for a physical mode and fractional scale:
+/// `ceil(physical / scale)` (clamped to `>= 1`).
+#[must_use]
+pub fn logical_output_size(physical_size: (i32, i32), scale: f64) -> (i32, i32) {
+    let s = sanitize_scale(scale);
+    let w = ((f64::from(physical_size.0.max(1)) / s).ceil() as i32).max(1);
+    let h = ((f64::from(physical_size.1.max(1)) / s).ceil() as i32).max(1);
+    (w, h)
+}
+
+/// Convert a logical [`Rect`] to a physical [`Rectangle`] by rounding its four edges
+/// (`x0`, `y0`, `x1`, `y1`) rather than rounding origin and size independently.
+#[must_use]
+pub fn round_rect_edges(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
+    let s = sanitize_scale(scale);
+    let p_x0 = (f64::from(rect.x) * s).round() as i32;
+    let p_y0 = (f64::from(rect.y) * s).round() as i32;
+    let p_x1 = (f64::from(rect.right()) * s).round() as i32;
+    let p_y1 = (f64::from(rect.bottom()) * s).round() as i32;
+    Rectangle::new(
+        Point::from((p_x0, p_y0)),
+        Size::from(((p_x1 - p_x0).max(0), (p_y1 - p_y0).max(0))),
+    )
+}
+
+/// Convert a global logical [`Rect`] into output-local physical coordinates by subtracting
+/// `output_origin` before edge-based rounding.
+#[must_use]
+pub fn round_rect_edges_in_output(
+    rect: Rect,
+    output_origin: (i32, i32),
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let local = Rect::new(
+        rect.x - output_origin.0,
+        rect.y - output_origin.1,
+        rect.width,
+        rect.height,
+    );
+    round_rect_edges(local, scale)
+}
+
+/// Snap a logical border width to a uniform physical pixel count:
+/// `0` when `border_width <= 0`, otherwise `max(1, round(border_width * scale))`.
+#[must_use]
+pub fn snap_border_width(border_width: i32, scale: f64) -> i32 {
+    if border_width <= 0 {
+        return 0;
+    }
+    let s = sanitize_scale(scale);
+    ((f64::from(border_width) * s).round() as i32).max(1)
+}
+
+/// Physical frame, uniform border strips, and inner clipped content region for a window
+/// in output-local physical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalWindowFrame {
+    /// Outer frame rect (rounded edge-to-edge in output-local physical pixels).
+    pub frame_phys: Rectangle<i32, Physical>,
+    /// Uniform physical border thickness on all four edges (`>= 0`).
+    pub border_phys: i32,
+    /// Inner content rect (`frame_phys` inset by `border_phys` on all four sides).
+    pub content_phys: Rectangle<i32, Physical>,
+}
+
+impl PhysicalWindowFrame {
+    /// Compute the physical outer frame, uniform physical border thickness, and inner
+    /// physical content rect for a window whose logical outer frame is `frame_rect`.
+    #[must_use]
+    pub fn from_logical(
+        frame_rect: Rect,
+        output_origin: (i32, i32),
+        logical_border_width: i32,
+        scale: f64,
+    ) -> Self {
+        let frame_phys = round_rect_edges_in_output(frame_rect, output_origin, scale);
+        let raw_border = snap_border_width(logical_border_width, scale);
+        let max_border = (frame_phys.size.w / 2).min(frame_phys.size.h / 2).max(0);
+        let border_phys = raw_border.min(max_border);
+
+        let content_phys = Rectangle::new(
+            Point::from((
+                frame_phys.loc.x + border_phys,
+                frame_phys.loc.y + border_phys,
+            )),
+            Size::from((
+                (frame_phys.size.w - 2 * border_phys).max(0),
+                (frame_phys.size.h - 2 * border_phys).max(0),
+            )),
+        );
+
+        Self {
+            frame_phys,
+            border_phys,
+            content_phys,
+        }
+    }
+
+    /// Return the four mutually disjoint physical border strips `[top, bottom, left, right]`.
+    ///
+    /// When `border_phys == 0`, returns an empty `Vec`.
+    #[must_use]
+    pub fn border_strips(&self) -> Vec<Rectangle<i32, Physical>> {
+        let b = self.border_phys;
+        if b <= 0 || self.frame_phys.size.w <= 0 || self.frame_phys.size.h <= 0 {
+            return Vec::new();
+        }
+        let fx = self.frame_phys.loc.x;
+        let fy = self.frame_phys.loc.y;
+        let fw = self.frame_phys.size.w;
+        let fh = self.frame_phys.size.h;
+        let inner_h = (fh - 2 * b).max(0);
+
+        let mut strips = Vec::with_capacity(4);
+        // Top
+        strips.push(Rectangle::new(Point::from((fx, fy)), Size::from((fw, b))));
+        // Bottom
+        strips.push(Rectangle::new(
+            Point::from((fx, fy + fh - b)),
+            Size::from((fw, b)),
+        ));
+        if inner_h > 0 {
+            // Left
+            strips.push(Rectangle::new(
+                Point::from((fx, fy + b)),
+                Size::from((b, inner_h)),
+            ));
+            // Right
+            strips.push(Rectangle::new(
+                Point::from((fx + fw - b, fy + b)),
+                Size::from((b, inner_h)),
+            ));
+        }
+        strips
+    }
+}
+
+/// Compute the physical render origin for a `wl_surface` tree so that its CSD
+/// `xdg_surface.window_geometry.loc` aligns flush with `content_phys_origin`.
+#[must_use]
+pub fn surface_render_location(
+    content_phys_origin: Point<i32, Physical>,
+    window_geometry_loc: Point<i32, Logical>,
+    scale: f64,
+) -> Point<i32, Physical> {
+    let s = sanitize_scale(scale);
+    let offset_x = (f64::from(window_geometry_loc.x) * s).round() as i32;
+    let offset_y = (f64::from(window_geometry_loc.y) * s).round() as i32;
+    Point::from((
+        content_phys_origin.x - offset_x,
+        content_phys_origin.y - offset_y,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_output_size_fractional_and_integer() {
+        // Laptop eDP-1: 2256x1504 @ 1.5x -> 1504x1003
+        assert_eq!(logical_output_size((2256, 1504), 1.5), (1504, 1003));
+        // 4K DP-1: 3840x2160 @ 2.0x -> 1920x1080
+        assert_eq!(logical_output_size((3840, 2160), 2.0), (1920, 1080));
+        // 1x identity
+        assert_eq!(logical_output_size((1920, 1080), 1.0), (1920, 1080));
+    }
+
+    #[test]
+    fn adjacent_rects_have_zero_seam_and_zero_overlap_at_fractional_scales() {
+        for scale in [1.25, 1.5, 1.75, 2.0] {
+            let (lw, lh) = logical_output_size((1500, 1000), scale);
+            // Split horizontally into 3 odd-width columns covering [0, lw).
+            let c0 = lw / 3;
+            let c1 = (lw - c0) / 2;
+            let c2 = lw - c0 - c1;
+
+            let r0 = round_rect_edges(Rect::new(0, 0, c0, lh), scale);
+            let r1 = round_rect_edges(Rect::new(c0, 0, c1, lh), scale);
+            let r2 = round_rect_edges(Rect::new(c0 + c1, 0, c2, lh), scale);
+
+            assert_eq!(r0.loc.x, 0);
+            assert_eq!(r0.loc.x + r0.size.w, r1.loc.x, "seam between r0 and r1");
+            assert_eq!(r1.loc.x + r1.size.w, r2.loc.x, "seam between r1 and r2");
+            assert_eq!(
+                r0.size.w + r1.size.w + r2.size.w,
+                r2.loc.x + r2.size.w,
+                "total width must match exact partition"
+            );
+        }
+    }
+
+    #[test]
+    fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
+        // 2 logical px @ 1.5x -> 3 physical px on all 4 edges
+        let frame_15 =
+            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), 2, 1.5);
+        assert_eq!(frame_15.border_phys, 3);
+        let strips_15 = frame_15.border_strips();
+        assert_eq!(strips_15.len(), 4);
+        assert_eq!(strips_15[0].size.h, 3); // top
+        assert_eq!(strips_15[1].size.h, 3); // bottom
+        assert_eq!(strips_15[2].size.w, 3); // left
+        assert_eq!(strips_15[3].size.w, 3); // right
+
+        // 2 logical px @ 2.0x -> 4 physical px on all 4 edges
+        let frame_20 =
+            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), 2, 2.0);
+        assert_eq!(frame_20.border_phys, 4);
+        let strips_20 = frame_20.border_strips();
+        assert_eq!(strips_20.len(), 4);
+        assert_eq!(strips_20[0].size.h, 4);
+        assert_eq!(strips_20[1].size.h, 4);
+        assert_eq!(strips_20[2].size.w, 4);
+        assert_eq!(strips_20[3].size.w, 4);
+
+        // 1 logical px @ 1.5x -> 2 physical px on all 4 edges
+        assert_eq!(snap_border_width(1, 1.5), 2);
+        // 0 logical px -> 0 physical px
+        assert_eq!(snap_border_width(0, 1.5), 0);
+    }
+
+    #[test]
+    fn csd_offset_aligns_window_geometry_to_content_origin() {
+        let loc = surface_render_location(Point::from((30, 40)), Point::from((10, 12)), 1.5);
+        assert_eq!(loc, Point::from((15, 22)));
+    }
+}

@@ -805,9 +805,11 @@ name = "leaf"
 version = "0.1.0"
 dependencies = [
  "calloop",
+ "clap",
  "leaf-config",
  "leaf-core",
  "leaf-ipc",
+ "miette",
  "smithay",
  "tracing",
  "tracing-subscriber",

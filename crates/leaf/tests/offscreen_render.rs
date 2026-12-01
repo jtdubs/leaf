@@ -1,0 +1,989 @@
+//! Offscreen `GlesRenderer` FBO pixel-assertion tests for `leaf` Phase 1 Batch 2.
+//!
+//! Verifies fractional-scaling edge rounding (zero seams/overlaps at `1.5x`), uniform physical
+//! border thickness at `1.5x` and `2.0x`, CSD `window_geometry` offset alignment, oversized
+//! client buffer clipping, and alpha-blended preselection + internal-`Split` overlays.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, process};
+
+use leaf::HeadlessCompositor;
+use leaf::render;
+use leaf::render::geometry::{PhysicalWindowFrame, round_rect_edges};
+use leaf_config::{Color, Config};
+use leaf_core::{CoreAction, Direction, FocusDirection, LeafContent, compute_layout};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::egl::EGLDevice;
+use smithay::backend::egl::context::EGLContext;
+use smithay::backend::egl::display::EGLDisplay;
+use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
+use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+use smithay::utils::{Buffer, Rectangle, Scale, Size, Transform};
+use std::time::Duration;
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity, XdgPositioner};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+
+static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Default)]
+struct ConfigureState {
+    width: i32,
+    height: i32,
+    serial: Option<u32>,
+}
+
+#[derive(Default)]
+struct ClientData {
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    wm_base: Option<XdgWmBase>,
+    last_configure: ConfigureState,
+    frame_done_count: u32,
+}
+
+impl Dispatch<WlRegistry, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for ClientData {
+    fn event(
+        _: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.last_configure.serial = Some(serial);
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+            state.last_configure.width = width;
+            state.last_configure.height = height;
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for ClientData {
+    fn event(
+        _: &mut Self,
+        _: &XdgPopup,
+        _: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlCallback, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.frame_done_count += 1;
+        }
+    }
+}
+
+delegate_noop!(ClientData: ignore WlCompositor);
+delegate_noop!(ClientData: ignore WlShm);
+delegate_noop!(ClientData: ignore WlShmPool);
+delegate_noop!(ClientData: ignore WlBuffer);
+delegate_noop!(ClientData: ignore WlSurface);
+delegate_noop!(ClientData: ignore XdgPositioner);
+
+struct TestClient {
+    conn: Connection,
+    queue: EventQueue<ClientData>,
+    qh: QueueHandle<ClientData>,
+    data: ClientData,
+}
+
+impl TestClient {
+    fn connect(compositor: &mut HeadlessCompositor) -> Self {
+        let stream = compositor
+            .connect_client()
+            .expect("failed to connect client");
+        let conn = Connection::from_socket(stream).expect("failed to wrap client socket");
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+        let mut client = Self {
+            conn,
+            queue,
+            qh,
+            data: ClientData::default(),
+        };
+        client.roundtrip(compositor);
+        client
+    }
+
+    fn roundtrip(&mut self, compositor: &mut HeadlessCompositor) {
+        let _ = self.conn.flush();
+        for _ in 0..8 {
+            compositor.dispatch();
+            let _ = self.queue.dispatch_pending(&mut self.data);
+            if let Some(guard) = self.conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = self.queue.dispatch_pending(&mut self.data);
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn create_shm_buffer_fn(
+        &self,
+        width: i32,
+        height: i32,
+        mut pixel_rgba: impl FnMut(i32, i32) -> [u8; 4],
+    ) -> (WlShmPool, WlBuffer) {
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+        let id = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("leaf-render-shm-{}-{id}.bin", process::id()));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("failed to create shm file");
+        let mut pixels = Vec::with_capacity(size);
+        for y in 0..height {
+            for x in 0..width {
+                let [r, g, b, a] = pixel_rgba(x, y);
+                // wl_shm::Format::Argb8888 on little-endian is [B, G, R, A] premultiplied.
+                let af = f32::from(a) / 255.0;
+                let pr = (f32::from(r) * af).round() as u8;
+                let pg = (f32::from(g) * af).round() as u8;
+                let pb = (f32::from(b) * af).round() as u8;
+                pixels.extend_from_slice(&[pb, pg, pr, a]);
+            }
+        }
+        file.write_all(&pixels).expect("failed to write shm pixels");
+        file.flush().expect("failed to flush shm file");
+        let _ = fs::remove_file(&path);
+
+        let shm = self.data.shm.as_ref().expect("wl_shm not bound");
+        let pool = shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            (),
+        );
+        (pool, buffer)
+    }
+
+    /// Create an `xdg_toplevel`, complete initial configure, attach a solid-color SHM buffer
+    /// matching the configured size, and commit.
+    fn map_solid_window(
+        &mut self,
+        compositor: &mut HeadlessCompositor,
+        rgba: [u8; 4],
+    ) -> MappedWindow {
+        let wl_compositor = self.data.compositor.as_ref().unwrap().clone();
+        let wm_base = self.data.wm_base.as_ref().unwrap().clone();
+        let surface = wl_compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let toplevel = xdg_surface.get_toplevel(&self.qh, ());
+        surface.commit();
+        self.roundtrip(compositor);
+
+        let w = self.data.last_configure.width.max(1);
+        let h = self.data.last_configure.height.max(1);
+        let (pool, buffer) = self.create_shm_buffer_fn(w, h, |_, _| rgba);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+        self.roundtrip(compositor);
+
+        MappedWindow {
+            surface,
+            xdg_surface,
+            _toplevel: toplevel,
+            _pool: pool,
+            _buffer: buffer,
+        }
+    }
+
+    fn reattach_solid(
+        &mut self,
+        compositor: &mut HeadlessCompositor,
+        win: &mut MappedWindow,
+        w: i32,
+        h: i32,
+        rgba: [u8; 4],
+    ) {
+        let (pool, buffer) = self.create_shm_buffer_fn(w, h, |_, _| rgba);
+        win.surface.attach(Some(&buffer), 0, 0);
+        win.surface.damage_buffer(0, 0, w, h);
+        win.surface.commit();
+        win._pool = pool;
+        win._buffer = buffer;
+        self.roundtrip(compositor);
+    }
+}
+
+struct MappedWindow {
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    _toplevel: XdgToplevel,
+    _pool: WlShmPool,
+    _buffer: WlBuffer,
+}
+
+/// Create an offscreen `GlesRenderer` using EGL surfaceless/device enumeration
+/// (preferring software `llvmpipe` if present, otherwise any working EGL device).
+fn create_offscreen_renderer() -> GlesRenderer {
+    let mut devices: Vec<EGLDevice> = EGLDevice::enumerate()
+        .expect("EGLDevice::enumerate failed")
+        .collect();
+    // Prefer software (llvmpipe) first for deterministic headless pixel readback.
+    devices.sort_by_key(|d| !d.is_software());
+
+    let mut errors = Vec::new();
+    for device in devices {
+        let display = match unsafe { EGLDisplay::new(device) } {
+            Ok(d) => d,
+            Err(err) => {
+                errors.push(format!("EGLDisplay::new: {err}"));
+                continue;
+            }
+        };
+        let context = match EGLContext::new(&display) {
+            Ok(c) => c,
+            Err(err) => {
+                errors.push(format!("EGLContext::new: {err}"));
+                continue;
+            }
+        };
+        match unsafe { GlesRenderer::new(context) } {
+            Ok(renderer) => return renderer,
+            Err(err) => errors.push(format!("GlesRenderer::new: {err}")),
+        }
+    }
+
+    panic!(
+        "failed to create offscreen GlesRenderer on any EGL device: {}",
+        errors.join("; ")
+    );
+}
+
+struct FramebufferImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl FramebufferImage {
+    fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
+        assert!(
+            x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height,
+            "pixel ({x}, {y}) out of bounds ({}x{})",
+            self.width,
+            self.height
+        );
+        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
+        [
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        ]
+    }
+}
+
+fn render_output_to_rgba(
+    renderer: &mut GlesRenderer,
+    compositor: &HeadlessCompositor,
+    monitor_id: leaf_core::MonitorId,
+) -> FramebufferImage {
+    let state = compositor.state();
+    let output = state
+        .outputs
+        .get(&monitor_id)
+        .expect("monitor output missing");
+    let phys_size = output.current_mode().expect("output mode missing").size;
+    let scale = output.current_scale().fractional_scale();
+
+    let buf_size: Size<i32, Buffer> = (phys_size.w, phys_size.h).into();
+    let mut renderbuffer: GlesRenderbuffer =
+        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, buf_size)
+            .expect("failed to create offscreen GlesRenderbuffer");
+
+    let elements = render::assemble_output_elements(renderer, state, monitor_id);
+    let clear_color = render::background_clear_color(&state.config.general);
+    let mut damage_tracker =
+        OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);
+
+    let mut fb = renderer
+        .bind(&mut renderbuffer)
+        .expect("failed to bind offscreen renderbuffer");
+    damage_tracker
+        .render_output(renderer, &mut fb, 0, &elements, clear_color)
+        .expect("OutputDamageTracker::render_output failed");
+
+    let mapping = renderer
+        .copy_framebuffer(&fb, Rectangle::from_size(buf_size), Fourcc::Abgr8888)
+        .expect("copy_framebuffer failed");
+    let rgba = renderer
+        .map_texture(&mapping)
+        .expect("map_texture failed")
+        .to_vec();
+
+    FramebufferImage {
+        width: phys_size.w as u32,
+        height: phys_size.h as u32,
+        rgba,
+    }
+}
+
+fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tolerance: u8, context: &str) {
+    for c in 0..3 {
+        let diff = actual[c].abs_diff(expected[c]);
+        assert!(
+            diff <= tolerance,
+            "{context}: channel {c} mismatch: actual={actual:?}, expected={expected:?} (tol={tolerance})"
+        );
+    }
+}
+
+#[test]
+fn fractional_scale_adjacent_tiled_windows_have_zero_seams_or_overlaps() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(255, 0, 255, 255); // unmistakable magenta
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    // 300x200 physical @ 1.5x -> 200x134 logical (forces fractional half-pixel splits).
+    let mid = comp.add_output("eDP-1", (300, 200), 1.5, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+    let mut c3 = TestClient::connect(&mut comp);
+
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+
+    let mut w1 = c1.map_solid_window(&mut comp, red);
+    let mut w2 = c2.map_solid_window(&mut comp, green);
+    let mut w3 = c3.map_solid_window(&mut comp, blue);
+
+    // Re-attach buffers matching each window's final tiled slot size.
+    let layout = compute_layout(&comp.state().core, mid).unwrap();
+    assert_eq!(layout.leaves.len(), 3);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    c3.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    let w3_cfg = c3.data.last_configure.clone();
+    c1.reattach_solid(&mut comp, &mut w1, w1_cfg.width, w1_cfg.height, red);
+    c2.reattach_solid(&mut comp, &mut w2, w2_cfg.width, w2_cfg.height, green);
+    c3.reattach_solid(&mut comp, &mut w3, w3_cfg.width, w3_cfg.height, blue);
+
+    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+
+    // 1. Zero magenta background pixels anywhere in the 300x200 output (no 1-px seams!).
+    for y in 0..img.height as i32 {
+        for x in 0..img.width as i32 {
+            let px = img.pixel(x, y);
+            assert_ne!(
+                [px[0], px[1], px[2]],
+                [255, 0, 255],
+                "background seam detected at physical pixel ({x}, {y})"
+            );
+        }
+    }
+
+    // 2. Every pixel inside each leaf's edge-rounded physical rect matches its exact window color.
+    let window_colors = [red, green, blue];
+    for (idx, leaf) in layout.leaves.iter().enumerate() {
+        let phys = round_rect_edges(leaf.frame_rect, 1.5);
+        let x1 = (phys.loc.x + phys.size.w).min(img.width as i32);
+        let y1 = (phys.loc.y + phys.size.h).min(img.height as i32);
+        let expected = [
+            window_colors[idx][0],
+            window_colors[idx][1],
+            window_colors[idx][2],
+        ];
+        for y in phys.loc.y..y1 {
+            for x in phys.loc.x..x1 {
+                assert_rgb_near(
+                    img.pixel(x, y),
+                    expected,
+                    1,
+                    &format!("leaf {idx} at ({x}, {y})"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
+    let mut renderer = create_offscreen_renderer();
+
+    for (scale, expected_border_phys) in [(1.5, 3), (2.0, 4)] {
+        let mut config = Config::default();
+        config.general.background = Color::from_rgba(0, 0, 0, 255);
+        config.general.inner_gap = 0;
+        config.general.outer_gap = 0;
+        config.general.smart_gaps = false;
+        config.general.smart_borders = false;
+        config.theme.border_width = 2;
+        config.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+        config.theme.unfocused_border = Color::from_rgba(0, 0, 255, 255);
+
+        let mut comp = HeadlessCompositor::new(config);
+        let mid = comp.add_output("DP-1", (360, 240), scale, (0, 0));
+
+        let mut c1 = TestClient::connect(&mut comp);
+        let mut c2 = TestClient::connect(&mut comp);
+
+        let mut w1 = c1.map_solid_window(&mut comp, [255, 0, 0, 255]);
+        let mut w2 = c2.map_solid_window(&mut comp, [255, 255, 0, 255]);
+
+        c1.roundtrip(&mut comp);
+        c2.roundtrip(&mut comp);
+        let w1_cfg = c1.data.last_configure.clone();
+        let w2_cfg = c2.data.last_configure.clone();
+        c1.reattach_solid(
+            &mut comp,
+            &mut w1,
+            w1_cfg.width,
+            w1_cfg.height,
+            [255, 0, 0, 255],
+        );
+        c2.reattach_solid(
+            &mut comp,
+            &mut w2,
+            w2_cfg.width,
+            w2_cfg.height,
+            [255, 255, 0, 255],
+        );
+
+        let img = render_output_to_rgba(&mut renderer, &comp, mid);
+        let layout = compute_layout(&comp.state().core, mid).unwrap();
+        let focused_wid = comp.state().core.derived_focused_window();
+
+        for leaf in &layout.leaves {
+            let LeafContent::Window(wid) = leaf.content else {
+                continue;
+            };
+            let border_rgb = if Some(wid) == focused_wid {
+                [0, 255, 0]
+            } else {
+                [0, 0, 255]
+            };
+
+            let frame = PhysicalWindowFrame::from_logical(
+                leaf.frame_rect,
+                (0, 0),
+                leaf.border_width,
+                scale,
+            );
+            let x0 = frame.frame_phys.loc.x;
+            let y0 = frame.frame_phys.loc.y;
+            let x1 = (x0 + frame.frame_phys.size.w).min(img.width as i32) - 1;
+            let y1 = (y0 + frame.frame_phys.size.h).min(img.height as i32) - 1;
+            let mid_x = (x0 + x1) / 2;
+            let mid_y = (y0 + y1) / 2;
+
+            let mut top_w = 0;
+            while y0 + top_w <= y1
+                && [
+                    img.pixel(mid_x, y0 + top_w)[0],
+                    img.pixel(mid_x, y0 + top_w)[1],
+                    img.pixel(mid_x, y0 + top_w)[2],
+                ] == border_rgb
+            {
+                top_w += 1;
+            }
+            let mut bottom_w = 0;
+            while y1 - bottom_w >= y0
+                && [
+                    img.pixel(mid_x, y1 - bottom_w)[0],
+                    img.pixel(mid_x, y1 - bottom_w)[1],
+                    img.pixel(mid_x, y1 - bottom_w)[2],
+                ] == border_rgb
+            {
+                bottom_w += 1;
+            }
+            let mut left_w = 0;
+            while x0 + left_w <= x1
+                && [
+                    img.pixel(x0 + left_w, mid_y)[0],
+                    img.pixel(x0 + left_w, mid_y)[1],
+                    img.pixel(x0 + left_w, mid_y)[2],
+                ] == border_rgb
+            {
+                left_w += 1;
+            }
+            let mut right_w = 0;
+            while x1 - right_w >= x0
+                && [
+                    img.pixel(x1 - right_w, mid_y)[0],
+                    img.pixel(x1 - right_w, mid_y)[1],
+                    img.pixel(x1 - right_w, mid_y)[2],
+                ] == border_rgb
+            {
+                right_w += 1;
+            }
+
+            assert_eq!(
+                (top_w, bottom_w, left_w, right_w),
+                (
+                    expected_border_phys,
+                    expected_border_phys,
+                    expected_border_phys,
+                    expected_border_phys
+                ),
+                "non-uniform border thickness at scale {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn csd_window_geometry_offset_aligns_flush_with_server_border() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 3;
+    config.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 160), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let wl_compositor = client.data.compositor.as_ref().unwrap().clone();
+    let wm_base = client.data.wm_base.as_ref().unwrap().clone();
+    let surface = wl_compositor.create_surface(&client.qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &client.qh, ());
+    let _toplevel = xdg_surface.get_toplevel(&client.qh, ());
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let content_w = client.data.last_configure.width;
+    let content_h = client.data.last_configure.height;
+    assert_eq!((content_w, content_h), (194, 154));
+
+    // Client buffer has a 10px left/right and 12px top/bottom CSD shadow margin painted yellow,
+    // while the actual window_geometry [10..10+content_w, 12..12+content_h) is painted cyan.
+    let shadow_x = 10;
+    let shadow_y = 12;
+    let buf_w = content_w + shadow_x * 2;
+    let buf_h = content_h + shadow_y * 2;
+    let (_pool, buffer) = client.create_shm_buffer_fn(buf_w, buf_h, |x, y| {
+        if x >= shadow_x && x < shadow_x + content_w && y >= shadow_y && y < shadow_y + content_h {
+            [0, 255, 255, 255] // cyan content
+        } else {
+            [255, 255, 0, 255] // yellow CSD shadow margin (must be offset & clipped away)
+        }
+    });
+    xdg_surface.set_window_geometry(shadow_x, shadow_y, content_w, content_h);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, buf_w, buf_h);
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+
+    // Every border pixel is green, every interior pixel is cyan, and zero yellow shadow pixels appear.
+    for y in 0..160 {
+        for x in 0..200 {
+            let px = img.pixel(x, y);
+            let is_border = !(3..197).contains(&x) || !(3..157).contains(&y);
+            if is_border {
+                assert_rgb_near(px, [0, 255, 0], 1, &format!("border at ({x}, {y})"));
+            } else {
+                assert_rgb_near(px, [0, 255, 255], 1, &format!("CSD content at ({x}, {y})"));
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_client_buffer_clipped_to_content_rect() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 2;
+    config.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+    config.theme.unfocused_border = Color::from_rgba(0, 0, 255, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (240, 160), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 0, 0, 255]);
+    let mut w2 = c2.map_solid_window(&mut comp, [255, 255, 255, 255]);
+
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w2_cfg = c2.data.last_configure.clone();
+
+    // Window 1 ignores its configure (116x156) and attaches a huge 300x300 red buffer!
+    c1.reattach_solid(&mut comp, &mut w1, 300, 300, [255, 0, 0, 255]);
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [255, 255, 255, 255],
+    );
+
+    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+
+    // Left window occupies [0..120), border=2 -> content [2..118, 2..158).
+    // Right window occupies [120..240), border=2 -> content [122..238, 2..158).
+    assert_rgb_near(img.pixel(50, 80), [255, 0, 0], 1, "left window interior");
+    // Left window's right border at x=118..119 must remain unfocused blue (not red!).
+    assert_rgb_near(
+        img.pixel(118, 80),
+        [0, 0, 255],
+        1,
+        "left window right border",
+    );
+    assert_rgb_near(
+        img.pixel(119, 80),
+        [0, 0, 255],
+        1,
+        "left window right border edge",
+    );
+    // Right window's left border at x=120..121 must remain focused green.
+    assert_rgb_near(
+        img.pixel(120, 80),
+        [0, 255, 0],
+        1,
+        "right window left border",
+    );
+    assert_rgb_near(
+        img.pixel(121, 80),
+        [0, 255, 0],
+        1,
+        "right window left border inner",
+    );
+    // Right window interior must remain pure white (zero red bleed).
+    assert_rgb_near(
+        img.pixel(122, 80),
+        [255, 255, 255],
+        1,
+        "right window interior start",
+    );
+    assert_rgb_near(
+        img.pixel(180, 80),
+        [255, 255, 255],
+        1,
+        "right window interior center",
+    );
+}
+
+#[test]
+fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+    config.theme.focused_border = Color::from_rgba(255, 0, 0, 255);
+    config.theme.preselect_color = Color::from_rgba(0, 0, 255, 0x80); // ~50% translucent blue
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 255, 255, 255]);
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 255, 0, 255]);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [255, 255, 255, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [0, 255, 0, 255],
+    );
+
+    // 1. Preselect South (bottom half of focused right window [100..200, 50..100)).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: Some(0.5),
+            target: None,
+        })
+        .expect("preselect failed");
+    let layout_presel = compute_layout(&comp.state().core, mid).unwrap();
+    assert!(layout_presel.preselect_rect.is_some());
+
+    let img_presel = render_output_to_rgba(&mut renderer, &comp, mid);
+    // Top half of right window: unblended pure green.
+    assert_rgb_near(
+        img_presel.pixel(150, 25),
+        [0, 255, 0],
+        1,
+        "above preselect overlay",
+    );
+    // Bottom half of right window: ~50% blue over green -> [0, ~127, ~128].
+    assert_rgb_near(
+        img_presel.pixel(150, 75),
+        [0, 127, 128],
+        3,
+        "inside preselect overlay",
+    );
+
+    // 2. Cancel preselect and focus parent internal Split node -> covers full workarea.
+    comp.state_mut()
+        .apply_core_action(CoreAction::PreselectCancel)
+        .expect("cancel preselect failed");
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::Parent,
+        })
+        .expect("focus parent failed");
+    let layout_split = compute_layout(&comp.state().core, mid).unwrap();
+    assert!(layout_split.selected_split_rect.is_some());
+
+    let img_split = render_output_to_rgba(&mut renderer, &comp, mid);
+    // Selected split overlay is red (#FF0000) with alpha 0x66 (102/255 = 0.4) over white:
+    // R = 255, G = 255 * 0.6 = 153, B = 255 * 0.6 = 153.
+    assert_rgb_near(
+        img_split.pixel(50, 50),
+        [255, 153, 153],
+        3,
+        "selected split highlight over white window",
+    );
+    // Over green window: R = 255 * 0.4 = 102, G = 255 * 0.6 = 153, B = 0.
+    assert_rgb_near(
+        img_split.pixel(150, 50),
+        [102, 153, 0],
+        3,
+        "selected split highlight over green window",
+    );
+}
+
+#[test]
+fn xdg_popup_renders_unclipped_above_sibling_tiled_window() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    // Window 1 occupies left [0..100), Window 2 occupies right [100..200).
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 0, 0, 255]);
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 0, 255, 255]);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [255, 0, 0, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [0, 0, 255, 255],
+    );
+
+    // Window 1 opens a 60x40 yellow popup anchored near its right edge (x=80..140, y=20..60),
+    // extending 40px past Window 1's slot across sibling Window 2!
+    let wl_compositor = c1.data.compositor.as_ref().unwrap().clone();
+    let wm_base = c1.data.wm_base.as_ref().unwrap().clone();
+    let pos = wm_base.create_positioner(&c1.qh, ());
+    pos.set_size(60, 40);
+    pos.set_anchor_rect(80, 20, 1, 1);
+    pos.set_anchor(Anchor::TopLeft);
+    pos.set_gravity(Gravity::BottomRight);
+
+    let popup_surface = wl_compositor.create_surface(&c1.qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &c1.qh, ());
+    let _popup = popup_xdg.get_popup(Some(&w1.xdg_surface), &pos, &c1.qh, ());
+    popup_surface.commit();
+    c1.roundtrip(&mut comp);
+
+    let (_pool, buf) = c1.create_shm_buffer_fn(60, 40, |_, _| [255, 255, 0, 255]);
+    popup_surface.attach(Some(&buf), 0, 0);
+    popup_surface.damage_buffer(0, 0, 60, 40);
+    popup_surface.commit();
+    c1.roundtrip(&mut comp);
+
+    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+    // Inside Window 1's slot: popup yellow at (90, 40).
+    assert_rgb_near(
+        img.pixel(90, 40),
+        [255, 255, 0],
+        1,
+        "popup over parent window",
+    );
+    // Extending over sibling Window 2's slot: popup yellow at (120, 40) (unclipped!).
+    assert_rgb_near(
+        img.pixel(120, 40),
+        [255, 255, 0],
+        1,
+        "popup unclipped over sibling",
+    );
+    // Outside popup on Window 2: sibling blue at (170, 40).
+    assert_rgb_near(img.pixel(170, 40), [0, 0, 255], 1, "sibling outside popup");
+}
+
+#[test]
+fn frame_callback_commit_schedules_redraw_and_delivers_done() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let win = client.map_solid_window(&mut comp, [255, 0, 0, 255]);
+
+    // Clear initial redraw flag from mapping.
+    comp.state_mut().redraw_requested.clear();
+    assert!(!comp.state().redraw_requested.contains(&mid));
+
+    // Client requests a `wl_surface.frame()` callback and commits without attaching a new buffer.
+    let _cb = win.surface.frame(&client.qh, ());
+    win.surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().redraw_requested.contains(&mid),
+        "frame-callback-only commit must schedule output redraw"
+    );
+
+    // Delivering frame callbacks after a redraw wakes the client.
+    render::send_output_frame_callbacks(comp.state(), mid, Duration::from_millis(16));
+    comp.flush();
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.frame_done_count, 1);
+}

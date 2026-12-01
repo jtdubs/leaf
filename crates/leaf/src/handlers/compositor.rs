@@ -28,17 +28,34 @@ impl CompositorHandler for LeafState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        // Detect whether a new non-null buffer is being committed on this commit
-        // before `on_commit_buffer_handler` consumes `SurfaceAttributes::buffer`.
-        let committed_new_buffer = compositor::with_states(surface, |states| {
+        // Detect whether a new non-null buffer, a buffer removal, or a `wl_surface.frame`
+        // callback is being committed before `on_commit_buffer_handler` consumes `SurfaceAttributes`.
+        let (committed_new_buffer, needs_redraw) = compositor::with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-            matches!(attrs.current().buffer, Some(BufferAssignment::NewBuffer(_)))
+            let current = attrs.current();
+            let new_buf = matches!(current.buffer, Some(BufferAssignment::NewBuffer(_)));
+            let redraw = current.buffer.is_some() || !current.frame_callbacks.is_empty();
+            (new_buf, redraw)
         });
 
         utils::on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
 
         xdg_shell::handle_surface_commit(self, surface, committed_new_buffer);
+
+        if needs_redraw && !self.pending_toplevels.contains_key(&surface.id()) {
+            if let Some(&wid) = self.surface_to_window.get(&surface.id())
+                && let Some(win) = self.core.windows.get(wid)
+                && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
+            {
+                self.redraw_requested.insert(mid);
+            } else {
+                // Subsurface or popup commit: request redraw on all connected outputs.
+                for mid in self.outputs.keys().copied() {
+                    self.redraw_requested.insert(mid);
+                }
+            }
+        }
     }
 }
 
