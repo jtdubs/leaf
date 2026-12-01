@@ -365,7 +365,7 @@ impl LeafState {
             };
             output.change_current_state(
                 Some(mode),
-                Some(Transform::Normal),
+                None,
                 Some(Scale::Fractional(scale)),
                 Some(position.into()),
             );

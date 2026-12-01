@@ -17,6 +17,7 @@ use smithay::backend::winit::{self, WinitEvent};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::WindowAttributes;
+use smithay::utils::Transform;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
@@ -88,17 +89,18 @@ pub fn run_winit(
         initial_scale,
         (0, 0),
     );
+    // `winit` EGL window framebuffers have bottom-left origin (`Transform::Flipped180`).
+    let winit_output = state
+        .outputs
+        .get(&monitor_id)
+        .expect("winit output must exist");
+    winit_output.change_current_state(None, Some(Transform::Flipped180), None, None);
     state.redraw_requested.insert(monitor_id);
 
     // Launch `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
     config_reload::run_startup_commands(&state);
 
-    let mut damage_tracker = OutputDamageTracker::from_output(
-        state
-            .outputs
-            .get(&monitor_id)
-            .expect("winit output must exist"),
-    );
+    let mut damage_tracker = OutputDamageTracker::from_output(winit_output);
 
     event_loop
         .handle()
