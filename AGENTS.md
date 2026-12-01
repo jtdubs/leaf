@@ -16,7 +16,7 @@ The initial goal is to replace `sway` as a reliable daily driver on both a deskt
 - **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
 - **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.
-- **Agent Skills**: `.agents/skills/` — `/plan-work`, `/implement`, and `/land`.
+- **Agent Skills**: `.agents/skills/` — `/plan-work`, `/implement`, `/review`, and `/land`.
 
 ## Architectural Rules (Non-Negotiable)
 
