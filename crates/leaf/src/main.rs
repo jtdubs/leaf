@@ -53,21 +53,26 @@ fn default_config_path() -> Option<PathBuf> {
     })
 }
 
-fn load_startup_config(explicit_path: Option<PathBuf>) -> Result<Config, Report> {
+fn load_startup_config(
+    explicit_path: Option<PathBuf>,
+) -> Result<(Config, Option<PathBuf>), Report> {
     if let Some(path) = explicit_path {
         info!("loading config from {}", path.display());
-        return load_from_path(&path).map_err(Report::new);
+        let cfg = load_from_path(&path).map_err(Report::new)?;
+        return Ok((cfg, Some(path)));
     }
 
-    if let Some(default_path) = default_config_path()
-        && default_path.exists()
+    let default_path = default_config_path();
+    if let Some(ref path) = default_path
+        && path.exists()
     {
-        info!("loading config from {}", default_path.display());
-        return load_from_path(&default_path).map_err(Report::new);
+        info!("loading config from {}", path.display());
+        let cfg = load_from_path(path).map_err(Report::new)?;
+        return Ok((cfg, default_path));
     }
 
     info!("no config file found at default path; using built-in Config::default()");
-    Ok(Config::default())
+    Ok((Config::default(), default_path))
 }
 
 fn main() -> ExitCode {
@@ -75,8 +80,8 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
-    let config = match load_startup_config(cli.config) {
-        Ok(cfg) => cfg,
+    let (config, config_path) = match load_startup_config(cli.config) {
+        Ok(res) => res,
         Err(report) => {
             eprintln!("{report:?}");
             return ExitCode::FAILURE;
@@ -84,7 +89,7 @@ fn main() -> ExitCode {
     };
 
     let nested_mod = cli.nested_mod.map(Modifier::from);
-    if let Err(err) = winit::run_winit(config, nested_mod) {
+    if let Err(err) = winit::run_winit(config, config_path, nested_mod) {
         error!("leaf winit backend exited with error: {err}");
         return ExitCode::FAILURE;
     }

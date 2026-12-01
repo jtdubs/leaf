@@ -2,6 +2,8 @@
 //! output management, effect execution, and shell-level focus arbitration.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
 
 use calloop::LoopHandle;
 use leaf_config::{Config, Modifier};
@@ -38,6 +40,7 @@ use tracing::{debug, warn};
 
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::PointerState;
+use crate::ipc::{self, IpcServer};
 use crate::render::geometry;
 
 /// Per-client Wayland state attached to every connected `wayland_server::Client`.
@@ -146,10 +149,11 @@ pub struct LeafState {
     pub client_cursor_status: CursorImageStatus,
     pub redraw_requested: HashSet<MonitorId>,
     pub ipc_events: Vec<IpcEvent>,
+    pub ipc_server: Option<IpcServer>,
     pub wayland_display: Option<String>,
     pub leaf_socket: Option<String>,
+    pub config_path: Option<PathBuf>,
     pub nested_mod: Option<Modifier>,
-    pub reload_requested: bool,
     /// When `true` (active GL backend), `zwp_linux_dmabuf_v1` imports are queued in
     /// `pending_dmabuf_imports` so the backend can validate them via `GlesRenderer::import_dmabuf`.
     pub defer_dmabuf_import: bool,
@@ -233,14 +237,31 @@ impl LeafState {
             client_cursor_status: CursorImageStatus::default_named(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),
+            ipc_server: None,
             wayland_display: None,
             leaf_socket: None,
+            config_path: None,
             nested_mod: None,
-            reload_requested: false,
             defer_dmabuf_import: false,
             pending_dmabuf_imports: Vec::new(),
             running: true,
         }
+    }
+
+    /// Returns `true` when `ext-session-lock-v1` is active (mutating IPC requests must be rejected).
+    #[must_use]
+    pub fn is_session_locked(&self) -> bool {
+        self.focus_arbiter.session_lock_surface.is_some()
+    }
+
+    /// Bind and start the Unix domain socket IPC server on `self.loop_handle`.
+    pub fn start_ipc(&mut self, socket_path: PathBuf) -> io::Result<PathBuf> {
+        ipc::start_server(self, socket_path)
+    }
+
+    /// Broadcast any queued [`IpcEvent`]s to subscribed IPC clients.
+    pub fn flush_ipc_events(&mut self) {
+        ipc::broadcast_events(self);
     }
 
     /// Update the active keybinding mode and emit [`IpcEvent::ModeChanged`] if it changed.

@@ -1,0 +1,130 @@
+//! Atomic configuration reload, live-state reconciliation, and initial `spawn-at-startup`
+//! execution.
+
+use std::collections::HashSet;
+
+use leaf_config::{Config, ConfigError, load_from_path};
+use leaf_core::{CoreEvent, MonitorId};
+use tracing::{info, warn};
+
+use crate::input::{self, keybinds};
+use crate::state::LeafState;
+
+/// Atomically reload configuration from `state.config_path`.
+///
+/// Parses and semantically validates the entire KDL configuration before mutating any live
+/// state. On failure, live state is left completely untouched and a diagnostic error string is
+/// returned (logged and surfaced to `leafctl reload`).
+pub fn reload_config(state: &mut LeafState) -> Result<(), String> {
+    let Some(path) = state.config_path.clone() else {
+        let msg = "no configuration file path configured".to_string();
+        warn!("config reload failed: {msg}");
+        return Err(msg);
+    };
+
+    let new_config = match load_from_path(&path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let summary = format_config_error(&err);
+            warn!("config reload failed for {}: {summary}", path.display());
+            return Err(summary);
+        }
+    };
+
+    info!("reloading validated configuration from {}", path.display());
+    apply_config(state, new_config);
+    Ok(())
+}
+
+/// Apply an already-validated [`Config`] to live [`LeafState`] following `docs/config-and-ipc.md`
+/// reconciliation rules:
+/// - `CoreConfig` (`general` + `theme.border_width`) and `static_rules` updated via
+///   `CoreEvent::ConfigUpdated` (re-configures active windows and requests redraws).
+/// - Workspace `preferred_output` hints updated without forcibly shuffling viewed workspaces.
+/// - `input.keyboard` XKB layout and repeat settings reconciled on the live `wl_keyboard`.
+/// - `general`, `theme`, `input`, `outputs`, `switches`, `binds`/`modes` replaced immediately.
+/// - `current_mode` is always reset to `"default"` (emitting `IpcEvent::ModeChanged` if changed)
+///   so removing/renaming a mode can never trap the user.
+/// - `spawn-at-startup` is **never** re-run on reload.
+pub fn apply_config(state: &mut LeafState, new_config: Config) {
+    // 1. Reconcile `CoreConfig` and `static_rules` in pure `leaf-core`.
+    state.apply_core_event(CoreEvent::ConfigUpdated {
+        config: new_config.to_core_config(),
+        static_rules: new_config.static_window_rules(),
+    });
+
+    // 2. Reconcile workspace `preferred_output` metadata (never shuffling currently viewed workspaces).
+    let new_ws_names: HashSet<String> = new_config
+        .workspaces
+        .iter()
+        .map(|ws| ws.name.clone())
+        .collect();
+    let removed_ws_hints: Vec<String> = state
+        .config
+        .workspaces
+        .iter()
+        .filter(|ws| ws.output.is_some() && !new_ws_names.contains(&ws.name))
+        .map(|ws| ws.name.clone())
+        .collect();
+
+    for name in removed_ws_hints {
+        state.apply_core_event(CoreEvent::WorkspacePreferredOutputUpdated {
+            name,
+            preferred_output: None,
+        });
+    }
+    for ws in &new_config.workspaces {
+        state.apply_core_event(CoreEvent::WorkspacePreferredOutputUpdated {
+            name: ws.name.clone(),
+            preferred_output: ws.output.clone(),
+        });
+    }
+
+    // 3. Reconcile live keyboard XKB keymap and repeat parameters if changed.
+    let kb_changed = state.config.input.keyboard != new_config.input.keyboard;
+    let new_kb = new_config.input.keyboard.clone();
+
+    // 4. Commit the new validated config (`general`, `theme`, `input`, `outputs`, `switches`, `modes`).
+    state.config = new_config;
+
+    if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
+        let xkb_cfg = keybinds::xkb_config_from_keyboard(&new_kb);
+        if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
+            warn!("failed to apply reloaded XKB keymap: {err}");
+        }
+        keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
+    }
+
+    // 5. Reset active keybinding mode to `"default"` and clear suppressed keys.
+    state.keybinds.clear_suppressed();
+    state.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
+
+    // 6. Request redraw on all outputs so theme/background changes take effect immediately.
+    let monitor_ids: Vec<MonitorId> = state.outputs.keys().copied().collect();
+    for mid in monitor_ids {
+        state.redraw_requested.insert(mid);
+    }
+}
+
+/// Execute `spawn-at-startup` commands once at compositor startup after both the Wayland
+/// listening socket (`WAYLAND_DISPLAY`) and IPC socket (`LEAF_SOCKET`) are bound.
+pub fn run_startup_commands(state: &LeafState) {
+    for argv in &state.config.spawn_at_startup {
+        if let Err(err) = input::spawn_command(state, argv) {
+            warn!("spawn-at-startup command failed: {err}");
+        }
+    }
+}
+
+fn format_config_error(err: &ConfigError) -> String {
+    match err {
+        ConfigError::Validation { count, errors } => {
+            let details: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+            format!(
+                "configuration validation failed ({count} error(s)): {}",
+                details.join("; ")
+            )
+        }
+        other => other.to_string(),
+    }
+}

@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,17 +20,24 @@ use smithay::reexports::winit::window::WindowAttributes;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
+use crate::config_reload;
 use crate::input;
+use crate::ipc;
 use crate::render;
 use crate::state::{ClientState, LeafState};
 
 /// Run `leaf` nested inside an existing Wayland/X11 session using the `winit` backend.
-pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box<dyn Error>> {
+pub fn run_winit(
+    config: Config,
+    config_path: Option<PathBuf>,
+    nested_mod: Option<Modifier>,
+) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
     let mut state = LeafState::new(display_handle.clone(), event_loop.handle(), config);
+    state.config_path = config_path;
     state.nested_mod = nested_mod;
 
     // Bind Wayland listening socket (`WAYLAND_DISPLAY`).
@@ -48,6 +56,10 @@ pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box
                 warn!("failed to accept Wayland client: {err}");
             }
         })?;
+
+    // Bind Unix domain socket IPC server (`LEAF_SOCKET`).
+    let ipc_socket_path = ipc::default_socket_path(&socket_name);
+    state.start_ipc(ipc_socket_path)?;
 
     // Wake calloop whenever Wayland clients send requests on the display socket.
     let display_poll_fd = display.backend().poll_fd().try_clone_to_owned()?;
@@ -77,6 +89,9 @@ pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box
         (0, 0),
     );
     state.redraw_requested.insert(monitor_id);
+
+    // Launch `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
+    config_reload::run_startup_commands(&state);
 
     let mut damage_tracker = OutputDamageTracker::from_output(
         state
@@ -117,6 +132,7 @@ pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box
     while state.running {
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
         display.dispatch_clients(&mut state)?;
+        state.flush_ipc_events();
 
         // Validate any queued `zwp_linux_dmabuf_v1` buffer imports against EGL/GlesRenderer.
         if !state.pending_dmabuf_imports.is_empty() {

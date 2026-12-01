@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +35,11 @@ impl HeadlessCompositor {
         }
     }
 
+    /// Bind and start the Unix domain socket IPC server on this headless compositor's `calloop`.
+    pub fn start_ipc(&mut self, socket_path: PathBuf) -> io::Result<PathBuf> {
+        self.state.start_ipc(socket_path)
+    }
+
     /// Create a `UnixStream` pair, register the server end as a new Wayland client,
     /// and return the client socket ready for `wayland_client::Connection::from_socket`.
     pub fn connect_client(&mut self) -> io::Result<UnixStream> {
@@ -55,6 +61,7 @@ impl HeadlessCompositor {
         let mid = self
             .state
             .add_output(name.into(), physical_size, scale, position);
+        self.state.flush_ipc_events();
         self.flush();
         mid
     }
@@ -62,6 +69,7 @@ impl HeadlessCompositor {
     /// Remove a virtual output (hot-unplug) and flush clients.
     pub fn remove_output(&mut self, monitor_id: MonitorId) -> bool {
         let removed = self.state.remove_output(monitor_id);
+        self.state.flush_ipc_events();
         self.flush();
         removed
     }
@@ -76,10 +84,12 @@ impl HeadlessCompositor {
     ) {
         self.state
             .update_output_geometry(monitor_id, physical_size, scale, position);
+        self.state.flush_ipc_events();
         self.flush();
     }
 
-    /// Dispatch pending Wayland client requests and calloop sources, then flush outgoing events.
+    /// Dispatch pending Wayland client requests and calloop sources, broadcast IPC events,
+    /// and flush outgoing Wayland events.
     pub fn dispatch(&mut self) {
         self.display
             .dispatch_clients(&mut self.state)
@@ -87,6 +97,7 @@ impl HeadlessCompositor {
         self.event_loop
             .dispatch(Some(Duration::ZERO), &mut self.state)
             .expect("calloop dispatch failed");
+        self.state.flush_ipc_events();
         self.flush();
     }
 

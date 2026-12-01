@@ -666,10 +666,10 @@ fn nested_mod_alt_remapping_and_shell_actions() {
     press_chord(&mut comp, &[KEY_LEFTALT], KEY_H, 200);
     assert_eq!(comp.state().core.derived_focused_window(), Some(win1_id));
 
-    // ShellAction::ReloadConfig, OutputDisable/Enable, Exit, and Spawn env propagation.
-    assert!(!comp.state().reload_requested);
-    dispatch_shell_action(comp.state_mut(), ShellAction::ReloadConfig).unwrap();
-    assert!(comp.state().reload_requested);
+    // ShellAction::ReloadConfig (returns error when no config_path is set), OutputDisable/Enable, Exit, and Spawn env propagation.
+    let reload_err = dispatch_shell_action(comp.state_mut(), ShellAction::ReloadConfig)
+        .expect_err("ReloadConfig without config_path should return an error");
+    assert!(reload_err.contains("no configuration file path"));
 
     dispatch_shell_action(
         comp.state_mut(),

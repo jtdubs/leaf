@@ -68,7 +68,7 @@ Operational work plan for **Phase 1** of [docs/roadmap.md](../roadmap.md): build
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/leaf-input-keybinds`
 
-- [ ] **Batch 4: Unix Socket IPC Server, Event Subscriptions, Atomic Reload & E2E Suite**
+- [x] **Batch 4: Unix Socket IPC Server, Event Subscriptions, Atomic Reload & E2E Suite**
   - **Scope & Primary Files**:
     - `crates/leaf/src/ipc/mod.rs`, `crates/leaf/src/ipc/server.rs` — Unix domain socket listener at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` (exported as `$LEAF_SOCKET` to child processes, cleaned up on exit), registered on `calloop` with non-blocking `UnixStream` clients, NDJSON framing (`leaf_ipc`), bounded per-subscriber outbound queues (evicting slow/wedged subscribers cleanly without stalling the compositor), and `Request::is_mutating()` lock-state gate hook.
     - `crates/leaf/src/config_reload.rs` — atomic config reload (parse + validate completely via `leaf_config::load_from_path` before mutating live state; on failure keep live state untouched and return structured error; on success reconcile `CoreConfig`, `static_rules`, workspace `preferred_output`, `ThemeConfig`, `GeneralConfig`, `InputConfig`, `binds`/`modes`, reset `current_mode` to `"default"` with `ModeChanged`, and never re-run `spawn-at-startup`), plus initial `spawn-at-startup` execution once Wayland + IPC sockets are bound.

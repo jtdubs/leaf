@@ -11,6 +11,7 @@ use leaf_ipc::ShellAction;
 use smithay::backend::input::{InputBackend, InputEvent};
 use tracing::{info, warn};
 
+use crate::config_reload;
 use crate::state::LeafState;
 
 /// Dispatch a unified [`ShellAction`] against live [`LeafState`].
@@ -42,16 +43,12 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             state.output_enabled_overrides.insert(name, false);
             Ok(())
         }
-        ShellAction::ReloadConfig => {
-            info!("reload-config requested");
-            state.reload_requested = true;
-            Ok(())
-        }
+        ShellAction::ReloadConfig => config_reload::reload_config(state),
     }
 }
 
 /// Spawn a child process inheriting the compositor's `WAYLAND_DISPLAY` and `LEAF_SOCKET`.
-fn spawn_command(state: &LeafState, argv: &[String]) -> Result<(), String> {
+pub fn spawn_command(state: &LeafState, argv: &[String]) -> Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("spawn command requires a non-empty argv".to_string());
     };
