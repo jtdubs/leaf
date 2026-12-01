@@ -1,0 +1,468 @@
+//! Human-readable and `--json` output formatters for `leafctl`.
+
+use std::fmt::Write as _;
+
+use leaf_core::{
+    Direction, FocusTarget, LayoutMode, Rect, SplitAxis, WindowLifecycle, WindowRule, WindowType,
+};
+use leaf_ipc::{
+    FocusedSnapshot, IpcEvent, MonitorSnapshot, ResponseData, RulesSnapshot, TreeNodeKindSnapshot,
+    TreeNodeSnapshot, TreeSnapshot, WindowSnapshot, WorkspaceSnapshot,
+};
+
+/// Format a query [`ResponseData`] payload as either pretty JSON or human-readable text.
+pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return match data {
+            ResponseData::Monitors(v) => serde_json::to_string_pretty(v),
+            ResponseData::Workspaces(v) => serde_json::to_string_pretty(v),
+            ResponseData::Windows(v) => serde_json::to_string_pretty(v),
+            ResponseData::Tree(v) => serde_json::to_string_pretty(v),
+            ResponseData::Focused(v) => serde_json::to_string_pretty(v),
+            ResponseData::Rules(v) => serde_json::to_string_pretty(v),
+        };
+    }
+
+    Ok(match data {
+        ResponseData::Monitors(monitors) => format_monitors(monitors),
+        ResponseData::Workspaces(workspaces) => format_workspaces(workspaces),
+        ResponseData::Windows(windows) => format_windows(windows),
+        ResponseData::Tree(tree) => format_tree(tree),
+        ResponseData::Focused(focused) => format_focused(focused),
+        ResponseData::Rules(rules) => format_rules(rules),
+    })
+}
+
+/// Format a single streaming [`IpcEvent`] as either a compact NDJSON line or human-readable line.
+pub fn format_event(event: &IpcEvent, json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string(event);
+    }
+
+    Ok(match event {
+        IpcEvent::MonitorChanged { monitor_id } => {
+            format!("monitor_changed monitor={}", monitor_id.to_ffi())
+        }
+        IpcEvent::WorkspaceChanged { workspace_id } => {
+            format!("workspace_changed workspace={}", workspace_id.to_ffi())
+        }
+        IpcEvent::FocusChanged {
+            monitor_id,
+            workspace_id,
+            window_id,
+        } => {
+            let mon = monitor_id.map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
+            let ws = workspace_id.map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
+            let win = window_id.map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
+            format!("focus_changed monitor={mon} workspace={ws} window={win}")
+        }
+        IpcEvent::WindowChanged { window_id } => {
+            format!("window_changed window={}", window_id.to_ffi())
+        }
+        IpcEvent::ModeChanged { mode } => format!("mode_changed mode={mode}"),
+    })
+}
+
+fn format_monitors(monitors: &[MonitorSnapshot]) -> String {
+    if monitors.is_empty() {
+        return "No monitors connected.".to_string();
+    }
+    let mut out = String::new();
+    for (idx, mon) in monitors.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let marker = if mon.focused { '*' } else { ' ' };
+        let _ = write!(
+            out,
+            "{marker} {} (id={}) {} workarea={} workspace={}",
+            mon.output_name,
+            mon.id.to_ffi(),
+            format_rect(mon.geometry),
+            format_rect(mon.workarea),
+            mon.active_workspace_name,
+        );
+    }
+    out
+}
+
+fn format_workspaces(workspaces: &[WorkspaceSnapshot]) -> String {
+    if workspaces.is_empty() {
+        return "No workspaces.".to_string();
+    }
+    let mut out = String::new();
+    for (idx, ws) in workspaces.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let marker = if ws.focused { '*' } else { ' ' };
+        let monitor = ws.monitor_name.as_deref().unwrap_or("hidden");
+        let layout = format_layout(ws.layout);
+        let _ = write!(
+            out,
+            "{marker} {} (id={}) layout={layout} monitor={monitor} windows={} (tiled={}, floating={})",
+            ws.name,
+            ws.id.to_ffi(),
+            ws.window_count,
+            ws.tiled_count,
+            ws.floating_count,
+        );
+        if ws.persistent {
+            out.push_str(" [persistent]");
+        }
+        if let Some(pref) = &ws.preferred_output {
+            let _ = write!(out, " preferred={pref}");
+        }
+        if let Some(fs) = ws.fullscreen {
+            let _ = write!(out, " fullscreen={}", fs.to_ffi());
+        }
+    }
+    out
+}
+
+fn format_windows(windows: &[WindowSnapshot]) -> String {
+    if windows.is_empty() {
+        return "No windows.".to_string();
+    }
+    let mut out = String::new();
+    for (idx, win) in windows.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let marker = if win.focused { '*' } else { ' ' };
+        let layer = if win.floating { "floating" } else { "tiled" };
+        let app_id = win.meta.app_id.as_deref().unwrap_or("-");
+        let title = win.meta.title.as_deref().unwrap_or("");
+        let _ = write!(
+            out,
+            "{marker} id={} ws={} [{layer}]",
+            win.id.to_ffi(),
+            win.workspace_name,
+        );
+        if win.fullscreen {
+            out.push_str(" [fullscreen]");
+        }
+        if win.lifecycle == WindowLifecycle::Pending {
+            out.push_str(" [pending]");
+        }
+        if let Some(rect) = win.rect {
+            let _ = write!(out, " {}", format_rect(rect));
+        }
+        let _ = write!(out, " {app_id}");
+        if !title.is_empty() {
+            let _ = write!(out, " \"{title}\"");
+        }
+    }
+    out
+}
+
+fn format_tree(tree: &TreeSnapshot) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "Workspace {} (id={}, layout={})",
+        tree.workspace_name,
+        tree.workspace_id.to_ffi(),
+        format_layout(tree.layout),
+    );
+    if let Some(pre) = &tree.preselect {
+        let _ = write!(
+            out,
+            " [preselect node={} dir={} ratio={:.2}]",
+            pre.node_id.to_ffi(),
+            format_direction(pre.preselect.direction),
+            pre.preselect.ratio,
+        );
+    }
+
+    match &tree.root {
+        Some(root) => {
+            out.push('\n');
+            write_tree_node(&mut out, root, "", true);
+        }
+        None => {
+            out.push_str("\n  (empty)");
+        }
+    }
+
+    if !tree.floating.is_empty() {
+        out.push_str("\nFloating:");
+        for win in &tree.floating {
+            out.push('\n');
+            let marker = if win.focused { '*' } else { ' ' };
+            let app_id = win.meta.app_id.as_deref().unwrap_or("-");
+            let title = win.meta.title.as_deref().unwrap_or("");
+            let _ = write!(out, " {marker} Window {} {app_id}", win.id.to_ffi());
+            if !title.is_empty() {
+                let _ = write!(out, " \"{title}\"");
+            }
+            if let Some(rect) = win.rect {
+                let _ = write!(out, " {}", format_rect(rect));
+            }
+        }
+    }
+
+    out
+}
+
+fn write_tree_node(out: &mut String, node: &TreeNodeSnapshot, prefix: &str, is_last: bool) {
+    let branch = if prefix.is_empty() {
+        ""
+    } else if is_last {
+        "└── "
+    } else {
+        "├── "
+    };
+    let rect_str = node
+        .rect
+        .map_or_else(String::new, |r| format!(" {}", format_rect(r)));
+
+    match &node.kind {
+        TreeNodeKindSnapshot::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let axis_str = match axis {
+                SplitAxis::Horizontal => "horizontal",
+                SplitAxis::Vertical => "vertical",
+            };
+            let _ = write!(
+                out,
+                "{prefix}{branch}Split id={} ({axis_str}, ratio={ratio:.2}){rect_str}",
+                node.id.to_ffi(),
+            );
+            let child_prefix = if prefix.is_empty() {
+                "  ".to_string()
+            } else if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            out.push('\n');
+            write_tree_node(out, first, &child_prefix, false);
+            out.push('\n');
+            write_tree_node(out, second, &child_prefix, true);
+        }
+        TreeNodeKindSnapshot::Window {
+            window_id,
+            app_id,
+            title,
+            focused,
+        } => {
+            let focus_tag = if *focused { " *" } else { "" };
+            let app = app_id.as_deref().unwrap_or("-");
+            let _ = write!(
+                out,
+                "{prefix}{branch}Window id={} (node={}) {app}",
+                window_id.to_ffi(),
+                node.id.to_ffi(),
+            );
+            if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
+                let _ = write!(out, " \"{t}\"");
+            }
+            let _ = write!(out, "{rect_str}{focus_tag}");
+        }
+        TreeNodeKindSnapshot::Receptacle { focused } => {
+            let focus_tag = if *focused { " *" } else { "" };
+            let _ = write!(
+                out,
+                "{prefix}{branch}Receptacle node={}{rect_str}{focus_tag}",
+                node.id.to_ffi(),
+            );
+        }
+    }
+}
+
+fn format_focused(focused: &FocusedSnapshot) -> String {
+    let monitor = match (&focused.monitor_name, focused.monitor_id) {
+        (Some(name), Some(id)) => format!("{name} (id={})", id.to_ffi()),
+        _ => "none".to_string(),
+    };
+    let workspace = match (&focused.workspace_name, focused.workspace_id) {
+        (Some(name), Some(id)) => format!("{name} (id={})", id.to_ffi()),
+        _ => "none".to_string(),
+    };
+    let target = match focused.target {
+        Some(FocusTarget::TiledNode(id)) => format!("tiled-node {}", id.to_ffi()),
+        Some(FocusTarget::Floating(id)) => format!("floating-window {}", id.to_ffi()),
+        None => "none".to_string(),
+    };
+    let window = focused
+        .window_id
+        .map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
+
+    format!(
+        "monitor:   {monitor}\nworkspace: {workspace}\ntarget:    {target}\nwindow:    {window}"
+    )
+}
+
+fn format_rules(rules: &RulesSnapshot) -> String {
+    let mut out = String::new();
+    out.push_str("Static rules:");
+    if rules.static_rules.is_empty() {
+        out.push_str("\n  (none)");
+    } else {
+        for (idx, rule) in rules.static_rules.iter().enumerate() {
+            let _ = write!(out, "\n  [{}] {}", idx + 1, format_rule(rule));
+        }
+    }
+
+    out.push_str("\nOne-shot rules:");
+    if rules.one_shot_rules.is_empty() {
+        out.push_str("\n  (none)");
+    } else {
+        for (idx, rule) in rules.one_shot_rules.iter().enumerate() {
+            let _ = write!(out, "\n  [{}] {}", idx + 1, format_rule(rule));
+        }
+    }
+    out
+}
+
+fn format_rule(rule: &WindowRule) -> String {
+    let mut match_parts = Vec::new();
+    if let Some(v) = &rule.matcher.app_id {
+        match_parts.push(format!("app-id={v}"));
+    }
+    if let Some(v) = &rule.matcher.title {
+        match_parts.push(format!("title={v}"));
+    }
+    if let Some(v) = &rule.matcher.class {
+        match_parts.push(format!("class={v}"));
+    }
+    if let Some(v) = &rule.matcher.instance {
+        match_parts.push(format!("instance={v}"));
+    }
+    if let Some(v) = &rule.matcher.role {
+        match_parts.push(format!("role={v}"));
+    }
+    if let Some(wt) = rule.matcher.window_type {
+        match_parts.push(format!("window-type={}", format_window_type(wt)));
+    }
+    if let Some(xw) = rule.matcher.is_xwayland {
+        match_parts.push(format!("xwayland={xw}"));
+    }
+    let matcher = if match_parts.is_empty() {
+        "*".to_string()
+    } else {
+        match_parts.join(" ")
+    };
+
+    let mut action_parts = Vec::new();
+    if let Some(v) = rule.action.floating {
+        action_parts.push(format!("floating={v}"));
+    }
+    if let Some(v) = rule.action.fullscreen {
+        action_parts.push(format!("fullscreen={v}"));
+    }
+    if let Some(v) = rule.action.focus {
+        action_parts.push(format!("focus={v}"));
+    }
+    if let Some(ws) = &rule.action.workspace {
+        action_parts.push(format!("workspace={ws}"));
+    }
+    if let Some(size) = rule.action.size {
+        action_parts.push(format!("size={}x{}", size.width, size.height));
+    }
+    if let Some(nid) = rule.action.target_receptacle {
+        action_parts.push(format!("receptacle={}", nid.to_ffi()));
+    }
+    let action = if action_parts.is_empty() {
+        "(no-op)".to_string()
+    } else {
+        action_parts.join(" ")
+    };
+
+    format!("match({matcher}) => {action}")
+}
+
+fn format_rect(rect: Rect) -> String {
+    format!("{}x{}+{}+{}", rect.width, rect.height, rect.x, rect.y)
+}
+
+const fn format_layout(layout: LayoutMode) -> &'static str {
+    match layout {
+        LayoutMode::Tiled => "tiled",
+        LayoutMode::Monocle => "monocle",
+    }
+}
+
+const fn format_direction(dir: Direction) -> &'static str {
+    match dir {
+        Direction::North => "north",
+        Direction::South => "south",
+        Direction::East => "east",
+        Direction::West => "west",
+    }
+}
+
+const fn format_window_type(wt: WindowType) -> &'static str {
+    match wt {
+        WindowType::Normal => "normal",
+        WindowType::Dialog => "dialog",
+        WindowType::Utility => "utility",
+        WindowType::Popup => "popup",
+        WindowType::Splash => "splash",
+        WindowType::Toolbar => "toolbar",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use leaf_core::{CoreConfig, CoreEvent, State, WindowMeta};
+    use leaf_ipc::{Query, execute_query};
+
+    use super::*;
+
+    #[test]
+    fn format_human_and_json_outputs() {
+        let mut state = State::new(CoreConfig::default());
+        state.on_monitor_added(
+            "DP-1".to_string(),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        );
+        let (w1, _) = state.on_window_pending(WindowMeta {
+            app_id: Some("alacritty".to_string()),
+            title: Some("shell".to_string()),
+            ..Default::default()
+        });
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w1 })
+            .unwrap();
+
+        for query in [
+            Query::Monitors,
+            Query::Workspaces,
+            Query::Windows {
+                workspace: None,
+                floating_only: false,
+            },
+            Query::Tree { workspace: None },
+            Query::Focused,
+            Query::Rules,
+        ] {
+            let resp = execute_query(&state, &query);
+            let data = resp.data.expect("query returns data");
+            let human = format_response_data(&data, false).unwrap();
+            assert!(!human.is_empty());
+
+            let json = format_response_data(&data, true).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(!parsed.is_null());
+        }
+
+        let ev = IpcEvent::ModeChanged {
+            mode: "leader".to_string(),
+        };
+        assert_eq!(
+            format_event(&ev, false).unwrap(),
+            "mode_changed mode=leader"
+        );
+        assert_eq!(
+            format_event(&ev, true).unwrap(),
+            "{\"event\":\"mode_changed\",\"mode\":\"leader\"}"
+        );
+    }
+}

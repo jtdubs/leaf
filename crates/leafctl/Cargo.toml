@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
 leaf-config.workspace = true
+leaf-core.workspace = true
 leaf-ipc.workspace = true
+miette.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

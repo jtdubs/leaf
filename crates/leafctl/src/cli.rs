@@ -1,0 +1,814 @@
+//! Command-line interface definitions and conversions into `leaf-ipc` requests.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use leaf_core::{
+    CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection, MAX_RATIO, MIN_RATIO,
+    MonitorTarget, NodeId, NodeSelector, RotationAngle, RuleAction, RuleMatcher, Size, SwapTarget,
+    WindowId, WindowRule, WindowType,
+};
+use leaf_ipc::{EventKind, Query, Request, ShellAction};
+
+/// `leafctl` — IPC client and offline config validator for the `leaf` Wayland compositor.
+#[derive(Debug, Parser)]
+#[command(name = "leafctl", version, about)]
+pub struct Cli {
+    /// Override the compositor IPC Unix socket path (defaults to $LEAF_SOCKET or
+    /// $XDG_RUNTIME_DIR/leaf-$WAYLAND_DISPLAY.sock).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Interrogate live compositor state without mutating it.
+    Query(QueryArgs),
+    /// Manipulate BSP tree nodes and windows.
+    Node(NodeArgs),
+    /// Manage workspaces and layouts.
+    Workspace(WorkspaceArgs),
+    /// Manage monitor focus.
+    Monitor(MonitorArgs),
+    /// Manage ephemeral runtime window rules.
+    Rule(RuleArgs),
+    /// Atomically reload the declarative KDL configuration file.
+    Reload,
+    /// Gracefully exit the compositor session.
+    Exit,
+    /// Subscribe to a live stream of compositor events.
+    Subscribe(SubscribeArgs),
+    /// Validate a KDL configuration file offline (no running compositor needed).
+    Validate(ValidateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct QueryArgs {
+    /// Output machine-readable JSON instead of human-readable text.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub target: QueryCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueryCommand {
+    /// List connected monitors and their active workspaces.
+    Monitors,
+    /// List workspaces in the global pool.
+    Workspaces,
+    /// List managed windows.
+    Windows {
+        /// Restrict results to a single workspace by name.
+        #[arg(long, value_name = "NAME")]
+        workspace: Option<String>,
+        /// Only include floating windows.
+        #[arg(long)]
+        floating: bool,
+    },
+    /// Inspect the BSP tree of a workspace (defaults to the active workspace).
+    Tree {
+        /// Workspace name to inspect.
+        #[arg(long, value_name = "NAME")]
+        workspace: Option<String>,
+    },
+    /// Show the currently focused monitor, workspace, target, and window.
+    Focused,
+}
+
+/// Optional explicit target override (`--node <id>` or `--window <id>`).
+#[derive(Debug, Clone, Copy, Default, Args)]
+pub struct TargetOverride {
+    /// Target a specific BSP node by its opaque u64 ID.
+    #[arg(long, global = true, value_name = "ID", conflicts_with = "window")]
+    pub node: Option<u64>,
+
+    /// Target a specific window by its opaque u64 ID.
+    #[arg(long, global = true, value_name = "ID", conflicts_with = "node")]
+    pub window: Option<u64>,
+}
+
+impl TargetOverride {
+    #[must_use]
+    pub fn to_selector(self) -> Option<NodeSelector> {
+        if let Some(id) = self.node {
+            Some(NodeSelector::Node(NodeId::from_ffi(id)))
+        } else {
+            self.window
+                .map(|id| NodeSelector::Window(WindowId::from_ffi(id)))
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct NodeArgs {
+    #[command(flatten)]
+    pub target: TargetOverride,
+
+    #[command(subcommand)]
+    pub command: NodeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// Move focus spatially, hierarchically, or between tiled/floating layers.
+    Focus { direction: FocusDirectionArg },
+    /// Set or cancel a workspace preselection split direction.
+    Preselect {
+        /// Direction to split (`west`, `south`, `north`, `east`) or `cancel`.
+        direction: PreselectArg,
+        /// Optional split ratio in [0.05, 0.95].
+        #[arg(long, value_parser = parse_ratio)]
+        ratio: Option<f32>,
+    },
+    /// Insert an empty receptacle at the focused target / preselection.
+    InsertReceptacle,
+    /// Remove all empty receptacles on the active workspace.
+    KillReceptacles,
+    /// Swap the target node with another node.
+    Swap { target: SwapTargetArg },
+    /// Move the target node in a cardinal direction.
+    Move { direction: DirectionArg },
+    /// Rotate the target subtree clockwise by 90, 180, or 270 degrees.
+    Rotate { angle: RotationAngleArg },
+    /// Mirror the target subtree horizontally or vertically.
+    Flip { axis: FlipAxisArg },
+    /// Balance split ratios proportionally to subtree leaf counts.
+    Balance,
+    /// Reset split ratios to 0.5 across the target subtree.
+    Equalize,
+    /// Resize the target node's edge in logical pixels (positive or negative).
+    Resize {
+        direction: DirectionArg,
+        #[arg(allow_hyphen_values = true, value_name = "DELTA_PX")]
+        delta_px: i32,
+    },
+    /// Close the target window or receptacle.
+    Close,
+    /// Toggle floating state for the target window.
+    ToggleFloating,
+    /// Toggle fullscreen state for the target window.
+    ToggleFullscreen,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkspaceArgs {
+    #[command(subcommand)]
+    pub command: WorkspaceCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Focus (or create) a named workspace on the focused monitor.
+    Focus { name: String },
+    /// Move the focused (or explicitly targeted) window to a named workspace.
+    SendWindow {
+        name: String,
+        #[command(flatten)]
+        target: TargetOverride,
+    },
+    /// Set or toggle the active workspace's layout mode.
+    Layout { mode: LayoutSelectionArg },
+}
+
+#[derive(Debug, Args)]
+pub struct MonitorArgs {
+    #[command(subcommand)]
+    pub command: MonitorCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MonitorCommand {
+    /// Focus a monitor by direction (`west|south|north|east`), cycle (`next|prev`), or output name.
+    Focus { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct RuleArgs {
+    #[command(subcommand)]
+    pub command: RuleCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RuleCommand {
+    /// Add an ephemeral one-shot window rule evaluated on the next matching window.
+    Add(RuleAddArgs),
+    /// List configured static rules and active ephemeral one-shot rules.
+    List {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear all pending ephemeral one-shot window rules.
+    Clear,
+}
+
+#[derive(Debug, Args)]
+pub struct RuleAddArgs {
+    /// Mark the rule as one-shot (all runtime IPC rules are one-shot).
+    #[arg(long)]
+    pub one_shot: bool,
+    /// Match window `app_id` against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub app_id: Option<String>,
+    /// Match window `title` against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub title: Option<String>,
+    /// Match window `class` (XWayland / `app_id`) against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub class: Option<String>,
+    /// Match window `instance` against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub instance: Option<String>,
+    /// Match window `role` against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub role: Option<String>,
+    /// Match normalized window type.
+    #[arg(long, value_name = "TYPE")]
+    pub window_type: Option<WindowTypeArg>,
+    /// Match XWayland status (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub xwayland: Option<bool>,
+    /// Float the matched window.
+    #[arg(long)]
+    pub floating: bool,
+    /// Fullscreen the matched window.
+    #[arg(long)]
+    pub fullscreen: bool,
+    /// Control whether the matched window receives focus (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub focus: Option<bool>,
+    /// Initial floating size as `<width>x<height>` (e.g. `800x600`).
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    pub size: Option<Size>,
+    /// Place the matched window on the named workspace.
+    #[arg(long, value_name = "NAME")]
+    pub workspace: Option<String>,
+    /// Place the matched window into a specific receptacle node ID.
+    #[arg(long, value_name = "ID")]
+    pub receptacle: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct SubscribeArgs {
+    /// Output newline-delimited JSON events instead of human-readable lines.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Event categories to subscribe to (`monitor`, `workspace`, `focus`, `window`, `mode`, or `all`).
+    #[arg(required = true, num_args = 1..)]
+    pub events: Vec<EventKindArg>,
+}
+
+#[derive(Debug, Args)]
+pub struct ValidateArgs {
+    /// Path to the KDL configuration file (defaults to $XDG_CONFIG_HOME/leaf/config.kdl
+    /// or ~/.config/leaf/config.kdl).
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DirectionArg {
+    West,
+    South,
+    North,
+    East,
+}
+
+impl From<DirectionArg> for Direction {
+    fn from(arg: DirectionArg) -> Self {
+        match arg {
+            DirectionArg::West => Self::West,
+            DirectionArg::South => Self::South,
+            DirectionArg::North => Self::North,
+            DirectionArg::East => Self::East,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PreselectArg {
+    West,
+    South,
+    North,
+    East,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FocusDirectionArg {
+    West,
+    South,
+    North,
+    East,
+    Next,
+    Prev,
+    Parent,
+    Child,
+    Tiled,
+    Floating,
+    ToggleLayer,
+}
+
+impl From<FocusDirectionArg> for FocusDirection {
+    fn from(arg: FocusDirectionArg) -> Self {
+        match arg {
+            FocusDirectionArg::West => Self::West,
+            FocusDirectionArg::South => Self::South,
+            FocusDirectionArg::North => Self::North,
+            FocusDirectionArg::East => Self::East,
+            FocusDirectionArg::Next => Self::Next,
+            FocusDirectionArg::Prev => Self::Prev,
+            FocusDirectionArg::Parent => Self::Parent,
+            FocusDirectionArg::Child => Self::Child,
+            FocusDirectionArg::Tiled => Self::Tiled,
+            FocusDirectionArg::Floating => Self::Floating,
+            FocusDirectionArg::ToggleLayer => Self::ToggleLayer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SwapTargetArg {
+    West,
+    South,
+    North,
+    East,
+    Biggest,
+    Last,
+}
+
+impl From<SwapTargetArg> for SwapTarget {
+    fn from(arg: SwapTargetArg) -> Self {
+        match arg {
+            SwapTargetArg::West => Self::Direction(Direction::West),
+            SwapTargetArg::South => Self::Direction(Direction::South),
+            SwapTargetArg::North => Self::Direction(Direction::North),
+            SwapTargetArg::East => Self::Direction(Direction::East),
+            SwapTargetArg::Biggest => Self::Biggest,
+            SwapTargetArg::Last => Self::Last,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RotationAngleArg {
+    #[value(name = "90")]
+    Deg90,
+    #[value(name = "180")]
+    Deg180,
+    #[value(name = "270")]
+    Deg270,
+}
+
+impl From<RotationAngleArg> for RotationAngle {
+    fn from(arg: RotationAngleArg) -> Self {
+        match arg {
+            RotationAngleArg::Deg90 => Self::Deg90,
+            RotationAngleArg::Deg180 => Self::Deg180,
+            RotationAngleArg::Deg270 => Self::Deg270,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FlipAxisArg {
+    Horizontal,
+    Vertical,
+}
+
+impl From<FlipAxisArg> for FlipAxis {
+    fn from(arg: FlipAxisArg) -> Self {
+        match arg {
+            FlipAxisArg::Horizontal => Self::Horizontal,
+            FlipAxisArg::Vertical => Self::Vertical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LayoutSelectionArg {
+    Tiled,
+    Monocle,
+    Toggle,
+}
+
+impl From<LayoutSelectionArg> for LayoutSelection {
+    fn from(arg: LayoutSelectionArg) -> Self {
+        match arg {
+            LayoutSelectionArg::Tiled => Self::Tiled,
+            LayoutSelectionArg::Monocle => Self::Monocle,
+            LayoutSelectionArg::Toggle => Self::Toggle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum WindowTypeArg {
+    Normal,
+    Dialog,
+    Utility,
+    Popup,
+    Splash,
+    Toolbar,
+}
+
+impl From<WindowTypeArg> for WindowType {
+    fn from(arg: WindowTypeArg) -> Self {
+        match arg {
+            WindowTypeArg::Normal => Self::Normal,
+            WindowTypeArg::Dialog => Self::Dialog,
+            WindowTypeArg::Utility => Self::Utility,
+            WindowTypeArg::Popup => Self::Popup,
+            WindowTypeArg::Splash => Self::Splash,
+            WindowTypeArg::Toolbar => Self::Toolbar,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EventKindArg {
+    Monitor,
+    Workspace,
+    Focus,
+    Window,
+    Mode,
+    All,
+}
+
+/// Expand CLI event kinds (including `all`) into a deduplicated list of [`EventKind`].
+#[must_use]
+pub fn expand_event_kinds(args: &[EventKindArg]) -> Vec<EventKind> {
+    let mut out = Vec::new();
+    let mut push_unique = |kind: EventKind| {
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    };
+
+    for &arg in args {
+        match arg {
+            EventKindArg::Monitor => push_unique(EventKind::Monitor),
+            EventKindArg::Workspace => push_unique(EventKind::Workspace),
+            EventKindArg::Focus => push_unique(EventKind::Focus),
+            EventKindArg::Window => push_unique(EventKind::Window),
+            EventKindArg::Mode => push_unique(EventKind::Mode),
+            EventKindArg::All => {
+                for kind in [
+                    EventKind::Monitor,
+                    EventKind::Workspace,
+                    EventKind::Focus,
+                    EventKind::Window,
+                    EventKind::Mode,
+                ] {
+                    push_unique(kind);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `monitor focus` target string into a [`MonitorTarget`].
+#[must_use]
+pub fn parse_monitor_target(raw: &str) -> MonitorTarget {
+    match raw {
+        "west" => MonitorTarget::Direction(Direction::West),
+        "south" => MonitorTarget::Direction(Direction::South),
+        "north" => MonitorTarget::Direction(Direction::North),
+        "east" => MonitorTarget::Direction(Direction::East),
+        "next" => MonitorTarget::Next,
+        "prev" => MonitorTarget::Prev,
+        other => MonitorTarget::Name(other.to_string()),
+    }
+}
+
+/// Convert a [`QueryCommand`] into a wire [`Query`].
+#[must_use]
+pub fn query_from_command(cmd: QueryCommand) -> Query {
+    match cmd {
+        QueryCommand::Monitors => Query::Monitors,
+        QueryCommand::Workspaces => Query::Workspaces,
+        QueryCommand::Windows {
+            workspace,
+            floating,
+        } => Query::Windows {
+            workspace,
+            floating_only: floating,
+        },
+        QueryCommand::Tree { workspace } => Query::Tree { workspace },
+        QueryCommand::Focused => Query::Focused,
+    }
+}
+
+/// Convert a [`NodeArgs`] command into a wire [`Request`].
+pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
+    let selector = args.target.to_selector();
+    let reject_selector = |subcmd: &str| -> Result<(), String> {
+        if selector.is_some() {
+            return Err(format!(
+                "--node/--window cannot be used with 'node {subcmd}'"
+            ));
+        }
+        Ok(())
+    };
+
+    let core = match args.command {
+        NodeCommand::Focus { direction } => {
+            reject_selector("focus")?;
+            CoreAction::Focus {
+                direction: direction.into(),
+            }
+        }
+        NodeCommand::Preselect { direction, ratio } => match direction {
+            PreselectArg::Cancel => {
+                reject_selector("preselect cancel")?;
+                if ratio.is_some() {
+                    return Err("--ratio cannot be used with 'node preselect cancel'".to_string());
+                }
+                CoreAction::PreselectCancel
+            }
+            PreselectArg::West => CoreAction::Preselect {
+                direction: Direction::West,
+                ratio,
+                target: selector,
+            },
+            PreselectArg::South => CoreAction::Preselect {
+                direction: Direction::South,
+                ratio,
+                target: selector,
+            },
+            PreselectArg::North => CoreAction::Preselect {
+                direction: Direction::North,
+                ratio,
+                target: selector,
+            },
+            PreselectArg::East => CoreAction::Preselect {
+                direction: Direction::East,
+                ratio,
+                target: selector,
+            },
+        },
+        NodeCommand::InsertReceptacle => {
+            reject_selector("insert-receptacle")?;
+            CoreAction::InsertReceptacle
+        }
+        NodeCommand::KillReceptacles => {
+            reject_selector("kill-receptacles")?;
+            CoreAction::KillReceptacles
+        }
+        NodeCommand::Swap { target } => CoreAction::Swap {
+            target: target.into(),
+            source: selector,
+        },
+        NodeCommand::Move { direction } => CoreAction::Move {
+            direction: direction.into(),
+            target: selector,
+        },
+        NodeCommand::Rotate { angle } => CoreAction::Rotate {
+            angle: angle.into(),
+            target: selector,
+        },
+        NodeCommand::Flip { axis } => CoreAction::Flip {
+            axis: axis.into(),
+            target: selector,
+        },
+        NodeCommand::Balance => CoreAction::Balance { target: selector },
+        NodeCommand::Equalize => CoreAction::Equalize { target: selector },
+        NodeCommand::Resize {
+            direction,
+            delta_px,
+        } => CoreAction::Resize {
+            direction: direction.into(),
+            delta_px,
+            target: selector,
+        },
+        NodeCommand::Close => CoreAction::Close { target: selector },
+        NodeCommand::ToggleFloating => CoreAction::ToggleFloating { target: selector },
+        NodeCommand::ToggleFullscreen => CoreAction::ToggleFullscreen { target: selector },
+    };
+    Ok(Request::Action(ShellAction::Core(core)))
+}
+
+/// Convert a [`WorkspaceCommand`] into a wire [`Request`].
+#[must_use]
+pub fn request_from_workspace(cmd: WorkspaceCommand) -> Request {
+    let core = match cmd {
+        WorkspaceCommand::Focus { name } => CoreAction::FocusWorkspace { name },
+        WorkspaceCommand::SendWindow { name, target } => CoreAction::MoveToWorkspace {
+            name,
+            target: target.to_selector(),
+        },
+        WorkspaceCommand::Layout { mode } => CoreAction::SetLayout {
+            selection: mode.into(),
+        },
+    };
+    Request::Action(ShellAction::Core(core))
+}
+
+/// Convert a [`MonitorCommand`] into a wire [`Request`].
+#[must_use]
+pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
+    let core = match cmd {
+        MonitorCommand::Focus { target } => CoreAction::FocusMonitor {
+            target: parse_monitor_target(&target),
+        },
+    };
+    Request::Action(ShellAction::Core(core))
+}
+
+/// Convert a [`RuleAddArgs`] into a [`WindowRule`].
+#[must_use]
+pub fn rule_from_add_args(args: RuleAddArgs) -> WindowRule {
+    let _ = args.one_shot; // Runtime IPC rules are always ephemeral one-shot rules.
+    WindowRule {
+        matcher: RuleMatcher {
+            app_id: args.app_id,
+            title: args.title,
+            class: args.class,
+            instance: args.instance,
+            role: args.role,
+            window_type: args.window_type.map(Into::into),
+            is_xwayland: args.xwayland,
+        },
+        action: RuleAction {
+            floating: args.floating.then_some(true),
+            workspace: args.workspace,
+            focus: args.focus,
+            fullscreen: args.fullscreen.then_some(true),
+            size: args.size,
+            target_receptacle: args.receptacle.map(NodeId::from_ffi),
+        },
+        one_shot: true,
+    }
+}
+
+fn parse_ratio(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid ratio '{raw}': expected a number in 0.05..=0.95"))?;
+    if !val.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&val) {
+        return Err(format!(
+            "ratio {val} out of bounds: must be between {MIN_RATIO} and {MAX_RATIO}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_size(raw: &str) -> Result<Size, String> {
+    let Some((w_str, h_str)) = raw.split_once(['x', 'X']) else {
+        return Err(format!(
+            "invalid size '{raw}': expected <width>x<height> (e.g. 800x600)"
+        ));
+    };
+    let width: i32 = w_str
+        .parse()
+        .map_err(|_| format!("invalid width '{w_str}' in size '{raw}'"))?;
+    let height: i32 = h_str
+        .parse()
+        .map_err(|_| format!("invalid height '{h_str}' in size '{raw}'"))?;
+    if width <= 0 || height <= 0 {
+        return Err(format!("size '{raw}' must have positive width and height"));
+    }
+    Ok(Size::new(width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_node_commands_with_selectors_and_negative_resize() {
+        let cli =
+            Cli::try_parse_from(["leafctl", "node", "resize", "east", "-40", "--window", "9"])
+                .expect("parse resize");
+        let Command::Node(args) = cli.command else {
+            panic!("expected node command");
+        };
+        let req = request_from_node(args).unwrap();
+        assert_eq!(
+            req,
+            Request::Action(ShellAction::Core(CoreAction::Resize {
+                direction: Direction::East,
+                delta_px: -40,
+                target: Some(NodeSelector::Window(WindowId::from_ffi(9))),
+            }))
+        );
+
+        let cli = Cli::try_parse_from(["leafctl", "node", "rotate", "270", "--node", "42"])
+            .expect("parse rotate");
+        let Command::Node(args) = cli.command else {
+            panic!("expected node command");
+        };
+        let req = request_from_node(args).unwrap();
+        assert_eq!(
+            req,
+            Request::Action(ShellAction::Core(CoreAction::Rotate {
+                angle: RotationAngle::Deg270,
+                target: Some(NodeSelector::Node(NodeId::from_ffi(42))),
+            }))
+        );
+    }
+
+    #[test]
+    fn preselect_cancel_rejects_ratio() {
+        let cli = Cli::try_parse_from(["leafctl", "node", "preselect", "cancel", "--ratio", "0.5"])
+            .expect("parse preselect cancel");
+        let Command::Node(args) = cli.command else {
+            panic!("expected node command");
+        };
+        assert!(request_from_node(args).is_err());
+    }
+
+    #[test]
+    fn targetless_node_subcommands_reject_selector() {
+        for argv in [
+            vec!["leafctl", "node", "focus", "west", "--node", "1"],
+            vec!["leafctl", "node", "preselect", "cancel", "--window", "2"],
+            vec!["leafctl", "node", "insert-receptacle", "--node", "3"],
+            vec!["leafctl", "node", "kill-receptacles", "--window", "4"],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parse targetless node cmd");
+            let Command::Node(args) = cli.command else {
+                panic!("expected node command");
+            };
+            assert!(request_from_node(args).is_err());
+        }
+    }
+
+    #[test]
+    fn preselect_ratio_bounds_enforced() {
+        assert!(
+            Cli::try_parse_from(["leafctl", "node", "preselect", "west", "--ratio", "0.99"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["leafctl", "node", "preselect", "west", "--ratio", "0.4"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn parse_rule_add_and_size() {
+        let cli = Cli::try_parse_from([
+            "leafctl",
+            "rule",
+            "add",
+            "--one-shot",
+            "--app-id",
+            "^pavucontrol$",
+            "--floating",
+            "--focus",
+            "false",
+            "--size",
+            "640x480",
+            "--workspace",
+            "2",
+            "--receptacle",
+            "7",
+        ])
+        .expect("parse rule add");
+        let Command::Rule(RuleArgs {
+            command: RuleCommand::Add(add),
+        }) = cli.command
+        else {
+            panic!("expected rule add");
+        };
+        let rule = rule_from_add_args(add);
+        assert!(rule.one_shot);
+        assert_eq!(rule.matcher.app_id.as_deref(), Some("^pavucontrol$"));
+        assert_eq!(rule.action.floating, Some(true));
+        assert_eq!(rule.action.focus, Some(false));
+        assert_eq!(rule.action.size, Some(Size::new(640, 480)));
+        assert_eq!(rule.action.workspace.as_deref(), Some("2"));
+        assert_eq!(rule.action.target_receptacle, Some(NodeId::from_ffi(7)));
+    }
+
+    #[test]
+    fn monitor_target_parses_directions_cycle_and_name() {
+        assert_eq!(
+            parse_monitor_target("west"),
+            MonitorTarget::Direction(Direction::West)
+        );
+        assert_eq!(parse_monitor_target("next"), MonitorTarget::Next);
+        assert_eq!(parse_monitor_target("prev"), MonitorTarget::Prev);
+        assert_eq!(
+            parse_monitor_target("DP-1"),
+            MonitorTarget::Name("DP-1".to_string())
+        );
+    }
+
+    #[test]
+    fn expand_event_kinds_deduplicates_and_expands_all() {
+        let kinds =
+            expand_event_kinds(&[EventKindArg::Focus, EventKindArg::Focus, EventKindArg::Mode]);
+        assert_eq!(kinds, vec![EventKind::Focus, EventKind::Mode]);
+
+        let all = expand_event_kinds(&[EventKindArg::All]);
+        assert_eq!(all.len(), 5);
+    }
+}

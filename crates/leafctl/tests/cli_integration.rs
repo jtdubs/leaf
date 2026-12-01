@@ -1,0 +1,451 @@
+//! End-to-end integration tests for the `leafctl` binary against mock Unix socket IPC servers
+//! and offline KDL configuration files.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Output};
+use std::str;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use leaf_core::{CoreAction, CoreConfig, CoreEvent, Direction, Rect, Size, State, WindowMeta};
+use leaf_ipc::{
+    EventKind, IpcEvent, Request, Response, ShellAction, decode_line, encode_line, execute_query,
+};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("leafctl-test-{prefix}-{}-{id}", process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn leafctl_cmd() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_leafctl"))
+}
+
+fn run_leafctl_with_socket(socket: &Path, args: &[&str]) -> Output {
+    leafctl_cmd()
+        .env("LEAF_SOCKET", socket)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(args)
+        .output()
+        .expect("run leafctl")
+}
+
+fn populated_state() -> State {
+    let mut state = State::new(CoreConfig::default());
+    state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 32, 1920, 1048),
+    );
+    let (w1, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("alacritty".to_string()),
+        title: Some("term-1".to_string()),
+        ..Default::default()
+    });
+    state
+        .apply(CoreEvent::WindowActivated { window_id: w1 })
+        .unwrap();
+
+    let (w2, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("firefox".to_string()),
+        title: Some("Browser".to_string()),
+        ..Default::default()
+    });
+    state
+        .apply(CoreEvent::WindowActivated { window_id: w2 })
+        .unwrap();
+
+    state
+}
+
+/// Spawn a mock IPC server that handles `expected_requests` sequential connections against a live
+/// `leaf_core::State`, recording all received requests.
+fn spawn_mock_state_server(
+    socket_path: &Path,
+    state: State,
+    expected_requests: usize,
+) -> (Arc<Mutex<Vec<Request>>>, thread::JoinHandle<()>) {
+    let listener = UnixListener::bind(socket_path).expect("bind mock socket");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+
+    let handle = thread::spawn(move || {
+        let mut state = state;
+        for _ in 0..expected_requests {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request");
+            let req: Request = decode_line(&line).expect("decode request");
+            recorded_clone.lock().unwrap().push(req.clone());
+
+            let resp = match req {
+                Request::Query(q) => execute_query(&state, &q),
+                Request::Action(ShellAction::Core(core_action)) => match state.apply(core_action) {
+                    Ok(_) => Response::ok_empty(),
+                    Err(err) => Response::err(err.to_string()),
+                },
+                Request::Action(_) => Response::ok_empty(),
+                Request::Subscribe(_) => Response::err("use subscribe mock server"),
+            };
+
+            let encoded = encode_line(&resp).expect("encode response");
+            stream
+                .write_all(encoded.as_bytes())
+                .expect("write response");
+            stream.flush().expect("flush response");
+        }
+    });
+
+    (recorded, handle)
+}
+
+#[test]
+fn validate_succeeds_on_daily_driver_fixture() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../leaf-config/tests/fixtures/daily-driver.kdl");
+    let output = leafctl_cmd()
+        .args(["validate", "--config", fixture.to_str().unwrap()])
+        .output()
+        .expect("run leafctl validate");
+
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Configuration valid:"));
+}
+
+#[test]
+fn validate_fails_with_miette_diagnostics_on_invalid_kdl() {
+    let dir = temp_dir("validate-invalid");
+    let _guard = TempDirGuard(dir.clone());
+    let bad_path = dir.join("broken.kdl");
+    fs::write(
+        &bad_path,
+        r##"
+general {
+    inner-gap -4
+    background "not-a-color"
+}
+binds {
+    Mod4+p { enter-mode "missing-mode" }
+}
+"##,
+    )
+    .expect("write invalid kdl");
+
+    let output = leafctl_cmd()
+        .args(["validate", "--config", bad_path.to_str().unwrap()])
+        .output()
+        .expect("run leafctl validate");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("inner-gap"),
+        "expected inner-gap diagnostic in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("missing-mode"),
+        "expected missing-mode diagnostic in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("broken.kdl"),
+        "expected source filename in miette report: {stderr}"
+    );
+}
+
+#[test]
+fn query_commands_human_and_json_formats() {
+    let dir = temp_dir("query");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let (_recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 8);
+
+    // Human-readable monitors
+    let out = run_leafctl_with_socket(&socket, &["query", "monitors"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("DP-1"));
+    assert!(stdout.contains("workspace=1"));
+
+    // JSON monitors
+    let out = run_leafctl_with_socket(&socket, &["query", "monitors", "--json"]);
+    assert!(out.status.success());
+    let monitors: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON monitors");
+    assert_eq!(monitors[0]["output_name"], "DP-1");
+    assert_eq!(monitors[0]["focused"], true);
+
+    // Human-readable workspaces
+    let out = run_leafctl_with_socket(&socket, &["query", "workspaces"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("windows=2"));
+
+    // JSON windows filtered by workspace
+    let out = run_leafctl_with_socket(&socket, &["query", "windows", "--workspace", "1", "--json"]);
+    assert!(out.status.success());
+    let windows: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON windows");
+    assert_eq!(windows.as_array().unwrap().len(), 2);
+
+    // Human-readable tree
+    let out = run_leafctl_with_socket(&socket, &["query", "tree"]);
+    assert!(out.status.success());
+    let tree_text = String::from_utf8_lossy(&out.stdout);
+    assert!(tree_text.contains("Split"));
+    assert!(tree_text.contains("alacritty"));
+    assert!(tree_text.contains("firefox"));
+
+    // JSON tree
+    let out = run_leafctl_with_socket(&socket, &["query", "tree", "--json"]);
+    assert!(out.status.success());
+    let tree_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON tree");
+    assert_eq!(tree_json["workspace_name"], "1");
+    assert_eq!(tree_json["root"]["kind"], "split");
+
+    // Human-readable focused
+    let out = run_leafctl_with_socket(&socket, &["query", "focused"]);
+    assert!(out.status.success());
+    let focused_text = String::from_utf8_lossy(&out.stdout);
+    assert!(focused_text.contains("DP-1"));
+
+    // JSON focused
+    let out = run_leafctl_with_socket(&socket, &["query", "focused", "--json"]);
+    assert!(out.status.success());
+    let focused_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON focused");
+    assert_eq!(focused_json["monitor_name"], "DP-1");
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn node_and_rule_commands_mutate_state_over_ipc() {
+    let dir = temp_dir("node-rule");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 7);
+
+    // node preselect west --ratio 0.4
+    let out = run_leafctl_with_socket(&socket, &["node", "preselect", "west", "--ratio", "0.4"]);
+    assert!(out.status.success());
+
+    // node preselect cancel
+    let out = run_leafctl_with_socket(&socket, &["node", "preselect", "cancel"]);
+    assert!(out.status.success());
+
+    // node resize east -25
+    let out = run_leafctl_with_socket(&socket, &["node", "resize", "east", "-25"]);
+    assert!(out.status.success());
+
+    // rule add --one-shot ...
+    let out = run_leafctl_with_socket(
+        &socket,
+        &[
+            "rule",
+            "add",
+            "--one-shot",
+            "--app-id",
+            "^pavucontrol$",
+            "--floating",
+            "--focus",
+            "true",
+            "--size",
+            "640x480",
+        ],
+    );
+    assert!(out.status.success());
+
+    // rule list (human)
+    let out = run_leafctl_with_socket(&socket, &["rule", "list"]);
+    assert!(out.status.success());
+    let list_text = String::from_utf8_lossy(&out.stdout);
+    assert!(list_text.contains("One-shot rules:"));
+    assert!(list_text.contains("app-id=^pavucontrol$"));
+    assert!(list_text.contains("size=640x480"));
+
+    // rule list --json
+    let out = run_leafctl_with_socket(&socket, &["rule", "list", "--json"]);
+    assert!(out.status.success());
+    let rules_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON rules");
+    assert_eq!(rules_json["one_shot_rules"].as_array().unwrap().len(), 1);
+
+    // rule clear
+    let out = run_leafctl_with_socket(&socket, &["rule", "clear"]);
+    assert!(out.status.success());
+
+    handle.join().expect("server thread finished");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 7);
+    assert_eq!(
+        reqs[0],
+        Request::Action(ShellAction::Core(CoreAction::Preselect {
+            direction: Direction::West,
+            ratio: Some(0.4),
+            target: None,
+        }))
+    );
+    assert_eq!(
+        reqs[1],
+        Request::Action(ShellAction::Core(CoreAction::PreselectCancel))
+    );
+    assert_eq!(
+        reqs[2],
+        Request::Action(ShellAction::Core(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: -25,
+            target: None,
+        }))
+    );
+    let Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule })) = &reqs[3] else {
+        panic!("expected AddOneShotRule");
+    };
+    assert!(rule.one_shot);
+    assert_eq!(rule.action.size, Some(Size::new(640, 480)));
+    assert_eq!(
+        reqs[6],
+        Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules))
+    );
+}
+
+#[test]
+fn subscribe_streams_events_after_initial_ok_ack() {
+    let dir = temp_dir("subscribe");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf-wayland-9.sock");
+
+    let listener = UnixListener::bind(&socket).expect("bind subscribe socket");
+    let handle = thread::spawn(move || {
+        // Handle 2 connections: one human-readable, one --json.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept subscriber");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read subscribe req");
+            let req: Request = decode_line(&line).expect("decode subscribe req");
+            assert_eq!(
+                req,
+                Request::Subscribe(vec![EventKind::Focus, EventKind::Mode])
+            );
+
+            // Initial { "ok": true } acknowledgment line.
+            let ack = encode_line(&Response::ok_empty()).unwrap();
+            stream.write_all(ack.as_bytes()).unwrap();
+
+            // Stream two events and close the socket.
+            let ev1 = IpcEvent::FocusChanged {
+                monitor_id: None,
+                workspace_id: None,
+                window_id: None,
+            };
+            let ev2 = IpcEvent::ModeChanged {
+                mode: "preselect".to_string(),
+            };
+            stream
+                .write_all(encode_line(&ev1).unwrap().as_bytes())
+                .unwrap();
+            stream
+                .write_all(encode_line(&ev2).unwrap().as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    // Test XDG_RUNTIME_DIR + WAYLAND_DISPLAY socket discovery as well.
+    let human = leafctl_cmd()
+        .env_remove("LEAF_SOCKET")
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("WAYLAND_DISPLAY", "wayland-9")
+        .args(["subscribe", "focus", "mode"])
+        .output()
+        .expect("run subscribe human");
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_lines: Vec<&str> = str::from_utf8(&human.stdout).unwrap().lines().collect();
+    assert_eq!(
+        human_lines,
+        vec![
+            "focus_changed monitor=none workspace=none window=none",
+            "mode_changed mode=preselect",
+        ]
+    );
+
+    let json = leafctl_cmd()
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "subscribe",
+            "--json",
+            "focus",
+            "mode",
+        ])
+        .output()
+        .expect("run subscribe json");
+    assert!(json.status.success());
+    let json_lines: Vec<&str> = str::from_utf8(&json.stdout).unwrap().lines().collect();
+    assert_eq!(json_lines.len(), 2);
+    let parsed1: serde_json::Value = serde_json::from_str(json_lines[0]).unwrap();
+    let parsed2: serde_json::Value = serde_json::from_str(json_lines[1]).unwrap();
+    assert_eq!(parsed1["event"], "focus_changed");
+    assert_eq!(parsed2["event"], "mode_changed");
+    assert_eq!(parsed2["mode"], "preselect");
+
+    handle.join().expect("subscribe server finished");
+}
+
+#[test]
+fn remote_error_response_exits_nonzero() {
+    let dir = temp_dir("remote-err");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let listener = UnixListener::bind(&socket).expect("bind error socket");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp = Response::err("session is locked");
+        stream
+            .write_all(encode_line(&resp).unwrap().as_bytes())
+            .unwrap();
+        stream.flush().unwrap();
+    });
+
+    let out = run_leafctl_with_socket(&socket, &["reload"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("session is locked"));
+
+    handle.join().expect("error server finished");
+}

@@ -35,7 +35,7 @@ Operational work plan for **Phase 0** of [docs/roadmap.md](../roadmap.md): estab
   - **Verification Tier**: Tier 1: Pure Host Logic (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/phase0-ipc-config`
 
-- [ ] **Batch 3: `leafctl` Zero-Smithay CLI (`validate` + Unix Socket IPC Client)**
+- [x] **Batch 3: `leafctl` Zero-Smithay CLI (`validate` + Unix Socket IPC Client)**
   - **Scope & Primary Files**:
     - `crates/leafctl/`: `Cargo.toml`, `src/main.rs`, `src/cli.rs` (`clap` subcommands matching [docs/config-and-ipc.md](../config-and-ipc.md#cli-design-leafctl-): `query`, `node`, `workspace`, `monitor`, `rule`, `reload`, `exit`, `subscribe`, `validate`), `src/client.rs` (Unix domain socket NDJSON client resolving `$LEAF_SOCKET` / `$XDG_RUNTIME_DIR/leaf-$WAYLAND_DISPLAY.sock`, request/response + streaming `subscribe`), `src/format.rs` (human-readable & `--json` output formatters), `tests/cli_integration.rs`.
   - **Key Invariants / Acceptance Criteria**:
