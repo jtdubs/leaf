@@ -1,0 +1,81 @@
+# AGENTS.md
+
+Guidance for coding agents and contributors working on `leaf`.
+
+## Project Vision
+
+`leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (binary space partitioning, preselection, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC interface (`leaf msg`).
+
+The initial goal is to replace `sway` as a reliable daily driver on both a desktop (NVIDIA RTX 4070 Ti, 4K outputs) and a HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), before expanding to broader hardware and XWayland support.
+
+## Essential References
+
+- **Documentation Map**: [docs/README.md](docs/README.md) — Documentation layout and lifecycle.
+- **System Architecture**: [docs/architecture.md](docs/architecture.md) — Crate boundaries, async Wayland boundary, rendering, NVIDIA/HiDPI, XWayland extension point.
+- **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, BSP tree, preselection, receptacles, monocle, floating, and core invariants.
+- **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leaf msg` CLI, and JSON IPC protocol.
+- **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
+- **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.
+- **Agent Skills**: `.agents/skills/` — `/plan-work`, `/implement`, and `/land`.
+
+## Architectural Rules (Non-Negotiable)
+
+1. **Keep `leaf-core` 100% pure.**
+   - `leaf-core` MUST NOT depend on `smithay`, `wayland-server`, `drm`, `input`, or any async/IO runtime.
+   - All window-management logic (BSP tree, preselection, receptacles, workspaces, monitor viewports, floating layer, monocle mode, focus history, window rules, layout geometry) lives in `leaf-core` as a synchronous, deterministic state machine (`State + Command/Event -> Effects`).
+   - `leaf-core` owns *desired* layout geometry. The Smithay shell (`leaf`) owns the asynchronous Wayland `configure` / `commit` handshake and rendering.
+
+2. **Shared wire & config types.**
+   - `leaf-ipc` holds the JSON IPC request/response/event protocol types and query/selector AST.
+   - `leaf-config` holds the KDL schema, parser, and semantic validator (no Smithay dependencies).
+   - `leaf` is the single binary entrypoint (`leaf` to run the compositor, `leaf msg ...` for IPC, `leaf validate` for config checking).
+
+3. **XWayland readiness.**
+   - Never leak `xdg-shell`-specific types into `leaf-core`. Windows are opaque `WindowId`s with normalized metadata (`app_id`, `title`, `class`, `instance`, `role`, `window_type`, `transient_for`, `is_xwayland`) so XWayland can be added later as a surface adapter.
+
+4. **Atomic config reload.**
+   - Reloading config must parse and validate completely before mutating live state. Invalid configs must leave the running session untouched and surface clear diagnostics.
+
+## Engineering Boundaries & Style
+
+- **Zero Backwards Compatibility (Single Developer, Closed World)**:
+  - Never retain deprecated shims, `#[deprecated]` wrappers, or re-export bridges to avoid updating call sites.
+  - When an internal abstraction or IPC/config schema changes, delete the old version and update all call sites in lockstep in the same commit.
+  - Keep this pragmatic: it is a code-cleanliness rule, not a reason to invent complex anti-conflict bureaucracy.
+- **Target Realism & Remediation Proportionality**:
+  - Architect for our concrete target envelope (NVIDIA RTX 4070 Ti desktop + HiDPI laptop) rather than speculative hardware/topologies.
+  - Prefer simple, direct Rust backed by `debug_assert!` invariants and tests over complex type-level gymnastics or defensive wrapper layers.
+- **Smithay Pinning Policy**:
+  - Pin Smithay to a specific **git commit** in workspace `Cargo.toml` (not a moving branch) and update deliberately on a regular cadence.
+- **Rust Import Conventions**:
+  - Import types and traits directly into scope with `use`; avoid inline 3+ segment paths.
+  - For free functions, import the parent module and call `module::func(...)`.
+
+## Jujutsu & Worktree Operations
+
+This repo uses Jujutsu (`.jj`) colocated with Git (`.git`).
+
+- **Default Workspace is Read-Only for Feature Code**: Keep `/home/jtdubs/dev/leaf` clean on `main`. All code changes and builds happen inside a dedicated Jujutsu workspace under `.worktrees/`.
+- **Creating a Worktree**:
+  ```bash
+  jj workspace add /home/jtdubs/dev/leaf/.worktrees/<feature-name> -r main --no-pager
+  ```
+- **Strict Directory Confinement**: Run all file edits, builds, and test commands strictly inside `/home/jtdubs/dev/leaf/.worktrees/<feature-name>`.
+- **Commit Management**:
+  - Never run direct `git` commands (`git commit`, `git checkout`, `git push`).
+  - Always pass `--no-pager` to every `jj` command (`jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`).
+  - Use Conventional Commits: `<type>: <summary>` (`feat`, `fix`, `docs`, `chore`, `test`, `refactor`).
+  - Never push, publish, squash across branches, or move `main` autonomously; hand off completed worktrees for review and landing via `/land`.
+
+## Verification Tiers
+
+Every change must pass its designated Verification Tier before handing off to `/land`:
+
+- **Tier 1 (Pure Host Logic)**: `leaf-core`, `leaf-config`, `leaf-ipc`.
+  - *Criteria*: `just presubmit` (`cargo test` including `proptest` invariants, `clippy`, `fmt --check`).
+  - Maintain property-based tests asserting BSP tree validity (no orphans/cycles, ratios in bounds), non-overlapping workarea partition, monitor-to-workspace bijection, and focus consistency.
+- **Tier 2 (Headless & Nested Wayland)**: Smithay protocol wiring, rendering, IPC server, input/keybinding engine.
+  - *Criteria*: Tier 1 checks + headless `wayland-client` integration tests (and nested `winit` smoke verification where visual/interactive behavior changed).
+  - **Non-Blocking Rule**: Interactive `winit` compositor runs never exit on their own; never launch an interactive compositor and wait passively for it to terminate.
+- **Tier 3 (Bare-Metal TTY / Hardware Gate)**: DRM/GBM/udev backend, NVIDIA `linux-drm-syncobj-v1` explicit sync, hardware cursor planes, `libinput` laptop touchpad/lid-switch, VT switching.
+  - *Criteria*: Tier 1 & 2 checks **plus explicit functional validation on real hardware (desktop/laptop TTY)** confirmed by the user (or explicitly waived by the user) before landing.
