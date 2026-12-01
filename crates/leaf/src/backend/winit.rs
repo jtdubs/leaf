@@ -19,6 +19,7 @@ use smithay::reexports::winit::window::WindowAttributes;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
+use crate::input;
 use crate::render;
 use crate::state::{ClientState, LeafState};
 
@@ -34,6 +35,7 @@ pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box
     // Bind Wayland listening socket (`WAYLAND_DISPLAY`).
     let socket_source = ListeningSocketSource::new_auto()?;
     let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
+    state.wayland_display = Some(socket_name.clone());
     info!("listening on WAYLAND_DISPLAY={socket_name}");
 
     let mut accept_dh = display_handle.clone();
@@ -98,8 +100,15 @@ pub fn run_winit(config: Config, nested_mod: Option<Modifier>) -> Result<(), Box
                 info!("winit close requested; exiting leaf");
                 state.running = false;
             }
-            WinitEvent::Focus(_) | WinitEvent::Input(_) => {
-                // Wired into the unified input/keybinding pipeline in Phase 1 Batch 3.
+            WinitEvent::Focus(focused) => {
+                if !focused {
+                    state.keybinds.clear_suppressed();
+                    input::pointer::cancel_active_grab(state);
+                    state.pointer.suppressed_buttons.clear();
+                }
+            }
+            WinitEvent::Input(input_event) => {
+                input::handle_input_event(state, input_event, Some(monitor_id));
             }
         })?;
 

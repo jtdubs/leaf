@@ -228,7 +228,19 @@ where
         );
     }
 
-    // 3. Translucent preselection preview overlay (above tiled/monocle windows).
+    // 3. Translucent drag-and-drop reposition preview overlay (above tiled/monocle windows).
+    if let Some(drop_rect) = state.pointer.drop_preview_rect_for_monitor(monitor_id) {
+        push_solid_overlay(
+            drop_rect,
+            output_origin,
+            output_phys_bounds,
+            scale,
+            color_to_premultiplied_f32(state.config.theme.preselect_color),
+            &mut elements,
+        );
+    }
+
+    // 4. Translucent preselection preview overlay (above tiled/monocle windows).
     if let Some(presel_rect) = layout.preselect_rect {
         push_solid_overlay(
             presel_rect,
@@ -240,7 +252,7 @@ where
         );
     }
 
-    // 4. Translucent internal-Split selection bounding-box highlight.
+    // 5. Translucent internal-Split selection bounding-box highlight.
     if let Some(split_rect) = layout.selected_split_rect {
         push_solid_overlay(
             split_rect,

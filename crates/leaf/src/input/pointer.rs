@@ -1,0 +1,1211 @@
+//! Pointer hit-testing, click-to-focus, `focus_follows_mouse`, interactive move/resize,
+//! tiled drag-to-reposition (`RepositionNode`) with drop-zone preview, direct split-divider
+//! dragging, cursor shape updates, and configure-coalescing coordination.
+
+use std::collections::HashSet;
+
+use leaf_core::tree::{self, NodeKind};
+use leaf_core::{
+    CoreAction, CoreEvent, Direction, DropPlacement, LeafContent, MonitorId, MonitorTarget, NodeId,
+    Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout, geometry, layout,
+};
+use smithay::backend::input::{
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputTime,
+    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+};
+use smithay::desktop::utils;
+use smithay::desktop::{PopupManager, WindowSurfaceType};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use tracing::{debug, warn};
+
+use crate::input::keybinds;
+use crate::render;
+use crate::state::LeafState;
+
+/// Linux evdev button code for primary (left) mouse button.
+pub const BTN_LEFT: u32 = 0x110;
+/// Linux evdev button code for secondary (right) mouse button.
+pub const BTN_RIGHT: u32 = 0x111;
+/// Linux evdev button code for middle mouse button.
+pub const BTN_MIDDLE: u32 = 0x112;
+
+/// Half-width (in logical px) of the hit-test grab slop around split dividers so
+/// even zero-gap (`1px`) dividers are effortless to grab.
+const DIVIDER_HIT_HALF_WIDTH: i32 = 4;
+
+/// Minimum logical width/height when interactively resizing a floating window.
+const MIN_FLOATING_DIM: i32 = 50;
+
+/// Drop-zone preview state during a tiled `Mod4 + left-drag` reposition gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropPreview {
+    pub target_node_id: NodeId,
+    pub placement: DropPlacement,
+    pub preview_rect: Rect,
+    pub monitor_id: MonitorId,
+}
+
+/// One axis of a tiled `Mod4 + right-drag` split resize.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TiledAxisResize {
+    pub split_id: NodeId,
+    pub split_rect: Rect,
+    pub start_ratio: f32,
+}
+
+/// Active compositor-owned interactive pointer grab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointerGrab {
+    /// Moving a floating window (`Mod4 + left-drag`).
+    MoveFloating {
+        window_id: WindowId,
+        start_pos: Point<f64, Logical>,
+        last_applied_dx: i32,
+        last_applied_dy: i32,
+    },
+    /// Resizing a floating window (`Mod4 + right-drag`).
+    ResizeFloating {
+        window_id: WindowId,
+        start_pos: Point<f64, Logical>,
+        start_rect: Rect,
+        resize_left: bool,
+        resize_top: bool,
+    },
+    /// Dragging a tiled node to reposition it (`Mod4 + left-drag` on a tiled window).
+    RepositionTiled {
+        source_node_id: NodeId,
+        drop_target: Option<DropPreview>,
+    },
+    /// Directly dragging a BSP split divider (left-drag on a divider).
+    SplitDivider {
+        split_id: NodeId,
+        axis: SplitAxis,
+        split_rect: Rect,
+    },
+    /// Resizing tiled split ancestor(s) (`Mod4 + right-drag` on a tiled window).
+    ResizeTiled {
+        h_split: Option<TiledAxisResize>,
+        v_split: Option<TiledAxisResize>,
+        start_pos: Point<f64, Logical>,
+    },
+}
+
+impl PointerGrab {
+    /// Returns `true` if this grab continuously resizes windows and therefore enables
+    /// interactive configure-coalescing.
+    #[must_use]
+    pub const fn is_interactive_resize(&self) -> bool {
+        matches!(
+            self,
+            Self::ResizeFloating { .. } | Self::SplitDivider { .. } | Self::ResizeTiled { .. }
+        )
+    }
+}
+
+/// Result of hit-testing a point in global logical coordinates.
+#[derive(Debug, Clone)]
+pub struct HitTestResult {
+    pub monitor_id: MonitorId,
+    pub window_id: Option<WindowId>,
+    pub surface: Option<(WlSurface, Point<f64, Logical>)>,
+    pub is_popup: bool,
+}
+
+/// Runtime pointer tracking state owned by [`LeafState`].
+#[derive(Debug, Clone, Default)]
+pub struct PointerState {
+    /// Current pointer location in global logical coordinates.
+    pub location: Point<f64, Logical>,
+    /// Active compositor interactive grab, if any.
+    pub grab: Option<PointerGrab>,
+    /// Last hovered window (used to debounce `focus_follows_mouse`).
+    pub last_hovered_window: Option<WindowId>,
+    /// Whether the compositor is currently overriding the cursor shape (e.g. divider hover/grab).
+    pub compositor_cursor_override: bool,
+    /// Pointer button codes whose `Pressed` event was intercepted by the compositor so
+    /// their matching `Released` event is also suppressed (zero button-leak to clients).
+    pub suppressed_buttons: HashSet<u32>,
+}
+
+impl PointerState {
+    /// If a tiled drag-to-reposition drop preview is active on `monitor_id`, return its rect.
+    #[must_use]
+    pub fn drop_preview_rect_for_monitor(&self, monitor_id: MonitorId) -> Option<Rect> {
+        match &self.grab {
+            Some(PointerGrab::RepositionTiled {
+                drop_target: Some(preview),
+                ..
+            }) if preview.monitor_id == monitor_id => Some(preview.preview_rect),
+            _ => None,
+        }
+    }
+}
+
+/// Find the monitor whose full `geometry` contains `pos` (falling back to `focused_monitor`).
+#[must_use]
+pub fn monitor_at(state: &LeafState, pos: Point<f64, Logical>) -> Option<MonitorId> {
+    let px = pos.x.floor() as i32;
+    let py = pos.y.floor() as i32;
+    for (mid, monitor) in &state.core.monitors {
+        let g = monitor.geometry;
+        if px >= g.x && px < g.right() && py >= g.y && py < g.bottom() {
+            return Some(mid);
+        }
+    }
+    state.core.focused_monitor
+}
+
+/// Perform full front-to-back pointer hit-testing at global logical coordinate `pos`.
+///
+/// Respects:
+/// - Unclipped `xdg_popup`s above their parent layer
+/// - Fullscreen + `above_fullscreen` transient dialogs
+/// - Floating windows over tiled/monocle windows
+/// - CSD `window_geometry.loc` surface offsets
+/// - Slot clipping (`content_rect`) so oversized client buffers cannot steal input
+#[must_use]
+pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestResult> {
+    let monitor_id = monitor_at(state, pos)?;
+    let layout = layout::compute_layout(&state.core, monitor_id)?;
+
+    // Case A: Fullscreen active on this monitor's workspace.
+    if let Some((fs_wid, fs_rect)) = layout.fullscreen {
+        let above_fs: Vec<_> = layout
+            .floating
+            .iter()
+            .filter(|f| f.above_fullscreen)
+            .collect();
+
+        // 1. Popups of `above_fullscreen` dialogs.
+        for fl in above_fs.iter().rev() {
+            if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: Some(fl.window_id),
+                    surface: Some(hit),
+                    is_popup: true,
+                });
+            }
+        }
+        // 2. `above_fullscreen` dialogs.
+        for fl in above_fs.iter().rev() {
+            if rect_contains_f64(fl.frame_rect, pos) {
+                let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: Some(fl.window_id),
+                    surface,
+                    is_popup: false,
+                });
+            }
+        }
+        // 3. Popups of fullscreen window.
+        if let Some(hit) = hit_test_window_popups(state, fs_wid, fs_rect, pos) {
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(fs_wid),
+                surface: Some(hit),
+                is_popup: true,
+            });
+        }
+        // 4. Fullscreen window.
+        if rect_contains_f64(fs_rect, pos) {
+            let surface = hit_test_window_surface(state, fs_wid, fs_rect, pos);
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(fs_wid),
+                surface,
+                is_popup: false,
+            });
+        }
+
+        return Some(HitTestResult {
+            monitor_id,
+            window_id: None,
+            surface: None,
+            is_popup: false,
+        });
+    }
+
+    // Case B: Normal (non-fullscreen) composition.
+
+    // 1. Popups of floating windows (topmost first).
+    for fl in layout.floating.iter().rev() {
+        if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(fl.window_id),
+                surface: Some(hit),
+                is_popup: true,
+            });
+        }
+    }
+
+    // 2. Floating windows (topmost first).
+    for fl in layout.floating.iter().rev() {
+        if rect_contains_f64(fl.frame_rect, pos) {
+            let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(fl.window_id),
+                surface,
+                is_popup: false,
+            });
+        }
+    }
+
+    // 3. Monocle or tiled windows (popups first, then window surfaces).
+    if let Some((monocle_wid, monocle_rect)) = layout.monocle_window {
+        if let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos) {
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(monocle_wid),
+                surface: Some(hit),
+                is_popup: true,
+            });
+        }
+        let workarea = state.core.monitors[monitor_id].workarea;
+        if rect_contains_f64(workarea, pos) {
+            let surface = hit_test_window_surface(state, monocle_wid, monocle_rect, pos);
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: Some(monocle_wid),
+                surface,
+                is_popup: false,
+            });
+        }
+    } else {
+        // Dedicated unclipped popup pass for tiled windows.
+        for leaf in &layout.leaves {
+            if let LeafContent::Window(wid) = leaf.content
+                && let Some(hit) = hit_test_window_popups(state, wid, leaf.content_rect, pos)
+            {
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: Some(wid),
+                    surface: Some(hit),
+                    is_popup: true,
+                });
+            }
+        }
+
+        // Tiled windows.
+        for leaf in &layout.leaves {
+            if let LeafContent::Window(wid) = leaf.content
+                && rect_contains_f64(leaf.frame_rect, pos)
+            {
+                let surface = hit_test_window_surface(state, wid, leaf.content_rect, pos);
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: Some(wid),
+                    surface,
+                    is_popup: false,
+                });
+            }
+        }
+    }
+
+    Some(HitTestResult {
+        monitor_id,
+        window_id: None,
+        surface: None,
+        is_popup: false,
+    })
+}
+
+/// Hit-test a window's surface tree, offsetting by `-xdg_surface.window_geometry.loc` and
+/// clipping to `content_rect`.
+fn hit_test_window_surface(
+    state: &LeafState,
+    window_id: WindowId,
+    content_rect: Rect,
+    pos: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    if !rect_contains_f64(content_rect, pos) {
+        return None;
+    }
+    let toplevel = state.mapped_windows.get(&window_id)?;
+    let surface = toplevel.wl_surface();
+    let geo_loc = render::window_geometry_loc(surface);
+    let surface_origin = Point::<f64, Logical>::from((
+        f64::from(content_rect.x - geo_loc.x),
+        f64::from(content_rect.y - geo_loc.y),
+    ));
+    let rel = pos - surface_origin;
+    if let Some((hit_surface, hit_loc)) =
+        utils::under_from_surface_tree(surface, rel, (0, 0), WindowSurfaceType::ALL)
+    {
+        let origin = Point::from((
+            surface_origin.x + f64::from(hit_loc.x),
+            surface_origin.y + f64::from(hit_loc.y),
+        ));
+        return Some((hit_surface, origin));
+    }
+    // Fallback to the toplevel root surface when inside `content_rect` (e.g. headless tests
+    // where a minimal buffer or input region is committed).
+    Some((surface.clone(), surface_origin))
+}
+
+/// Hit-test unclipped `xdg_popup`s owned by `window_id` (front-to-back).
+fn hit_test_window_popups(
+    state: &LeafState,
+    window_id: WindowId,
+    parent_content_rect: Rect,
+    pos: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    let toplevel = state.mapped_windows.get(&window_id)?;
+    let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+    for (popup, popup_rel_loc) in popups.into_iter().rev() {
+        let popup_surface = popup.wl_surface();
+        let popup_geo = popup.geometry();
+        let popup_origin = Point::<f64, Logical>::from((
+            f64::from(parent_content_rect.x + popup_rel_loc.x - popup_geo.loc.x),
+            f64::from(parent_content_rect.y + popup_rel_loc.y - popup_geo.loc.y),
+        ));
+        let rel = pos - popup_origin;
+        if let Some((hit_surface, hit_loc)) =
+            utils::under_from_surface_tree(popup_surface, rel, (0, 0), WindowSurfaceType::ALL)
+        {
+            let origin = Point::from((
+                popup_origin.x + f64::from(hit_loc.x),
+                popup_origin.y + f64::from(hit_loc.y),
+            ));
+            return Some((hit_surface, origin));
+        }
+        // Check popup geometry rect directly if surface input region wasn't populated.
+        let popup_global = Rect::new(
+            parent_content_rect.x + popup_rel_loc.x,
+            parent_content_rect.y + popup_rel_loc.y,
+            popup_geo.size.w.max(1),
+            popup_geo.size.h.max(1),
+        );
+        if rect_contains_f64(popup_global, pos) {
+            return Some((popup_surface.clone(), popup_origin));
+        }
+    }
+    None
+}
+
+/// Hit-test BSP split dividers on `layout` (only when tiled mode is visible and no floating
+/// window covers `pos`).
+#[must_use]
+pub fn hit_test_divider(
+    layout: &WorkspaceLayout,
+    pos: Point<f64, Logical>,
+) -> Option<&SplitDivider> {
+    if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
+        return None;
+    }
+    for fl in &layout.floating {
+        if rect_contains_f64(fl.frame_rect, pos) {
+            return None;
+        }
+    }
+    for div in &layout.dividers {
+        let expanded = match div.axis {
+            SplitAxis::Horizontal => Rect::new(
+                div.rect.x - DIVIDER_HIT_HALF_WIDTH,
+                div.rect.y,
+                div.rect.width + DIVIDER_HIT_HALF_WIDTH * 2,
+                div.rect.height,
+            ),
+            SplitAxis::Vertical => Rect::new(
+                div.rect.x,
+                div.rect.y - DIVIDER_HIT_HALF_WIDTH,
+                div.rect.width,
+                div.rect.height + DIVIDER_HIT_HALF_WIDTH * 2,
+            ),
+        };
+        if rect_contains_f64(expanded, pos) {
+            return Some(div);
+        }
+    }
+    None
+}
+
+/// Compute the drop placement (`Swap` in center 40%, `Split(Direction)` near edges) and
+/// preview rect when dragging a tiled node over `target_rect`.
+#[must_use]
+pub fn compute_drop_placement(
+    target_rect: Rect,
+    pos: Point<f64, Logical>,
+) -> (DropPlacement, Rect) {
+    let w = f64::from(target_rect.width.max(1));
+    let h = f64::from(target_rect.height.max(1));
+    let nx = ((pos.x - f64::from(target_rect.x)) / w).clamp(0.0, 1.0);
+    let ny = ((pos.y - f64::from(target_rect.y)) / h).clamp(0.0, 1.0);
+
+    // Center 40% box => Swap.
+    if (0.3..=0.7).contains(&nx) && (0.3..=0.7).contains(&ny) {
+        return (DropPlacement::Swap, target_rect);
+    }
+
+    let dist_west = nx;
+    let dist_east = 1.0 - nx;
+    let dist_north = ny;
+    let dist_south = 1.0 - ny;
+
+    let min_dist = dist_west.min(dist_east).min(dist_north).min(dist_south);
+    let dir = if (min_dist - dist_west).abs() < f64::EPSILON {
+        Direction::West
+    } else if (min_dist - dist_east).abs() < f64::EPSILON {
+        Direction::East
+    } else if (min_dist - dist_north).abs() < f64::EPSILON {
+        Direction::North
+    } else {
+        Direction::South
+    };
+
+    let (first, second) = match dir.split_axis() {
+        SplitAxis::Horizontal => target_rect.split_horizontal(0.5),
+        SplitAxis::Vertical => target_rect.split_vertical(0.5),
+    };
+    let preview = if dir.is_first_child() { first } else { second };
+    (DropPlacement::Split(dir), preview.clamp_min_one())
+}
+
+/// Handle a relative pointer motion event from a backend (e.g. `libinput`).
+pub fn handle_pointer_motion<B: InputBackend>(state: &mut LeafState, event: B::PointerMotionEvent) {
+    let delta = event.delta();
+    let new_loc = clamp_pointer_to_outputs(
+        state,
+        Point::from((
+            state.pointer.location.x + delta.x,
+            state.pointer.location.y + delta.y,
+        )),
+    );
+    let time = event.time();
+    let delta_unaccel = event.delta_unaccel();
+
+    handle_pointer_motion_at(state, new_loc, time);
+
+    if state.pointer.grab.is_none()
+        && let Some(pointer) = state.seat.get_pointer()
+        && let Some(hit) = hit_test(state, new_loc)
+    {
+        pointer.relative_motion(
+            state,
+            hit.surface,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                time,
+            },
+        );
+    }
+}
+
+/// Handle an absolute pointer motion event from a backend (e.g. `winit`).
+pub fn handle_pointer_motion_absolute<B: InputBackend>(
+    state: &mut LeafState,
+    event: B::PointerMotionAbsoluteEvent,
+    output_monitor: Option<MonitorId>,
+) {
+    let monitor_id = output_monitor.or(state.core.focused_monitor);
+    let Some(monitor) = monitor_id.and_then(|mid| state.core.monitors.get(mid)) else {
+        return;
+    };
+    let g = monitor.geometry;
+    let pos = event.position_transformed((g.width, g.height).into());
+    let global_pos = Point::from((f64::from(g.x) + pos.x, f64::from(g.y) + pos.y));
+    handle_pointer_motion_at(state, global_pos, event.time());
+}
+
+/// Process pointer motion to global logical coordinate `location` (used by backends & tests).
+pub fn handle_pointer_motion_at(
+    state: &mut LeafState,
+    location: Point<f64, Logical>,
+    time: InputTime,
+) {
+    state.pointer.location = location;
+
+    if state.pointer.grab.is_some() {
+        update_active_grab(state, location);
+        return;
+    }
+
+    // Update divider hover cursor shape.
+    update_hover_cursor(state, location);
+
+    // Hit-test for `focus_follows_mouse` and client pointer forwarding.
+    let hit = hit_test(state, location);
+    if state.config.general.focus_follows_mouse
+        && let Some(ref hit) = hit
+        && let Some(wid) = hit.window_id
+        && state.pointer.last_hovered_window != Some(wid)
+    {
+        state.pointer.last_hovered_window = Some(wid);
+        if state.core.derived_focused_window() != Some(wid) {
+            state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+        }
+    } else if let Some(ref hit) = hit {
+        state.pointer.last_hovered_window = hit.window_id;
+    }
+
+    if let Some(pointer) = state.seat.get_pointer() {
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = hit.and_then(|h| h.surface);
+        pointer.motion(
+            state,
+            under,
+            &MotionEvent {
+                location,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(state);
+    }
+}
+
+/// Handle a pointer button event from a backend.
+pub fn handle_pointer_button<B: InputBackend>(state: &mut LeafState, event: B::PointerButtonEvent) {
+    handle_pointer_button_raw(state, event.button_code(), event.state(), event.time());
+}
+
+/// Process a pointer button press/release by raw evdev button code (used by backends & tests).
+pub fn handle_pointer_button_raw(
+    state: &mut LeafState,
+    button: u32,
+    button_state: ButtonState,
+    time: InputTime,
+) {
+    let pos = state.pointer.location;
+
+    if button_state == ButtonState::Released {
+        if state.pointer.suppressed_buttons.remove(&button) {
+            if state.pointer.grab.is_some() {
+                finish_active_grab(state);
+            }
+            return;
+        }
+        if state.pointer.grab.is_some() {
+            finish_active_grab(state);
+            return;
+        }
+    }
+
+    if button_state == ButtonState::Pressed {
+        let floating_mod_held = is_floating_modifier_held(state);
+
+        // 1. `Mod4 + left-drag` or `Mod4 + right-drag` interactive window manipulation.
+        if floating_mod_held && (button == BTN_LEFT || button == BTN_RIGHT) {
+            state.pointer.suppressed_buttons.insert(button);
+            if let Some(hit) = hit_test(state, pos)
+                && let Some(wid) = hit.window_id
+            {
+                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+                let _ = try_start_mod_drag(state, wid, hit.monitor_id, button, pos);
+            }
+            return;
+        }
+
+        // 2. Direct split-divider drag (left button on a divider, no modifier needed).
+        if button == BTN_LEFT && try_start_divider_drag(state, pos) {
+            state.pointer.suppressed_buttons.insert(button);
+            return;
+        }
+
+        // 3. Normal click-to-focus.
+        if let Some(hit) = hit_test(state, pos) {
+            if !hit.is_popup && state.focus_arbiter.popup_grab_surface.is_some() {
+                state.focus_arbiter.popup_grab_surface = None;
+                state.reevaluate_focus();
+            }
+            if let Some(wid) = hit.window_id {
+                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+            } else if state.core.focused_monitor != Some(hit.monitor_id)
+                && let Some(mon_name) = state
+                    .core
+                    .monitors
+                    .get(hit.monitor_id)
+                    .map(|m| m.output_name.clone())
+            {
+                let _ = state.apply_core_action(CoreAction::FocusMonitor {
+                    target: MonitorTarget::Name(mon_name),
+                });
+            }
+        }
+    }
+
+    // Forward button event to the focused Wayland client pointer surface.
+    if let Some(pointer) = state.seat.get_pointer() {
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.button(
+            state,
+            &ButtonEvent {
+                button,
+                state: button_state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(state);
+    }
+}
+
+/// Handle a pointer scroll/axis event from a backend.
+pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+
+    let source = event.source();
+    let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
+        event
+            .amount_v120(Axis::Horizontal)
+            .map_or(0.0, |v| v * 15.0 / 120.0)
+    });
+    let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
+        event
+            .amount_v120(Axis::Vertical)
+            .map_or(0.0, |v| v * 15.0 / 120.0)
+    });
+
+    let mut frame = AxisFrame::new(event.time()).source(source);
+    if horizontal_amount != 0.0 {
+        frame = frame.value(Axis::Horizontal, horizontal_amount);
+        if let Some(discrete) = event.amount_v120(Axis::Horizontal) {
+            frame = frame.v120(Axis::Horizontal, discrete as i32);
+        }
+    } else if source == AxisSource::Finger {
+        frame = frame.stop(Axis::Horizontal);
+    }
+    if vertical_amount != 0.0 {
+        frame = frame.value(Axis::Vertical, vertical_amount);
+        if let Some(discrete) = event.amount_v120(Axis::Vertical) {
+            frame = frame.v120(Axis::Vertical, discrete as i32);
+        }
+    } else if source == AxisSource::Finger {
+        frame = frame.stop(Axis::Vertical);
+    }
+
+    pointer.axis(state, frame);
+    pointer.frame(state);
+}
+
+/// Check if the configured `floating_modifier` (with `--nested-mod` remapping) is held.
+fn is_floating_modifier_held(state: &LeafState) -> bool {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return false;
+    };
+    let mods = keyboard.modifier_state();
+    let target_mod =
+        keybinds::effective_modifier(state.config.general.floating_modifier, state.nested_mod);
+    keybinds::modifier_is_active(&mods, target_mod)
+}
+
+/// Attempt to start a direct split-divider drag at `pos`.
+fn try_start_divider_drag(state: &mut LeafState, pos: Point<f64, Logical>) -> bool {
+    let Some(monitor_id) = monitor_at(state, pos) else {
+        return false;
+    };
+    let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+        return false;
+    };
+    let Some(divider) = hit_test_divider(&layout, pos) else {
+        return false;
+    };
+    let split_id = divider.node_id;
+    let axis = divider.axis;
+
+    let Some(monitor) = state.core.monitors.get(monitor_id) else {
+        return false;
+    };
+    let workarea = monitor.workarea;
+    let Some(root) = state
+        .core
+        .workspaces
+        .get(monitor.active_workspace)
+        .and_then(|ws| ws.root)
+    else {
+        return false;
+    };
+    let Some(split_rect) = tree::node_rect_in_tree(&state.core.nodes, root, workarea, split_id)
+    else {
+        return false;
+    };
+
+    debug!("starting direct split-divider drag on {split_id:?} ({axis:?})");
+    state.interactive_resize_active = true;
+    state.pointer.grab = Some(PointerGrab::SplitDivider {
+        split_id,
+        axis,
+        split_rect,
+    });
+    let icon = match axis {
+        SplitAxis::Horizontal => CursorIcon::ColResize,
+        SplitAxis::Vertical => CursorIcon::RowResize,
+    };
+    set_compositor_cursor(state, icon);
+    true
+}
+
+/// Attempt to start a `Mod4 + left-drag` or `Mod4 + right-drag` grab on `window_id`.
+fn try_start_mod_drag(
+    state: &mut LeafState,
+    window_id: WindowId,
+    monitor_id: MonitorId,
+    button: u32,
+    pos: Point<f64, Logical>,
+) -> bool {
+    let Some(win) = state.core.windows.get(window_id) else {
+        return false;
+    };
+    let is_floating = win.floating;
+    let start_floating_rect = win.floating_rect;
+    let ws_id = win.workspace;
+
+    if is_floating {
+        if button == BTN_LEFT {
+            debug!("starting floating move grab on {window_id:?}");
+            state.pointer.grab = Some(PointerGrab::MoveFloating {
+                window_id,
+                start_pos: pos,
+                last_applied_dx: 0,
+                last_applied_dy: 0,
+            });
+            set_compositor_cursor(state, CursorIcon::Grabbing);
+            return true;
+        }
+        if button == BTN_RIGHT {
+            let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+                return false;
+            };
+            let frame_rect = layout
+                .floating
+                .iter()
+                .find(|f| f.window_id == window_id)
+                .map_or(start_floating_rect, |f| f.frame_rect);
+            let center_x = f64::from(frame_rect.x) + f64::from(frame_rect.width) / 2.0;
+            let center_y = f64::from(frame_rect.y) + f64::from(frame_rect.height) / 2.0;
+            let resize_left = pos.x < center_x;
+            let resize_top = pos.y < center_y;
+
+            debug!("starting floating resize grab on {window_id:?}");
+            state.interactive_resize_active = true;
+            state.pointer.grab = Some(PointerGrab::ResizeFloating {
+                window_id,
+                start_pos: pos,
+                start_rect: start_floating_rect,
+                resize_left,
+                resize_top,
+            });
+            let icon = match (resize_left, resize_top) {
+                (true, true) | (false, false) => CursorIcon::NwseResize,
+                (true, false) | (false, true) => CursorIcon::NeswResize,
+            };
+            set_compositor_cursor(state, icon);
+            return true;
+        }
+        return false;
+    }
+
+    // Tiled window: find its leaf node in the layout.
+    let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+        return false;
+    };
+    if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
+        return false;
+    }
+    let Some(leaf) = layout
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(window_id))
+    else {
+        return false;
+    };
+    let node_id = leaf.node_id;
+
+    if button == BTN_LEFT {
+        debug!("starting tiled reposition drag on {node_id:?}");
+        state.pointer.grab = Some(PointerGrab::RepositionTiled {
+            source_node_id: node_id,
+            drop_target: None,
+        });
+        set_compositor_cursor(state, CursorIcon::Grabbing);
+        return true;
+    }
+
+    if button == BTN_RIGHT {
+        let Some(monitor) = state.core.monitors.get(monitor_id) else {
+            return false;
+        };
+        let workarea = monitor.workarea;
+        let Some(root) = state.core.workspaces.get(ws_id).and_then(|ws| ws.root) else {
+            return false;
+        };
+
+        let h_split = find_ancestor_split(state, root, workarea, node_id, SplitAxis::Horizontal);
+        let v_split = find_ancestor_split(state, root, workarea, node_id, SplitAxis::Vertical);
+        if h_split.is_none() && v_split.is_none() {
+            return false;
+        }
+
+        debug!("starting tiled split resize grab on {node_id:?}");
+        state.interactive_resize_active = true;
+        state.pointer.grab = Some(PointerGrab::ResizeTiled {
+            h_split,
+            v_split,
+            start_pos: pos,
+        });
+        let icon = match (h_split.is_some(), v_split.is_some()) {
+            (true, true) => CursorIcon::Move,
+            (true, false) => CursorIcon::ColResize,
+            (false, true) => CursorIcon::RowResize,
+            (false, false) => CursorIcon::Default,
+        };
+        set_compositor_cursor(state, icon);
+        return true;
+    }
+
+    false
+}
+
+/// Walk up from `node_id` to find the nearest ancestor `Split` matching `target_axis`.
+fn find_ancestor_split(
+    state: &LeafState,
+    root: NodeId,
+    workarea: Rect,
+    node_id: NodeId,
+    target_axis: SplitAxis,
+) -> Option<TiledAxisResize> {
+    let mut cur = state.core.nodes.get(node_id)?.parent;
+    while let Some(pid) = cur {
+        let node = state.core.nodes.get(pid)?;
+        if let NodeKind::Split { axis, ratio, .. } = node.kind
+            && axis == target_axis
+        {
+            let split_rect = tree::node_rect_in_tree(&state.core.nodes, root, workarea, pid)?;
+            return Some(TiledAxisResize {
+                split_id: pid,
+                split_rect,
+                start_ratio: ratio,
+            });
+        }
+        cur = node.parent;
+    }
+    None
+}
+
+/// Update an in-progress interactive grab on pointer motion.
+fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>) {
+    let Some(grab) = state.pointer.grab.clone() else {
+        return;
+    };
+
+    match grab {
+        PointerGrab::MoveFloating {
+            window_id,
+            start_pos,
+            last_applied_dx,
+            last_applied_dy,
+        } => {
+            let total_dx = (pos.x - start_pos.x).round() as i32;
+            let total_dy = (pos.y - start_pos.y).round() as i32;
+            let step_dx = total_dx - last_applied_dx;
+            let step_dy = total_dy - last_applied_dy;
+            if step_dx != 0 || step_dy != 0 {
+                if let Err(err) = state.apply_core_action(CoreAction::MoveFloating {
+                    window_id,
+                    dx: step_dx,
+                    dy: step_dy,
+                }) {
+                    warn!("MoveFloating grab failed: {err}");
+                }
+                if let Some(PointerGrab::MoveFloating {
+                    last_applied_dx: dx_ref,
+                    last_applied_dy: dy_ref,
+                    ..
+                }) = state.pointer.grab.as_mut()
+                {
+                    *dx_ref = total_dx;
+                    *dy_ref = total_dy;
+                }
+            }
+        }
+        PointerGrab::ResizeFloating {
+            window_id,
+            start_pos,
+            start_rect,
+            resize_left,
+            resize_top,
+        } => {
+            let dx = (pos.x - start_pos.x).round() as i32;
+            let dy = (pos.y - start_pos.y).round() as i32;
+            let min_w = MIN_FLOATING_DIM.min(start_rect.width.max(1));
+            let min_h = MIN_FLOATING_DIM.min(start_rect.height.max(1));
+
+            let (new_x, new_w) = if resize_left {
+                let w = (start_rect.width - dx).max(min_w);
+                let x = start_rect.right() - w;
+                (x, w)
+            } else {
+                (start_rect.x, (start_rect.width + dx).max(min_w))
+            };
+            let (new_y, new_h) = if resize_top {
+                let h = (start_rect.height - dy).max(min_h);
+                let y = start_rect.bottom() - h;
+                (y, h)
+            } else {
+                (start_rect.y, (start_rect.height + dy).max(min_h))
+            };
+
+            let new_rect = Rect::new(new_x, new_y, new_w, new_h);
+            if let Err(err) = state.apply_core_action(CoreAction::SetFloatingRect {
+                window_id,
+                rect: new_rect,
+            }) {
+                warn!("SetFloatingRect grab failed: {err}");
+            }
+        }
+        PointerGrab::SplitDivider {
+            split_id,
+            axis,
+            split_rect,
+        } => {
+            let raw_ratio = match axis {
+                SplitAxis::Horizontal => {
+                    (pos.x - f64::from(split_rect.x)) / f64::from(split_rect.width.max(1))
+                }
+                SplitAxis::Vertical => {
+                    (pos.y - f64::from(split_rect.y)) / f64::from(split_rect.height.max(1))
+                }
+            };
+            let ratio = geometry::clamp_ratio(raw_ratio as f32);
+            if let Err(err) = state.apply_core_action(CoreAction::SetSplitRatio { split_id, ratio })
+            {
+                warn!("SetSplitRatio divider grab failed: {err}");
+            }
+        }
+        PointerGrab::ResizeTiled {
+            h_split,
+            v_split,
+            start_pos,
+        } => {
+            if let Some(h) = h_split {
+                let delta = (pos.x - start_pos.x) / f64::from(h.split_rect.width.max(1));
+                let ratio = geometry::clamp_ratio(h.start_ratio + delta as f32);
+                let _ = state.apply_core_action(CoreAction::SetSplitRatio {
+                    split_id: h.split_id,
+                    ratio,
+                });
+            }
+            if let Some(v) = v_split {
+                let delta = (pos.y - start_pos.y) / f64::from(v.split_rect.height.max(1));
+                let ratio = geometry::clamp_ratio(v.start_ratio + delta as f32);
+                let _ = state.apply_core_action(CoreAction::SetSplitRatio {
+                    split_id: v.split_id,
+                    ratio,
+                });
+            }
+        }
+        PointerGrab::RepositionTiled {
+            source_node_id,
+            drop_target: prev_target,
+        } => {
+            let new_target = compute_tiled_drop_target(state, source_node_id, pos);
+            if new_target != prev_target {
+                if let Some(prev) = prev_target {
+                    state.redraw_requested.insert(prev.monitor_id);
+                }
+                if let Some(next) = new_target {
+                    state.redraw_requested.insert(next.monitor_id);
+                }
+                if let Some(PointerGrab::RepositionTiled { drop_target, .. }) =
+                    state.pointer.grab.as_mut()
+                {
+                    *drop_target = new_target;
+                }
+            }
+        }
+    }
+}
+
+/// Compute the candidate [`DropPreview`] under `pos` for a tiled reposition drag.
+fn compute_tiled_drop_target(
+    state: &LeafState,
+    source_node_id: NodeId,
+    pos: Point<f64, Logical>,
+) -> Option<DropPreview> {
+    let monitor_id = monitor_at(state, pos)?;
+    let layout = layout::compute_layout(&state.core, monitor_id)?;
+    if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
+        return None;
+    }
+    for leaf in &layout.leaves {
+        if leaf.node_id != source_node_id && rect_contains_f64(leaf.frame_rect, pos) {
+            let (placement, preview_rect) = compute_drop_placement(leaf.frame_rect, pos);
+            return Some(DropPreview {
+                target_node_id: leaf.node_id,
+                placement,
+                preview_rect,
+                monitor_id,
+            });
+        }
+    }
+    None
+}
+
+/// Cancel an active interactive grab without applying any drop action (e.g. on focus loss
+/// or when the grabbed window/split is destroyed mid-drag).
+pub fn cancel_active_grab(state: &mut LeafState) {
+    let Some(grab) = state.pointer.grab.take() else {
+        return;
+    };
+
+    let was_resize = grab.is_interactive_resize();
+    if let PointerGrab::RepositionTiled {
+        drop_target: Some(preview),
+        ..
+    } = grab
+    {
+        state.redraw_requested.insert(preview.monitor_id);
+    }
+
+    if was_resize {
+        state.interactive_resize_active = false;
+        state.flush_coalesced_configures();
+    }
+
+    clear_compositor_cursor(state);
+    update_hover_cursor(state, state.pointer.location);
+}
+
+/// Cancel the active pointer grab if its target window or BSP node no longer exists in `leaf-core`.
+pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
+    let invalid = match &state.pointer.grab {
+        None => return,
+        Some(
+            PointerGrab::MoveFloating { window_id, .. }
+            | PointerGrab::ResizeFloating { window_id, .. },
+        ) => !state
+            .core
+            .windows
+            .get(*window_id)
+            .is_some_and(|w| w.floating),
+        Some(PointerGrab::RepositionTiled { source_node_id, .. }) => {
+            !state.core.nodes.contains_key(*source_node_id)
+        }
+        Some(PointerGrab::SplitDivider { split_id, .. }) => !matches!(
+            state.core.nodes.get(*split_id).map(|n| &n.kind),
+            Some(NodeKind::Split { .. })
+        ),
+        Some(PointerGrab::ResizeTiled {
+            h_split, v_split, ..
+        }) => {
+            let h_invalid = h_split.is_some_and(|s| {
+                !matches!(
+                    state.core.nodes.get(s.split_id).map(|n| &n.kind),
+                    Some(NodeKind::Split { .. })
+                )
+            });
+            let v_invalid = v_split.is_some_and(|s| {
+                !matches!(
+                    state.core.nodes.get(s.split_id).map(|n| &n.kind),
+                    Some(NodeKind::Split { .. })
+                )
+            });
+            h_invalid || v_invalid
+        }
+    };
+
+    if invalid {
+        cancel_active_grab(state);
+    }
+}
+
+/// Complete an active interactive grab on button release.
+fn finish_active_grab(state: &mut LeafState) {
+    let Some(grab) = state.pointer.grab.take() else {
+        return;
+    };
+
+    let was_resize = grab.is_interactive_resize();
+
+    if let PointerGrab::RepositionTiled {
+        source_node_id,
+        drop_target: Some(preview),
+    } = grab
+    {
+        state.redraw_requested.insert(preview.monitor_id);
+        if let Err(err) = state.apply_core_action(CoreAction::RepositionNode {
+            source: source_node_id,
+            target: preview.target_node_id,
+            placement: preview.placement,
+        }) {
+            warn!("RepositionNode drop failed: {err}");
+        }
+    }
+
+    if was_resize {
+        state.interactive_resize_active = false;
+        state.flush_coalesced_configures();
+    }
+
+    clear_compositor_cursor(state);
+    update_hover_cursor(state, state.pointer.location);
+}
+
+/// Update `state.cursor_status` when hovering over (or leaving) a split divider.
+fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
+    if let Some(monitor_id) = monitor_at(state, pos)
+        && let Some(layout) = layout::compute_layout(&state.core, monitor_id)
+        && let Some(divider) = hit_test_divider(&layout, pos)
+    {
+        let icon = match divider.axis {
+            SplitAxis::Horizontal => CursorIcon::ColResize,
+            SplitAxis::Vertical => CursorIcon::RowResize,
+        };
+        set_compositor_cursor(state, icon);
+        return;
+    }
+
+    if state.pointer.compositor_cursor_override {
+        clear_compositor_cursor(state);
+    }
+}
+
+fn set_compositor_cursor(state: &mut LeafState, icon: CursorIcon) {
+    state.pointer.compositor_cursor_override = true;
+    state.cursor_status = CursorImageStatus::Named(icon);
+}
+
+fn clear_compositor_cursor(state: &mut LeafState) {
+    state.pointer.compositor_cursor_override = false;
+    state.cursor_status = state.client_cursor_status.clone();
+}
+
+fn rect_contains_f64(rect: Rect, pos: Point<f64, Logical>) -> bool {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    let right = f64::from(rect.right());
+    let bottom = f64::from(rect.bottom());
+    pos.x >= x && pos.x < right && pos.y >= y && pos.y < bottom
+}
+
+fn clamp_pointer_to_outputs(state: &LeafState, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+    if state.core.monitors.is_empty() {
+        return pos;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for (_, mon) in &state.core.monitors {
+        min_x = min_x.min(mon.geometry.x);
+        min_y = min_y.min(mon.geometry.y);
+        max_x = max_x.max(mon.geometry.right());
+        max_y = max_y.max(mon.geometry.bottom());
+    }
+    Point::from((
+        pos.x
+            .clamp(f64::from(min_x), f64::from((max_x - 1).max(min_x))),
+        pos.y
+            .clamp(f64::from(min_y), f64::from((max_y - 1).max(min_y))),
+    ))
+}

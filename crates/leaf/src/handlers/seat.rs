@@ -24,7 +24,10 @@ impl SeatHandler for LeafState {
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.cursor_status = image;
+        self.client_cursor_status = image.clone();
+        if !self.pointer.compositor_cursor_override {
+            self.cursor_status = image;
+        }
     }
 }
 

@@ -11,11 +11,12 @@ use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+    Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
     XdgShellState, XdgToplevelSurfaceData,
 };
 use tracing::warn;
 
+use crate::input::pointer;
 use crate::state::{LeafState, PendingToplevel};
 
 impl XdgShellHandler for LeafState {
@@ -39,7 +40,10 @@ impl XdgShellHandler for LeafState {
         self.pending_toplevels.remove(&id);
         if let Some(win_id) = self.surface_to_window.remove(&id) {
             self.mapped_windows.remove(&win_id);
+            self.in_flight_configures.remove(&win_id);
+            self.coalesced_configures.remove(&win_id);
             self.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
+            pointer::cancel_grab_if_invalidated(self);
         }
     }
 
@@ -123,6 +127,10 @@ impl XdgShellHandler for LeafState {
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         sync_window_meta_update(self, &surface);
+    }
+
+    fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
+        self.on_ack_configure(&surface, configure);
     }
 }
 

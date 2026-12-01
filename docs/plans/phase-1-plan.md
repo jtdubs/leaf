@@ -53,7 +53,7 @@ Operational work plan for **Phase 1** of [docs/roadmap.md](../roadmap.md): build
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/leaf-renderer-winit`
 
-- [ ] **Batch 3: Input, Mode-Capable Keybinding Engine & Interactive Pointer Move/Resize**
+- [x] **Batch 3: Input, Mode-Capable Keybinding Engine & Interactive Pointer Move/Resize**
   - **Scope & Primary Files**:
     - `crates/leaf/src/input/keybinds.rs` — mode-capable keybinding engine (`"default"` chords, persistent `enter-mode`, `one-shot=#true` leaders auto-returning to `"default"` with `IpcEvent::ModeChanged`, `--nested-mod` modifier remapping, XKB keymap setup from `Config.input.keyboard`).
     - `crates/leaf/src/input/mod.rs` — `ShellAction` dispatcher (`Core` → `leaf_core::State::apply`, `Spawn` with `WAYLAND_DISPLAY` + `LEAF_SOCKET` env, `EnterMode`, `Exit`, `OutputEnable`/`OutputDisable`, `ReloadConfig` hook).

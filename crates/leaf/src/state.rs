@@ -6,13 +6,13 @@ use std::collections::{HashMap, HashSet};
 use calloop::LoopHandle;
 use leaf_config::{Config, Modifier};
 use leaf_core::{
-    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, LeafContent, MonitorId, Rect, State,
-    WindowId, compute_layout,
+    CoreAction, CoreError, CoreEvent, Effect, LeafContent, MonitorId, Rect, State, WindowId,
+    compute_layout,
 };
+use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::desktop::PopupManager;
-use smithay::input::keyboard::XkbConfig;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -23,7 +23,7 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{SERIAL_COUNTER, Transform};
+use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState, ImportNotifier};
@@ -31,11 +31,13 @@ use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
-use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
+use smithay::wayland::shell::xdg::{Configure, ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use tracing::{debug, warn};
 
+use crate::input::keybinds::{self, KeybindEngine};
+use crate::input::pointer::PointerState;
 use crate::render::geometry;
 
 /// Per-client Wayland state attached to every connected `wayland_server::Client`.
@@ -87,6 +89,15 @@ impl ShellFocusArbiter {
     }
 }
 
+/// Queued `xdg_toplevel` configure parameters held during interactive resize coalescing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingConfigure {
+    pub rect: Rect,
+    pub tiled: bool,
+    pub fullscreen: bool,
+    pub activated: bool,
+}
+
 /// Main Smithay compositor state bridging Wayland protocols and pure `leaf-core`.
 pub struct LeafState {
     pub core: State,
@@ -118,13 +129,27 @@ pub struct LeafState {
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
     pub output_globals: HashMap<MonitorId, GlobalId>,
+    pub output_enabled_overrides: HashMap<String, bool>,
+
+    // Input, keybinding modes & pointer tracking
+    pub keybinds: KeybindEngine,
+    pub pointer: PointerState,
+
+    // Interactive resize configure-coalescing (at most one pending configure in flight per window)
+    pub interactive_resize_active: bool,
+    pub in_flight_configures: HashMap<WindowId, Serial>,
+    pub coalesced_configures: HashMap<WindowId, PendingConfigure>,
 
     // Shell focus arbitration & runtime bookkeeping
     pub focus_arbiter: ShellFocusArbiter,
     pub cursor_status: CursorImageStatus,
+    pub client_cursor_status: CursorImageStatus,
     pub redraw_requested: HashSet<MonitorId>,
-    pub ipc_events: Vec<CoreIpcEvent>,
+    pub ipc_events: Vec<IpcEvent>,
+    pub wayland_display: Option<String>,
+    pub leaf_socket: Option<String>,
     pub nested_mod: Option<Modifier>,
+    pub reload_requested: bool,
     /// When `true` (active GL backend), `zwp_linux_dmabuf_v1` imports are queued in
     /// `pending_dmabuf_imports` so the backend can validate them via `GlesRenderer::import_dmabuf`.
     pub defer_dmabuf_import: bool,
@@ -153,7 +178,12 @@ impl LeafState {
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
-        if let Err(err) = seat.add_keyboard(XkbConfig::default(), 200, 25) {
+        let xkb_cfg = keybinds::xkb_config_from_keyboard(&config.input.keyboard);
+        if let Err(err) = seat.add_keyboard(
+            xkb_cfg,
+            config.input.keyboard.repeat_delay,
+            config.input.keyboard.repeat_rate,
+        ) {
             warn!("failed to initialize seat keyboard: {err}");
         }
         seat.add_pointer();
@@ -192,14 +222,36 @@ impl LeafState {
             surface_to_window: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
+            output_enabled_overrides: HashMap::new(),
+            keybinds: KeybindEngine::default(),
+            pointer: PointerState::default(),
+            interactive_resize_active: false,
+            in_flight_configures: HashMap::new(),
+            coalesced_configures: HashMap::new(),
             focus_arbiter: ShellFocusArbiter::default(),
             cursor_status: CursorImageStatus::default_named(),
+            client_cursor_status: CursorImageStatus::default_named(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),
+            wayland_display: None,
+            leaf_socket: None,
             nested_mod: None,
+            reload_requested: false,
             defer_dmabuf_import: false,
             pending_dmabuf_imports: Vec::new(),
             running: true,
+        }
+    }
+
+    /// Update the active keybinding mode and emit [`IpcEvent::ModeChanged`] if it changed.
+    pub fn set_keybind_mode(&mut self, mode: String) {
+        if self.keybinds.current_mode != mode {
+            debug!(
+                "keybinding mode changed: '{}' -> '{}'",
+                self.keybinds.current_mode, mode
+            );
+            self.keybinds.current_mode = mode.clone();
+            self.ipc_events.push(IpcEvent::ModeChanged { mode });
         }
     }
 
@@ -343,7 +395,7 @@ impl LeafState {
                     self.reevaluate_focus();
                 }
                 Effect::EmitIpcEvent(event) => {
-                    self.ipc_events.push(event);
+                    self.ipc_events.push(IpcEvent::from(event));
                 }
                 Effect::RequestRedraw { monitor_id } => {
                     self.redraw_requested.insert(monitor_id);
@@ -352,7 +404,9 @@ impl LeafState {
         }
     }
 
-    /// Apply a `ConfigureWindow` effect to the corresponding `xdg_toplevel`.
+    /// Apply a `ConfigureWindow` effect to the corresponding `xdg_toplevel`, coalescing
+    /// intermediate configures during interactive pointer resize so at most one configure
+    /// is in flight per window.
     fn configure_window(
         &mut self,
         id: WindowId,
@@ -361,6 +415,21 @@ impl LeafState {
         fullscreen: bool,
         activated: bool,
     ) {
+        let cfg = PendingConfigure {
+            rect,
+            tiled,
+            fullscreen,
+            activated,
+        };
+        if self.interactive_resize_active && self.in_flight_configures.contains_key(&id) {
+            self.coalesced_configures.insert(id, cfg);
+            return;
+        }
+        self.send_window_configure(id, cfg);
+    }
+
+    /// Send an `xdg_toplevel` configure immediately and track its serial if sent.
+    fn send_window_configure(&mut self, id: WindowId, cfg: PendingConfigure) {
         let Some(toplevel) = self.mapped_windows.get(&id).cloned() else {
             return;
         };
@@ -377,14 +446,14 @@ impl LeafState {
         // Sync output membership and `wp_fractional_scale_v1` preferred scale.
         self.sync_surface_output(toplevel.wl_surface(), host_monitor);
 
-        let clamped = rect.clamp_min_one();
+        let clamped = cfg.rect.clamp_min_one();
         toplevel.with_pending_state(|state| {
             state.size = Some((clamped.width, clamped.height).into());
             state.bounds = bounds.map(|b| (b.width, b.height).into());
             if state.decoration_mode.is_none() {
                 state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
             }
-            if tiled {
+            if cfg.tiled {
                 state.states.set(xdg_toplevel::State::TiledLeft);
                 state.states.set(xdg_toplevel::State::TiledRight);
                 state.states.set(xdg_toplevel::State::TiledTop);
@@ -395,22 +464,61 @@ impl LeafState {
                 state.states.unset(xdg_toplevel::State::TiledTop);
                 state.states.unset(xdg_toplevel::State::TiledBottom);
             }
-            if fullscreen {
+            if cfg.fullscreen {
                 state.states.set(xdg_toplevel::State::Fullscreen);
             } else {
                 state.states.unset(xdg_toplevel::State::Fullscreen);
             }
-            if activated {
+            if cfg.activated {
                 state.states.set(xdg_toplevel::State::Activated);
             } else {
                 state.states.unset(xdg_toplevel::State::Activated);
             }
         });
 
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+        let sent_serial = if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure()
         } else {
-            toplevel.send_configure();
+            Some(toplevel.send_configure())
+        };
+
+        if self.interactive_resize_active
+            && let Some(serial) = sent_serial
+        {
+            self.in_flight_configures.insert(id, serial);
+        }
+    }
+
+    /// Handle client `xdg_surface.ack_configure`: clear in-flight tracking and send any
+    /// coalesced interactive-resize configure waiting for this window.
+    pub fn on_ack_configure(&mut self, surface: &WlSurface, configure: Configure) {
+        let Configure::Toplevel(toplevel_cfg) = configure else {
+            return;
+        };
+        let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
+            return;
+        };
+
+        let acked_in_flight = self
+            .in_flight_configures
+            .get(&win_id)
+            .is_some_and(|&sent| toplevel_cfg.serial >= sent);
+        if acked_in_flight {
+            self.in_flight_configures.remove(&win_id);
+            if let Some(coalesced) = self.coalesced_configures.remove(&win_id) {
+                self.send_window_configure(win_id, coalesced);
+            }
+        }
+    }
+
+    /// Flush all coalesced configures and clear in-flight tracking (called when an
+    /// interactive resize gesture finishes or is cancelled).
+    pub fn flush_coalesced_configures(&mut self) {
+        self.in_flight_configures.clear();
+        let pending: Vec<(WindowId, PendingConfigure)> =
+            self.coalesced_configures.drain().collect();
+        for (id, cfg) in pending {
+            self.send_window_configure(id, cfg);
         }
     }
 
