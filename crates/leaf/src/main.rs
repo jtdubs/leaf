@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use leaf::backend::winit;
+use leaf::backend::{udev, winit};
 use leaf::logging;
 use leaf_config::{Config, Modifier, load_from_path};
 use miette::Report;
@@ -149,11 +149,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         SelectedBackend::Drm => {
-            error!(
-                "native DRM/TTY backend is not yet wired (scheduled for Phase 2 Batch 2); \
-                 run inside a Wayland/X11 session with `--backend winit` for nested testing"
-            );
-            ExitCode::FAILURE
+            if let Err(err) = udev::run_udev(config, config_path) {
+                error!("leaf DRM/udev backend exited with error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
     }
 }

@@ -28,7 +28,7 @@ use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState, ImportNotifier};
+use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -299,6 +299,16 @@ impl LeafState {
         let global = self
             .dmabuf_state
             .create_global::<Self>(&self.display_handle, formats);
+        self.dmabuf_global = Some(global);
+        self.defer_dmabuf_import = true;
+    }
+
+    /// Advertise `zwp_linux_dmabuf_v1` v4 with default `DmabufFeedback` (scanout + render
+    /// tranches) and enable deferred EGL import validation.
+    pub fn init_dmabuf_global_with_feedback(&mut self, feedback: &DmabufFeedback) {
+        let global = self
+            .dmabuf_state
+            .create_global_with_default_feedback::<Self>(&self.display_handle, feedback);
         self.dmabuf_global = Some(global);
         self.defer_dmabuf_import = true;
     }

@@ -32,7 +32,7 @@
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/phase2-output-input-logging`
 
-- [ ] **Batch 2: Native TTY Backend (`udev` / `libseat` / `drm` / `gbm` / `libinput`), Multi-Output Hotplug, & Per-Output VBlank Scheduling**
+- [x] **Batch 2: Native TTY Backend (`udev` / `libseat` / `drm` / `gbm` / `libinput`), Multi-Output Hotplug, & Per-Output VBlank Scheduling**
   - **Scope & Primary Files:**
     - `Cargo.toml`: Enable Smithay features `backend_drm`, `backend_gbm`, `backend_udev`, `backend_libinput`, `backend_session_libseat`, and `renderer_multi` (as needed for `GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>`).
     - `crates/leaf/src/backend/udev/` (`mod.rs`, `drm.rs`, `input.rs`, `surface.rs`):

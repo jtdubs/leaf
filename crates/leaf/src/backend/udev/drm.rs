@@ -1,0 +1,874 @@
+//! DRM/GBM/EGL device management, connector discovery, CRTC allocation,
+//! `zwp_linux_dmabuf_v1` feedback tranches, and live multi-output reconciliation.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::error::Error;
+use std::mem;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use calloop::{LoopHandle, RegistrationToken};
+use leaf_core::MonitorId;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::format::FormatSet;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::drm::compositor::DrmCompositor;
+use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
+use smithay::backend::egl::{EGLDevice, EGLDisplay};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::multigpu::GpuManager;
+use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+use smithay::backend::renderer::{ImportDma, ImportEgl};
+use smithay::backend::session::Session;
+use smithay::backend::session::libseat::LibSeatSession;
+use smithay::output::{PhysicalProperties, Subpixel};
+use smithay::reexports::drm::control::{
+    Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, connector, crtc,
+};
+use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
+use smithay::utils::DeviceFd;
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use tracing::{debug, error, info, warn};
+
+use crate::backend::output_config::{
+    self, ActiveOutputSnapshot, ConnectorMode, DiscoveredOutput, OutputChange, ResolvedOutput,
+};
+use crate::backend::udev::UdevLoopEvent;
+use crate::backend::udev::surface::{DrmOutputSurface, VBlankState};
+use crate::state::LeafState;
+
+/// Preferred scanout color formats in priority order.
+const SUPPORTED_COLOR_FORMATS: &[Fourcc] = &[
+    Fourcc::Argb8888,
+    Fourcc::Xrgb8888,
+    Fourcc::Abgr8888,
+    Fourcc::Xbgr8888,
+];
+
+/// Metadata for a physically connected DRM connector discovered during a scan.
+#[derive(Debug, Clone)]
+pub struct ScannedConnector {
+    pub handle: connector::Handle,
+    pub name: String,
+    pub modes: Vec<(ConnectorMode, DrmMode)>,
+    pub physical_properties: PhysicalProperties,
+    pub current_crtc: Option<crtc::Handle>,
+    pub possible_crtcs: Vec<crtc::Handle>,
+}
+
+/// Per-GPU DRM + GBM + scanout state.
+pub struct DrmGpu {
+    pub node: DrmNode,
+    pub render_node: Option<DrmNode>,
+    pub drm: DrmDevice,
+    pub gbm: GbmDevice<DrmDeviceFd>,
+    pub allocator: GbmAllocator<DrmDeviceFd>,
+    pub exporter: GbmFramebufferExporter<DrmDeviceFd>,
+    pub notifier_token: RegistrationToken,
+    pub surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
+    pub scanned_connectors: HashMap<String, ScannedConnector>,
+}
+
+/// Manages all DRM GPUs, EGL/GBM multi-GPU renderer state, and active CRTC surfaces.
+pub struct DrmManager {
+    pub primary_gpu: DrmNode,
+    pub primary_render_node: Option<DrmNode>,
+    pub gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
+    pub devices: HashMap<DrmNode, DrmGpu>,
+    pub monitor_to_crtc: HashMap<MonitorId, (DrmNode, crtc::Handle)>,
+    pub dmabuf_initialized: bool,
+}
+
+impl DrmManager {
+    /// Create a new [`DrmManager`] anchored on `primary_gpu`.
+    pub fn new(primary_gpu: DrmNode) -> Result<Self, Box<dyn Error>> {
+        let gpus = GpuManager::new(GbmGlesBackend::default())?;
+        Ok(Self {
+            primary_gpu,
+            primary_render_node: None,
+            gpus,
+            devices: HashMap::new(),
+            monitor_to_crtc: HashMap::new(),
+            dmabuf_initialized: false,
+        })
+    }
+
+    /// Open a DRM device via `libseat`, initialize GBM/EGL/GlesRenderer, register its
+    /// vblank notifier on `loop_handle`, advertise `zwp_linux_dmabuf_v1` feedback on the
+    /// primary GPU, and reconcile connected outputs.
+    pub fn add_device(
+        &mut self,
+        node: DrmNode,
+        path: &Path,
+        session: &mut LibSeatSession,
+        loop_handle: &LoopHandle<'static, LeafState>,
+        event_queue: &Rc<RefCell<VecDeque<UdevLoopEvent>>>,
+        state: &mut LeafState,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.devices.contains_key(&node) {
+            debug!("DRM device {node} already tracked; skipping duplicate add");
+            return Ok(());
+        }
+
+        let raw_fd = session.open(
+            path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        )?;
+        let fd = DrmDeviceFd::new(DeviceFd::from(raw_fd));
+
+        let (drm, notifier) = DrmDevice::new(fd.clone(), true)?;
+        let gbm = GbmDevice::new(fd)?;
+
+        let queue_clone = Rc::clone(event_queue);
+        let notifier_token = loop_handle.insert_source(notifier, move |event, _metadata, _| {
+            queue_clone
+                .borrow_mut()
+                .push_back(UdevLoopEvent::Drm { node, event });
+        })?;
+
+        let render_node = match init_egl_render_node(&mut self.gpus, &gbm, node) {
+            Ok(rn) => Some(rn),
+            Err(err) => {
+                warn!("EGL render node initialization failed for {node}: {err}");
+                None
+            }
+        };
+
+        let allocator = GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        );
+        let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
+
+        let scanned_connectors = scan_connectors(&drm);
+        info!(
+            "opened DRM device {node} (render_node={render_node:?}, connected_outputs={})",
+            scanned_connectors.len()
+        );
+
+        let gpu = DrmGpu {
+            node,
+            render_node,
+            drm,
+            gbm,
+            allocator,
+            exporter,
+            notifier_token,
+            surfaces: HashMap::new(),
+            scanned_connectors,
+        };
+        self.devices.insert(node, gpu);
+
+        if let Some(rn) = render_node
+            && (node == self.primary_gpu || self.primary_render_node.is_none())
+        {
+            self.primary_render_node = Some(rn);
+        }
+
+        // Initialize `zwp_linux_dmabuf_v1` feedback once a render-capable GPU is available.
+        if !self.dmabuf_initialized {
+            let preferred_render_node = render_node
+                .or(self.primary_render_node)
+                .unwrap_or(self.primary_gpu);
+            if self.init_dmabuf_feedback(node, preferred_render_node, state) {
+                self.dmabuf_initialized = true;
+            }
+        }
+
+        self.reconcile_outputs(state);
+        Ok(())
+    }
+
+    /// Advertise `zwp_linux_dmabuf_v1` with scanout + render tranches for the primary GPU
+    /// and bind `wl_display` for EGL hardware-accelerated clients.
+    fn init_dmabuf_feedback(
+        &mut self,
+        drm_node: DrmNode,
+        render_node: DrmNode,
+        state: &mut LeafState,
+    ) -> bool {
+        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+            return false;
+        };
+
+        match renderer.bind_wl_display(&state.display_handle) {
+            Ok(()) => info!("bound EGL wl_display for hardware-accelerated clients"),
+            Err(err) => debug!("EGL wl_display binding unavailable (non-fatal): {err}"),
+        }
+
+        let render_formats = renderer.dmabuf_formats();
+
+        // Restrict the scanout preference tranche to formats that the EGL renderer can also
+        // sample, ensuring a safe composited fallback if direct scanout is rejected.
+        let scanout_formats: Option<FormatSet> = self.devices.get(&drm_node).and_then(|gpu| {
+            let crtc = gpu.drm.crtcs().first().copied()?;
+            let planes = gpu.drm.planes(&crtc).ok()?;
+            let primary = planes.primary.first()?;
+            let intersected: FormatSet = primary
+                .formats
+                .intersection(&render_formats)
+                .copied()
+                .collect();
+            intersected.iter().next().is_some().then_some(intersected)
+        });
+
+        let mut builder = DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats);
+        if let Some(scanout) = scanout_formats {
+            builder = builder.add_preference_tranche(
+                drm_node.dev_id(),
+                TrancheFlags::Scanout,
+                scanout,
+                4u32..=6,
+            );
+        }
+
+        match builder.build() {
+            Ok(feedback) => {
+                state.init_dmabuf_global_with_feedback(&feedback);
+                info!("advertised zwp_linux_dmabuf_v1 with DmabufFeedback (render={render_node})");
+                true
+            }
+            Err(err) => {
+                warn!("failed to build DmabufFeedback: {err}; falling back to v3 dmabuf global");
+                let formats = renderer.dmabuf_formats();
+                state.init_dmabuf_global(formats);
+                true
+            }
+        }
+    }
+
+    /// Handle `UdevEvent::Changed` for `node`: re-scan connectors and reconcile live outputs.
+    pub fn device_changed(&mut self, node: DrmNode, state: &mut LeafState) {
+        let Some(gpu) = self.devices.get_mut(&node) else {
+            return;
+        };
+        gpu.scanned_connectors = scan_connectors(&gpu.drm);
+        info!(
+            "DRM device {node} changed: {} connected connector(s)",
+            gpu.scanned_connectors.len()
+        );
+        self.reconcile_outputs(state);
+    }
+
+    /// Handle `UdevEvent::Removed` for `node`: tear down its surfaces and detach outputs.
+    pub fn remove_device(
+        &mut self,
+        node: DrmNode,
+        loop_handle: &LoopHandle<'static, LeafState>,
+        state: &mut LeafState,
+    ) {
+        let Some(mut gpu) = self.devices.remove(&node) else {
+            return;
+        };
+        info!("removing DRM device {node}");
+        loop_handle.remove(gpu.notifier_token);
+
+        for (_, mut surface) in gpu.surfaces.drain() {
+            let _ = surface.compositor.clear();
+            self.monitor_to_crtc.remove(&surface.monitor_id);
+            state.remove_output(surface.monitor_id);
+        }
+
+        if let Some(rn) = gpu.render_node {
+            self.gpus.as_mut().remove_node(&rn);
+        }
+
+        self.reconcile_outputs(state);
+    }
+
+    /// Reconcile all discovered connectors across all GPUs against `state.config.outputs`
+    /// and `state.output_enabled_overrides` (invoked on startup, hotplug, lid switch, and
+    /// `leafctl reload`).
+    pub fn reconcile_outputs(&mut self, state: &mut LeafState) {
+        let mut discovered: Vec<DiscoveredOutput> = Vec::new();
+        let mut connector_owner: HashMap<String, DrmNode> = HashMap::new();
+
+        for (&node, gpu) in &self.devices {
+            for (name, conn) in &gpu.scanned_connectors {
+                if conn.modes.is_empty() {
+                    continue;
+                }
+                connector_owner.insert(name.clone(), node);
+                discovered.push(DiscoveredOutput {
+                    name: name.clone(),
+                    modes: conn.modes.iter().map(|(cm, _)| *cm).collect(),
+                });
+            }
+        }
+        discovered.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut active: HashMap<String, ActiveOutputSnapshot> = HashMap::new();
+        for gpu in self.devices.values() {
+            for surface in gpu.surfaces.values() {
+                active.insert(surface.connector_name.clone(), surface.snapshot);
+            }
+        }
+
+        let changes = output_config::diff_outputs(
+            &discovered,
+            &active,
+            &state.config.outputs,
+            &state.output_enabled_overrides,
+        );
+
+        if changes.is_empty() {
+            return;
+        }
+
+        // Phase 1: Disable outputs first so freed CRTCs are available for newly enabled outputs.
+        for change in &changes {
+            if let OutputChange::Disable { name } = change {
+                self.disable_output_by_name(name, state);
+            }
+        }
+
+        // Phase 2: Update existing active outputs (mode, scale, transform, position).
+        for change in &changes {
+            if let OutputChange::Update(resolved) = change {
+                self.update_active_output(resolved, state);
+            }
+        }
+
+        // Phase 3: Enable newly connected or re-enabled outputs.
+        for change in &changes {
+            if let OutputChange::Enable(resolved) = change
+                && let Some(&owner_node) = connector_owner.get(&resolved.name)
+            {
+                self.enable_output(owner_node, resolved, state);
+            }
+        }
+    }
+
+    fn disable_output_by_name(&mut self, name: &str, state: &mut LeafState) {
+        let target = self.devices.iter().find_map(|(&node, gpu)| {
+            gpu.surfaces
+                .iter()
+                .find(|(_, s)| s.connector_name == name)
+                .map(|(&crtc, _)| (node, crtc))
+        });
+
+        let Some((node, crtc)) = target else {
+            return;
+        };
+
+        if let Some(gpu) = self.devices.get_mut(&node)
+            && let Some(mut surface) = gpu.surfaces.remove(&crtc)
+        {
+            info!("disabling output '{name}' (crtc={crtc:?})");
+            if let Err(err) = surface.compositor.clear() {
+                debug!("clear CRTC on disable '{name}' returned: {err}");
+            }
+            self.monitor_to_crtc.remove(&surface.monitor_id);
+            state.remove_output(surface.monitor_id);
+        }
+    }
+
+    fn update_active_output(&mut self, resolved: &ResolvedOutput, state: &mut LeafState) {
+        let target = self.devices.iter().find_map(|(&node, gpu)| {
+            gpu.surfaces
+                .iter()
+                .find(|(_, s)| s.connector_name == resolved.name)
+                .map(|(&crtc, _)| (node, crtc))
+        });
+
+        let Some((node, crtc)) = target else {
+            return;
+        };
+
+        let Some(gpu) = self.devices.get_mut(&node) else {
+            return;
+        };
+        let drm_mode = gpu
+            .scanned_connectors
+            .get(&resolved.name)
+            .and_then(|c| find_matching_drm_mode(&c.modes, resolved.mode));
+
+        let Some(surface) = gpu.surfaces.get_mut(&crtc) else {
+            return;
+        };
+
+        let mut applied_mode = surface.snapshot.mode;
+        if let Some(new_drm_mode) = drm_mode {
+            if new_drm_mode == surface.drm_mode {
+                applied_mode = resolved.mode;
+            } else {
+                info!(
+                    "updating DRM mode on '{}' to {}x{}@{}mHz",
+                    resolved.name,
+                    resolved.mode.width,
+                    resolved.mode.height,
+                    resolved.mode.refresh_mhz
+                );
+                if let Err(err) = surface.compositor.use_mode(new_drm_mode) {
+                    warn!("failed to switch DRM mode on '{}': {err}", resolved.name);
+                } else {
+                    surface.drm_mode = new_drm_mode;
+                    surface.compositor.reset_buffers();
+                    surface.vblank_state.reset();
+                    applied_mode = resolved.mode;
+                }
+            }
+        }
+
+        let monitor_id = surface.monitor_id;
+        surface.snapshot = ActiveOutputSnapshot {
+            mode: applied_mode,
+            scale: resolved.scale,
+            transform: resolved.transform,
+            position: resolved.position,
+        };
+
+        state.update_output_geometry(
+            monitor_id,
+            (applied_mode.width, applied_mode.height),
+            applied_mode.refresh_mhz,
+            resolved.scale,
+            resolved.position,
+            resolved.transform,
+        );
+        state.redraw_requested.insert(monitor_id);
+    }
+
+    fn enable_output(&mut self, node: DrmNode, resolved: &ResolvedOutput, state: &mut LeafState) {
+        let Some(gpu) = self.devices.get(&node) else {
+            return;
+        };
+        let Some(conn) = gpu.scanned_connectors.get(&resolved.name).cloned() else {
+            return;
+        };
+        let Some(drm_mode) = find_matching_drm_mode(&conn.modes, resolved.mode) else {
+            warn!(
+                "no matching DRM mode for '{}' ({:?})",
+                resolved.name, resolved.mode
+            );
+            return;
+        };
+
+        let Some(crtc) = select_free_crtc(&conn, &gpu.surfaces) else {
+            warn!("no free CRTC available for connector '{}'", resolved.name);
+            return;
+        };
+
+        let render_node = gpu
+            .render_node
+            .or(self.primary_render_node)
+            .unwrap_or(self.primary_gpu);
+        let render_formats = {
+            let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+                warn!(
+                    "unable to acquire renderer for {render_node} while enabling '{}'",
+                    resolved.name
+                );
+                return;
+            };
+            renderer
+                .as_mut()
+                .egl_context()
+                .dmabuf_render_formats()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        let Some(gpu) = self.devices.get_mut(&node) else {
+            return;
+        };
+
+        let drm_surface = match gpu.drm.create_surface(crtc, drm_mode, &[conn.handle]) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    "DrmDevice::create_surface failed for '{}' on crtc={crtc:?}: {err}",
+                    resolved.name
+                );
+                return;
+            }
+        };
+
+        let monitor_id = state.add_output(
+            resolved.name.clone(),
+            (resolved.mode.width, resolved.mode.height),
+            resolved.mode.refresh_mhz,
+            resolved.scale,
+            resolved.position,
+            resolved.transform,
+            conn.physical_properties,
+        );
+
+        let output = state
+            .outputs
+            .get(&monitor_id)
+            .expect("newly added output must exist in LeafState");
+
+        let compositor = match DrmCompositor::new(
+            output,
+            drm_surface,
+            None,
+            gpu.allocator.clone(),
+            gpu.exporter.clone(),
+            SUPPORTED_COLOR_FORMATS.iter().copied(),
+            render_formats,
+            gpu.drm.cursor_size(),
+            Some(gpu.gbm.clone()),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                error!(
+                    "DrmCompositor::new failed for '{}': {err}; rolling back output",
+                    resolved.name
+                );
+                state.remove_output(monitor_id);
+                return;
+            }
+        };
+
+        info!(
+            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?})",
+            resolved.name,
+            resolved.mode.width,
+            resolved.mode.height,
+            resolved.mode.refresh_mhz,
+            resolved.scale,
+            resolved.position
+        );
+
+        let surface = DrmOutputSurface {
+            connector: conn.handle,
+            connector_name: resolved.name.clone(),
+            crtc,
+            monitor_id,
+            device_node: node,
+            render_node,
+            compositor,
+            vblank_state: VBlankState::Idle,
+            snapshot: ActiveOutputSnapshot {
+                mode: resolved.mode,
+                scale: resolved.scale,
+                transform: resolved.transform,
+                position: resolved.position,
+            },
+            drm_mode,
+        };
+
+        gpu.surfaces.insert(crtc, surface);
+        self.monitor_to_crtc.insert(monitor_id, (node, crtc));
+        state.redraw_requested.insert(monitor_id);
+    }
+
+    /// Pause all DRM devices (called on `SessionEvent::PauseSession` during VT switch away).
+    pub fn pause(&mut self) {
+        for gpu in self.devices.values_mut() {
+            gpu.drm.pause();
+            for surface in gpu.surfaces.values_mut() {
+                surface.vblank_state.reset();
+            }
+        }
+    }
+
+    /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
+    /// reset compositor state/buffers, re-scan connectors, and schedule full redraws.
+    pub fn activate(&mut self, state: &mut LeafState) {
+        for (&node, gpu) in &mut self.devices {
+            if let Err(err) = gpu.drm.activate(false) {
+                error!("DrmDevice::activate failed for {node}: {err}");
+                continue;
+            }
+            for surface in gpu.surfaces.values_mut() {
+                if let Err(err) = surface.compositor.reset_state() {
+                    warn!(
+                        "DrmCompositor::reset_state failed on '{}': {err}",
+                        surface.connector_name
+                    );
+                }
+                surface.compositor.reset_buffers();
+                surface.vblank_state.reset();
+                state.redraw_requested.insert(surface.monitor_id);
+            }
+            gpu.scanned_connectors = scan_connectors(&gpu.drm);
+        }
+
+        self.reconcile_outputs(state);
+        for &mid in self.monitor_to_crtc.keys() {
+            state.redraw_requested.insert(mid);
+        }
+    }
+
+    /// Validate any queued `zwp_linux_dmabuf_v1` imports against the primary GPU's EGL renderer.
+    pub fn process_dmabuf_imports(&mut self, state: &mut LeafState) {
+        if state.pending_dmabuf_imports.is_empty() {
+            return;
+        }
+        let pending = mem::take(&mut state.pending_dmabuf_imports);
+        let render_node = self.primary_render_node.unwrap_or(self.primary_gpu);
+        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+            for (_, notifier) in pending {
+                notifier.failed();
+            }
+            return;
+        };
+
+        for (dmabuf, notifier) in pending {
+            match renderer.import_dmabuf(&dmabuf, None) {
+                Ok(_) => {
+                    let _ = notifier.successful::<LeafState>();
+                }
+                Err(err) => {
+                    warn!("EGL dmabuf import failed: {err}");
+                    notifier.failed();
+                }
+            }
+        }
+    }
+
+    /// Handle a `DrmEvent` for `node` (`VBlank` or `Error`).
+    pub fn handle_drm_event(
+        &mut self,
+        node: DrmNode,
+        event: DrmEvent,
+        state: &LeafState,
+        elapsed: Duration,
+    ) {
+        match event {
+            DrmEvent::VBlank(crtc) => {
+                let render_target = self
+                    .devices
+                    .get_mut(&node)
+                    .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+                    .and_then(|surface| {
+                        let needs_redraw = surface.on_vblank();
+                        needs_redraw.then_some(surface.render_node)
+                    });
+
+                if let Some(render_node) = render_target {
+                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                }
+            }
+            DrmEvent::Error(err) => {
+                error!("DRM device {node} error event: {err}");
+            }
+        }
+    }
+
+    /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
+    /// CRTCs `RedrawPending` so their independent vblank triggers the follow-up frame).
+    pub fn flush_redraws(&mut self, state: &mut LeafState, elapsed: Duration) {
+        if state.redraw_requested.is_empty() {
+            return;
+        }
+        let requested: Vec<MonitorId> = state.redraw_requested.drain().collect();
+        for mid in requested {
+            let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
+                continue;
+            };
+            let render_target = self
+                .devices
+                .get_mut(&node)
+                .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+                .and_then(|surface| {
+                    surface
+                        .vblank_state
+                        .request_redraw()
+                        .then_some(surface.render_node)
+                });
+
+            if let Some(render_node) = render_target {
+                self.render_crtc(node, crtc, render_node, state, elapsed);
+            }
+        }
+    }
+
+    fn render_crtc(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        render_node: DrmNode,
+        state: &LeafState,
+        elapsed: Duration,
+    ) {
+        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+            warn!("failed to acquire renderer for {render_node}");
+            return;
+        };
+        if let Some(gpu) = self.devices.get_mut(&node)
+            && let Some(surface) = gpu.surfaces.get_mut(&crtc)
+        {
+            surface.render_and_queue(&mut renderer, state, elapsed);
+        }
+    }
+
+    /// Return the set of `MonitorId`s currently backed by an active scanout CRTC.
+    #[must_use]
+    pub fn active_monitor_ids(&self) -> HashSet<MonitorId> {
+        self.monitor_to_crtc.keys().copied().collect()
+    }
+}
+
+/// Initialize an EGL display on `gbm` and register its hardware render node in `gpus`.
+fn init_egl_render_node(
+    gpus: &mut GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    fallback_node: DrmNode,
+) -> Result<DrmNode, Box<dyn Error>> {
+    // SAFETY: `gbm` is a valid open `GbmDevice` whose lifetime exceeds EGL initialization.
+    let display = unsafe { EGLDisplay::new(gbm.clone())? };
+    let egl_device = EGLDevice::device_for_display(&display)?;
+    let render_node = egl_device
+        .try_get_render_node()
+        .ok()
+        .flatten()
+        .unwrap_or(fallback_node);
+    gpus.as_mut().add_node(render_node, gbm.clone())?;
+    Ok(render_node)
+}
+
+/// Scan all connectors on `drm` and return metadata for every physically connected output.
+fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnector> {
+    let mut result = HashMap::new();
+    let Ok(res) = drm.resource_handles() else {
+        warn!("failed to query DRM resource handles");
+        return result;
+    };
+
+    for &conn_handle in res.connectors() {
+        let Ok(info) = drm.get_connector(conn_handle, true) else {
+            continue;
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+
+        let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
+        let modes: Vec<(ConnectorMode, DrmMode)> = info
+            .modes()
+            .iter()
+            .copied()
+            .map(|m| (drm_mode_to_connector_mode(m), m))
+            .collect();
+
+        let current_crtc = info
+            .current_encoder()
+            .and_then(|enc| drm.get_encoder(enc).ok())
+            .and_then(|enc| enc.crtc());
+
+        let mut possible_crtcs: Vec<crtc::Handle> = Vec::new();
+        for &enc_handle in info.encoders() {
+            if let Ok(enc) = drm.get_encoder(enc_handle) {
+                for crtc_handle in res.filter_crtcs(enc.possible_crtcs()) {
+                    if !possible_crtcs.contains(&crtc_handle) {
+                        possible_crtcs.push(crtc_handle);
+                    }
+                }
+            }
+        }
+
+        let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
+        let physical_properties = PhysicalProperties {
+            size: (phys_w as i32, phys_h as i32).into(),
+            subpixel: map_drm_subpixel(info.subpixel()),
+            make: "Unknown".into(),
+            model: name.clone(),
+            serial_number: "Unknown".into(),
+        };
+
+        result.insert(
+            name.clone(),
+            ScannedConnector {
+                handle: conn_handle,
+                name,
+                modes,
+                physical_properties,
+                current_crtc,
+                possible_crtcs,
+            },
+        );
+    }
+
+    result
+}
+
+/// Pick a free CRTC for `conn`, preferring the connector's current CRTC if available.
+fn select_free_crtc(
+    conn: &ScannedConnector,
+    active_surfaces: &HashMap<crtc::Handle, DrmOutputSurface>,
+) -> Option<crtc::Handle> {
+    if let Some(current) = conn.current_crtc
+        && !active_surfaces.contains_key(&current)
+    {
+        return Some(current);
+    }
+    conn.possible_crtcs
+        .iter()
+        .copied()
+        .find(|crtc| !active_surfaces.contains_key(crtc))
+}
+
+/// Convert a DRM kernel [`DrmMode`] into an [`output_config::ConnectorMode`] with precise
+/// millihertz refresh rate calculation.
+#[must_use]
+pub fn drm_mode_to_connector_mode(mode: DrmMode) -> ConnectorMode {
+    let (w, h) = mode.size();
+    let refresh_mhz = compute_mode_refresh_mhz(mode);
+    let preferred = mode.mode_type().contains(ModeTypeFlags::PREFERRED);
+    ConnectorMode {
+        width: i32::from(w),
+        height: i32::from(h),
+        refresh_mhz,
+        preferred,
+    }
+}
+
+/// Calculate precise refresh rate in millihertz from a DRM mode's pixel clock and timings.
+fn compute_mode_refresh_mhz(mode: DrmMode) -> i32 {
+    let htotal = u64::from(mode.hsync().2);
+    let vtotal = u64::from(mode.vsync().2);
+    let clock_khz = u64::from(mode.clock());
+    if htotal == 0 || vtotal == 0 || clock_khz == 0 {
+        return (mode.vrefresh() as i32).saturating_mul(1000).max(1);
+    }
+
+    // clock is in kHz; multiplying by 1_000_000 gives mHz before dividing by htotal * vtotal.
+    let mut refresh = (clock_khz * 1_000_000) / (htotal * vtotal);
+    let flags = mode.flags();
+    if flags.contains(ModeFlags::INTERLACE) {
+        refresh *= 2;
+    }
+    if flags.contains(ModeFlags::DBLSCAN) {
+        refresh /= 2;
+    }
+    (refresh as i32).max(1)
+}
+
+/// Find the exact [`DrmMode`] corresponding to a reconciled [`ConnectorMode`].
+fn find_matching_drm_mode(
+    modes: &[(ConnectorMode, DrmMode)],
+    target: ConnectorMode,
+) -> Option<DrmMode> {
+    modes
+        .iter()
+        .find(|(cm, _)| {
+            cm.width == target.width
+                && cm.height == target.height
+                && cm.refresh_mhz == target.refresh_mhz
+        })
+        .or_else(|| {
+            modes
+                .iter()
+                .find(|(cm, _)| cm.width == target.width && cm.height == target.height)
+        })
+        .map(|(_, drm_mode)| *drm_mode)
+}
+
+fn map_drm_subpixel(subpixel: connector::SubPixel) -> Subpixel {
+    match subpixel {
+        connector::SubPixel::HorizontalRgb => Subpixel::HorizontalRgb,
+        connector::SubPixel::HorizontalBgr => Subpixel::HorizontalBgr,
+        connector::SubPixel::VerticalRgb => Subpixel::VerticalRgb,
+        connector::SubPixel::VerticalBgr => Subpixel::VerticalBgr,
+        connector::SubPixel::None => Subpixel::None,
+        _ => Subpixel::Unknown,
+    }
+}

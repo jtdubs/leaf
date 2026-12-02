@@ -3,6 +3,7 @@
 
 pub mod geometry;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
@@ -368,13 +369,11 @@ where
     elements
 }
 
-/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) on `monitor_id`.
-pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
-    let Some(output) = state.outputs.get(&monitor_id) else {
-        return;
-    };
+/// Collect all window IDs currently visible on `monitor_id` (excluding windows occluded by
+/// fullscreen or monocle mode).
+fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<WindowId> {
     let Some(layout) = compute_layout(&state.core, monitor_id) else {
-        return;
+        return Vec::new();
     };
 
     let mut visible_windows: Vec<WindowId> = Vec::new();
@@ -399,11 +398,47 @@ pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, ela
             }
         }
     }
+    visible_windows
+}
 
-    for wid in visible_windows {
+/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) on `monitor_id`.
+pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return;
+    };
+
+    for wid in visible_windows_on_monitor(state, monitor_id) {
         if let Some(toplevel) = state.mapped_windows.get(&wid) {
             send_toplevel_frames(toplevel, output, elapsed);
         }
+    }
+}
+
+/// Fallback frame callback delivery (~60Hz) for occluded windows, unviewed workspaces, or
+/// DPMS-off/disabled outputs so Wayland clients never stall waiting for `wl_surface.frame`.
+///
+/// Windows currently visible on an active scanout monitor (`active_monitors`) are driven by
+/// that monitor's vblank loop and are only given a fallback callback if overdue by >= 100ms.
+pub fn send_fallback_frame_callbacks(
+    state: &LeafState,
+    active_monitors: &HashSet<MonitorId>,
+    fallback_output: &Output,
+    elapsed: Duration,
+) {
+    let mut visible_on_active: HashSet<WindowId> = HashSet::new();
+    for &mid in active_monitors {
+        for wid in visible_windows_on_monitor(state, mid) {
+            visible_on_active.insert(wid);
+        }
+    }
+
+    for (&wid, toplevel) in &state.mapped_windows {
+        let throttle = if visible_on_active.contains(&wid) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(16)
+        };
+        send_toplevel_frames_throttled(toplevel, fallback_output, elapsed, throttle);
     }
 }
 
@@ -419,6 +454,25 @@ fn send_toplevel_frames(toplevel: &ToplevelSurface, output: &Output, elapsed: Du
             elapsed,
             Some(Duration::ZERO),
             |_, _| Some(output.clone()),
+        );
+    }
+}
+
+fn send_toplevel_frames_throttled(
+    toplevel: &ToplevelSurface,
+    output: &Output,
+    elapsed: Duration,
+    throttle: Duration,
+) {
+    let surface = toplevel.wl_surface();
+    send_frames_surface_tree(surface, output, elapsed, Some(throttle), |_, _| None);
+    for (popup, _) in PopupManager::popups_for_surface(surface) {
+        send_frames_surface_tree(
+            popup.wl_surface(),
+            output,
+            elapsed,
+            Some(throttle),
+            |_, _| None,
         );
     }
 }

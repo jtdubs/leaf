@@ -17,7 +17,10 @@ test:
 presubmit: fmt-check clippy test
 
 run-nested:
-    cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl | tee leaf.log
+    cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl 2>&1 | tee leaf.log
+
+run:
+    RUST_LOG=info cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl --backend drm 2>&1 | tee leaf.log
 
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.
 dev-reload *args:
