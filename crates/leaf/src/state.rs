@@ -15,7 +15,7 @@ use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
-use smithay::desktop::PopupManager;
+use smithay::desktop::{self, LayerMap, PopupManager, WindowSurfaceType};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
@@ -26,7 +26,7 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{IsAlive, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -34,6 +34,9 @@ use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::wlr_layer::{
+    KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
+};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{Configure, ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
@@ -120,6 +123,7 @@ pub struct LeafState {
     pub output_manager_state: OutputManagerState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -212,6 +216,7 @@ impl LeafState {
         let output_manager_state = OutputManagerState::new();
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
@@ -231,6 +236,7 @@ impl LeafState {
             output_manager_state,
             xdg_shell_state,
             xdg_decoration_state,
+            layer_shell_state,
             data_device_state,
             dmabuf_state,
             dmabuf_global: None,
@@ -404,18 +410,25 @@ impl LeafState {
         if let Some(global_id) = self.output_globals.remove(&monitor_id) {
             self.display_handle.remove_global::<Self>(global_id);
         }
-        if removed_output.is_none() {
+        let Some(output) = removed_output else {
             return false;
+        };
+        {
+            let map = desktop::layer_map_for_output(&output);
+            for layer in map.layers() {
+                layer.layer_surface().send_close();
+            }
         }
         let effects = self
             .core
             .apply_event(CoreEvent::MonitorRemoved { monitor_id });
         self.execute_effects(effects);
+        self.reevaluate_focus();
         true
     }
 
     /// Update an existing output's mode, refresh rate, scale, position, or transform and
-    /// re-configure its workspace.
+    /// re-configure its workspace and mapped layer-shell surfaces.
     #[allow(clippy::too_many_arguments)]
     pub fn update_output_geometry(
         &mut self,
@@ -442,12 +455,67 @@ impl LeafState {
         let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
         let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
+        let (workarea, layer_surfaces) = self
+            .outputs
+            .get(&monitor_id)
+            .map(|output| {
+                let mut map = desktop::layer_map_for_output(output);
+                map.arrange();
+                let surfaces: Vec<WlSurface> =
+                    map.layers().map(|l| l.wl_surface().clone()).collect();
+                (compute_workarea_from_layer_map(&map, geometry), surfaces)
+            })
+            .unwrap_or((geometry, Vec::new()));
+        for surface in &layer_surfaces {
+            self.sync_surface_output(surface, Some(monitor_id));
+        }
         let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
             monitor_id,
             geometry,
-            workarea: geometry,
+            workarea,
         });
         self.execute_effects(effects);
+        self.reevaluate_focus();
+    }
+
+    /// Push the current non-exclusive `workarea` from `layer_map_for_output` into `leaf-core`
+    /// if it changed since the last arrangement.
+    pub fn sync_workarea_for_monitor(&mut self, monitor_id: MonitorId) {
+        let Some(monitor) = self.core.monitors.get(monitor_id) else {
+            return;
+        };
+        let geometry = monitor.geometry;
+        let current_workarea = monitor.workarea;
+        let Some(output) = self.outputs.get(&monitor_id) else {
+            return;
+        };
+        let new_workarea = {
+            let map = desktop::layer_map_for_output(output);
+            compute_workarea_from_layer_map(&map, geometry)
+        };
+        if new_workarea != current_workarea {
+            let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
+                monitor_id,
+                geometry,
+                workarea: new_workarea,
+            });
+            self.execute_effects(effects);
+        }
+    }
+
+    /// Look up the [`MonitorId`] hosting a `wlr-layer-shell` surface (or its popup/subsurface).
+    #[must_use]
+    pub fn monitor_for_layer_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
+        for (&mid, output) in &self.outputs {
+            let map = desktop::layer_map_for_output(output);
+            if map
+                .layer_for_surface(surface, WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return Some(mid);
+            }
+        }
+        None
     }
 
     /// Apply a pure `CoreAction` and execute all resulting shell effects.
@@ -482,6 +550,7 @@ impl LeafState {
                     }
                 }
                 Effect::ReevaluateFocus => {
+                    self.focus_arbiter.on_demand_layer_surface = None;
                     self.reevaluate_focus();
                 }
                 Effect::EmitIpcEvent(event) => {
@@ -631,6 +700,8 @@ impl LeafState {
 
     /// Re-evaluate Wayland keyboard focus via [`ShellFocusArbiter`].
     pub fn reevaluate_focus(&mut self) {
+        self.sync_layer_focus_arbiter();
+
         let core_focused_surface = self
             .core
             .derived_focused_window()
@@ -651,38 +722,97 @@ impl LeafState {
         }
     }
 
-    /// Look up the full monitor geometry and window content rect (in global logical coords)
-    /// for a managed toplevel surface, used to constrain `xdg_popup` positioners against the
-    /// full monitor `geometry` rather than the parent's tiled slot.
+    /// Keep `focus_arbiter.exclusive_layer_surface` (highest `Overlay` → `Top` layer surface
+    /// with `KeyboardInteractivity::Exclusive` on the focused monitor) and
+    /// `focus_arbiter.on_demand_layer_surface` valid against current `LayerMap` state.
+    fn sync_layer_focus_arbiter(&mut self) {
+        let exclusive = self
+            .core
+            .focused_monitor
+            .and_then(|mid| self.outputs.get(&mid))
+            .and_then(|output| {
+                let map = desktop::layer_map_for_output(output);
+                for layer_kind in [WlrLayer::Overlay, WlrLayer::Top] {
+                    for layer in map.layers_on(layer_kind).rev() {
+                        if layer.wl_surface().alive()
+                            && layer.cached_state().keyboard_interactivity
+                                == KeyboardInteractivity::Exclusive
+                        {
+                            return Some(layer.wl_surface().clone());
+                        }
+                    }
+                }
+                None
+            });
+        self.focus_arbiter.exclusive_layer_surface = exclusive;
+
+        if let Some(ref on_demand) = self.focus_arbiter.on_demand_layer_surface {
+            let still_valid = on_demand.alive()
+                && self.outputs.values().any(|output| {
+                    let map = desktop::layer_map_for_output(output);
+                    map.layers().any(|layer| {
+                        layer.wl_surface() == on_demand
+                            && layer.cached_state().keyboard_interactivity
+                                == KeyboardInteractivity::OnDemand
+                    })
+                });
+            if !still_valid {
+                self.focus_arbiter.on_demand_layer_surface = None;
+            }
+        }
+    }
+
+    /// Look up the full monitor geometry and window/layer content rect (in global logical coords)
+    /// for a managed toplevel or layer surface, used to constrain `xdg_popup` positioners against
+    /// the full monitor `geometry` rather than the parent's tiled slot.
     #[must_use]
     pub fn monitor_and_window_rect_for_surface(&self, surface: &WlSurface) -> Option<(Rect, Rect)> {
-        let &win_id = self.surface_to_window.get(&surface.id())?;
-        let win = self.core.windows.get(win_id)?;
-        let mid = self.core.monitor_for_workspace(win.workspace)?;
-        let monitor = self.core.monitors.get(mid)?;
-        let layout = compute_layout(&self.core, mid)?;
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id()) {
+            let win = self.core.windows.get(win_id)?;
+            let mid = self.core.monitor_for_workspace(win.workspace)?;
+            let monitor = self.core.monitors.get(mid)?;
+            let layout = compute_layout(&self.core, mid)?;
 
-        if let Some((fs_wid, fs_rect)) = layout.fullscreen
-            && fs_wid == win_id
-        {
-            return Some((monitor.geometry, fs_rect));
+            if let Some((fs_wid, fs_rect)) = layout.fullscreen
+                && fs_wid == win_id
+            {
+                return Some((monitor.geometry, fs_rect));
+            }
+            if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
+                && monocle_wid == win_id
+            {
+                return Some((monitor.geometry, monocle_rect));
+            }
+            for fl in &layout.floating {
+                if fl.window_id == win_id {
+                    return Some((monitor.geometry, fl.content_rect));
+                }
+            }
+            for leaf in &layout.leaves {
+                if leaf.content == LeafContent::Window(win_id) {
+                    return Some((monitor.geometry, leaf.content_rect));
+                }
+            }
+            return Some((monitor.geometry, monitor.workarea));
         }
-        if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
-            && monocle_wid == win_id
-        {
-            return Some((monitor.geometry, monocle_rect));
-        }
-        for fl in &layout.floating {
-            if fl.window_id == win_id {
-                return Some((monitor.geometry, fl.content_rect));
+
+        for (&mid, output) in &self.outputs {
+            let map = desktop::layer_map_for_output(output);
+            if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                && let Some(geo) = map.layer_geometry(layer)
+                && let Some(monitor) = self.core.monitors.get(mid)
+            {
+                let layer_rect = Rect::new(
+                    monitor.geometry.x + geo.loc.x,
+                    monitor.geometry.y + geo.loc.y,
+                    geo.size.w.max(1),
+                    geo.size.h.max(1),
+                );
+                return Some((monitor.geometry, layer_rect));
             }
         }
-        for leaf in &layout.leaves {
-            if leaf.content == LeafContent::Window(win_id) {
-                return Some((monitor.geometry, leaf.content_rect));
-            }
-        }
-        Some((monitor.geometry, monitor.workarea))
+
+        None
     }
 
     /// Export workspace layout(s) as a [`LayoutTemplate`], optionally enriching
@@ -801,4 +931,19 @@ fn parse_proc_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
     } else {
         Some(parts)
     }
+}
+
+/// Convert a Smithay `LayerMap`'s output-local `non_exclusive_zone()` into global logical
+/// `workarea` coordinates clamped inside `monitor_geometry`.
+fn compute_workarea_from_layer_map(map: &LayerMap, monitor_geometry: Rect) -> Rect {
+    if map.layers().next().is_none() {
+        return monitor_geometry;
+    }
+    let zone = map.non_exclusive_zone();
+    let x = (monitor_geometry.x + zone.loc.x).clamp(monitor_geometry.x, monitor_geometry.right());
+    let y = (monitor_geometry.y + zone.loc.y).clamp(monitor_geometry.y, monitor_geometry.bottom());
+    let right = (monitor_geometry.x + zone.loc.x + zone.size.w).clamp(x, monitor_geometry.right());
+    let bottom =
+        (monitor_geometry.y + zone.loc.y + zone.size.h).clamp(y, monitor_geometry.bottom());
+    Rect::new(x, y, (right - x).max(1), (bottom - y).max(1))
 }

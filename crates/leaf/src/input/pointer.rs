@@ -14,12 +14,13 @@ use smithay::backend::input::{
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::desktop::utils;
-use smithay::desktop::{PopupManager, WindowSurfaceType};
+use smithay::desktop::{self, PopupManager, WindowSurfaceType};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 use tracing::{debug, warn};
 
 use crate::input::keybinds;
@@ -115,6 +116,21 @@ pub struct HitTestResult {
     pub window_id: Option<WindowId>,
     pub surface: Option<(WlSurface, Point<f64, Logical>)>,
     pub is_popup: bool,
+    /// When the hit landed on a `wlr-layer-shell` surface (or its popup), the root layer
+    /// surface, its layer tier, and its committed `KeyboardInteractivity`.
+    pub layer_surface: Option<(WlSurface, WlrLayer, KeyboardInteractivity)>,
+}
+
+impl HitTestResult {
+    /// Returns `true` when the hit landed on an `Overlay` or `Top` layer surface (above
+    /// workspace windows and split dividers).
+    #[must_use]
+    pub fn is_above_workspace_layer(&self) -> bool {
+        matches!(
+            self.layer_surface,
+            Some((_, WlrLayer::Overlay | WlrLayer::Top, _))
+        )
+    }
 }
 
 /// Runtime pointer tracking state owned by [`LeafState`].
@@ -167,8 +183,10 @@ pub fn monitor_at(state: &LeafState, pos: Point<f64, Logical>) -> Option<Monitor
 /// Perform full front-to-back pointer hit-testing at global logical coordinate `pos`.
 ///
 /// Respects:
+/// - `wlr-layer-shell` z-order (`Overlay` -> `Top` -> `Floating` -> `Tiled/Monocle` -> `Bottom` -> `Background`)
+///   and per-surface input regions (passing clicks through empty/transparent regions)
 /// - Unclipped `xdg_popup`s above their parent layer
-/// - Fullscreen + `above_fullscreen` transient dialogs
+/// - Fullscreen + `above_fullscreen` transient dialogs (covering `Top`, underneath `Overlay`)
 /// - Floating windows over tiled/monocle windows
 /// - CSD `window_geometry.loc` surface offsets
 /// - Slot clipping (`content_rect`) so oversized client buffers cannot steal input
@@ -176,6 +194,11 @@ pub fn monitor_at(state: &LeafState, pos: Point<f64, Logical>) -> Option<Monitor
 pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestResult> {
     let monitor_id = monitor_at(state, pos)?;
     let layout = layout::compute_layout(&state.core, monitor_id)?;
+
+    // 0. `Overlay` layer sits above everything (including fullscreen & transients).
+    if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Overlay, pos) {
+        return Some(hit);
+    }
 
     // Case A: Fullscreen active on this monitor's workspace.
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {
@@ -193,6 +216,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                     window_id: Some(fl.window_id),
                     surface: Some(hit),
                     is_popup: true,
+                    layer_surface: None,
                 });
             }
         }
@@ -205,6 +229,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                     window_id: Some(fl.window_id),
                     surface,
                     is_popup: false,
+                    layer_surface: None,
                 });
             }
         }
@@ -215,6 +240,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(fs_wid),
                 surface: Some(hit),
                 is_popup: true,
+                layer_surface: None,
             });
         }
         // 4. Fullscreen window.
@@ -225,6 +251,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(fs_wid),
                 surface,
                 is_popup: false,
+                layer_surface: None,
             });
         }
 
@@ -233,12 +260,18 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
             window_id: None,
             surface: None,
             is_popup: false,
+            layer_surface: None,
         });
     }
 
     // Case B: Normal (non-fullscreen) composition.
 
-    // 1. Popups of floating windows (topmost first).
+    // 1. `Top` layer surfaces (e.g. `waybar`, `mako`, `wob`).
+    if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Top, pos) {
+        return Some(hit);
+    }
+
+    // 2. Popups of floating windows (topmost first).
     for fl in layout.floating.iter().rev() {
         if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
             return Some(HitTestResult {
@@ -246,11 +279,12 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(fl.window_id),
                 surface: Some(hit),
                 is_popup: true,
+                layer_surface: None,
             });
         }
     }
 
-    // 2. Floating windows (topmost first).
+    // 3. Floating windows (topmost first).
     for fl in layout.floating.iter().rev() {
         if rect_contains_f64(fl.frame_rect, pos) {
             let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
@@ -259,11 +293,12 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(fl.window_id),
                 surface,
                 is_popup: false,
+                layer_surface: None,
             });
         }
     }
 
-    // 3. Monocle or tiled windows (popups first, then window surfaces).
+    // 4. Monocle or tiled windows (popups first, then window surfaces).
     if let Some((monocle_wid, monocle_rect)) = layout.monocle_window {
         if let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos) {
             return Some(HitTestResult {
@@ -271,6 +306,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(monocle_wid),
                 surface: Some(hit),
                 is_popup: true,
+                layer_surface: None,
             });
         }
         let workarea = state.core.monitors[monitor_id].workarea;
@@ -281,6 +317,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                 window_id: Some(monocle_wid),
                 surface,
                 is_popup: false,
+                layer_surface: None,
             });
         }
     } else {
@@ -294,6 +331,7 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                     window_id: Some(wid),
                     surface: Some(hit),
                     is_popup: true,
+                    layer_surface: None,
                 });
             }
         }
@@ -309,9 +347,18 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
                     window_id: Some(wid),
                     surface,
                     is_popup: false,
+                    layer_surface: None,
                 });
             }
         }
+    }
+
+    // 5. `Bottom` and `Background` layers (behind workspace windows).
+    if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Bottom, pos) {
+        return Some(hit);
+    }
+    if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Background, pos) {
+        return Some(hit);
     }
 
     Some(HitTestResult {
@@ -319,7 +366,87 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
         window_id: None,
         surface: None,
         is_popup: false,
+        layer_surface: None,
     })
+}
+
+/// Hit-test mapped `wlr-layer-shell` surfaces (and their popups) on `layer_kind`, strictly
+/// honoring each surface's Wayland input region so transparent/click-through regions pass
+/// pointer events through to surfaces underneath.
+fn hit_test_layer(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    layer_kind: WlrLayer,
+    pos: Point<f64, Logical>,
+) -> Option<HitTestResult> {
+    let output = state.outputs.get(&monitor_id)?;
+    let monitor = state.core.monitors.get(monitor_id)?;
+    let output_origin =
+        Point::<f64, Logical>::from((f64::from(monitor.geometry.x), f64::from(monitor.geometry.y)));
+
+    let map = desktop::layer_map_for_output(output);
+
+    // 1. Popup pass across all layer surfaces on `layer_kind` (matches render z-order).
+    for layer in map.layers_on(layer_kind).rev() {
+        let Some(geo) = map.layer_geometry(layer) else {
+            continue;
+        };
+        let layer_origin = Point::from((
+            output_origin.x + f64::from(geo.loc.x),
+            output_origin.y + f64::from(geo.loc.y),
+        ));
+        let rel = pos - layer_origin;
+
+        if let Some((hit_surface, hit_loc)) = layer.surface_under(
+            rel,
+            WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
+        ) {
+            let origin = Point::from((
+                layer_origin.x + f64::from(hit_loc.x),
+                layer_origin.y + f64::from(hit_loc.y),
+            ));
+            let interactivity = layer.cached_state().keyboard_interactivity;
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: None,
+                surface: Some((hit_surface, origin)),
+                is_popup: true,
+                layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
+            });
+        }
+    }
+
+    // 2. Toplevel pass across all layer surfaces on `layer_kind`.
+    for layer in map.layers_on(layer_kind).rev() {
+        let Some(geo) = map.layer_geometry(layer) else {
+            continue;
+        };
+        let layer_origin = Point::from((
+            output_origin.x + f64::from(geo.loc.x),
+            output_origin.y + f64::from(geo.loc.y),
+        ));
+        let rel = pos - layer_origin;
+
+        if let Some((hit_surface, hit_loc)) = layer.surface_under(
+            rel,
+            WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+        ) {
+            let origin = Point::from((
+                layer_origin.x + f64::from(hit_loc.x),
+                layer_origin.y + f64::from(hit_loc.y),
+            ));
+            let interactivity = layer.cached_state().keyboard_interactivity;
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: None,
+                surface: Some((hit_surface, origin)),
+                is_popup: false,
+                layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
+            });
+        }
+    }
+
+    None
 }
 
 /// Hit-test a window's surface tree, offsetting by `-xdg_surface.window_geometry.loc` and
@@ -547,6 +674,9 @@ pub fn handle_pointer_motion_at(
         state.pointer.last_hovered_window = Some(wid);
         if state.core.derived_focused_window() != Some(wid) {
             state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+        } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
+            state.focus_arbiter.on_demand_layer_surface = None;
+            state.reevaluate_focus();
         }
     } else if let Some(ref hit) = hit {
         state.pointer.last_hovered_window = hit.window_id;
@@ -611,7 +741,11 @@ pub fn handle_pointer_button_raw(
         }
 
         // 2. Direct split-divider drag (left button on a divider, no modifier needed).
-        if button == BTN_LEFT && try_start_divider_drag(state, pos) {
+        // Skip only if an `Overlay`/`Top` layer surface covers `pos` (never block on `Background`/`Bottom`).
+        if button == BTN_LEFT
+            && !hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer())
+            && try_start_divider_drag(state, pos)
+        {
             state.pointer.suppressed_buttons.insert(button);
             return;
         }
@@ -622,18 +756,46 @@ pub fn handle_pointer_button_raw(
                 state.focus_arbiter.popup_grab_surface = None;
                 state.reevaluate_focus();
             }
-            if let Some(wid) = hit.window_id {
-                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-            } else if state.core.focused_monitor != Some(hit.monitor_id)
-                && let Some(mon_name) = state
-                    .core
-                    .monitors
-                    .get(hit.monitor_id)
-                    .map(|m| m.output_name.clone())
-            {
-                let _ = state.apply_core_action(CoreAction::FocusMonitor {
-                    target: MonitorTarget::Name(mon_name),
-                });
+
+            if let Some((layer_surface, _layer, interactivity)) = hit.layer_surface {
+                if interactivity == KeyboardInteractivity::OnDemand {
+                    state.focus_arbiter.on_demand_layer_surface = Some(layer_surface);
+                    state.reevaluate_focus();
+                } else {
+                    if state.focus_arbiter.on_demand_layer_surface.is_some() {
+                        state.focus_arbiter.on_demand_layer_surface = None;
+                        state.reevaluate_focus();
+                    }
+                    if state.core.focused_monitor != Some(hit.monitor_id)
+                        && let Some(mon_name) = state
+                            .core
+                            .monitors
+                            .get(hit.monitor_id)
+                            .map(|m| m.output_name.clone())
+                    {
+                        let _ = state.apply_core_action(CoreAction::FocusMonitor {
+                            target: MonitorTarget::Name(mon_name),
+                        });
+                    }
+                }
+            } else {
+                if state.focus_arbiter.on_demand_layer_surface.is_some() {
+                    state.focus_arbiter.on_demand_layer_surface = None;
+                    state.reevaluate_focus();
+                }
+                if let Some(wid) = hit.window_id {
+                    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+                } else if state.core.focused_monitor != Some(hit.monitor_id)
+                    && let Some(mon_name) = state
+                        .core
+                        .monitors
+                        .get(hit.monitor_id)
+                        .map(|m| m.output_name.clone())
+                {
+                    let _ = state.apply_core_action(CoreAction::FocusMonitor {
+                        target: MonitorTarget::Name(mon_name),
+                    });
+                }
             }
         }
     }
@@ -1204,7 +1366,8 @@ fn finish_active_grab(state: &mut LeafState) {
 
 /// Update `state.cursor_status` when hovering over (or leaving) a split divider.
 fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
-    if let Some(monitor_id) = monitor_at(state, pos)
+    if !hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer())
+        && let Some(monitor_id) = monitor_at(state, pos)
         && let Some(layout) = layout::compute_layout(&state.core, monitor_id)
         && let Some(divider) = hit_test_divider(&layout, pos)
     {

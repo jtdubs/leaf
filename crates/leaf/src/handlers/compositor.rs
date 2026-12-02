@@ -15,7 +15,7 @@ use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
 use smithay::wayland::fractional_scale::{self, FractionalScaleHandler};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
-use crate::handlers::xdg_shell;
+use crate::handlers::{layer_shell, xdg_shell};
 use crate::state::{ClientState, LeafState};
 
 impl CompositorHandler for LeafState {
@@ -103,6 +103,10 @@ impl CompositorHandler for LeafState {
         utils::on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
 
+        if layer_shell::handle_surface_commit(self, surface).is_some() {
+            return;
+        }
+
         xdg_shell::handle_surface_commit(self, surface, committed_new_buffer);
 
         if needs_redraw && !self.pending_toplevels.contains_key(&surface.id()) {
@@ -140,6 +144,7 @@ impl FractionalScaleHandler for LeafState {
             .get(&surface.id())
             .and_then(|&wid| self.core.windows.get(wid))
             .and_then(|w| self.core.monitor_for_workspace(w.workspace))
+            .or_else(|| self.monitor_for_layer_surface(&surface))
             .or(self.core.focused_monitor);
 
         if let Some(mid) = monitor_id

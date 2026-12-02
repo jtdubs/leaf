@@ -12,7 +12,7 @@ use leaf::input::pointer;
 use leaf::render::cursor;
 use leaf_config::Config;
 use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::Point;
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -21,6 +21,7 @@ use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
@@ -47,6 +48,13 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
+    Layer as ClientLayer, ZwlrLayerShellV1,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+    self, Anchor as LayerAnchor, KeyboardInteractivity as ClientKeyboardInteractivity,
+    ZwlrLayerSurfaceV1,
+};
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -78,6 +86,7 @@ struct ClientData {
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
     wm_base: Option<XdgWmBase>,
+    layer_shell: Option<ZwlrLayerShellV1>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -90,8 +99,10 @@ struct ClientData {
     toplevel_configures: Vec<ToplevelConfigure>,
     last_popup_configure: PopupConfigure,
     popup_configures: Vec<PopupConfigure>,
+    layer_configures: Vec<(u32, u32, u32)>,
     preferred_scales: Vec<u32>,
     keyboard_focus: Option<WlSurface>,
+    pointer_focus: Option<WlSurface>,
     pointer_enter_serial: Option<u32>,
 }
 
@@ -128,6 +139,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -183,8 +197,17 @@ impl Dispatch<WlPointer, ()> for ClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Enter { serial, .. } = event {
-            state.pointer_enter_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.pointer_enter_serial = Some(serial);
+                state.pointer_focus = Some(surface);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_focus = None;
+            }
+            _ => {}
         }
     }
 }
@@ -344,12 +367,35 @@ impl Dispatch<WpFractionalScaleV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            layer_surface.ack_configure(serial);
+            state.layer_configures.push((width, height, serial));
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
+delegate_noop!(ClientData: ignore WlRegion);
 delegate_noop!(ClientData: ignore WlSurface);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
 delegate_noop!(ClientData: ignore WlOutput);
+delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
 delegate_noop!(ClientData: ignore ZxdgDecorationManagerV1);
 delegate_noop!(ClientData: ignore WpFractionalScaleManagerV1);
 delegate_noop!(ClientData: ignore WpViewporter);
@@ -1056,5 +1102,694 @@ fn cursor_shape_and_surface_transitions_schedule_redraws() {
     assert!(
         comp.state().redraw_requested.contains(&edp1),
         "cross-monitor pointer motion must schedule redraw on destination monitor"
+    );
+}
+
+#[test]
+fn layer_shell_exclusive_zone_shrinks_and_restores_workarea() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut bar_client = TestClient::connect(&mut comp);
+
+    assert!(
+        bar_client.data.globals.contains("zwlr_layer_shell_v1"),
+        "zwlr_layer_shell_v1 global must be advertised"
+    );
+
+    // 1. Map a tiled window on DP-1 -> fills full 1920x1080.
+    let (_app_surface, _app_xdg, _app_toplevel, _app_dec, _app_fs, _app_pool, _app_buf) =
+        app_client.create_mapped_toplevel(&mut comp, "foot", "term");
+    let initial_cfg = app_client.data.toplevel_configures.last().unwrap().clone();
+    assert_eq!((initial_cfg.width, initial_cfg.height), (1920, 1080));
+
+    // 2. Map a `Top` layer surface anchored TOP|LEFT|RIGHT with height=32 and exclusive_zone=32 (`waybar`).
+    let qh = bar_client.queue.handle();
+    let bar_wl = bar_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let bar_layer = bar_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &bar_wl,
+            None,
+            ClientLayer::Top,
+            "waybar".to_string(),
+            &qh,
+            (),
+        );
+    bar_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar_layer.set_size(0, 32);
+    bar_layer.set_exclusive_zone(32);
+    bar_wl.commit();
+    bar_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        bar_client
+            .data
+            .layer_configures
+            .last()
+            .map(|&(w, h, _)| (w, h)),
+        Some((1920, 32)),
+        "waybar layer surface must receive configure(1920, 32)"
+    );
+
+    // Attach buffer and commit.
+    let (_bar_pool, bar_buf) = bar_client.create_shm_buffer(1920, 32);
+    bar_wl.attach(Some(&bar_buf), 0, 0);
+    bar_wl.damage_buffer(0, 0, 1920, 32);
+    bar_wl.commit();
+    bar_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    let workarea = comp.state().core.monitors[dp1].workarea;
+    assert_eq!(
+        (workarea.x, workarea.y, workarea.width, workarea.height),
+        (0, 32, 1920, 1048),
+        "monitor workarea must shrink by 32 logical px at top"
+    );
+    let shrunk_cfg = app_client.data.toplevel_configures.last().unwrap().clone();
+    assert_eq!(
+        (shrunk_cfg.width, shrunk_cfg.height),
+        (1920, 1048),
+        "tiled window configure rect must shrink by 32 logical px"
+    );
+
+    // 3. Destroy the `Top` layer surface -> workarea and tiled window restore to 1920x1080.
+    bar_layer.destroy();
+    bar_wl.destroy();
+    bar_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    let restored_workarea = comp.state().core.monitors[dp1].workarea;
+    assert_eq!(
+        (
+            restored_workarea.x,
+            restored_workarea.y,
+            restored_workarea.width,
+            restored_workarea.height
+        ),
+        (0, 0, 1920, 1080),
+        "destroying exclusive layer surface must restore full workarea"
+    );
+    let restored_cfg = app_client.data.toplevel_configures.last().unwrap().clone();
+    assert_eq!(
+        (restored_cfg.width, restored_cfg.height),
+        (1920, 1080),
+        "destroying exclusive layer surface must restore tiled window configure rect"
+    );
+}
+
+#[test]
+fn layer_shell_overlay_exclusive_grabs_and_restores_keyboard_focus() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut launcher_client = TestClient::connect(&mut comp);
+
+    // 1. Map a tiled window and verify it owns keyboard focus.
+    let (app_surface, _app_xdg, _app_toplevel, _app_dec, _app_fs, _app_pool, _app_buf) =
+        app_client.create_mapped_toplevel(&mut comp, "foot", "term");
+    assert_eq!(
+        app_client.data.keyboard_focus.as_ref(),
+        Some(&app_surface),
+        "tiled window must initially own keyboard focus"
+    );
+
+    // 2. Map an `Overlay` layer surface with `KeyboardInteractivity::Exclusive` (`tofi`).
+    let qh = launcher_client.queue.handle();
+    let tofi_wl = launcher_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let tofi_layer = launcher_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &tofi_wl,
+            None,
+            ClientLayer::Overlay,
+            "launcher".to_string(),
+            &qh,
+            (),
+        );
+    tofi_layer.set_size(600, 400);
+    tofi_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    tofi_wl.commit();
+    launcher_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        launcher_client.data.keyboard_focus.as_ref(),
+        Some(&tofi_wl),
+        "Overlay + Exclusive layer surface must immediately take keyboard focus"
+    );
+    assert_eq!(
+        app_client.data.keyboard_focus, None,
+        "tiled window must lose keyboard focus while Exclusive Overlay is mapped"
+    );
+
+    // 3. Destroy the Overlay layer surface -> keyboard focus restores cleanly to tiled window.
+    tofi_layer.destroy();
+    tofi_wl.destroy();
+    launcher_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        launcher_client.data.keyboard_focus, None,
+        "destroyed Overlay layer surface must not hold keyboard focus"
+    );
+    assert_eq!(
+        app_client.data.keyboard_focus.as_ref(),
+        Some(&app_surface),
+        "tiled window must cleanly regain keyboard focus after Overlay is destroyed"
+    );
+}
+
+#[test]
+fn layer_shell_on_demand_click_focus_and_input_region_passthrough() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut panel_client = TestClient::connect(&mut comp);
+    let mut osd_client = TestClient::connect(&mut comp);
+
+    // 1. Map a full-screen-sized tiled window.
+    let (app_surface, _app_xdg, _app_toplevel, _app_dec, _app_fs, _app_pool, _app_buf) =
+        app_client.create_mapped_toplevel(&mut comp, "foot", "term");
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+
+    // 2. Map a `Top` layer surface with `KeyboardInteractivity::OnDemand` at top-left (200x60).
+    let qh_panel = panel_client.queue.handle();
+    let panel_wl = panel_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_panel, ());
+    let panel_layer = panel_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &panel_wl,
+            None,
+            ClientLayer::Top,
+            "panel".to_string(),
+            &qh_panel,
+            (),
+        );
+    panel_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+    panel_layer.set_size(200, 60);
+    panel_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::OnDemand);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    let (_panel_pool, panel_buf) = panel_client.create_shm_buffer(200, 60);
+    panel_wl.attach(Some(&panel_buf), 0, 0);
+    panel_wl.damage_buffer(0, 0, 200, 60);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    // `OnDemand` must NOT steal keyboard focus before being clicked.
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // Click inside the `OnDemand` panel at (50, 30) -> panel gets keyboard focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((50.0, 30.0)),
+        InputTime::from_millis(1),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(2),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(3),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        panel_client.data.keyboard_focus.as_ref(),
+        Some(&panel_wl),
+        "clicking inside OnDemand layer surface must grant it keyboard focus"
+    );
+    assert_eq!(app_client.data.keyboard_focus, None);
+
+    // Click outside on the tiled window at (500, 500) -> tiled window regains keyboard focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((500.0, 500.0)),
+        InputTime::from_millis(4),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(5),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(6),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        app_client.data.keyboard_focus.as_ref(),
+        Some(&app_surface),
+        "clicking outside OnDemand layer surface must restore focus to tiled window"
+    );
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // 3. Map a click-through `Top` layer surface (`wob`-style empty `input_region`) at top-right.
+    let qh_osd = osd_client.queue.handle();
+    let osd_wl = osd_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_osd, ());
+    let empty_region = osd_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_region(&qh_osd, ());
+    osd_wl.set_input_region(Some(&empty_region));
+    let osd_layer = osd_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &osd_wl,
+            None,
+            ClientLayer::Top,
+            "wob".to_string(),
+            &qh_osd,
+            (),
+        );
+    osd_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Right);
+    osd_layer.set_size(200, 60);
+    osd_wl.commit();
+    osd_client.roundtrip(&mut comp);
+    let (_osd_pool, osd_buf) = osd_client.create_shm_buffer(200, 60);
+    osd_wl.attach(Some(&osd_buf), 0, 0);
+    osd_wl.damage_buffer(0, 0, 200, 60);
+    osd_wl.commit();
+    osd_client.roundtrip(&mut comp);
+
+    // Move pointer over the `wob` rect (x=1800, y=30): empty input region must pass through
+    // to the tiled window underneath rather than entering `osd_wl`.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1800.0, 30.0)),
+        InputTime::from_millis(7),
+    );
+    osd_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        osd_client.data.pointer_focus, None,
+        "empty input_region layer surface must not capture pointer events"
+    );
+    assert_eq!(
+        app_client.data.pointer_focus.as_ref(),
+        Some(&app_surface),
+        "pointer events over empty input_region layer surface must pass through to tiled window"
+    );
+}
+
+#[test]
+fn layer_shell_background_preserves_divider_drag_and_empty_monitor_click_focus() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 8;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1000, 800), 1.0, (1000, 0));
+
+    let mut bg_client = TestClient::connect(&mut comp);
+    let mut app_client1 = TestClient::connect(&mut comp);
+    let mut app_client2 = TestClient::connect(&mut comp);
+
+    assert_eq!(bg_client.data.outputs.len(), 2);
+
+    // Map `swaybg`-style `Background` layer surfaces covering both monitors.
+    let qh_bg = bg_client.queue.handle();
+    let mut bg_handles = Vec::new();
+    for idx in 0..2 {
+        let out = bg_client.data.outputs[idx].clone();
+        let surf = bg_client
+            .data
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&qh_bg, ());
+        let layer = bg_client
+            .data
+            .layer_shell
+            .as_ref()
+            .unwrap()
+            .get_layer_surface(
+                &surf,
+                Some(&out),
+                ClientLayer::Background,
+                "wallpaper".to_string(),
+                &qh_bg,
+                (),
+            );
+        layer.set_anchor(
+            LayerAnchor::Top | LayerAnchor::Bottom | LayerAnchor::Left | LayerAnchor::Right,
+        );
+        layer.set_exclusive_zone(-1);
+        surf.commit();
+        bg_client.roundtrip(&mut comp);
+        let (pool, buf) = bg_client.create_shm_buffer(1000, 800);
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, 1000, 800);
+        surf.commit();
+        bg_client.roundtrip(&mut comp);
+        bg_handles.push((surf, layer, pool, buf));
+    }
+
+    // Map two tiled windows side-by-side on DP-1 (split divider at x=500).
+    let _w1 = app_client1.create_mapped_toplevel(&mut comp, "foot", "left");
+    let _w2 = app_client2.create_mapped_toplevel(&mut comp, "foot", "right");
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+
+    // 1. Hover over the 8px gap between the two tiled windows (which hits `swaybg` behind it):
+    // cursor must become `ColResize` and left-press must start a `SplitDivider` grab.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((500.0, 400.0)),
+        InputTime::from_millis(1),
+    );
+    assert!(
+        matches!(
+            comp.state().cursor_status,
+            CursorImageStatus::Named(CursorIcon::ColResize)
+        ),
+        "Background layer (swaybg) must not suppress split-divider hover cursor"
+    );
+
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(2),
+    );
+    assert!(
+        matches!(
+            comp.state().pointer.grab,
+            Some(pointer::PointerGrab::SplitDivider { .. })
+        ),
+        "Background layer (swaybg) must not block direct split-divider drag"
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(3),
+    );
+
+    // 2. Click on empty DP-2 (hitting DP-2's `swaybg` Background surface) -> focuses DP-2.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1500.0, 400.0)),
+        InputTime::from_millis(4),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(5),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(6),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp2),
+        "clicking Background layer (swaybg) on an empty unfocused monitor must focus that monitor"
+    );
+    drop(bg_handles);
+}
+
+#[test]
+fn layer_shell_on_demand_released_by_core_focus_change_and_ffm() {
+    let mut cfg = Config::default();
+    cfg.general.focus_follows_mouse = true;
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut panel_client = TestClient::connect(&mut comp);
+
+    let (app_surface, _app_xdg, _app_toplevel, _app_dec, _app_fs, _app_pool, _app_buf) =
+        app_client.create_mapped_toplevel(&mut comp, "foot", "term");
+
+    let qh_panel = panel_client.queue.handle();
+    let panel_wl = panel_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_panel, ());
+    let panel_layer = panel_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &panel_wl,
+            None,
+            ClientLayer::Top,
+            "panel".to_string(),
+            &qh_panel,
+            (),
+        );
+    panel_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+    panel_layer.set_size(200, 60);
+    panel_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::OnDemand);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    let (_panel_pool, panel_buf) = panel_client.create_shm_buffer(200, 60);
+    panel_wl.attach(Some(&panel_buf), 0, 0);
+    panel_wl.damage_buffer(0, 0, 200, 60);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+
+    // Click inside `OnDemand` panel -> panel gets keyboard focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((50.0, 30.0)),
+        InputTime::from_millis(1),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(2),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(3),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(panel_client.data.keyboard_focus.as_ref(), Some(&panel_wl));
+
+    // 1. Core workspace switch (and back) must release `OnDemand` focus.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    panel_client.roundtrip(&mut comp);
+    assert_eq!(
+        panel_client.data.keyboard_focus, None,
+        "FocusWorkspace must release OnDemand layer-shell keyboard focus"
+    );
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    app_client.roundtrip(&mut comp);
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+
+    // 2. Click `OnDemand` panel again, then hover tiled window with `focus_follows_mouse = true`:
+    // hovering the already-core-focused tiled window must still release `OnDemand` focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((50.0, 30.0)),
+        InputTime::from_millis(4),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(5),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(6),
+    );
+    panel_client.roundtrip(&mut comp);
+    assert_eq!(panel_client.data.keyboard_focus.as_ref(), Some(&panel_wl));
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((500.0, 500.0)),
+        InputTime::from_millis(7),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(
+        panel_client.data.keyboard_focus, None,
+        "focus_follows_mouse onto tiled window must release OnDemand layer focus"
+    );
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+}
+
+#[test]
+fn layer_shell_popup_constrained_against_hosting_monitor_geometry() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut bar_client = TestClient::connect(&mut comp);
+    let qh = bar_client.queue.handle();
+
+    // 1. Map a `Top` layer surface (`waybar`, 1920x32 at y=0).
+    let bar_wl = bar_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let bar_layer = bar_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &bar_wl,
+            None,
+            ClientLayer::Top,
+            "waybar".to_string(),
+            &qh,
+            (),
+        );
+    bar_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar_layer.set_size(0, 32);
+    bar_layer.set_exclusive_zone(32);
+    bar_wl.commit();
+    bar_client.roundtrip(&mut comp);
+
+    let (_bar_pool, bar_buf) = bar_client.create_shm_buffer(1920, 32);
+    bar_wl.attach(Some(&bar_buf), 0, 0);
+    bar_wl.damage_buffer(0, 0, 1920, 32);
+    bar_wl.commit();
+    bar_client.roundtrip(&mut comp);
+
+    // 2. Open an `xdg_popup` parented to `bar_layer` positioned near the right edge
+    // (anchor x=1850, popup width=300 -> unconstrained would overflow past x=1920).
+    let wm_base = bar_client.data.wm_base.as_ref().unwrap().clone();
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(300, 200);
+    positioner.set_anchor_rect(1850, 0, 50, 32);
+    positioner.set_anchor(Anchor::BottomLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    positioner.set_constraint_adjustment(
+        ConstraintAdjustment::SlideX
+            | ConstraintAdjustment::SlideY
+            | ConstraintAdjustment::FlipX
+            | ConstraintAdjustment::FlipY,
+    );
+
+    let popup_wl = bar_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_wl, &qh, true);
+    let popup = popup_xdg.get_popup(None, &positioner, &qh, ());
+    bar_layer.get_popup(&popup);
+    popup_wl.commit();
+    bar_client.roundtrip(&mut comp);
+
+    let cfg = bar_client
+        .data
+        .popup_configures
+        .last()
+        .expect("layer-shell xdg_popup must receive initial configure");
+    assert!(
+        cfg.x >= 0 && cfg.x + cfg.width <= 1920,
+        "layer-shell popup must be constrained within monitor width (0..1920), got x={} width={}",
+        cfg.x,
+        cfg.width
+    );
+    assert!(
+        cfg.y >= 0 && cfg.y + cfg.height <= 1080,
+        "layer-shell popup must be constrained within monitor height (0..1080), got y={} height={}",
+        cfg.y,
+        cfg.height
     );
 }

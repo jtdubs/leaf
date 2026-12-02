@@ -19,3 +19,4 @@ xcursor.workspace = true
 [dev-dependencies]
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true

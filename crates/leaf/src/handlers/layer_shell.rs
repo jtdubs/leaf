@@ -1,0 +1,152 @@
+//! `zwlr_layer_shell_v1` handler (`waybar`, `mako`, `wob`, `tofi`, `swaybg`).
+
+use leaf_core::MonitorId;
+use smithay::desktop::{self, LayerSurface as DesktopLayerSurface, PopupKind, WindowSurfaceType};
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor;
+use smithay::wayland::shell::wlr_layer::{
+    Layer, LayerSurface, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
+};
+use smithay::wayland::shell::xdg::PopupSurface;
+use tracing::{debug, warn};
+
+use crate::handlers::xdg_shell;
+use crate::state::LeafState;
+
+impl WlrLayerShellHandler for LeafState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: LayerSurface,
+        wl_output: Option<WlOutput>,
+        layer: Layer,
+        namespace: String,
+    ) {
+        let target = resolve_layer_output(self, wl_output.as_ref());
+        let Some((monitor_id, output)) = target else {
+            warn!("no output available for layer surface '{namespace}'; closing");
+            surface.send_close();
+            return;
+        };
+
+        debug!(
+            "new layer surface namespace='{namespace}' layer={layer:?} on output='{}'",
+            output.name()
+        );
+
+        let wl_surface = surface.wl_surface().clone();
+        let desktop_layer = DesktopLayerSurface::new(surface, namespace);
+        {
+            let mut map = desktop::layer_map_for_output(&output);
+            if let Err(err) = map.map_layer(&desktop_layer) {
+                warn!("failed to map layer surface: {err}");
+                return;
+            }
+        }
+
+        self.sync_surface_output(&wl_surface, Some(monitor_id));
+    }
+
+    fn layer_destroyed(&mut self, surface: LayerSurface) {
+        let wl_surface = surface.wl_surface();
+        let mut affected_monitor = None;
+
+        for (&mid, output) in &self.outputs {
+            let mut map = desktop::layer_map_for_output(output);
+            let found = map.layers().find(|l| l.wl_surface() == wl_surface).cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+                affected_monitor = Some(mid);
+                break;
+            }
+        }
+
+        if self.focus_arbiter.exclusive_layer_surface.as_ref() == Some(wl_surface) {
+            self.focus_arbiter.exclusive_layer_surface = None;
+        }
+        if self.focus_arbiter.on_demand_layer_surface.as_ref() == Some(wl_surface) {
+            self.focus_arbiter.on_demand_layer_surface = None;
+        }
+
+        if let Some(mid) = affected_monitor {
+            self.sync_workarea_for_monitor(mid);
+            self.redraw_requested.insert(mid);
+        }
+        self.reevaluate_focus();
+    }
+
+    fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
+        let positioner = popup.with_pending_state(|state| state.positioner);
+        xdg_shell::constrain_popup_geometry(self, &popup, positioner);
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
+            warn!("failed to track layer-shell xdg_popup: {err}");
+        }
+    }
+}
+
+/// Handle `wl_surface.commit` for a mapped `wlr-layer-shell` surface.
+///
+/// Arranges the output's `LayerMap`, sends the initial configure if not yet sent,
+/// pushes updated non-exclusive `workarea` into `leaf-core`, and re-evaluates keyboard focus.
+/// Returns `Some(monitor_id)` if `surface` is a layer surface.
+pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface) -> Option<MonitorId> {
+    let mut found_monitor = None;
+
+    for (&mid, output) in &state.outputs {
+        let mut map = desktop::layer_map_for_output(output);
+        if let Some(layer) = map
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .cloned()
+        {
+            map.arrange();
+            let initial_configure_sent = compositor::with_states(layer.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .map(|data| data.lock().unwrap().initial_configure_sent)
+            })
+            .unwrap_or(false);
+            if !initial_configure_sent {
+                layer.layer_surface().send_configure();
+            }
+            found_monitor = Some(mid);
+            break;
+        }
+    }
+
+    let mid = found_monitor?;
+    state.sync_surface_output(surface, Some(mid));
+    state.sync_workarea_for_monitor(mid);
+    state.reevaluate_focus();
+    state.redraw_requested.insert(mid);
+    Some(mid)
+}
+
+/// Resolve the target `(MonitorId, Output)` for a newly created layer surface.
+fn resolve_layer_output(
+    state: &LeafState,
+    wl_output: Option<&WlOutput>,
+) -> Option<(MonitorId, Output)> {
+    if let Some(requested) = wl_output.and_then(Output::from_resource)
+        && let Some((&mid, output)) = state.outputs.iter().find(|(_, out)| **out == requested)
+    {
+        return Some((mid, output.clone()));
+    }
+
+    if let Some(mid) = state.core.focused_monitor
+        && let Some(output) = state.outputs.get(&mid)
+    {
+        return Some((mid, output.clone()));
+    }
+
+    state
+        .outputs
+        .iter()
+        .next()
+        .map(|(&mid, out)| (mid, out.clone()))
+}

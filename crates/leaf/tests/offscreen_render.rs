@@ -43,6 +43,12 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity, Xdg
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
+    Layer as ClientLayer, ZwlrLayerShellV1,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+    self, Anchor as LayerAnchor, ZwlrLayerSurfaceV1,
+};
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +64,7 @@ struct ClientData {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
+    layer_shell: Option<ZwlrLayerShellV1>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     pointer_enter_serial: Option<u32>,
@@ -89,6 +96,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -207,12 +217,28 @@ impl Dispatch<WlPointer, ()> for ClientData {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientData {
+    fn event(
+        _: &mut Self,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer_surface.ack_configure(serial);
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
 delegate_noop!(ClientData: ignore WlSurface);
 delegate_noop!(ClientData: ignore XdgPositioner);
+delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
 
 struct TestClient {
     conn: Connection,
@@ -1458,5 +1484,149 @@ fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
         [0, 0, 0],
         1,
         "Named cursor rendered at DP-1 local (40, 30)",
+    );
+}
+
+#[test]
+fn offscreen_layer_shell_z_order_and_fullscreen_occlusion() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 20;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut layer_client = TestClient::connect(&mut comp);
+
+    // Distinct solid RGB colors for each z-layer:
+    // Background: dark blue [20, 40, 120] (400x300, covers whole output)
+    // Bottom:     purple    [140, 30, 180] (380x280, centered: x=10..390, y=10..290)
+    // Tiled:      red       [220, 30, 30]  (outer_gap=20 -> x=20..380, y=20..280)
+    // Top:        green     [30, 200, 50]  (anchored TOP|LEFT, 200x100 -> x=0..200, y=0..100)
+    // Overlay:    yellow    [240, 220, 20] (anchored TOP|LEFT, 100x50  -> x=0..100, y=0..50)
+    let mut app_win = app_client.map_solid_window(&mut comp, [220, 30, 30, 255]);
+
+    let map_layer = |client: &mut TestClient,
+                     comp: &mut HeadlessCompositor,
+                     layer: ClientLayer,
+                     anchor: LayerAnchor,
+                     w: u32,
+                     h: u32,
+                     rgba: [u8; 4]| {
+        let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+        let ls = client.data.layer_shell.as_ref().unwrap().clone();
+        let surf = wl_comp.create_surface(&client.qh, ());
+        let layer_surf =
+            ls.get_layer_surface(&surf, None, layer, "test".to_string(), &client.qh, ());
+        layer_surf.set_anchor(anchor);
+        layer_surf.set_size(w, h);
+        surf.commit();
+        client.roundtrip(comp);
+
+        let (pool, buf) = client.create_shm_buffer_fn(w as i32, h as i32, |_, _| rgba);
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, w as i32, h as i32);
+        surf.commit();
+        client.roundtrip(comp);
+
+        (surf, layer_surf, pool, buf)
+    };
+
+    let _bg = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Background,
+        LayerAnchor::Top | LayerAnchor::Bottom | LayerAnchor::Left | LayerAnchor::Right,
+        400,
+        300,
+        [20, 40, 120, 255],
+    );
+    let _bottom = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Bottom,
+        LayerAnchor::empty(),
+        380,
+        280,
+        [140, 30, 180, 255],
+    );
+    let _top = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Top,
+        LayerAnchor::Top | LayerAnchor::Left,
+        200,
+        100,
+        [30, 200, 50, 255],
+    );
+    let _overlay = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Overlay,
+        LayerAnchor::Top | LayerAnchor::Left,
+        100,
+        50,
+        [240, 220, 20, 255],
+    );
+
+    let mut renderer = create_offscreen_renderer();
+
+    // 1. Normal composition: Background < Bottom < Tiled < Top < Overlay.
+    let img_normal = render_output_to_rgba(&mut renderer, &comp, dp1);
+    assert_rgb_near(
+        img_normal.pixel(395, 295),
+        [20, 40, 120],
+        1,
+        "Background visible outside Bottom (395, 295)",
+    );
+    assert_rgb_near(
+        img_normal.pixel(385, 150),
+        [140, 30, 180],
+        1,
+        "Bottom renders above Background in outer gap (385, 150)",
+    );
+    assert_rgb_near(
+        img_normal.pixel(250, 150),
+        [220, 30, 30],
+        1,
+        "Tiled window renders above Bottom (250, 150)",
+    );
+    assert_rgb_near(
+        img_normal.pixel(150, 50),
+        [30, 200, 50],
+        1,
+        "Top layer (waybar) renders above Tiled window (150, 50)",
+    );
+    assert_rgb_near(
+        img_normal.pixel(25, 25),
+        [240, 220, 20],
+        1,
+        "Overlay layer (tofi) renders above Top layer (25, 25)",
+    );
+
+    // 2. Toggle Fullscreen on the tiled window -> Fullscreen covers Top (`waybar`),
+    // while Overlay (`tofi`) still renders above Fullscreen.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    app_client.roundtrip(&mut comp);
+    app_client.reattach_solid(&mut comp, &mut app_win, 400, 300, [220, 30, 30, 255]);
+
+    let img_fs = render_output_to_rgba(&mut renderer, &comp, dp1);
+    assert_rgb_near(
+        img_fs.pixel(150, 50),
+        [220, 30, 30],
+        1,
+        "Fullscreen window must cover Top layer (waybar) at (150, 50)",
+    );
+    assert_rgb_near(
+        img_fs.pixel(25, 25),
+        [240, 220, 20],
+        1,
+        "Overlay layer (tofi) must still render above Fullscreen window at (25, 25)",
     );
 }

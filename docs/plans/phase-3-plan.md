@@ -8,7 +8,7 @@ All compositor changes are 100% standard Wayland protocols (zero app-specific ha
 
 ---
 
-- [ ] **Batch 1: `zwlr_layer_shell_v1` & Shell Focus Arbiter (`waybar`, `mako`, `wob`, `tofi`, `swaybg`)**
+- [x] **Batch 1: `zwlr_layer_shell_v1` & Shell Focus Arbiter (`waybar`, `mako`, `wob`, `tofi`, `swaybg`)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/layer_shell.rs` & `crates/leaf/src/handlers/mod.rs`: Register `WlrLayerShellState` and implement `WlrLayerShellHandler` (`new_layer_surface`, `layer_destroyed`, `new_popup` wired into `PopupManager`, `delegate_layer_shell!(LeafState)`).
     - `crates/leaf/src/state.rs`:

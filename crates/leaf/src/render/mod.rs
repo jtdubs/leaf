@@ -18,13 +18,14 @@ use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::element::{Id, Kind};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer};
-use smithay::desktop::PopupManager;
 use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor;
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
 
 use crate::render::cursor::CursorThemeCache;
@@ -143,7 +144,10 @@ where
             .filter(|f| f.above_fullscreen)
             .collect();
 
-        // 1. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
+        // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
+        push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+
+        // 2. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
         for fl in above_fs.iter().rev() {
             let frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
@@ -161,7 +165,7 @@ where
             );
         }
 
-        // 2. `above_fullscreen` transient dialogs (topmost first).
+        // 3. `above_fullscreen` transient dialogs (topmost first).
         for fl in above_fs.iter().rev() {
             let frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
@@ -187,7 +191,7 @@ where
             );
         }
 
-        // 3. Unclipped popups for the fullscreen window.
+        // 4. Unclipped popups for the fullscreen window.
         let fs_frame = PhysicalWindowFrame::from_logical(fs_rect, output_origin, 0, scale);
         push_window_popups(
             renderer,
@@ -198,7 +202,7 @@ where
             &mut elements,
         );
 
-        // 4. Fullscreen window surface (borderless, clipped to output bounds).
+        // 5. Fullscreen window surface (borderless, clipped to output bounds).
         push_window_elements(
             renderer,
             state,
@@ -210,12 +214,21 @@ where
             &mut elements,
         );
 
+        // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
+        push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
+        push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
+        push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
+
         return elements;
     }
 
     // Case B: Normal (non-fullscreen) composition.
 
-    // 1. Unclipped popups for floating windows (topmost floating window first).
+    // 1. `Overlay` and `Top` layers (and their popups) above all workspace windows.
+    push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+    push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
+
+    // 2. Unclipped popups for floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
         let frame =
             PhysicalWindowFrame::from_logical(fl.frame_rect, output_origin, fl.border_width, scale);
@@ -388,6 +401,10 @@ where
         }
     }
 
+    // 6. `Bottom` and `Background` layers behind tiled/monocle windows.
+    push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
+    push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
+
     elements
 }
 
@@ -423,8 +440,8 @@ fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<W
     visible_windows
 }
 
-/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) and any active
-/// client cursor surface on `monitor_id`.
+/// Send `wl_surface.frame` callbacks to all visible windows, mapped layer-shell surfaces
+/// (and their popups), and any active client cursor surface on `monitor_id`.
 pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
     let Some(output) = state.outputs.get(&monitor_id) else {
         return;
@@ -433,6 +450,15 @@ pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, ela
     for wid in visible_windows_on_monitor(state, monitor_id) {
         if let Some(toplevel) = state.mapped_windows.get(&wid) {
             send_toplevel_frames(toplevel, output, elapsed);
+        }
+    }
+
+    {
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
         }
     }
 
@@ -592,6 +618,57 @@ fn push_window_elements<R>(
     }
 }
 
+fn push_layer_elements<R>(
+    renderer: &mut R,
+    output: &Output,
+    layer_kind: WlrLayer,
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    let map = desktop::layer_map_for_output(output);
+    let layers: Vec<_> = map
+        .layers_on(layer_kind)
+        .rev()
+        .filter_map(|layer| {
+            let geo = map.layer_geometry(layer)?;
+            Some((layer.wl_surface().clone(), geo.loc))
+        })
+        .collect();
+    drop(map);
+
+    // Emit popups for all layer surfaces on this layer first (front-most).
+    for (surface, loc) in &layers {
+        let render_loc = Point::from((
+            (f64::from(loc.x) * scale).round() as i32,
+            (f64::from(loc.y) * scale).round() as i32,
+        ));
+        push_surface_popups(renderer, surface, render_loc, scale, out);
+    }
+
+    // Emit layer surfaces (most recently mapped first).
+    for (surface, loc) in &layers {
+        let render_loc = Point::from((
+            (f64::from(loc.x) * scale).round() as i32,
+            (f64::from(loc.y) * scale).round() as i32,
+        ));
+        let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
+            render_elements_from_surface_tree(
+                renderer,
+                surface,
+                render_loc,
+                Scale::from(scale),
+                1.0,
+                Kind::Unspecified,
+            );
+        for elem in surface_elements {
+            out.push(LeafRenderElement::Surface(elem));
+        }
+    }
+}
+
 fn push_window_popups<R>(
     renderer: &mut R,
     state: &LeafState,
@@ -606,8 +683,25 @@ fn push_window_popups<R>(
     let Some(toplevel) = state.mapped_windows.get(&window_id) else {
         return;
     };
-    let parent_surface = toplevel.wl_surface();
+    push_surface_popups(
+        renderer,
+        toplevel.wl_surface(),
+        parent_content_origin,
+        scale,
+        out,
+    );
+}
 
+fn push_surface_popups<R>(
+    renderer: &mut R,
+    parent_surface: &WlSurface,
+    parent_content_origin: Point<i32, Physical>,
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
     // Collect popups so later (nested) popups are emitted front-most (index 0).
     let popups: Vec<_> = PopupManager::popups_for_surface(parent_surface).collect();
     for (popup, popup_rel_loc) in popups.into_iter().rev() {

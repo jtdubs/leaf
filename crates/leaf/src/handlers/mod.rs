@@ -2,6 +2,7 @@
 
 pub mod compositor;
 pub mod dmabuf;
+pub mod layer_shell;
 pub mod output;
 pub mod seat;
 pub mod syncobj;

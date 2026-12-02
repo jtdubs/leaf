@@ -48,11 +48,13 @@ impl XdgShellHandler for LeafState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        let constrained = compute_popup_geometry(self, &surface, positioner);
-        surface.with_pending_state(|state| {
-            state.geometry = constrained;
-        });
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+        constrain_popup_geometry(self, &surface, positioner);
+        // Layer-shell popups arrive here first with `parent = None` before
+        // `zwlr_layer_surface_v1.get_popup` assigns the layer parent and dispatches
+        // `WlrLayerShellHandler::new_popup`.
+        if surface.get_parent_surface().is_some()
+            && let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface))
+        {
             warn!("failed to track xdg_popup: {err}");
         }
     }
@@ -269,6 +271,18 @@ fn sync_window_meta_update(state: &mut LeafState, toplevel: &ToplevelSurface) {
     state.apply_core_event(CoreEvent::WindowMetaUpdated {
         window_id: win_id,
         meta,
+    });
+}
+
+/// Constrain an `xdg_popup`'s pending geometry against the hosting monitor's full `geometry`.
+pub(crate) fn constrain_popup_geometry(
+    state: &LeafState,
+    popup: &PopupSurface,
+    positioner: PositionerState,
+) {
+    let constrained = compute_popup_geometry(state, popup, positioner);
+    popup.with_pending_state(|pending| {
+        pending.geometry = constrained;
     });
 }
 
