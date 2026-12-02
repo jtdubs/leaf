@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(None active)* | — | — |
+| [layout-save-restore-plan.md](layout-save-restore-plan.md) | `leafctl layout save/restore` (Layout-Only & With-Apps) + `just dev-reload` | Pending (0/1) |

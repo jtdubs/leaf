@@ -208,6 +208,10 @@ leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--floating] [--fulls
 leafctl rule list [--json]
 leafctl rule clear
 
+# Layout templates & session save/restore
+leafctl layout save [--workspace <name> | --all] [--with-apps]
+leafctl layout restore [--workspace <name>] [--spawn] [--replace]   # Reads JSON template from stdin (or --file <path>)
+
 # Session & config
 leafctl reload
 leafctl exit
