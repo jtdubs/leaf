@@ -4,6 +4,7 @@
 pub mod keybinds;
 pub mod pointer;
 
+use std::path::Path;
 use std::process::Command;
 
 use leaf_core::MonitorId;
@@ -49,12 +50,30 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
 
 /// Spawn a child process inheriting the compositor's `WAYLAND_DISPLAY` and `LEAF_SOCKET`.
 pub fn spawn_command(state: &LeafState, argv: &[String]) -> Result<(), String> {
+    spawn_command_in_dir(state, argv, None)
+}
+
+/// Spawn a child process in an optional working directory, inheriting `WAYLAND_DISPLAY`
+/// and `LEAF_SOCKET`.
+pub fn spawn_command_in_dir(
+    state: &LeafState,
+    argv: &[String],
+    cwd: Option<&str>,
+) -> Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("spawn command requires a non-empty argv".to_string());
     };
 
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+        let path = Path::new(dir);
+        if path.is_dir() {
+            cmd.current_dir(path);
+        } else {
+            warn!("ignoring non-existent working directory '{dir}' when spawning '{program}'");
+        }
+    }
     if let Some(ref wayland_display) = state.wayland_display {
         cmd.env("WAYLAND_DISPLAY", wayland_display);
     }

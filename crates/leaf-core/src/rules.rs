@@ -3,7 +3,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::Size;
+use crate::geometry::{Rect, Size};
 use crate::id::NodeId;
 use crate::types::{WindowMeta, WindowType};
 
@@ -81,6 +81,8 @@ pub struct RuleAction {
     pub focus: Option<bool>,
     pub fullscreen: Option<bool>,
     pub size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_rect: Option<Rect>,
     pub target_receptacle: Option<NodeId>,
 }
 
@@ -101,6 +103,9 @@ impl RuleAction {
         }
         if self.size.is_none() {
             self.size = other.size;
+        }
+        if self.floating_rect.is_none() {
+            self.floating_rect = other.floating_rect;
         }
         if self.target_receptacle.is_none() {
             self.target_receptacle = other.target_receptacle;

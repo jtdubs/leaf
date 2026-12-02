@@ -1,6 +1,6 @@
 //! Newline-delimited JSON (NDJSON) IPC wire protocol types and codecs.
 
-use leaf_core::{CoreIpcEvent, MonitorId, State, WindowId, WorkspaceId};
+use leaf_core::{CoreIpcEvent, LayoutTemplate, MonitorId, State, WindowId, WorkspaceId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -61,6 +61,25 @@ pub enum Request {
     Action(ShellAction),
     /// Subscribe to a stream of IPC events (server replies `{ "ok": true }` then streams events).
     Subscribe(Vec<EventKind>),
+    /// Export workspace layout(s) as a reusable [`LayoutTemplate`].
+    LayoutSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        with_apps: bool,
+    },
+    /// Restore a [`LayoutTemplate`] into target workspace(s) with optional app spawning.
+    LayoutRestore {
+        template: LayoutTemplate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default)]
+        spawn: bool,
+        #[serde(default)]
+        replace: bool,
+    },
 }
 
 impl Request {
@@ -69,8 +88,8 @@ impl Request {
     #[must_use]
     pub const fn is_mutating(&self) -> bool {
         match self {
-            Self::Query(_) | Self::Subscribe(_) => false,
-            Self::Action(_) => true,
+            Self::Query(_) | Self::Subscribe(_) | Self::LayoutSave { .. } => false,
+            Self::Action(_) | Self::LayoutRestore { .. } => true,
         }
     }
 }
@@ -85,6 +104,7 @@ pub enum ResponseData {
     Tree(TreeSnapshot),
     Focused(FocusedSnapshot),
     Rules(RulesSnapshot),
+    Layout(LayoutTemplate),
 }
 
 /// Server-to-client NDJSON response frame (`{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`).

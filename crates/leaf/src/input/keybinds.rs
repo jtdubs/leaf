@@ -55,7 +55,7 @@ impl KeybindEngine {
 enum KeybindDecision {
     /// Execute `action`; if `auto_return_default` is true, return to `"default"` afterward.
     Execute {
-        action: ShellAction,
+        action: Box<ShellAction>,
         auto_return_default: bool,
     },
     /// Unmatched non-modifier key in a `one-shot` mode: cancel back to `"default"`.
@@ -251,7 +251,7 @@ pub fn handle_key_event(
                         && current_mode != DEFAULT_MODE
                         && !matches!(bind.action, ShellAction::EnterMode { .. });
                     return FilterResult::Intercept(KeybindDecision::Execute {
-                        action: bind.action.clone(),
+                        action: Box::new(bind.action.clone()),
                         auto_return_default,
                     });
                 }
@@ -277,7 +277,7 @@ pub fn handle_key_event(
                 auto_return_default,
             } => {
                 debug!("executing keybind action: {action:?}");
-                if let Err(err) = input::dispatch_shell_action(state, action) {
+                if let Err(err) = input::dispatch_shell_action(state, *action) {
                     warn!("keybind action failed: {err}");
                 }
                 if auto_return_default {

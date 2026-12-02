@@ -21,6 +21,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
             ResponseData::Tree(v) => serde_json::to_string_pretty(v),
             ResponseData::Focused(v) => serde_json::to_string_pretty(v),
             ResponseData::Rules(v) => serde_json::to_string_pretty(v),
+            ResponseData::Layout(v) => serde_json::to_string_pretty(v),
         };
     }
 
@@ -31,6 +32,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
         ResponseData::Tree(tree) => format_tree(tree),
         ResponseData::Focused(focused) => format_focused(focused),
         ResponseData::Rules(rules) => format_rules(rules),
+        ResponseData::Layout(layout) => serde_json::to_string_pretty(layout)?,
     })
 }
 
@@ -386,6 +388,9 @@ fn format_rule(rule: &WindowRule) -> String {
     }
     if let Some(size) = rule.action.size {
         action_parts.push(format!("size={}x{}", size.width, size.height));
+    }
+    if let Some(rect) = rule.action.floating_rect {
+        action_parts.push(format!("floating-rect={}", format_rect(rect)));
     }
     if let Some(nid) = rule.action.target_receptacle {
         action_parts.push(format!("receptacle={}", nid.to_ffi()));

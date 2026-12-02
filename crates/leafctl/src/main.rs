@@ -4,17 +4,17 @@ mod cli;
 mod client;
 mod format;
 
-use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{env, fs};
 
 use clap::Parser;
-use leaf_core::CoreAction;
+use leaf_core::{CoreAction, LayoutTemplate};
 use leaf_ipc::{Query, Request, ShellAction};
 use miette::Report;
 
-use crate::cli::{Cli, Command, RuleCommand};
+use crate::cli::{Cli, Command, LayoutCommand, RuleCommand};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -84,6 +84,53 @@ fn run(cli: Cli) -> Result<(), AppError> {
             }
             RuleCommand::Clear => {
                 let req = Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules));
+                execute_action_request(cli.socket.as_deref(), &req)
+            }
+        },
+        Command::Layout(args) => match args.command {
+            LayoutCommand::Save {
+                workspace,
+                all,
+                with_apps,
+            } => {
+                let req = Request::LayoutSave {
+                    workspace,
+                    all,
+                    with_apps,
+                };
+                execute_query_request(cli.socket.as_deref(), &req, true)
+            }
+            LayoutCommand::Restore {
+                workspace,
+                file,
+                spawn,
+                replace,
+            } => {
+                let raw_json = match file {
+                    Some(path) => fs::read_to_string(&path).map_err(|err| {
+                        AppError::Message(format!(
+                            "failed to read layout file '{}': {err}",
+                            path.display()
+                        ))
+                    })?,
+                    None => {
+                        let mut buf = String::new();
+                        io::stdin().read_to_string(&mut buf).map_err(|err| {
+                            AppError::Message(format!(
+                                "failed to read layout JSON from stdin: {err}"
+                            ))
+                        })?;
+                        buf
+                    }
+                };
+                let template: LayoutTemplate = serde_json::from_str(&raw_json)
+                    .map_err(|err| AppError::Message(format!("invalid layout JSON: {err}")))?;
+                let req = Request::LayoutRestore {
+                    template,
+                    workspace,
+                    spawn,
+                    replace,
+                };
                 execute_action_request(cli.socket.as_deref(), &req)
             }
         },

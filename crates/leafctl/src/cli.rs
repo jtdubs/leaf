@@ -35,6 +35,8 @@ pub enum Command {
     Monitor(MonitorArgs),
     /// Manage ephemeral runtime window rules.
     Rule(RuleArgs),
+    /// Save and restore workspace layouts.
+    Layout(LayoutArgs),
     /// Atomically reload the declarative KDL configuration file.
     Reload,
     /// Gracefully exit the compositor session.
@@ -255,6 +257,43 @@ pub struct RuleAddArgs {
     /// Place the matched window into a specific receptacle node ID.
     #[arg(long, value_name = "ID")]
     pub receptacle: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct LayoutArgs {
+    #[command(subcommand)]
+    pub command: LayoutCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LayoutCommand {
+    /// Export workspace layout(s) as pretty JSON to stdout.
+    Save {
+        /// Export a specific workspace by name (defaults to the active workspace).
+        #[arg(long, value_name = "NAME", conflicts_with = "all")]
+        workspace: Option<String>,
+        /// Export all workspaces in the session.
+        #[arg(long, conflicts_with = "workspace")]
+        all: bool,
+        /// Record each window's process cmdline and working directory for `--spawn` restore.
+        #[arg(long)]
+        with_apps: bool,
+    },
+    /// Restore a saved layout JSON template from `--file` or stdin.
+    Restore {
+        /// Override the target workspace name (only valid for single-workspace templates).
+        #[arg(long, value_name = "NAME")]
+        workspace: Option<String>,
+        /// Path to a saved layout JSON file (reads from stdin if omitted).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Spawn recorded applications from the template.
+        #[arg(long)]
+        spawn: bool,
+        /// Replace existing contents of non-empty target workspace(s).
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -656,6 +695,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> WindowRule {
             focus: args.focus,
             fullscreen: args.fullscreen.then_some(true),
             size: args.size,
+            floating_rect: None,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),
         },
         one_shot: true,
@@ -824,5 +864,53 @@ mod tests {
 
         let all = expand_event_kinds(&[EventKindArg::All]);
         assert_eq!(all.len(), 5);
+    }
+
+    #[test]
+    fn parse_layout_save_and_restore_flags() {
+        use std::path::Path;
+
+        let save = Cli::try_parse_from(["leafctl", "layout", "save", "--all", "--with-apps"])
+            .expect("parse layout save");
+        assert!(matches!(
+            save.command,
+            Command::Layout(LayoutArgs {
+                command: LayoutCommand::Save {
+                    workspace: None,
+                    all: true,
+                    with_apps: true,
+                }
+            })
+        ));
+
+        // --workspace and --all conflict.
+        assert!(
+            Cli::try_parse_from(["leafctl", "layout", "save", "--workspace", "1", "--all"])
+                .is_err()
+        );
+
+        let restore = Cli::try_parse_from([
+            "leafctl",
+            "layout",
+            "restore",
+            "--workspace",
+            "3",
+            "--file",
+            "/tmp/layout.json",
+            "--spawn",
+            "--replace",
+        ])
+        .expect("parse layout restore");
+        assert!(matches!(
+            restore.command,
+            Command::Layout(LayoutArgs {
+                command: LayoutCommand::Restore {
+                    workspace: Some(ref w),
+                    file: Some(ref p),
+                    spawn: true,
+                    replace: true,
+                }
+            }) if w == "3" && p == Path::new("/tmp/layout.json")
+        ));
     }
 }

@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod id;
 pub mod layers;
 pub mod layout;
+pub mod layout_template;
 pub mod monitor;
 pub mod rules;
 pub mod state;
@@ -26,6 +27,10 @@ pub use id::{MonitorId, NodeId, WindowId, WorkspaceId};
 pub use layout::{
     FloatingLayout, LeafLayout, SplitDivider, WorkspaceLayout, compute_layout,
     compute_workspace_layout,
+};
+pub use layout_template::{
+    FloatingTemplate, LAYOUT_TEMPLATE_VERSION, LayoutTemplate, RestorePlan, SpawnEntry,
+    SplitChildTemplate, TreeNodeTemplate, WorkspaceTemplate,
 };
 pub use monitor::Monitor;
 pub use rules::{RuleAction, RuleMatcher, WindowRule, evaluate_rules};

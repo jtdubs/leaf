@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output};
+use std::process::{self, Command, Output, Stdio};
 use std::str;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,8 @@ use std::thread;
 
 use leaf_core::{CoreAction, CoreConfig, CoreEvent, Direction, Rect, Size, State, WindowMeta};
 use leaf_ipc::{
-    EventKind, IpcEvent, Request, Response, ShellAction, decode_line, encode_line, execute_query,
+    EventKind, IpcEvent, Request, Response, ResponseData, ShellAction, decode_line, encode_line,
+    execute_query,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +106,29 @@ fn spawn_mock_state_server(
                 },
                 Request::Action(_) => Response::ok_empty(),
                 Request::Subscribe(_) => Response::err("use subscribe mock server"),
+                Request::LayoutSave { workspace, all, .. } => {
+                    let target = if all {
+                        None
+                    } else if workspace.is_some() {
+                        workspace
+                    } else {
+                        let active_id = state.active_or_fallback_workspace();
+                        state.workspaces.get(active_id).map(|ws| ws.name.clone())
+                    };
+                    match state.export_layout(target.as_deref()) {
+                        Ok(tpl) => Response::ok(ResponseData::Layout(tpl)),
+                        Err(err) => Response::err(err.to_string()),
+                    }
+                }
+                Request::LayoutRestore {
+                    template,
+                    workspace,
+                    replace,
+                    ..
+                } => match state.restore_layout(&template, workspace.as_deref(), replace) {
+                    Ok(_) => Response::ok_empty(),
+                    Err(err) => Response::err(err.to_string()),
+                },
             };
 
             let encoded = encode_line(&resp).expect("encode response");
@@ -448,4 +472,102 @@ fn remote_error_response_exits_nonzero() {
     assert!(stderr.contains("session is locked"));
 
     handle.join().expect("error server finished");
+}
+
+#[test]
+fn layout_save_and_restore_via_file_and_stdin() {
+    let dir = temp_dir("layout-cli");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+    let layout_file = dir.join("saved.json");
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 3);
+
+    // 1. Save active workspace layout to stdout as pretty JSON.
+    let save_out = run_leafctl_with_socket(&socket, &["layout", "save", "--with-apps"]);
+    assert!(
+        save_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let json = String::from_utf8(save_out.stdout).expect("valid utf8 json");
+    fs::write(&layout_file, &json).expect("write layout json");
+
+    // 2. Restore from --file into workspace "2".
+    let restore_file_out = run_leafctl_with_socket(
+        &socket,
+        &[
+            "layout",
+            "restore",
+            "--workspace",
+            "2",
+            "--file",
+            layout_file.to_str().unwrap(),
+            "--spawn",
+        ],
+    );
+    assert!(
+        restore_file_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&restore_file_out.stderr)
+    );
+
+    // 3. Restore from stdin with --replace onto workspace "2".
+    let mut child = leafctl_cmd()
+        .args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "layout",
+            "restore",
+            "--workspace",
+            "2",
+            "--replace",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn leafctl layout restore");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .expect("write layout json to stdin");
+    let restore_stdin_out = child.wait_with_output().expect("wait leafctl");
+    assert!(
+        restore_stdin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&restore_stdin_out.stderr)
+    );
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(matches!(
+        reqs[0],
+        Request::LayoutSave {
+            workspace: None,
+            all: false,
+            with_apps: true
+        }
+    ));
+    assert!(matches!(
+        reqs[1],
+        Request::LayoutRestore {
+            workspace: Some(ref w),
+            spawn: true,
+            replace: false,
+            ..
+        } if w == "2"
+    ));
+    assert!(matches!(
+        reqs[2],
+        Request::LayoutRestore {
+            workspace: Some(ref w),
+            spawn: false,
+            replace: true,
+            ..
+        } if w == "2"
+    ));
 }

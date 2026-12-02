@@ -132,7 +132,10 @@ impl State {
             fullscreen_on_activate,
         });
 
-        let float_rect = self.default_floating_rect_for_workspace(target_ws, win_id);
+        let float_rect = resolved
+            .floating_rect
+            .map(Rect::clamp_min_one)
+            .unwrap_or_else(|| self.default_floating_rect_for_workspace(target_ws, win_id));
         if let Some(win) = self.windows.get_mut(win_id) {
             win.floating_rect = float_rect;
         }
@@ -768,7 +771,7 @@ impl State {
         }
     }
 
-    fn focus_changed_event(&self) -> Effect {
+    pub(crate) fn focus_changed_event(&self) -> Effect {
         let ws_id = self
             .focused_monitor
             .and_then(|mid| self.monitors.get(mid))
@@ -780,7 +783,7 @@ impl State {
         })
     }
 
-    fn emit_workspace_configures(&self, ws_id: WorkspaceId, effects: &mut Vec<Effect>) {
+    pub(crate) fn emit_workspace_configures(&self, ws_id: WorkspaceId, effects: &mut Vec<Effect>) {
         let (geometry, workarea) = self
             .monitor_for_workspace(ws_id)
             .and_then(|mid| self.monitors.get(mid))

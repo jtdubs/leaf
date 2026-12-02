@@ -188,4 +188,10 @@ pub enum CoreError {
     InvalidDividerIndex(NodeId, usize),
     #[error("operation would create a cycle (ancestor/descendant swap or reposition forbidden)")]
     CycleDetected,
+    #[error("unknown workspace '{0}'")]
+    UnknownWorkspace(String),
+    #[error("workspace '{0}' is not empty (pass --replace to overwrite)")]
+    WorkspaceNotEmpty(String),
+    #[error("invalid layout template: {0}")]
+    InvalidLayout(String),
 }

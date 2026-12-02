@@ -18,7 +18,7 @@ use calloop::{
     EventSource, Interest, Mode, Poll, PostAction, Readiness, RegistrationToken, Token,
     TokenFactory,
 };
-use leaf_ipc::{EventKind, Request, Response};
+use leaf_ipc::{EventKind, Request, Response, ResponseData};
 use tracing::{debug, info, warn};
 
 use crate::input;
@@ -523,6 +523,23 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
             }
             Response::ok_empty()
         }
+        Request::LayoutSave {
+            workspace,
+            all,
+            with_apps,
+        } => match state.handle_layout_save(workspace.as_deref(), all, with_apps) {
+            Ok(template) => Response::ok(ResponseData::Layout(template)),
+            Err(err) => Response::err(err),
+        },
+        Request::LayoutRestore {
+            template,
+            workspace,
+            spawn,
+            replace,
+        } => match state.handle_layout_restore(&template, workspace.as_deref(), spawn, replace) {
+            Ok(()) => Response::ok_empty(),
+            Err(err) => Response::err(err),
+        },
     };
 
     if let Some(server) = state.ipc_server.as_mut()

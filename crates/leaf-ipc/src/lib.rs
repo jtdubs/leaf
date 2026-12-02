@@ -77,6 +77,14 @@ mod tests {
         assert!(!Request::Query(Query::Monitors).is_mutating());
         assert!(!Request::Query(Query::Focused).is_mutating());
         assert!(!Request::Subscribe(vec![EventKind::Workspace, EventKind::Focus]).is_mutating());
+        assert!(
+            !Request::LayoutSave {
+                workspace: None,
+                all: false,
+                with_apps: false,
+            }
+            .is_mutating()
+        );
 
         assert!(Request::Action(ShellAction::ReloadConfig).is_mutating());
         assert!(Request::Action(ShellAction::Exit).is_mutating());
@@ -86,6 +94,21 @@ mod tests {
             }))
             .is_mutating()
         );
+        let state = populated_state();
+        let template = state.export_layout(Some("1")).unwrap();
+        let restore_req = Request::LayoutRestore {
+            template: template.clone(),
+            workspace: Some("2".to_string()),
+            spawn: false,
+            replace: true,
+        };
+        assert!(restore_req.is_mutating());
+        let line = encode_line(&restore_req).unwrap();
+        assert_eq!(decode_line::<Request>(&line).unwrap(), restore_req);
+
+        let layout_resp = Response::ok(ResponseData::Layout(template));
+        let resp_line = encode_line(&layout_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&resp_line).unwrap(), layout_resp);
     }
 
     #[test]
