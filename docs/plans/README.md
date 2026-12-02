@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(none — run `/plan-work` to create the next phase plan)* | — | — |
+| [phase-3-plan.md](phase-3-plan.md) | Phase 3: Daily-Driver Ecosystem Parity (Layer Shell, Session Lock, Screencopy, Clipboard, Idle, `waybar`) | Pending (0/3) |
