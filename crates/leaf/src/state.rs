@@ -14,6 +14,7 @@ use leaf_core::{
 use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::drm::DrmDeviceFd;
 use smithay::desktop::PopupManager;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
@@ -29,6 +30,7 @@ use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
+use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -36,7 +38,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{Configure, ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::backend::output_config;
 use crate::input;
@@ -121,6 +123,7 @@ pub struct LeafState {
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
@@ -231,6 +234,7 @@ impl LeafState {
             data_device_state,
             dmabuf_state,
             dmabuf_global: None,
+            drm_syncobj_state: None,
             fractional_scale_manager_state,
             viewporter_state,
             cursor_shape_manager_state,
@@ -311,6 +315,43 @@ impl LeafState {
             .create_global_with_default_feedback::<Self>(&self.display_handle, feedback);
         self.dmabuf_global = Some(global);
         self.defer_dmabuf_import = true;
+    }
+
+    /// Advertise `wp_linux_drm_syncobj_manager_v1` explicit synchronization when `import_device`
+    /// supports `syncobj_eventfd`.
+    pub fn init_drm_syncobj_global(&mut self, import_device: DrmDeviceFd) -> bool {
+        if self.drm_syncobj_state.is_some() {
+            return true;
+        }
+        if drm_syncobj::supports_syncobj_eventfd(&import_device) {
+            let syncobj_state = DrmSyncobjState::new::<Self>(&self.display_handle, import_device);
+            self.drm_syncobj_state = Some(syncobj_state);
+            info!("advertised wp_linux_drm_syncobj_manager_v1 (explicit sync)");
+            true
+        } else {
+            info!("DRM device does not support syncobj_eventfd; explicit sync disabled");
+            false
+        }
+    }
+
+    /// Schedule a redraw for the monitor currently under the pointer (and any previous monitor
+    /// that displayed the cursor), ensuring cursor shape/position/visibility changes render
+    /// without leaving ghost cursors on output transitions.
+    pub fn request_cursor_redraw(&mut self) {
+        let current = input::pointer::monitor_at(self, self.pointer.location);
+        if let Some(prev) = self.pointer.last_cursor_monitor
+            && Some(prev) != current
+        {
+            self.redraw_requested.insert(prev);
+        }
+        if let Some(mid) = current {
+            self.redraw_requested.insert(mid);
+            self.pointer.last_cursor_monitor = Some(mid);
+        } else {
+            for &mid in self.outputs.keys() {
+                self.redraw_requested.insert(mid);
+            }
+        }
     }
 
     /// Compute the logical output size for a physical mode and fractional scale:

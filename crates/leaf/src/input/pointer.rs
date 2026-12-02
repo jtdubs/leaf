@@ -128,6 +128,9 @@ pub struct PointerState {
     pub last_hovered_window: Option<WindowId>,
     /// Whether the compositor is currently overriding the cursor shape (e.g. divider hover/grab).
     pub compositor_cursor_override: bool,
+    /// Last monitor that rendered the cursor (cleared on cross-monitor transitions so no ghost
+    /// cursor remains on the previous output).
+    pub last_cursor_monitor: Option<MonitorId>,
     /// Pointer button codes whose `Pressed` event was intercepted by the compositor so
     /// their matching `Released` event is also suppressed (zero button-leak to clients).
     pub suppressed_buttons: HashSet<u32>,
@@ -524,6 +527,7 @@ pub fn handle_pointer_motion_at(
     time: InputTime,
 ) {
     state.pointer.location = location;
+    state.request_cursor_redraw();
 
     if state.pointer.grab.is_some() {
         update_active_grab(state, location);
@@ -1220,11 +1224,13 @@ fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
 fn set_compositor_cursor(state: &mut LeafState, icon: CursorIcon) {
     state.pointer.compositor_cursor_override = true;
     state.cursor_status = CursorImageStatus::Named(icon);
+    state.request_cursor_redraw();
 }
 
 fn clear_compositor_cursor(state: &mut LeafState) {
     state.pointer.compositor_cursor_override = false;
     state.cursor_status = state.client_cursor_status.clone();
+    state.request_cursor_redraw();
 }
 
 fn rect_contains_f64(rect: Rect, pos: Point<f64, Logical>) -> bool {

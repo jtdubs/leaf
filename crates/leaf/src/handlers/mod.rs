@@ -4,6 +4,7 @@ pub mod compositor;
 pub mod dmabuf;
 pub mod output;
 pub mod seat;
+pub mod syncobj;
 pub mod xdg_shell;
 
 use crate::state::LeafState;

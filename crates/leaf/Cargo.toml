@@ -14,6 +14,7 @@ miette.workspace = true
 smithay.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+xcursor.workspace = true
 
 [dev-dependencies]
 wayland-client.workspace = true

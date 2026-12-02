@@ -1,6 +1,7 @@
 //! `GlesRenderer` render element assembly, borders, CSD alignment, clipping,
 //! preselection/split overlays, and unclipped `xdg_popup` passes.
 
+pub mod cursor;
 pub mod geometry;
 
 use std::collections::HashSet;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
 use leaf_core::{FocusTarget, LeafContent, MonitorId, Rect, WindowId, WorkspaceId, compute_layout};
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
@@ -18,12 +20,14 @@ use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer};
 use smithay::desktop::PopupManager;
 use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
 
+use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::{
     PhysicalWindowFrame, round_rect_edges_in_output, sanitize_scale, surface_render_location,
 };
@@ -35,6 +39,7 @@ smithay::backend::renderer::element::render_elements! {
     Surface = WaylandSurfaceRenderElement<R>,
     CroppedSurface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Solid = SolidColorRenderElement,
+    Memory = MemoryRenderBufferRenderElement<R>,
 }
 
 /// Convert a straight-alpha [`Color`] (`#RRGGBBAA`) to Smithay's premultiplied [`Color32F`].
@@ -72,6 +77,23 @@ pub fn window_geometry_loc(surface: &WlSurface) -> Point<i32, Logical> {
             .geometry
             .map_or(Point::from((0, 0)), |g| g.loc)
     })
+}
+
+/// Assemble all render elements for `monitor_id` in **front-to-back** order, prepending
+/// cursor elements (`Kind::Cursor`, topmost at index 0) when the pointer is on `monitor_id`.
+pub fn assemble_output_elements_with_cursor<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    monitor_id: MonitorId,
+    cursor_cache: &mut CursorThemeCache,
+) -> Vec<LeafRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let mut elements = cursor::assemble_cursor_elements(renderer, state, monitor_id, cursor_cache);
+    elements.extend(assemble_output_elements(renderer, state, monitor_id));
+    elements
 }
 
 /// Assemble all render elements for `monitor_id` in **front-to-back** order
@@ -401,7 +423,8 @@ fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<W
     visible_windows
 }
 
-/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) on `monitor_id`.
+/// Send `wl_surface.frame` callbacks to all visible windows (and their popups) and any active
+/// client cursor surface on `monitor_id`.
 pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
     let Some(output) = state.outputs.get(&monitor_id) else {
         return;
@@ -411,6 +434,20 @@ pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, ela
         if let Some(toplevel) = state.mapped_windows.get(&wid) {
             send_toplevel_frames(toplevel, output, elapsed);
         }
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+        && let Some(monitor) = state.core.monitors.get(monitor_id)
+        && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+    {
+        send_frames_surface_tree(
+            cursor_surface,
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
     }
 }
 

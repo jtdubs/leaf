@@ -8,19 +8,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, process};
 
 use leaf::HeadlessCompositor;
+use leaf::input::pointer;
+use leaf::render::cursor;
 use leaf_config::Config;
 use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
+use smithay::backend::input::InputTime;
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::utils::Point;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    self, WpCursorShapeDeviceV1,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
@@ -67,6 +76,7 @@ struct ClientData {
     shm: Option<WlShm>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
+    pointer: Option<WlPointer>,
     wm_base: Option<XdgWmBase>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -82,6 +92,7 @@ struct ClientData {
     popup_configures: Vec<PopupConfigure>,
     preferred_scales: Vec<u32>,
     keyboard_focus: Option<WlSurface>,
+    pointer_enter_serial: Option<u32>,
 }
 
 impl Dispatch<WlRegistry, ()> for ClientData {
@@ -152,10 +163,28 @@ impl Dispatch<WlSeat, ()> for ClientData {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(caps),
         } = event
-            && caps.contains(wl_seat::Capability::Keyboard)
-            && state.keyboard.is_none()
         {
-            state.keyboard = Some(seat.get_keyboard(qh, ()));
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Enter { serial, .. } = event {
+            state.pointer_enter_serial = Some(serial);
         }
     }
 }
@@ -325,6 +354,7 @@ delegate_noop!(ClientData: ignore ZxdgDecorationManagerV1);
 delegate_noop!(ClientData: ignore WpFractionalScaleManagerV1);
 delegate_noop!(ClientData: ignore WpViewporter);
 delegate_noop!(ClientData: ignore WpCursorShapeManagerV1);
+delegate_noop!(ClientData: ignore WpCursorShapeDeviceV1);
 delegate_noop!(ClientData: ignore WlDataDeviceManager);
 delegate_noop!(ClientData: ignore XdgPositioner);
 
@@ -918,4 +948,113 @@ fn multi_output_and_live_hotplug_preserves_bijection_and_reconfigures() {
         comp.state().core.monitors[edp1_reattached].active_workspace
     );
     assert!(comp.state().core.check_invariants().is_ok());
+}
+
+#[test]
+fn cursor_shape_and_surface_transitions_schedule_redraws() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let edp1 = comp.add_output("eDP-1", (2256, 1504), 1.5, (1920, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.create_mapped_toplevel(&mut comp, "cursor-app", "Cursor App");
+
+    // Move pointer into the mapped window on DP-1 so client receives `wl_pointer.enter`.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((200.0, 200.0)),
+        InputTime::from_millis(1),
+    );
+    comp.flush();
+    client.roundtrip(&mut comp);
+
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter serial");
+    let wl_pointer = client
+        .data
+        .pointer
+        .as_ref()
+        .expect("wl_pointer not bound")
+        .clone();
+    let shape_mgr = client
+        .data
+        .cursor_shape_manager
+        .as_ref()
+        .expect("wp_cursor_shape_manager_v1 not bound")
+        .clone();
+
+    // 1. `wp_cursor_shape_manager_v1` sets a named cursor shape -> updates status + schedules redraw.
+    comp.state_mut().redraw_requested.clear();
+    let qh = client.queue.handle();
+    let shape_device = shape_mgr.get_pointer(&wl_pointer, &qh, ());
+    shape_device.set_shape(enter_serial, wp_cursor_shape_device_v1::Shape::Text);
+    client.roundtrip(&mut comp);
+
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Named(CursorIcon::Text)
+    ));
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "wp_cursor_shape set_shape must schedule redraw on cursor monitor"
+    );
+
+    // 2. `wl_pointer.set_cursor` with a client surface + hotspot -> updates status + schedules redraw.
+    comp.state_mut().redraw_requested.clear();
+    let cursor_surface = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let (_pool, cursor_buf) = client.create_shm_buffer(16, 16);
+    cursor_surface.attach(Some(&cursor_buf), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 16, 16);
+    cursor_surface.commit();
+    wl_pointer.set_cursor(enter_serial, Some(&cursor_surface), 5, 7);
+    client.roundtrip(&mut comp);
+
+    match &comp.state().cursor_status {
+        CursorImageStatus::Surface(surf) => {
+            assert_eq!(cursor::surface_cursor_hotspot(surf), Point::from((5, 7)));
+        }
+        other => panic!("expected CursorImageStatus::Surface, got {other:?}"),
+    }
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "wl_pointer.set_cursor(surface) must schedule redraw on cursor monitor"
+    );
+
+    // 3. `wl_pointer.set_cursor(None)` hides cursor -> updates status + schedules redraw.
+    comp.state_mut().redraw_requested.clear();
+    wl_pointer.set_cursor(enter_serial, None, 0, 0);
+    client.roundtrip(&mut comp);
+
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Hidden
+    ));
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "wl_pointer.set_cursor(None) must schedule redraw on cursor monitor"
+    );
+
+    // 4. Moving pointer across monitor boundary (DP-1 -> eDP-1) schedules redraw on BOTH
+    // outputs so the old output clears the cursor (no ghost cursor) and the new output paints it.
+    comp.state_mut().redraw_requested.clear();
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((2000.0, 200.0)),
+        InputTime::from_millis(2),
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "cross-monitor pointer motion must schedule redraw on previous monitor to clear cursor"
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&edp1),
+        "cross-monitor pointer motion must schedule redraw on destination monitor"
+    );
 }

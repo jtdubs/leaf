@@ -5,7 +5,7 @@ use std::time::Duration;
 use leaf_core::MonitorId;
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
-use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags};
+use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -16,6 +16,7 @@ use tracing::{debug, error, warn};
 
 use crate::backend::output_config::ActiveOutputSnapshot;
 use crate::render;
+use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
 
 /// Concrete `DrmCompositor` type used for every active CRTC surface in the `udev` backend.
@@ -87,11 +88,14 @@ pub struct DrmOutputSurface {
     pub vblank_state: VBlankState,
     pub snapshot: ActiveOutputSnapshot,
     pub drm_mode: DrmMode,
+    /// Attempt DRM hardware cursor plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`); automatically
+    /// falls back to composited software cursor rendering if cursor plane presentation fails.
+    pub use_hardware_cursor: bool,
 }
 
 impl DrmOutputSurface {
-    /// Render `LeafRenderElement`s for `self.monitor_id` and queue a DRM page-flip if the
-    /// frame produced damage.
+    /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for
+    /// `self.monitor_id` and queue a DRM page-flip if the frame produced damage.
     pub fn render_and_queue(
         &mut self,
         renderer: &mut MultiRenderer<
@@ -101,18 +105,53 @@ impl DrmOutputSurface {
             GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
         >,
         state: &LeafState,
+        cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
     ) {
-        let elements = render::assemble_output_elements(renderer, state, self.monitor_id);
+        let elements = render::assemble_output_elements_with_cursor(
+            renderer,
+            state,
+            self.monitor_id,
+            cursor_cache,
+        );
         let clear_color = render::background_clear_color(&state.config.general);
+        let sw_cursor_flags = FrameFlags::DEFAULT & !FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+        let frame_flags = if self.use_hardware_cursor {
+            FrameFlags::DEFAULT
+        } else {
+            sw_cursor_flags
+        };
 
         let render_result = match self.compositor.render_frame(
             renderer,
             &elements,
             clear_color,
-            FrameFlags::DEFAULT,
+            frame_flags,
         ) {
             Ok(res) => res,
+            Err(err) if self.use_hardware_cursor => {
+                warn!(
+                    output = %self.connector_name,
+                    "DrmCompositor::render_frame with hardware cursor plane failed ({err}); \
+                     falling back to software cursor compositing"
+                );
+                self.use_hardware_cursor = false;
+                match self.compositor.render_frame(
+                    renderer,
+                    &elements,
+                    clear_color,
+                    sw_cursor_flags,
+                ) {
+                    Ok(res) => res,
+                    Err(sw_err) => {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
+                        );
+                        return;
+                    }
+                }
+            }
             Err(err) => {
                 warn!(
                     output = %self.connector_name,
@@ -121,6 +160,17 @@ impl DrmOutputSurface {
                 return;
             }
         };
+
+        // Ensure GL rendering completes before KMS scanout and before any client explicit-sync
+        // release point is signaled when previous frame buffer references are dropped.
+        if let PrimaryPlaneElement::Swapchain(ref element) = render_result.primary_element
+            && let Err(err) = element.sync.wait()
+        {
+            debug!(
+                output = %self.connector_name,
+                "swapchain sync wait returned error: {err}"
+            );
+        }
 
         if render_result.is_empty {
             // No damage to scan out, but deliver pending frame callbacks so clients don't stall.

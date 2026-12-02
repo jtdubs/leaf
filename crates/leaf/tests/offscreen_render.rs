@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, process};
 
 use leaf::HeadlessCompositor;
+use leaf::input::pointer;
 use leaf::render;
+use leaf::render::cursor::CursorThemeCache;
 use leaf::render::geometry::{PhysicalWindowFrame, round_rect_edges};
 use leaf_config::{Color, Config};
 use leaf_core::{CoreAction, Direction, FocusDirection, LeafContent, compute_layout};
@@ -19,15 +21,19 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::egl::context::EGLContext;
 use smithay::backend::egl::display::EGLDisplay;
+use smithay::backend::input::InputTime;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
-use smithay::utils::{Buffer, Rectangle, Scale, Size, Transform};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::utils::{Buffer, Point, Rectangle, Scale, Size, Transform};
 use std::time::Duration;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -52,6 +58,9 @@ struct ClientData {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    pointer_enter_serial: Option<u32>,
     last_configure: ConfigureState,
     frame_done_count: u32,
 }
@@ -80,6 +89,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_seat" => {
+                    state.seat = Some(registry.bind(name, version.min(9), qh, ()));
                 }
                 _ => {}
             }
@@ -157,6 +169,40 @@ impl Dispatch<WlCallback, ()> for ClientData {
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.frame_done_count += 1;
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event
+            && let wayland_client::WEnum::Value(caps) = capabilities
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Enter { serial, .. } = event {
+            state.pointer_enter_serial = Some(serial);
         }
     }
 }
@@ -1102,4 +1148,315 @@ fn frame_callback_commit_schedules_redraw_and_delivers_done() {
     comp.flush();
     client.roundtrip(&mut comp);
     assert_eq!(client.data.frame_done_count, 1);
+}
+
+fn render_output_with_cursor_to_rgba(
+    renderer: &mut GlesRenderer,
+    compositor: &HeadlessCompositor,
+    monitor_id: leaf_core::MonitorId,
+    cursor_cache: &mut CursorThemeCache,
+) -> FramebufferImage {
+    let state = compositor.state();
+    let output = state
+        .outputs
+        .get(&monitor_id)
+        .expect("monitor output missing");
+    let phys_size = output.current_mode().expect("output mode missing").size;
+    let scale = output.current_scale().fractional_scale();
+
+    let buf_size: Size<i32, Buffer> = (phys_size.w, phys_size.h).into();
+    let mut renderbuffer: GlesRenderbuffer =
+        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, buf_size)
+            .expect("failed to create offscreen GlesRenderbuffer");
+
+    let elements =
+        render::assemble_output_elements_with_cursor(renderer, state, monitor_id, cursor_cache);
+    let clear_color = render::background_clear_color(&state.config.general);
+    let mut damage_tracker =
+        OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);
+
+    let mut fb = renderer
+        .bind(&mut renderbuffer)
+        .expect("failed to bind offscreen renderbuffer");
+    damage_tracker
+        .render_output(renderer, &mut fb, 0, &elements, clear_color)
+        .expect("OutputDamageTracker::render_output failed");
+
+    let mapping = renderer
+        .copy_framebuffer(&fb, Rectangle::from_size(buf_size), Fourcc::Abgr8888)
+        .expect("copy_framebuffer failed");
+    let rgba = renderer
+        .map_texture(&mapping)
+        .expect("map_texture failed")
+        .to_vec();
+
+    FramebufferImage {
+        width: phys_size.w as u32,
+        height: phys_size.h as u32,
+        rgba,
+    }
+}
+
+#[test]
+fn software_cursor_named_surface_and_hidden_at_1x() {
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(0, 0, 255, 255);
+    cfg.general.smart_borders = true;
+    cfg.general.smart_gaps = true;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    // 1. Named cursor over empty blue background at (40, 30) (fallback bitmap hotspot (0, 0)).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(1),
+    );
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+
+    let img_named = render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+    // Tip pixel (0, 0) in fallback arrow is opaque black outline; (2, 4) is white fill.
+    assert_rgb_near(
+        img_named.pixel(40, 30),
+        [0, 0, 0],
+        1,
+        "1.0x Named cursor tip outline",
+    );
+    assert_rgb_near(
+        img_named.pixel(42, 34),
+        [255, 255, 255],
+        1,
+        "1.0x Named cursor interior white",
+    );
+    assert_rgb_near(
+        img_named.pixel(39, 30),
+        [0, 0, 255],
+        1,
+        "1.0x background outside Named cursor",
+    );
+
+    // 2. Client Surface cursor (10x10 magenta) with hotspot (4, 6) over a green window.
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.map_solid_window(&mut comp, [0, 200, 0, 255]);
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(2),
+    );
+    comp.flush();
+    client.roundtrip(&mut comp);
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter");
+
+    let wl_compositor = client.data.compositor.as_ref().unwrap().clone();
+    let cursor_surface = wl_compositor.create_surface(&client.qh, ());
+    let (_pool, cursor_buf) = client.create_shm_buffer_fn(10, 10, |_, _| [255, 0, 255, 255]);
+    cursor_surface.attach(Some(&cursor_buf), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 10, 10);
+    cursor_surface.commit();
+
+    client
+        .data
+        .pointer
+        .as_ref()
+        .expect("wl_pointer not bound")
+        .set_cursor(enter_serial, Some(&cursor_surface), 4, 6);
+    client.roundtrip(&mut comp);
+
+    let img_surface =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+    // With hotspot (4, 6) at pointer (40, 30), cursor rect spans x=36..46, y=24..34.
+    assert_rgb_near(
+        img_surface.pixel(36, 24),
+        [255, 0, 255],
+        1,
+        "1.0x Surface cursor top-left shifted by hotspot",
+    );
+    assert_rgb_near(
+        img_surface.pixel(40, 30),
+        [255, 0, 255],
+        1,
+        "1.0x Surface cursor covers pointer hotspot",
+    );
+    assert_rgb_near(
+        img_surface.pixel(45, 33),
+        [255, 0, 255],
+        1,
+        "1.0x Surface cursor bottom-right",
+    );
+    assert_rgb_near(
+        img_surface.pixel(35, 24),
+        [0, 200, 0],
+        1,
+        "1.0x green window just left of Surface cursor",
+    );
+    assert_rgb_near(
+        img_surface.pixel(46, 30),
+        [0, 200, 0],
+        1,
+        "1.0x green window just right of Surface cursor",
+    );
+
+    // 3. Hidden cursor via `wl_pointer.set_cursor(serial, None, 0, 0)`.
+    client
+        .data
+        .pointer
+        .as_ref()
+        .unwrap()
+        .set_cursor(enter_serial, None, 0, 0);
+    client.roundtrip(&mut comp);
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Hidden
+    ));
+
+    let img_hidden =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_hidden.pixel(40, 30),
+        [0, 200, 0],
+        1,
+        "1.0x Hidden cursor renders zero cursor pixels",
+    );
+}
+
+#[test]
+fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(0, 0, 200, 255);
+    cfg.general.smart_borders = true;
+    cfg.general.smart_gaps = true;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    // Output 1: 300x150 physical @ 1.5x -> 200x100 logical at (0, 0).
+    let edp1 = comp.add_output("eDP-1", (300, 150), 1.5, (0, 0));
+    // Output 2: 200x100 physical @ 1.0x -> 200x100 logical at (200, 0).
+    let dp1 = comp.add_output("DP-1", (200, 100), 1.0, (200, 0));
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    // 1. Named cursor at logical (40, 30) on 1.5x output -> physical (60, 45).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(1),
+    );
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+
+    let img_named =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+    assert_rgb_near(
+        img_named.pixel(60, 45),
+        [0, 0, 0],
+        2,
+        "1.5x Named cursor tip outline at physical (60, 45)",
+    );
+    assert_rgb_near(
+        img_named.pixel(63, 52),
+        [255, 255, 255],
+        2,
+        "1.5x Named cursor interior white",
+    );
+    assert_rgb_near(
+        img_named.pixel(58, 45),
+        [0, 0, 200],
+        1,
+        "1.5x background left of Named cursor",
+    );
+
+    // 2. Client Surface cursor (10x10 magenta, hotspot (4, 6)) at 1.5x fractional scale.
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.map_solid_window(&mut comp, [0, 180, 0, 255]);
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(2),
+    );
+    comp.flush();
+    client.roundtrip(&mut comp);
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter");
+
+    let wl_compositor = client.data.compositor.as_ref().unwrap().clone();
+    let cursor_surface = wl_compositor.create_surface(&client.qh, ());
+    let (_pool, cursor_buf) = client.create_shm_buffer_fn(10, 10, |_, _| [255, 0, 255, 255]);
+    cursor_surface.attach(Some(&cursor_buf), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 10, 10);
+    cursor_surface.commit();
+
+    client
+        .data
+        .pointer
+        .as_ref()
+        .unwrap()
+        .set_cursor(enter_serial, Some(&cursor_surface), 4, 6);
+    client.roundtrip(&mut comp);
+
+    let img_surface =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+    // Logical top-left (36, 24) @ 1.5x -> physical (54, 36), physical size 15x15 -> 54..69, 36..51.
+    assert_rgb_near(
+        img_surface.pixel(55, 37),
+        [255, 0, 255],
+        1,
+        "1.5x Surface cursor top-left shifted by hotspot",
+    );
+    assert_rgb_near(
+        img_surface.pixel(60, 45),
+        [255, 0, 255],
+        1,
+        "1.5x Surface cursor covers pointer hotspot",
+    );
+    assert_rgb_near(
+        img_surface.pixel(67, 49),
+        [255, 0, 255],
+        1,
+        "1.5x Surface cursor bottom-right",
+    );
+    assert_rgb_near(
+        img_surface.pixel(52, 37),
+        [0, 180, 0],
+        1,
+        "1.5x green window left of Surface cursor",
+    );
+    assert_rgb_near(
+        img_surface.pixel(70, 45),
+        [0, 180, 0],
+        1,
+        "1.5x green window right of Surface cursor",
+    );
+
+    // 3. Move pointer onto Output 2 (DP-1 at x=200..400): Output 1 must show ZERO ghost cursor,
+    // and Output 2 must render the cursor at local (40, 30).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((240.0, 30.0)),
+        InputTime::from_millis(3),
+    );
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+
+    let img_edp1_after =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+    assert_rgb_near(
+        img_edp1_after.pixel(60, 45),
+        [0, 180, 0],
+        1,
+        "no ghost cursor on eDP-1 after moving pointer to DP-1",
+    );
+
+    let img_dp1_after =
+        render_output_with_cursor_to_rgba(&mut renderer, &comp, dp1, &mut cursor_cache);
+    assert_rgb_near(
+        img_dp1_after.pixel(40, 30),
+        [0, 0, 0],
+        1,
+        "Named cursor rendered at DP-1 local (40, 30)",
+    );
 }

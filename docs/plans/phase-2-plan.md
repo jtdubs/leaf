@@ -52,7 +52,7 @@
   - **Verification Tier:** `Tier 3: Bare-Metal TTY Hardware Gate`
   - **Suggested Worktree Name:** `.worktrees/phase2-drm-udev-backend`
 
-- [ ] **Batch 3: Explicit Sync (`wp_linux_drm_syncobj_manager_v1`) & Hardware/Software Cursor Rendering**
+- [x] **Batch 3: Explicit Sync (`wp_linux_drm_syncobj_manager_v1`) & Hardware/Software Cursor Rendering**
   - **Scope & Primary Files:**
     - **Explicit Sync (`wp_linux_drm_syncobj_manager_v1`)**:
       - `crates/leaf/src/handlers/syncobj.rs` & `crates/leaf/src/handlers/mod.rs`: Implement `DrmSyncobjHandler` (`delegate_drm_syncobj!`) and advertise `DrmSyncobjState` on `LeafState` when the DRM render node supports `syncobj_eventfd`.

@@ -1,5 +1,6 @@
 //! `wl_compositor`, `wl_shm`, `wl_buffer`, and `wp_fractional_scale_v1` handlers.
 
+use calloop::Interest;
 use smithay::backend::renderer::utils;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -9,6 +10,8 @@ use smithay::wayland::compositor::{
     self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
     SurfaceAttributes,
 };
+use smithay::wayland::dmabuf;
+use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
 use smithay::wayland::fractional_scale::{self, FractionalScaleHandler};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
@@ -25,6 +28,65 @@ impl CompositorHandler for LeafState {
             .get_data::<ClientState>()
             .expect("ClientState missing from Wayland client")
             .compositor_state
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        compositor::add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let mut acquire_point = None;
+            let maybe_dmabuf = compositor::with_states(surface, |states| {
+                acquire_point.clone_from(
+                    &states
+                        .cached_state
+                        .get::<DrmSyncobjCachedState>()
+                        .pending()
+                        .acquire_point,
+                );
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .pending()
+                    .buffer
+                    .as_ref()
+                    .and_then(|assignment| match assignment {
+                        BufferAssignment::NewBuffer(buffer) => {
+                            dmabuf::get_dmabuf(buffer).cloned().ok()
+                        }
+                        _ => None,
+                    })
+            });
+
+            if let Some(dmabuf) = maybe_dmabuf
+                && let Some(client) = surface.client()
+            {
+                if let Some(acquire_point) = acquire_point
+                    && let Ok((blocker, source)) = acquire_point.generate_blocker()
+                {
+                    let sync_client = client.clone();
+                    let res = state.loop_handle.insert_source(source, move |_, _, data| {
+                        let dh = data.display_handle.clone();
+                        data.client_compositor_state(&sync_client)
+                            .blocker_cleared(data, &dh);
+                        Ok(())
+                    });
+                    if res.is_ok() {
+                        compositor::add_blocker(surface, blocker);
+                        return;
+                    }
+                }
+
+                if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
+                    let res = state.loop_handle.insert_source(source, move |_, _, data| {
+                        let dh = data.display_handle.clone();
+                        data.client_compositor_state(&client)
+                            .blocker_cleared(data, &dh);
+                        Ok(())
+                    });
+                    if res.is_ok() {
+                        compositor::add_blocker(surface, blocker);
+                    }
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {

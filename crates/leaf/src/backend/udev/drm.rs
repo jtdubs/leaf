@@ -4,10 +4,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::mem;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
+use std::{env, mem};
 
 use calloop::{LoopHandle, RegistrationToken};
 use leaf_core::MonitorId;
@@ -39,6 +39,7 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{DrmOutputSurface, VBlankState};
+use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
 
 /// Preferred scanout color formats in priority order.
@@ -81,6 +82,7 @@ pub struct DrmManager {
     pub devices: HashMap<DrmNode, DrmGpu>,
     pub monitor_to_crtc: HashMap<MonitorId, (DrmNode, crtc::Handle)>,
     pub dmabuf_initialized: bool,
+    pub cursor_cache: CursorThemeCache,
 }
 
 impl DrmManager {
@@ -94,6 +96,7 @@ impl DrmManager {
             devices: HashMap::new(),
             monitor_to_crtc: HashMap::new(),
             dmabuf_initialized: false,
+            cursor_cache: CursorThemeCache::from_env(),
         })
     }
 
@@ -150,6 +153,7 @@ impl DrmManager {
             scanned_connectors.len()
         );
 
+        let syncobj_fd = drm.device_fd().clone();
         let gpu = DrmGpu {
             node,
             render_node,
@@ -167,6 +171,12 @@ impl DrmManager {
             && (node == self.primary_gpu || self.primary_render_node.is_none())
         {
             self.primary_render_node = Some(rn);
+        }
+
+        // Advertise `wp_linux_drm_syncobj_manager_v1` (explicit sync) when supported by the
+        // primary DRM device.
+        if node == self.primary_gpu || state.drm_syncobj_state.is_none() {
+            state.init_drm_syncobj_global(syncobj_fd);
         }
 
         // Initialize `zwp_linux_dmabuf_v1` feedback once a render-capable GPU is available.
@@ -216,10 +226,14 @@ impl DrmManager {
             intersected.iter().next().is_some().then_some(intersected)
         });
 
+        // Anchor both `main_device` and the scanout preference tranche on `render_node.dev_id()`
+        // (same physical GPU). Advertising the primary `cardN` dev_t in a tranche while
+        // `main_device` is `renderDN` triggers a `wl_array_release` double-free bug in NVIDIA's
+        // `libnvidia-egl-wayland2.so.1` when it discards non-matching target_device tranches.
         let mut builder = DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats);
         if let Some(scanout) = scanout_formats {
             builder = builder.add_preference_tranche(
-                drm_node.dev_id(),
+                render_node.dev_id(),
                 TrancheFlags::Scanout,
                 scanout,
                 4u32..=6,
@@ -552,6 +566,7 @@ impl DrmManager {
                 position: resolved.position,
             },
             drm_mode,
+            use_hardware_cursor: env::var_os("LEAF_NO_HW_CURSOR").is_none(),
         };
 
         gpu.surfaces.insert(crtc, surface);
@@ -696,7 +711,7 @@ impl DrmManager {
         if let Some(gpu) = self.devices.get_mut(&node)
             && let Some(surface) = gpu.surfaces.get_mut(&crtc)
         {
-            surface.render_and_queue(&mut renderer, state, elapsed);
+            surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed);
         }
     }
 

@@ -27,6 +27,7 @@ impl SeatHandler for LeafState {
         self.client_cursor_status = image.clone();
         if !self.pointer.compositor_cursor_override {
             self.cursor_status = image;
+            self.request_cursor_redraw();
         }
     }
 }
