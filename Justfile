@@ -15,3 +15,6 @@ test:
     cargo test --workspace
 
 presubmit: fmt-check clippy test
+
+run-nested:
+    cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl | tee leaf.log
