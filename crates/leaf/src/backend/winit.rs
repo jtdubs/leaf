@@ -14,6 +14,7 @@ use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
+use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::WindowAttributes;
@@ -81,20 +82,28 @@ pub fn run_winit(
     state.init_dmabuf_global(dmabuf_formats);
 
     // Register the nested winit output in `LeafState` and `leaf-core`.
+    // `winit` EGL window framebuffers have bottom-left origin (`Transform::Flipped180`).
     let initial_size = backend.window_size();
     let initial_scale = backend.scale_factor();
     let monitor_id = state.add_output(
         "winit-1".to_string(),
         (initial_size.w, initial_size.h),
+        60_000,
         initial_scale,
         (0, 0),
+        Transform::Flipped180,
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "leaf".into(),
+            model: "winit".into(),
+            serial_number: "unknown".into(),
+        },
     );
-    // `winit` EGL window framebuffers have bottom-left origin (`Transform::Flipped180`).
     let winit_output = state
         .outputs
         .get(&monitor_id)
         .expect("winit output must exist");
-    winit_output.change_current_state(None, Some(Transform::Flipped180), None, None);
     state.redraw_requested.insert(monitor_id);
 
     // Launch `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
@@ -107,7 +116,14 @@ pub fn run_winit(
         .insert_source(winit_event_loop, move |event, _, state| match event {
             WinitEvent::Resized { size, scale_factor } => {
                 debug!("winit resized: {}x{} @ {scale_factor}", size.w, size.h);
-                state.update_output_geometry(monitor_id, (size.w, size.h), scale_factor, (0, 0));
+                state.update_output_geometry(
+                    monitor_id,
+                    (size.w, size.h),
+                    60_000,
+                    scale_factor,
+                    (0, 0),
+                    Transform::Flipped180,
+                );
                 state.redraw_requested.insert(monitor_id);
             }
             WinitEvent::Redraw => {

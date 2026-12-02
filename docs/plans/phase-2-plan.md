@@ -8,7 +8,7 @@
 
 ## Batches
 
-- [ ] **Batch 1: Output Config Reconciliation, Switch/VT Input Wiring, & Crash-Safe Logging**
+- [x] **Batch 1: Output Config Reconciliation, Switch/VT Input Wiring, & Crash-Safe Logging**
   - **Scope & Primary Files:**
     - `crates/leaf/src/logging.rs`: Initialize structured `tracing-subscriber` logging to both stderr (respecting `RUST_LOG`) and `$XDG_RUNTIME_DIR/leaf.log` (falling back gracefully if unset), plus a panic hook that writes the panic message + backtrace to `leaf.log` and invokes a registered TTY/session teardown callback so bare-metal crashes never fail silently or wedge the TTY.
     - `crates/leaf/src/backend/output_config.rs`: Pure output reconciliation helpers:

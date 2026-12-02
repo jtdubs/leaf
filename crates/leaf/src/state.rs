@@ -17,7 +17,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::desktop::PopupManager;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
-use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
@@ -38,6 +38,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use tracing::{debug, warn};
 
+use crate::backend::output_config;
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::PointerState;
@@ -159,6 +160,13 @@ pub struct LeafState {
     /// `pending_dmabuf_imports` so the backend can validate them via `GlesRenderer::import_dmabuf`.
     pub defer_dmabuf_import: bool,
     pub pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
+    /// Pending virtual terminal switch requested via `XF86Switch_VT_1..12` (`Ctrl+Alt+F1..F12`).
+    pub pending_vt_switch: Option<i32>,
+    /// Set whenever output config or runtime `output_enabled_overrides` change and need backend
+    /// reconciliation.
+    pub output_config_dirty: bool,
+    /// Set whenever input config changes on reload and needs backend device reconciliation.
+    pub input_config_dirty: bool,
     pub running: bool,
 }
 
@@ -184,12 +192,17 @@ impl LeafState {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let xkb_cfg = keybinds::xkb_config_from_keyboard(&config.input.keyboard);
-        if let Err(err) = seat.add_keyboard(
+        match seat.add_keyboard(
             xkb_cfg,
             config.input.keyboard.repeat_delay,
             config.input.keyboard.repeat_rate,
         ) {
-            warn!("failed to initialize seat keyboard: {err}");
+            Ok(keyboard) => {
+                keybinds::apply_numlock_state(&keyboard, config.input.keyboard.numlock);
+            }
+            Err(err) => {
+                warn!("failed to initialize seat keyboard: {err}");
+            }
         }
         seat.add_pointer();
 
@@ -245,6 +258,9 @@ impl LeafState {
             nested_mod: None,
             defer_dmabuf_import: false,
             pending_dmabuf_imports: Vec::new(),
+            pending_vt_switch: None,
+            output_config_dirty: false,
+            input_config_dirty: false,
             running: true,
         }
     }
@@ -295,37 +311,33 @@ impl LeafState {
     }
 
     /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_output(
         &mut self,
         name: String,
         physical_size: (i32, i32),
+        refresh_mhz: i32,
         scale: f64,
         position: (i32, i32),
+        transform: Transform,
+        physical_properties: PhysicalProperties,
     ) -> MonitorId {
-        let output = Output::new(
-            name.clone(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "leaf".into(),
-                model: "virtual".into(),
-                serial_number: "unknown".into(),
-            },
-        );
+        let output = Output::new(name.clone(), physical_properties);
         let mode = Mode {
             size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
-            refresh: 60_000,
+            refresh: refresh_mhz.max(1),
         };
         output.change_current_state(
             Some(mode),
-            Some(Transform::Normal),
+            Some(transform),
             Some(Scale::Fractional(scale)),
             Some(position.into()),
         );
         output.set_preferred(mode);
         let global_id = output.create_global::<Self>(&self.display_handle);
 
-        let (logical_w, logical_h) = Self::logical_output_size(physical_size, scale);
+        let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
+        let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
 
         let (monitor_id, effects) = self.core.on_monitor_added(name, geometry, geometry);
@@ -351,28 +363,33 @@ impl LeafState {
         true
     }
 
-    /// Update an existing output's mode, scale, or position and re-configure its workspace.
+    /// Update an existing output's mode, refresh rate, scale, position, or transform and
+    /// re-configure its workspace.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_output_geometry(
         &mut self,
         monitor_id: MonitorId,
         physical_size: (i32, i32),
+        refresh_mhz: i32,
         scale: f64,
         position: (i32, i32),
+        transform: Transform,
     ) {
         if let Some(output) = self.outputs.get(&monitor_id) {
             let mode = Mode {
                 size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
-                refresh: 60_000,
+                refresh: refresh_mhz.max(1),
             };
             output.change_current_state(
                 Some(mode),
-                None,
+                Some(transform),
                 Some(Scale::Fractional(scale)),
                 Some(position.into()),
             );
             output.set_preferred(mode);
         }
-        let (logical_w, logical_h) = Self::logical_output_size(physical_size, scale);
+        let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
+        let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
         let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
             monitor_id,

@@ -311,9 +311,7 @@ fn window_rects_by_app_id(
 #[test]
 fn headless_wayland_layout_save_restore_roundtrip() {
     let mut comp = HeadlessCompositor::new(Config::default());
-    let monitor_id = comp
-        .state_mut()
-        .add_output("DP-1".into(), (1920, 1080), 1.0, (0, 0));
+    let monitor_id = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
     let sock_path = unique_temp_path("ipc", "sock");
     comp.state_mut()
         .start_ipc(sock_path.clone())

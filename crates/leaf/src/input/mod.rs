@@ -9,7 +9,7 @@ use std::process::Command;
 
 use leaf_core::MonitorId;
 use leaf_ipc::ShellAction;
-use smithay::backend::input::{InputBackend, InputEvent};
+use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, SwitchToggleEvent};
 use tracing::{info, warn};
 
 use crate::config_reload;
@@ -37,11 +37,13 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
         ShellAction::OutputEnable { name } => {
             info!("output-enable requested for '{name}'");
             state.output_enabled_overrides.insert(name, true);
+            state.output_config_dirty = true;
             Ok(())
         }
         ShellAction::OutputDisable { name } => {
             info!("output-disable requested for '{name}'");
             state.output_enabled_overrides.insert(name, false);
+            state.output_config_dirty = true;
             Ok(())
         }
         ShellAction::ReloadConfig => config_reload::reload_config(state),
@@ -98,7 +100,27 @@ pub fn spawn_command_in_dir(
     }
 }
 
-/// Dispatch any Smithay backend [`InputEvent`] into the unified keyboard & pointer pipeline.
+/// Handle a hardware switch toggle (e.g. laptop lid close/open) by dispatching configured
+/// `switches` actions through [`dispatch_shell_action`].
+pub fn handle_switch_toggle(state: &mut LeafState, switch: Switch, switch_state: SwitchState) {
+    if switch != Switch::Lid {
+        return;
+    }
+
+    let action = match switch_state {
+        SwitchState::On => state.config.switches.lid_close.clone(),
+        SwitchState::Off => state.config.switches.lid_open.clone(),
+    };
+
+    if let Some(action) = action {
+        info!("lid switch {:?}: dispatching {:?}", switch_state, action);
+        if let Err(err) = dispatch_shell_action(state, action) {
+            warn!("lid switch action failed: {err}");
+        }
+    }
+}
+
+/// Dispatch any Smithay backend [`InputEvent`] into the unified keyboard, pointer, & switch pipeline.
 pub fn handle_input_event<B: InputBackend>(
     state: &mut LeafState,
     event: InputEvent<B>,
@@ -112,6 +134,11 @@ pub fn handle_input_event<B: InputBackend>(
         }
         InputEvent::PointerButton { event } => pointer::handle_pointer_button::<B>(state, event),
         InputEvent::PointerAxis { event } => pointer::handle_pointer_axis::<B>(state, event),
+        InputEvent::SwitchToggle { event } => {
+            if let Some(switch) = event.switch() {
+                handle_switch_toggle(state, switch, event.state());
+            }
+        }
         _ => {}
     }
 }

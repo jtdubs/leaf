@@ -7,7 +7,8 @@ use leaf_config::{KeyChord, KeyboardConfig, Modifier};
 use leaf_ipc::ShellAction;
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::keyboard::{
-    FilterResult, Keycode, Keysym, KeysymHandle, ModifiersState, XkbConfig, keysyms, xkb,
+    FilterResult, KeyboardHandle, Keycode, Keysym, KeysymHandle, ModifiersState, XkbConfig,
+    keysyms, xkb,
 };
 use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, warn};
@@ -58,6 +59,8 @@ enum KeybindDecision {
         action: Box<ShellAction>,
         auto_return_default: bool,
     },
+    /// Request a virtual terminal switch (`XF86Switch_VT_1..12` -> VT `1..=12`).
+    SwitchVt(i32),
     /// Unmatched non-modifier key in a `one-shot` mode: cancel back to `"default"`.
     CancelToDefault,
     /// Key was consumed (e.g. unmatched key in a persistent mode or suppressed release).
@@ -73,6 +76,26 @@ pub fn xkb_config_from_keyboard(kb: &KeyboardConfig) -> XkbConfig<'_> {
         layout: kb.xkb_layout.as_deref().unwrap_or(""),
         variant: kb.xkb_variant.as_deref().unwrap_or(""),
         options: kb.xkb_options.clone(),
+    }
+}
+
+/// Apply the configured initial/reloaded NumLock lock state to a seat keyboard.
+pub fn apply_numlock_state(keyboard: &KeyboardHandle<LeafState>, numlock: bool) {
+    let mut mods = keyboard.modifier_state();
+    if mods.num_lock != numlock {
+        mods.num_lock = numlock;
+        keyboard.set_modifier_state(mods);
+    }
+}
+
+/// If `sym` is `XF86Switch_VT_1..=XF86Switch_VT_12`, return the 1-based VT number (`1..=12`).
+#[must_use]
+pub fn vt_number_for_keysym(sym: Keysym) -> Option<i32> {
+    let raw = sym.raw();
+    if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+        Some((raw - keysyms::KEY_XF86Switch_VT_1) as i32 + 1)
+    } else {
+        None
     }
 }
 
@@ -233,6 +256,13 @@ pub fn handle_key_event(
                 return FilterResult::Forward;
             }
 
+            // Intercept VT switch keysyms (`Ctrl+Alt+F1..F12` -> `XF86Switch_VT_1..12`) in any
+            // mode (including when session-locked) so they never leak to focused Wayland clients.
+            if let Some(vt) = vt_number_for_keysym(handle.modified_sym()) {
+                state.keybinds.suppressed_keycodes.insert(keycode);
+                return FilterResult::Intercept(KeybindDecision::SwitchVt(vt));
+            }
+
             let is_locked = state.focus_arbiter.session_lock_surface.is_some();
             let current_mode = state.keybinds.current_mode.as_str();
             let nested_mod = state.nested_mod;
@@ -283,6 +313,10 @@ pub fn handle_key_event(
                 if auto_return_default {
                     state.set_keybind_mode(DEFAULT_MODE.to_string());
                 }
+            }
+            KeybindDecision::SwitchVt(vt) => {
+                debug!("VT switch requested: VT {vt}");
+                state.pending_vt_switch = Some(vt);
             }
             KeybindDecision::CancelToDefault => {
                 debug!("unmatched key in one-shot mode; returning to default mode");

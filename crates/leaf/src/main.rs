@@ -6,12 +6,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use leaf::backend::winit;
+use leaf::logging;
 use leaf_config::{Config, Modifier, load_from_path};
 use miette::Report;
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum NestedMod {
     Alt,
     Super,
@@ -26,12 +26,53 @@ impl From<NestedMod> for Modifier {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    /// Automatically select `winit` when `WAYLAND_DISPLAY` or `DISPLAY` is set, otherwise `drm`.
+    #[default]
+    Auto,
+    /// Nested Wayland/X11 window backend via `winit`.
+    Winit,
+    /// Native bare-metal TTY backend via `udev`/`drm`/`gbm`/`libseat`.
+    Drm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedBackend {
+    Winit,
+    Drm,
+}
+
+fn resolve_backend(
+    requested: BackendArg,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> SelectedBackend {
+    match requested {
+        BackendArg::Winit => SelectedBackend::Winit,
+        BackendArg::Drm => SelectedBackend::Drm,
+        BackendArg::Auto => {
+            let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+            let has_x11 = x11_display.is_some_and(|v| !v.is_empty());
+            if has_wayland || has_x11 {
+                SelectedBackend::Winit
+            } else {
+                SelectedBackend::Drm
+            }
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "leaf", version, about = "BSP Wayland tiling compositor")]
 struct Cli {
     /// Path to a KDL configuration file (defaults to $XDG_CONFIG_HOME/leaf/config.kdl).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Compositor backend to run (`auto`, `winit`, or `drm`).
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
 
     /// Override the primary modifier in nested `winit` mode so the host compositor does not
     /// intercept `Mod4` (`alt` or `super`).
@@ -76,8 +117,10 @@ fn load_startup_config(
 }
 
 fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let log_path = logging::init_logging();
+    if let Some(ref path) = log_path {
+        info!("logging initialized (file: {})", path.display());
+    }
 
     let cli = Cli::parse();
     let (config, config_path) = match load_startup_config(cli.config) {
@@ -88,11 +131,62 @@ fn main() -> ExitCode {
         }
     };
 
-    let nested_mod = cli.nested_mod.map(Modifier::from);
-    if let Err(err) = winit::run_winit(config, config_path, nested_mod) {
-        error!("leaf winit backend exited with error: {err}");
-        return ExitCode::FAILURE;
-    }
+    let wayland_display = env::var("WAYLAND_DISPLAY").ok();
+    let x11_display = env::var("DISPLAY").ok();
+    let selected = resolve_backend(
+        cli.backend,
+        wayland_display.as_deref(),
+        x11_display.as_deref(),
+    );
 
-    ExitCode::SUCCESS
+    match selected {
+        SelectedBackend::Winit => {
+            let nested_mod = cli.nested_mod.map(Modifier::from);
+            if let Err(err) = winit::run_winit(config, config_path, nested_mod) {
+                error!("leaf winit backend exited with error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        SelectedBackend::Drm => {
+            error!(
+                "native DRM/TTY backend is not yet wired (scheduled for Phase 2 Batch 2); \
+                 run inside a Wayland/X11 session with `--backend winit` for nested testing"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_backend_auto_selects_winit_or_drm() {
+        assert_eq!(
+            resolve_backend(BackendArg::Auto, Some("wayland-1"), None),
+            SelectedBackend::Winit
+        );
+        assert_eq!(
+            resolve_backend(BackendArg::Auto, None, Some(":0")),
+            SelectedBackend::Winit
+        );
+        assert_eq!(
+            resolve_backend(BackendArg::Auto, None, None),
+            SelectedBackend::Drm
+        );
+        assert_eq!(
+            resolve_backend(BackendArg::Auto, Some(""), Some("")),
+            SelectedBackend::Drm
+        );
+        assert_eq!(
+            resolve_backend(BackendArg::Drm, Some("wayland-1"), Some(":0")),
+            SelectedBackend::Drm
+        );
+        assert_eq!(
+            resolve_backend(BackendArg::Winit, None, None),
+            SelectedBackend::Winit
+        );
+    }
 }

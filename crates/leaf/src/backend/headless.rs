@@ -9,7 +9,9 @@ use std::time::Duration;
 use calloop::EventLoop;
 use leaf_config::Config;
 use leaf_core::MonitorId;
+use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::Display;
+use smithay::utils::Transform;
 
 use crate::state::{ClientState, LeafState};
 
@@ -58,9 +60,21 @@ impl HeadlessCompositor {
         scale: f64,
         position: (i32, i32),
     ) -> MonitorId {
-        let mid = self
-            .state
-            .add_output(name.into(), physical_size, scale, position);
+        let mid = self.state.add_output(
+            name.into(),
+            physical_size,
+            60_000,
+            scale,
+            position,
+            Transform::Normal,
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "leaf".into(),
+                model: "virtual".into(),
+                serial_number: "unknown".into(),
+            },
+        );
         self.state.flush_ipc_events();
         self.flush();
         mid
@@ -82,8 +96,14 @@ impl HeadlessCompositor {
         scale: f64,
         position: (i32, i32),
     ) {
-        self.state
-            .update_output_geometry(monitor_id, physical_size, scale, position);
+        self.state.update_output_geometry(
+            monitor_id,
+            physical_size,
+            60_000,
+            scale,
+            position,
+            Transform::Normal,
+        );
         self.state.flush_ipc_events();
         self.flush();
     }

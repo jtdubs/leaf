@@ -5,6 +5,7 @@ pub mod config_reload;
 pub mod handlers;
 pub mod input;
 pub mod ipc;
+pub mod logging;
 pub mod render;
 pub mod state;
 

@@ -93,13 +93,19 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
             warn!("failed to apply reloaded XKB keymap: {err}");
         }
         keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
+        keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
     }
 
-    // 5. Reset active keybinding mode to `"default"` and clear suppressed keys.
+    // 5. Mark backend output & input reconciliation dirty so DRM/libinput backends apply
+    //    updated connector and touchpad settings on the next tick.
+    state.output_config_dirty = true;
+    state.input_config_dirty = true;
+
+    // 6. Reset active keybinding mode to `"default"` and clear suppressed keys.
     state.keybinds.clear_suppressed();
     state.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
 
-    // 6. Request redraw on all outputs so theme/background changes take effect immediately.
+    // 7. Request redraw on all outputs so theme/background changes take effect immediately.
     let monitor_ids: Vec<MonitorId> = state.outputs.keys().copied().collect();
     for mid in monitor_ids {
         state.redraw_requested.insert(mid);

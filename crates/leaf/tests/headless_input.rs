@@ -8,17 +8,18 @@ use std::time::Duration;
 use std::{env, process, thread};
 
 use leaf::HeadlessCompositor;
-use leaf::input::dispatch_shell_action;
+use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
     BTN_LEFT, BTN_RIGHT, handle_pointer_button_raw, handle_pointer_motion_at,
 };
+use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier};
 use leaf_core::{
     CoreAction, Direction, FocusDirection, LeafContent, NodeKind, Rect, WindowId, compute_layout,
 };
 use leaf_ipc::{IpcEvent, ShellAction};
-use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::backend::input::{ButtonState, InputTime, KeyState, Switch, SwitchState};
 use smithay::input::keyboard::Keycode;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::{Logical, Point};
@@ -1295,4 +1296,154 @@ fn destroying_window_mid_drag_cancels_grab_and_clears_state() {
         c2.data.pointer_buttons.is_empty(),
         "intercepted Mod4+right-click must not leak press or release to client"
     );
+}
+
+#[test]
+fn vt_switch_keysym_sets_pending_vt_without_leaking_to_client() {
+    const KEY_LEFTCTRL: u32 = 29 + 8;
+    const KEY_F2: u32 = 60 + 8;
+    const KEY_F12: u32 = 88 + 8;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let _mid = comp.add_output("DP-1", (1200, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+    client.data.received_keys.clear();
+
+    assert_eq!(comp.state().pending_vt_switch, None);
+
+    // Press Ctrl+Alt+F2 -> XF86Switch_VT_2
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTCTRL),
+        KeyState::Pressed,
+        ts(100),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTALT),
+        KeyState::Pressed,
+        ts(105),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F2),
+        KeyState::Pressed,
+        ts(110),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F2),
+        KeyState::Released,
+        ts(120),
+    );
+    assert_eq!(comp.state().pending_vt_switch, Some(2));
+
+    // Also verify Ctrl+Alt+F12 -> XF86Switch_VT_12
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F12),
+        KeyState::Pressed,
+        ts(130),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F12),
+        KeyState::Released,
+        ts(140),
+    );
+    assert_eq!(comp.state().pending_vt_switch, Some(12));
+
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTALT),
+        KeyState::Released,
+        ts(145),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTCTRL),
+        KeyState::Released,
+        ts(150),
+    );
+    client.roundtrip(&mut comp);
+
+    // Neither F2 (evdev 60) nor F12 (evdev 88) press or release may leak to the focused client.
+    let leaked: Vec<_> = client
+        .data
+        .received_keys
+        .iter()
+        .copied()
+        .filter(|(code, _)| *code == 60 || *code == 88)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "VT switch function keys must not leak to focused Wayland client: {leaked:?}"
+    );
+}
+
+#[test]
+fn lid_switch_toggle_dispatches_lid_close_and_lid_open_actions() {
+    let mut cfg = Config::default();
+    cfg.switches.lid_close = Some(ShellAction::OutputDisable {
+        name: "eDP-1".to_string(),
+    });
+    cfg.switches.lid_open = Some(ShellAction::OutputEnable {
+        name: "eDP-1".to_string(),
+    });
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    assert!(!comp.state().output_config_dirty);
+    assert!(comp.state().output_enabled_overrides.is_empty());
+
+    // Lid closed (`SwitchState::On`) -> disables `eDP-1` and marks output config dirty.
+    handle_switch_toggle(comp.state_mut(), Switch::Lid, SwitchState::On);
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("eDP-1"),
+        Some(&false)
+    );
+    assert!(comp.state().output_config_dirty);
+
+    // Reset dirty flag as a backend would after reconciling.
+    comp.state_mut().output_config_dirty = false;
+
+    // Lid opened (`SwitchState::Off`) -> re-enables `eDP-1` and marks output config dirty.
+    handle_switch_toggle(comp.state_mut(), Switch::Lid, SwitchState::Off);
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("eDP-1"),
+        Some(&true)
+    );
+    assert!(comp.state().output_config_dirty);
+}
+
+#[test]
+fn numlock_applied_on_init_and_reload_marks_dirty_flags() {
+    let mut cfg = Config::default();
+    cfg.input.keyboard.numlock = true;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let kb = comp
+        .state()
+        .seat
+        .get_keyboard()
+        .expect("seat keyboard must exist");
+    assert!(
+        kb.modifier_state().num_lock,
+        "initial numlock=true must activate NumLock on seat keyboard"
+    );
+    assert!(!comp.state().output_config_dirty);
+    assert!(!comp.state().input_config_dirty);
+
+    let mut reloaded = Config::default();
+    reloaded.input.keyboard.numlock = false;
+    config_reload::apply_config(comp.state_mut(), reloaded);
+
+    assert!(
+        !kb.modifier_state().num_lock,
+        "reloading with numlock=false must clear NumLock on seat keyboard"
+    );
+    assert!(comp.state().output_config_dirty);
+    assert!(comp.state().input_config_dirty);
 }
