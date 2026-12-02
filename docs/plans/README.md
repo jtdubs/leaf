@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(none — no active work plans)* | | |
+| [phase-2-plan.md](phase-2-plan.md) | Phase 2: Native TTY / DRM Backend & Hardware Support | In Progress (0/3 batches) |
