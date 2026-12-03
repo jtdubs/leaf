@@ -498,6 +498,7 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
         }
     };
 
+    state.reconcile_session_lock();
     if request.is_mutating() && state.is_session_locked() {
         if let Some(server) = state.ipc_server.as_mut()
             && let Some(client) = server.clients.get_mut(&client_id)

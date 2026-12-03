@@ -2,17 +2,20 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, process};
 
-use leaf::HeadlessCompositor;
-use leaf::input::pointer;
+use leaf::input::{keybinds, pointer};
 use leaf::render::cursor;
-use leaf_config::Config;
+use leaf::{HeadlessCompositor, SessionLockState};
+use leaf_config::{Config, KeyChord, Keybind, Modifier};
 use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
-use smithay::backend::input::{ButtonState, InputTime};
+use leaf_ipc::{EventKind, Query, Request, Response, ShellAction, decode_line, encode_line};
+use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::input::keyboard::Keycode;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::Point;
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -28,6 +31,13 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
+    self, ExtSessionLockV1,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     self, WpCursorShapeDeviceV1,
 };
@@ -87,6 +97,7 @@ struct ClientData {
     pointer: Option<WlPointer>,
     wm_base: Option<XdgWmBase>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    session_lock_manager: Option<ExtSessionLockManagerV1>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -100,6 +111,9 @@ struct ClientData {
     last_popup_configure: PopupConfigure,
     popup_configures: Vec<PopupConfigure>,
     layer_configures: Vec<(u32, u32, u32)>,
+    lock_locked: bool,
+    lock_finished: bool,
+    lock_surface_configures: Vec<(u32, u32, u32)>,
     preferred_scales: Vec<u32>,
     keyboard_focus: Option<WlSurface>,
     pointer_focus: Option<WlSurface>,
@@ -142,6 +156,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "ext_session_lock_manager_v1" => {
+                    state.session_lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -388,6 +405,44 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ExtSessionLockV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => state.lock_locked = true,
+            ext_session_lock_v1::Event::Finished => state.lock_finished = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            lock_surface.ack_configure(serial);
+            state.lock_surface_configures.push((width, height, serial));
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlRegion);
 delegate_noop!(ClientData: ignore WlSurface);
@@ -396,6 +451,7 @@ delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
 delegate_noop!(ClientData: ignore WlOutput);
 delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
+delegate_noop!(ClientData: ignore ExtSessionLockManagerV1);
 delegate_noop!(ClientData: ignore ZxdgDecorationManagerV1);
 delegate_noop!(ClientData: ignore WpFractionalScaleManagerV1);
 delegate_noop!(ClientData: ignore WpViewporter);
@@ -1791,5 +1847,487 @@ fn layer_shell_popup_constrained_against_hosting_monitor_geometry() {
         "layer-shell popup must be constrained within monitor height (0..1080), got y={} height={}",
         cfg.y,
         cfg.height
+    );
+}
+
+fn ipc_roundtrip(
+    comp: &mut HeadlessCompositor,
+    stream: &mut UnixStream,
+    req: &Request,
+) -> Response {
+    let encoded = encode_line(req).expect("failed to encode IPC request");
+    stream
+        .write_all(encoded.as_bytes())
+        .expect("failed to write IPC request");
+    stream.flush().expect("failed to flush IPC request");
+    for _ in 0..8 {
+        comp.dispatch();
+    }
+    let mut reader = BufReader::new(stream.try_clone().expect("failed to clone IPC stream"));
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("failed to read IPC response");
+    decode_line::<Response>(&line).expect("failed to decode IPC response")
+}
+
+#[test]
+fn session_lock_lifecycle_focus_routing_and_concurrent_rejection() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. Map a tiled window AND an `Overlay + Exclusive` layer surface (`tofi`).
+    let mut app_client = TestClient::connect(&mut comp);
+    let _app_win = app_client.create_mapped_toplevel(&mut comp, "app.terminal", "Terminal");
+
+    let mut overlay_client = TestClient::connect(&mut comp);
+    let qh_ov = overlay_client.queue.handle();
+    let ov_wl = overlay_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_ov, ());
+    let ov_layer = overlay_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &ov_wl,
+            None,
+            ClientLayer::Overlay,
+            "tofi".to_string(),
+            &qh_ov,
+            (),
+        );
+    ov_layer.set_size(400, 300);
+    ov_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    ov_wl.commit();
+    overlay_client.roundtrip(&mut comp);
+    let (_ov_pool, ov_buf) = overlay_client.create_shm_buffer(400, 300);
+    ov_wl.attach(Some(&ov_buf), 0, 0);
+    ov_wl.damage_buffer(0, 0, 400, 300);
+    ov_wl.commit();
+    overlay_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(overlay_client.data.keyboard_focus.as_ref(), Some(&ov_wl));
+
+    // 2. Lock the session via `ext_session_lock_manager_v1`.
+    let mut lock_client = TestClient::connect(&mut comp);
+    assert!(
+        lock_client
+            .data
+            .globals
+            .contains("ext_session_lock_manager_v1"),
+        "ext_session_lock_manager_v1 must be advertised"
+    );
+    let qh_lock = lock_client.queue.handle();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+    overlay_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert!(lock_client.data.lock_locked, "locker must receive `locked`");
+    assert!(comp.state().is_session_locked());
+    assert_eq!(
+        overlay_client.data.keyboard_focus, None,
+        "Overlay exclusive layer surface must lose focus when locked"
+    );
+    assert_eq!(
+        app_client.data.keyboard_focus, None,
+        "Tiled window must not receive focus when locked"
+    );
+
+    // 3. A second client racing to lock must be rejected with `finished`.
+    let mut competing_client = TestClient::connect(&mut comp);
+    let qh_comp = competing_client.queue.handle();
+    let _competing_lock = competing_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh_comp, ());
+    competing_client.roundtrip(&mut comp);
+    assert!(
+        competing_client.data.lock_finished && !competing_client.data.lock_locked,
+        "concurrent lock attempt must receive `finished`, not `locked`"
+    );
+
+    // 4. Create a lock surface for DP-1 -> receives initial configure (1920x1080) & focus.
+    let lock_wl = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_lock, ());
+    let wl_out = lock_client.data.outputs[0].clone();
+    let _lock_surface = lock.get_lock_surface(&lock_wl, &wl_out, &qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        lock_client
+            .data
+            .lock_surface_configures
+            .last()
+            .map(|&(w, h, _)| (w, h)),
+        Some((1920, 1080)),
+        "lock surface must receive output logical dimensions"
+    );
+
+    let (_lock_pool, lock_buf) = lock_client.create_shm_buffer(1920, 1080);
+    lock_wl.attach(Some(&lock_buf), 0, 0);
+    lock_wl.damage_buffer(0, 0, 1920, 1080);
+    lock_wl.commit();
+    lock_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        lock_client.data.keyboard_focus.as_ref(),
+        Some(&lock_wl),
+        "focused output's lock surface must receive keyboard focus"
+    );
+
+    // Pointer motion routes strictly to the lock surface, never to desktop/layer surfaces.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(10),
+    );
+    lock_client.roundtrip(&mut comp);
+    overlay_client.roundtrip(&mut comp);
+    assert_eq!(lock_client.data.pointer_focus.as_ref(), Some(&lock_wl));
+    assert_eq!(overlay_client.data.pointer_focus, None);
+
+    // Output resize while locked must reconfigure the lock surface.
+    comp.update_output_geometry(dp1, (2560, 1440), 1.0, (0, 0));
+    lock_client.roundtrip(&mut comp);
+    assert_eq!(
+        lock_client
+            .data
+            .lock_surface_configures
+            .last()
+            .map(|&(w, h, _)| (w, h)),
+        Some((2560, 1440)),
+        "lock surface must be reconfigured on output geometry change"
+    );
+
+    // 5. `unlock_and_destroy` cleanly restores desktop & layer focus.
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    overlay_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert!(!comp.state().is_session_locked());
+    assert!(matches!(
+        comp.state().session_lock,
+        SessionLockState::Unlocked
+    ));
+    assert_eq!(
+        overlay_client.data.keyboard_focus.as_ref(),
+        Some(&ov_wl),
+        "Overlay exclusive layer surface must regain focus after unlock"
+    );
+}
+
+#[test]
+fn session_lock_keybinds_pointer_grab_and_ipc_security() {
+    let mut cfg = Config::default();
+    let default_mode = cfg.modes.get_mut("default").unwrap();
+    default_mode.binds.push(Keybind {
+        chord: KeyChord {
+            raw: "Mod4+w".to_string(),
+            modifiers: vec![Modifier::Super],
+            key: "w".to_string(),
+        },
+        action: ShellAction::Core(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        }),
+        allow_when_locked: false,
+    });
+    default_mode.binds.push(Keybind {
+        chord: KeyChord {
+            raw: "XF86AudioRaiseVolume".to_string(),
+            modifiers: vec![],
+            key: "XF86AudioRaiseVolume".to_string(),
+        },
+        action: ShellAction::OutputDisable {
+            name: "DP-1".to_string(),
+        },
+        allow_when_locked: true,
+    });
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let sock_path = env::temp_dir().join(format!(
+        "leaf-session-lock-ipc-{}-{}.sock",
+        process::id(),
+        SHM_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_file(&sock_path);
+    comp.start_ipc(sock_path.clone())
+        .expect("failed to start IPC server");
+    let mut ipc_stream = UnixStream::connect(&sock_path).expect("failed to connect IPC client");
+    comp.dispatch();
+
+    // Map two tiled windows so we can start an active interactive pointer grab before locking.
+    let mut app_client = TestClient::connect(&mut comp);
+    let _w1 = app_client.create_mapped_toplevel(&mut comp, "app.one", "One");
+    let _w2 = app_client.create_mapped_toplevel(&mut comp, "app.two", "Two");
+
+    // Start a `Mod4 + left-drag` reposition grab on window 1.
+    const KEY_LEFTMETA: u32 = 125 + 8;
+    const KEY_W: u32 = 17 + 8;
+    const KEY_VOLUMEUP: u32 = 115 + 8;
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 300.0)),
+        InputTime::from_millis(1),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        InputTime::from_millis(2),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(3),
+    );
+    assert!(
+        comp.state().pointer.grab.is_some(),
+        "expected active pointer grab before locking"
+    );
+
+    // Lock the session -> active pointer grab MUST be cancelled immediately.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let qh_lock = lock_client.queue.handle();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+
+    assert!(comp.state().is_session_locked());
+    assert!(
+        comp.state().pointer.grab.is_none(),
+        "locking the session must cancel any active pointer grab"
+    );
+
+    // Normal keybind (`Mod4+w` -> FocusWorkspace "2") MUST be suppressed while locked.
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_W),
+        KeyState::Pressed,
+        InputTime::from_millis(4),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_W),
+        KeyState::Released,
+        InputTime::from_millis(5),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        InputTime::from_millis(6),
+    );
+    let active_ws_id = comp.state().core.active_or_fallback_workspace();
+    assert_eq!(
+        comp.state().core.workspaces[active_ws_id].name,
+        "1",
+        "non-allow-when-locked keybind must be suppressed while locked"
+    );
+
+    // `allow-when-locked=#true` keybind (`XF86AudioRaiseVolume`) MUST still execute while locked.
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_VOLUMEUP),
+        KeyState::Pressed,
+        InputTime::from_millis(7),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_VOLUMEUP),
+        KeyState::Released,
+        InputTime::from_millis(8),
+    );
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("DP-1"),
+        Some(&false),
+        "allow-when-locked keybind must still execute while locked"
+    );
+
+    // Mutating IPC requests MUST be rejected while locked.
+    let template = comp.state().core.export_layout(Some("1")).unwrap();
+    for mutating in [
+        Request::Action(ShellAction::Core(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })),
+        Request::Action(ShellAction::Core(CoreAction::Close { target: None })),
+        Request::Action(ShellAction::ReloadConfig),
+        Request::Action(ShellAction::Exit),
+        Request::LayoutRestore {
+            template,
+            workspace: Some("2".to_string()),
+            spawn: false,
+            replace: true,
+        },
+    ] {
+        let resp = ipc_roundtrip(&mut comp, &mut ipc_stream, &mutating);
+        assert!(
+            !resp.ok,
+            "mutating IPC request {mutating:?} must be rejected while locked"
+        );
+        assert!(
+            resp.error.as_deref().unwrap_or("").contains("locked"),
+            "rejection error should mention locked state: {resp:?}"
+        );
+    }
+
+    // Read-only `query` and `subscribe` MUST remain available while locked.
+    let query_resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream,
+        &Request::Query(Query::Workspaces),
+    );
+    assert!(
+        query_resp.ok,
+        "read-only IPC query must succeed while locked"
+    );
+    let sub_resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream,
+        &Request::Subscribe(vec![EventKind::Workspace]),
+    );
+    assert!(sub_resp.ok, "IPC subscribe must succeed while locked");
+
+    // Unlock -> mutating IPC works again.
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    assert!(!comp.state().is_session_locked());
+
+    let mut ipc_stream_2 = UnixStream::connect(&sock_path).expect("failed to connect IPC client 2");
+    comp.dispatch();
+    let unlocked_resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream_2,
+        &Request::Action(ShellAction::Core(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })),
+    );
+    assert!(
+        unlocked_resp.ok,
+        "mutating IPC must succeed after unlock: {unlocked_resp:?}"
+    );
+
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn session_lock_client_crash_enters_locked_client_died_and_output_hotplug() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let (app_wl, _xdg, _top, _dec, _fs, _pool, _buf) =
+        app_client.create_mapped_toplevel(&mut comp, "app.code", "Code");
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_wl));
+
+    // Lock the session and map a lock surface on DP-1.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let qh = lock_client.queue.handle();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(lock_client.data.lock_locked);
+
+    let lock_wl = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let wl_out = lock_client.data.outputs[0].clone();
+    let _lock_surface = lock.get_lock_surface(&lock_wl, &wl_out, &qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lock_pool, lock_buf) = lock_client.create_shm_buffer(1920, 1080);
+    lock_wl.attach(Some(&lock_buf), 0, 0);
+    lock_wl.damage_buffer(0, 0, 1920, 1080);
+    lock_wl.commit();
+    lock_client.roundtrip(&mut comp);
+
+    // Hotplug a new output while locked -> must stay locked with no lock surface on HDMI-A-1.
+    let hdmi = comp.add_output("HDMI-A-1", (1280, 720), 1.0, (1920, 0));
+    assert!(comp.state().is_session_locked());
+    let hdmi_out = comp.state().outputs.get(&hdmi).unwrap();
+    assert!(
+        comp.state().lock_surface_for_output(hdmi_out).is_none(),
+        "hotplugged output must have no lock surface until locker creates one"
+    );
+
+    // Abruptly crash/drop the lock client WITHOUT calling `unlock_and_destroy`.
+    drop(lock);
+    drop(lock_client);
+    comp.dispatch();
+    comp.dispatch();
+    app_client.roundtrip(&mut comp);
+
+    assert!(
+        matches!(
+            comp.state().session_lock,
+            SessionLockState::LockedClientDied
+        ),
+        "crashing lock client must transition to LockedClientDied, got {:?}",
+        comp.state().session_lock
+    );
+    assert!(
+        comp.state().is_session_locked(),
+        "LockedClientDied must keep session locked (never fall back to Unlocked)"
+    );
+    assert_eq!(
+        app_client.data.keyboard_focus, None,
+        "desktop window must NEVER regain keyboard focus in LockedClientDied"
+    );
+
+    // A fresh replacement locker can take over from `LockedClientDied` and cleanly unlock.
+    let mut recovery_client = TestClient::connect(&mut comp);
+    let qh2 = recovery_client.queue.handle();
+    let recovery_lock = recovery_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh2, ());
+    recovery_client.roundtrip(&mut comp);
+    assert!(
+        recovery_client.data.lock_locked,
+        "replacement locker must be able to take over from LockedClientDied"
+    );
+
+    recovery_lock.unlock_and_destroy();
+    recovery_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+
+    assert!(!comp.state().is_session_locked());
+    assert_eq!(
+        app_client.data.keyboard_focus.as_ref(),
+        Some(&app_wl),
+        "desktop window focus must restore after clean unlock"
     );
 }

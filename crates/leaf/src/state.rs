@@ -3,9 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::{fs, io};
 
 use calloop::LoopHandle;
+use calloop::ping::{self, Ping};
 use leaf_config::{Config, Modifier};
 use leaf_core::{
     CoreAction, CoreError, CoreEvent, Effect, LayoutTemplate, LeafContent, MonitorId, Rect, State,
@@ -15,10 +17,12 @@ use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
+use smithay::backend::input::InputTime;
 use smithay::desktop::{self, LayerMap, PopupManager, WindowSurfaceType};
-use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::{CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
@@ -34,6 +38,7 @@ use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
 };
@@ -54,11 +59,44 @@ use crate::render::geometry;
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    disconnect_ping: Mutex<Option<Ping>>,
+}
+
+impl ClientState {
+    /// Register a `calloop` [`Ping`] notified if this Wayland client disconnects.
+    pub fn set_disconnect_ping(&self, ping: Ping) {
+        if let Ok(mut guard) = self.disconnect_ping.lock() {
+            *guard = Some(ping);
+        }
+    }
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        if let Ok(mut guard) = self.disconnect_ping.lock()
+            && let Some(ping) = guard.take()
+        {
+            ping.ping();
+        }
+    }
+}
+
+/// Top-level `ext-session-lock-v1` session lock state.
+#[derive(Debug, Default)]
+pub enum SessionLockState {
+    /// Normal unlocked desktop session.
+    #[default]
+    Unlocked,
+    /// Session is actively locked by a connected lock client.
+    Locked {
+        lock: ExtSessionLockV1,
+        surfaces: HashMap<Output, LockSurface>,
+    },
+    /// The lock client crashed or disconnected without calling `unlock_and_destroy`.
+    /// The session remains locked with 100% opaque black outputs — never falling back to
+    /// `Unlocked`.
+    LockedClientDied,
 }
 
 /// An `xdg_toplevel` tracked before its first non-null buffer commit.
@@ -73,10 +111,10 @@ pub struct PendingToplevel {
 /// Shell-level Wayland keyboard focus arbiter.
 ///
 /// Priority order (highest first, matching `docs/architecture.md` Section 4):
-/// 1. Active `ext-session-lock-v1` lock surface (Phase 3)
+/// 1. Active `ext-session-lock-v1` lock surface
 /// 2. Active `xdg_popup` keyboard grab
-/// 3. Highest-layer `wlr-layer-shell` surface with `Exclusive` interactivity (Phase 3)
-/// 4. Focused `wlr-layer-shell` surface with `OnDemand` interactivity (Phase 3)
+/// 3. Highest-layer `wlr-layer-shell` surface with `Exclusive` interactivity
+/// 4. Focused `wlr-layer-shell` surface with `OnDemand` interactivity
 /// 5. `leaf-core`'s derived `focused_window`
 #[derive(Debug, Clone, Default)]
 pub struct ShellFocusArbiter {
@@ -124,6 +162,7 @@ pub struct LeafState {
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
     pub layer_shell_state: WlrLayerShellState,
+    pub session_lock_manager_state: SessionLockManagerState,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -132,6 +171,10 @@ pub struct LeafState {
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub popups: PopupManager,
+
+    // Top-level session lock state (`ext-session-lock-v1`)
+    pub session_lock: SessionLockState,
+    pub session_lock_ping: Ping,
 
     // Window & surface tracking
     pub pending_toplevels: HashMap<ObjectId, PendingToplevel>,
@@ -217,12 +260,22 @@ impl LeafState {
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
+        let session_lock_manager_state =
+            SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
+
+        let (session_lock_ping, ping_source) =
+            ping::make_ping().expect("failed to create session-lock disconnect ping");
+        if let Err(err) = loop_handle.insert_source(ping_source, |(), &mut (), state| {
+            state.reconcile_session_lock();
+        }) {
+            warn!("failed to register session-lock disconnect ping source: {err}");
+        }
 
         Self {
             core,
@@ -237,6 +290,7 @@ impl LeafState {
             xdg_shell_state,
             xdg_decoration_state,
             layer_shell_state,
+            session_lock_manager_state,
             data_device_state,
             dmabuf_state,
             dmabuf_global: None,
@@ -245,6 +299,8 @@ impl LeafState {
             viewporter_state,
             cursor_shape_manager_state,
             popups: PopupManager::default(),
+            session_lock: SessionLockState::Unlocked,
+            session_lock_ping,
             pending_toplevels: HashMap::new(),
             mapped_windows: HashMap::new(),
             surface_to_window: HashMap::new(),
@@ -275,10 +331,99 @@ impl LeafState {
         }
     }
 
-    /// Returns `true` when `ext-session-lock-v1` is active (mutating IPC requests must be rejected).
+    /// Returns `true` when `ext-session-lock-v1` is active (including `LockedClientDied`).
+    ///
+    /// While locked, desktop surfaces are bypassed during rendering, normal keybinds are
+    /// suppressed, and mutating IPC requests are rejected.
     #[must_use]
     pub fn is_session_locked(&self) -> bool {
-        self.focus_arbiter.session_lock_surface.is_some()
+        !matches!(self.session_lock, SessionLockState::Unlocked)
+    }
+
+    /// Return the live [`LockSurface`] attached to `output`, if the session is locked by a
+    /// live lock client and a live surface exists for `output`.
+    #[must_use]
+    pub fn lock_surface_for_output(&self, output: &Output) -> Option<&LockSurface> {
+        match &self.session_lock {
+            SessionLockState::Locked { lock, surfaces } if lock.is_alive() => {
+                surfaces.get(output).filter(|ls| ls.alive())
+            }
+            _ => None,
+        }
+    }
+
+    /// Look up the [`MonitorId`] hosting an active `ext-session-lock-v1` surface.
+    #[must_use]
+    pub fn monitor_for_lock_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
+        let SessionLockState::Locked { lock, surfaces } = &self.session_lock else {
+            return None;
+        };
+        if !lock.is_alive() {
+            return None;
+        }
+        for (output, lock_surface) in surfaces {
+            if lock_surface.wl_surface() == surface && lock_surface.alive() {
+                return self
+                    .outputs
+                    .iter()
+                    .find(|(_, out)| *out == output)
+                    .map(|(&mid, _)| mid);
+            }
+        }
+        None
+    }
+
+    /// Clear Wayland pointer focus (sending `wl_pointer.leave` to any previously focused client).
+    pub fn clear_pointer_focus(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer.location,
+                    serial,
+                    time: InputTime::from_millis(0),
+                },
+            );
+            pointer.frame(self);
+        }
+        self.pointer.last_hovered_window = None;
+    }
+
+    /// Detect abrupt lock-client disconnect/crash without `unlock_and_destroy` and transition
+    /// `Locked -> LockedClientDied` (never falling back to `Unlocked`), pruning dead surfaces
+    /// and forcing an opaque-black redraw on all outputs.
+    pub fn reconcile_session_lock(&mut self) {
+        let client_died = match &mut self.session_lock {
+            SessionLockState::Locked { lock, surfaces } => {
+                if !lock.is_alive() {
+                    true
+                } else {
+                    surfaces.retain(|_, ls| ls.alive());
+                    false
+                }
+            }
+            SessionLockState::Unlocked | SessionLockState::LockedClientDied => false,
+        };
+
+        if client_died {
+            warn!(
+                "ext-session-lock client disconnected without unlock_and_destroy; \
+                 transitioning to LockedClientDied (outputs remain opaque black)"
+            );
+            self.session_lock = SessionLockState::LockedClientDied;
+            self.focus_arbiter.session_lock_surface = None;
+            self.focus_arbiter.popup_grab_surface = None;
+            self.focus_arbiter.exclusive_layer_surface = None;
+            self.focus_arbiter.on_demand_layer_surface = None;
+            input::pointer::cancel_active_grab(self);
+            self.clear_pointer_focus();
+            self.reevaluate_focus();
+            for &mid in self.outputs.keys() {
+                self.redraw_requested.insert(mid);
+            }
+        }
     }
 
     /// Bind and start the Unix domain socket IPC server on `self.loop_handle`.
@@ -401,6 +546,11 @@ impl LeafState {
         self.outputs.insert(monitor_id, output);
         self.output_globals.insert(monitor_id, global_id);
         self.execute_effects(effects);
+        if self.is_session_locked() {
+            // New output has no lock surface yet; ensure it renders opaque black immediately.
+            self.redraw_requested.insert(monitor_id);
+            self.reevaluate_focus();
+        }
         monitor_id
     }
 
@@ -413,6 +563,9 @@ impl LeafState {
         let Some(output) = removed_output else {
             return false;
         };
+        if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
+            surfaces.remove(&output);
+        }
         {
             let map = desktop::layer_map_for_output(&output);
             for layer in map.layers() {
@@ -428,7 +581,7 @@ impl LeafState {
     }
 
     /// Update an existing output's mode, refresh rate, scale, position, or transform and
-    /// re-configure its workspace and mapped layer-shell surfaces.
+    /// re-configure its workspace, mapped layer-shell surfaces, and active lock surface.
     #[allow(clippy::too_many_arguments)]
     pub fn update_output_geometry(
         &mut self,
@@ -468,6 +621,18 @@ impl LeafState {
             .unwrap_or((geometry, Vec::new()));
         for surface in &layer_surfaces {
             self.sync_surface_output(surface, Some(monitor_id));
+        }
+        let lock_surface = self
+            .outputs
+            .get(&monitor_id)
+            .and_then(|out| self.lock_surface_for_output(out))
+            .cloned();
+        if let Some(lock_surface) = lock_surface {
+            lock_surface.with_pending_state(|state| {
+                state.size = Some((logical_w.max(1) as u32, logical_h.max(1) as u32).into());
+            });
+            lock_surface.send_configure();
+            self.sync_surface_output(lock_surface.wl_surface(), Some(monitor_id));
         }
         let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
             monitor_id,
@@ -700,15 +865,34 @@ impl LeafState {
 
     /// Re-evaluate Wayland keyboard focus via [`ShellFocusArbiter`].
     pub fn reevaluate_focus(&mut self) {
-        self.sync_layer_focus_arbiter();
+        self.reconcile_session_lock();
 
-        let core_focused_surface = self
-            .core
-            .derived_focused_window()
-            .and_then(|wid| self.mapped_windows.get(&wid))
-            .map(|toplevel| toplevel.wl_surface().clone());
+        let target = if self.is_session_locked() {
+            // Suppress all layer-shell & popup focus while locked; route keyboard strictly to
+            // the focused output's lock surface (or `None` when missing / `LockedClientDied`).
+            self.focus_arbiter.popup_grab_surface = None;
+            self.focus_arbiter.exclusive_layer_surface = None;
+            self.focus_arbiter.on_demand_layer_surface = None;
+            self.focus_arbiter.session_lock_surface = self
+                .core
+                .focused_monitor
+                .and_then(|mid| self.outputs.get(&mid))
+                .and_then(|output| self.lock_surface_for_output(output))
+                .map(|ls| ls.wl_surface().clone());
+            self.focus_arbiter.session_lock_surface.clone()
+        } else {
+            self.focus_arbiter.session_lock_surface = None;
+            self.sync_layer_focus_arbiter();
 
-        let target = self.focus_arbiter.resolve(core_focused_surface);
+            let core_focused_surface = self
+                .core
+                .derived_focused_window()
+                .and_then(|wid| self.mapped_windows.get(&wid))
+                .map(|toplevel| toplevel.wl_surface().clone());
+
+            self.focus_arbiter.resolve(core_focused_surface)
+        };
+
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };

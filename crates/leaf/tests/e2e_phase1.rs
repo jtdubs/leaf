@@ -928,18 +928,8 @@ fn e2e_session_lock_rejects_mutating_requests_allows_queries_and_subscribe() {
         .expect("start IPC server");
     let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
 
-    // Create a real Wayland surface to simulate an active `ext-session-lock-v1` lock surface.
-    let mut client = TestClient::connect(&mut comp);
-    let _win = client.spawn_mapped_window(&mut comp, "org.test.lock", "Lock");
-    let lock_surface = comp
-        .state()
-        .mapped_windows
-        .values()
-        .next()
-        .unwrap()
-        .wl_surface()
-        .clone();
-    comp.state_mut().focus_arbiter.session_lock_surface = Some(lock_surface);
+    // Enter locked state (`LockedClientDied`) to verify IPC lock policy enforcement.
+    comp.state_mut().session_lock = leaf::SessionLockState::LockedClientDied;
     assert!(comp.state().is_session_locked());
 
     // Read-only Query is allowed while locked.

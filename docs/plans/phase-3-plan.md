@@ -27,7 +27,7 @@ All compositor changes are 100% standard Wayland protocols (zero app-specific ha
   - **Verification Tier**: Tier 2: Headless & Nested Wayland (`just presubmit` + headless `wayland-client` & offscreen pixel tests).
   - **Suggested Worktree Name**: `.worktrees/phase3-layer-shell`
 
-- [ ] **Batch 2: `ext_session_lock_manager_v1` (`swaylock`) & Crash-Safe Lock Security**
+- [x] **Batch 2: `ext_session_lock_manager_v1` (`swaylock`) & Crash-Safe Lock Security**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/session_lock.rs` & `crates/leaf/src/handlers/mod.rs`: Register `SessionLockManagerState` and implement `SessionLockHandler` (`lock_state`, `lock`, `unlock`, `new_surface`, `delegate_session_lock!(LeafState)`).
     - `crates/leaf/src/state.rs`:

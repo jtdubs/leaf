@@ -108,22 +108,54 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
-    let Some(monitor) = state.core.monitors.get(monitor_id) else {
+    let Some(output) = state.outputs.get(&monitor_id) else {
         return Vec::new();
     };
-    let Some(output) = state.outputs.get(&monitor_id) else {
+
+    let scale = sanitize_scale(output.current_scale().fractional_scale());
+    let phys_size: Size<i32, Physical> = output.current_mode().map_or(Size::from((1, 1)), |mode| {
+        output.current_transform().transform_size(mode.size)
+    });
+    let output_phys_bounds = Rectangle::from_size(phys_size);
+
+    // Security invariant: while session-locked (including `LockedClientDied`), bypass all
+    // workspace, floating, fullscreen, and layer-shell rendering completely.
+    if state.is_session_locked() {
+        let mut elements: Vec<LeafRenderElement<R>> = Vec::new();
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
+                render_elements_from_surface_tree(
+                    renderer,
+                    lock_surface.wl_surface(),
+                    Point::from((0, 0)),
+                    Scale::from(scale),
+                    1.0,
+                    Kind::Unspecified,
+                );
+            for elem in surface_elements {
+                elements.push(LeafRenderElement::Surface(elem));
+            }
+        }
+        // Always back the output with solid opaque black so desktop surfaces or non-black
+        // clear colors can never leak through translucent or missing lock surfaces.
+        elements.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
+            Id::new(),
+            output_phys_bounds,
+            CommitCounter::default(),
+            Color32F::new(0.0, 0.0, 0.0, 1.0),
+            Kind::Unspecified,
+        )));
+        return elements;
+    }
+
+    let Some(monitor) = state.core.monitors.get(monitor_id) else {
         return Vec::new();
     };
     let Some(layout) = compute_layout(&state.core, monitor_id) else {
         return Vec::new();
     };
 
-    let scale = sanitize_scale(output.current_scale().fractional_scale());
     let output_origin = (monitor.geometry.x, monitor.geometry.y);
-    let phys_size: Size<i32, Physical> = output
-        .current_mode()
-        .map_or(Size::from((1, 1)), |mode| mode.size);
-    let output_phys_bounds = Rectangle::from_size(phys_size);
 
     let ws_id = monitor.active_workspace;
     let is_focused_monitor = state.core.focused_monitor == Some(monitor_id);
@@ -442,10 +474,39 @@ fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<W
 
 /// Send `wl_surface.frame` callbacks to all visible windows, mapped layer-shell surfaces
 /// (and their popups), and any active client cursor surface on `monitor_id`.
+///
+/// When session-locked, only the output's active `lock_surface` and cursor surface receive
+/// frame callbacks.
 pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
     let Some(output) = state.outputs.get(&monitor_id) else {
         return;
     };
+
+    if state.is_session_locked() {
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            send_frames_surface_tree(
+                lock_surface.wl_surface(),
+                output,
+                elapsed,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
+        if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+            && cursor_surface.alive()
+            && let Some(monitor) = state.core.monitors.get(monitor_id)
+            && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+        {
+            send_frames_surface_tree(
+                cursor_surface,
+                output,
+                elapsed,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
+        return;
+    }
 
     for wid in visible_windows_on_monitor(state, monitor_id) {
         if let Some(toplevel) = state.mapped_windows.get(&wid) {

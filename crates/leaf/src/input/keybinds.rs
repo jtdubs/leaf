@@ -235,6 +235,8 @@ pub fn handle_key_event(
     key_state: KeyState,
     time: InputTime,
 ) {
+    state.reconcile_session_lock();
+
     let Some(keyboard) = state.seat.get_keyboard() else {
         warn!("keyboard event received but seat has no keyboard");
         return;
@@ -263,7 +265,7 @@ pub fn handle_key_event(
                 return FilterResult::Intercept(KeybindDecision::SwitchVt(vt));
             }
 
-            let is_locked = state.focus_arbiter.session_lock_surface.is_some();
+            let is_locked = state.is_session_locked();
             let current_mode = state.keybinds.current_mode.as_str();
             let nested_mod = state.nested_mod;
 

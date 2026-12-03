@@ -193,6 +193,41 @@ pub fn monitor_at(state: &LeafState, pos: Point<f64, Logical>) -> Option<Monitor
 #[must_use]
 pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestResult> {
     let monitor_id = monitor_at(state, pos)?;
+
+    // Security invariant: while session-locked (including `LockedClientDied`), route pointer
+    // strictly to the output's live `lock_surface` (or `None` when missing).
+    if state.is_session_locked() {
+        let output = state.outputs.get(&monitor_id)?;
+        let monitor = state.core.monitors.get(monitor_id)?;
+        let surface = state.lock_surface_for_output(output).and_then(|ls| {
+            let output_origin = Point::<f64, Logical>::from((
+                f64::from(monitor.geometry.x),
+                f64::from(monitor.geometry.y),
+            ));
+            let rel = pos - output_origin;
+            if let Some((hit_surface, hit_loc)) =
+                utils::under_from_surface_tree(ls.wl_surface(), rel, (0, 0), WindowSurfaceType::ALL)
+            {
+                let origin = Point::from((
+                    output_origin.x + f64::from(hit_loc.x),
+                    output_origin.y + f64::from(hit_loc.y),
+                ));
+                Some((hit_surface, origin))
+            } else if rect_contains_f64(monitor.geometry, pos) {
+                Some((ls.wl_surface().clone(), output_origin))
+            } else {
+                None
+            }
+        });
+        return Some(HitTestResult {
+            monitor_id,
+            window_id: None,
+            surface,
+            is_popup: false,
+            layer_surface: None,
+        });
+    }
+
     let layout = layout::compute_layout(&state.core, monitor_id)?;
 
     // 0. `Overlay` layer sits above everything (including fullscreen & transients).
@@ -653,8 +688,34 @@ pub fn handle_pointer_motion_at(
     location: Point<f64, Logical>,
     time: InputTime,
 ) {
+    state.reconcile_session_lock();
     state.pointer.location = location;
     state.request_cursor_redraw();
+
+    if state.is_session_locked() {
+        if state.pointer.grab.is_some() {
+            cancel_active_grab(state);
+        }
+        if state.pointer.compositor_cursor_override {
+            clear_compositor_cursor(state);
+        }
+        let hit = hit_test(state, location);
+        if let Some(pointer) = state.seat.get_pointer() {
+            let serial = SERIAL_COUNTER.next_serial();
+            let under = hit.and_then(|h| h.surface);
+            pointer.motion(
+                state,
+                under,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(state);
+        }
+        return;
+    }
 
     if state.pointer.grab.is_some() {
         update_active_grab(state, location);
@@ -710,7 +771,35 @@ pub fn handle_pointer_button_raw(
     button_state: ButtonState,
     time: InputTime,
 ) {
+    state.reconcile_session_lock();
     let pos = state.pointer.location;
+
+    if state.is_session_locked() {
+        if button_state == ButtonState::Released {
+            let suppressed = state.pointer.suppressed_buttons.remove(&button);
+            if state.pointer.grab.is_some() {
+                cancel_active_grab(state);
+            }
+            if suppressed {
+                return;
+            }
+        }
+        // Forward button events strictly to the currently focused lock surface (if any).
+        if let Some(pointer) = state.seat.get_pointer() {
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.button(
+                state,
+                &ButtonEvent {
+                    button,
+                    state: button_state,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(state);
+        }
+        return;
+    }
 
     if button_state == ButtonState::Released {
         if state.pointer.suppressed_buttons.remove(&button) {
@@ -818,6 +907,8 @@ pub fn handle_pointer_button_raw(
 
 /// Handle a pointer scroll/axis event from a backend.
 pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
+    state.reconcile_session_lock();
+
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
@@ -1366,6 +1457,13 @@ fn finish_active_grab(state: &mut LeafState) {
 
 /// Update `state.cursor_status` when hovering over (or leaving) a split divider.
 fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
+    if state.is_session_locked() {
+        if state.pointer.compositor_cursor_override {
+            clear_compositor_cursor(state);
+        }
+        return;
+    }
+
     if !hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer())
         && let Some(monitor_id) = monitor_at(state, pos)
         && let Some(layout) = layout::compute_layout(&state.core, monitor_id)

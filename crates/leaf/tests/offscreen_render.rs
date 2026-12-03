@@ -10,11 +10,11 @@ use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, process};
 
-use leaf::HeadlessCompositor;
 use leaf::input::pointer;
 use leaf::render;
 use leaf::render::cursor::CursorThemeCache;
 use leaf::render::geometry::{PhysicalWindowFrame, round_rect_edges};
+use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Color, Config};
 use leaf_core::{CoreAction, Direction, FocusDirection, LeafContent, compute_layout};
 use smithay::backend::allocator::Fourcc;
@@ -31,6 +31,7 @@ use std::time::Duration;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
@@ -38,6 +39,13 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
+    self, ExtSessionLockV1,
+};
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity, XdgPositioner};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
@@ -65,10 +73,13 @@ struct ClientData {
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    session_lock_manager: Option<ExtSessionLockManagerV1>,
+    outputs: Vec<WlOutput>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     pointer_enter_serial: Option<u32>,
     last_configure: ConfigureState,
+    lock_locked: bool,
     frame_done_count: u32,
 }
 
@@ -94,11 +105,19 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "wl_output" => {
+                    state
+                        .outputs
+                        .push(registry.bind(name, version.min(4), qh, ()));
+                }
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "ext_session_lock_manager_v1" => {
+                    state.session_lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -232,13 +251,45 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ExtSessionLockV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, ext_session_lock_v1::Event::Locked) {
+            state.lock_locked = true;
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for ClientData {
+    fn event(
+        _: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure { serial, .. } = event {
+            lock_surface.ack_configure(serial);
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
 delegate_noop!(ClientData: ignore WlSurface);
+delegate_noop!(ClientData: ignore WlOutput);
 delegate_noop!(ClientData: ignore XdgPositioner);
 delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
+delegate_noop!(ClientData: ignore ExtSessionLockManagerV1);
 
 struct TestClient {
     conn: Connection,
@@ -1628,5 +1679,224 @@ fn offscreen_layer_shell_z_order_and_fullscreen_occlusion() {
         [240, 220, 20],
         1,
         "Overlay layer (tofi) must still render above Fullscreen window at (25, 25)",
+    );
+}
+
+#[test]
+fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+    // Deliberately use a non-black desktop background to verify locked outputs never leak it.
+    cfg.general.background = Color::from_rgba(0x40, 0x60, 0x80, 0xff);
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    // Map a bright red tiled window and a bright yellow `Overlay` layer surface.
+    let mut app_client = TestClient::connect(&mut comp);
+    let _app_win = app_client.map_solid_window(&mut comp, [220, 30, 30, 255]);
+
+    let mut layer_client = TestClient::connect(&mut comp);
+    let ov_wl = layer_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&layer_client.qh, ());
+    let ov_layer = layer_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &ov_wl,
+            None,
+            ClientLayer::Overlay,
+            "tofi".to_string(),
+            &layer_client.qh,
+            (),
+        );
+    ov_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+    ov_layer.set_size(120, 80);
+    ov_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    let (_ov_pool, ov_buf) = layer_client.create_shm_buffer_fn(120, 80, |_, _| [240, 220, 20, 255]);
+    ov_wl.attach(Some(&ov_buf), 0, 0);
+    ov_wl.damage_buffer(0, 0, 120, 80);
+    ov_wl.commit();
+    layer_client.roundtrip(&mut comp);
+
+    let mut renderer = create_offscreen_renderer();
+
+    // Sanity check unlocked desktop shows red tiled window + yellow overlay.
+    let img_unlocked = render_output_to_rgba(&mut renderer, &comp, dp1);
+    assert_rgb_near(
+        img_unlocked.pixel(250, 150),
+        [220, 30, 30],
+        1,
+        "unlocked desktop shows red tiled window",
+    );
+    assert_rgb_near(
+        img_unlocked.pixel(40, 40),
+        [240, 220, 20],
+        1,
+        "unlocked desktop shows yellow overlay layer",
+    );
+
+    // 1. Lock session (before attaching any lock surface) -> 100% opaque black.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(lock_client.data.lock_locked);
+
+    let img_locked_empty = render_output_to_rgba(&mut renderer, &comp, dp1);
+    for (x, y) in [(40, 40), (250, 150), (0, 0), (399, 299)] {
+        assert_eq!(
+            img_locked_empty.pixel(x, y),
+            [0, 0, 0, 255],
+            "locked output without lock_surface must be 100% opaque black at ({x}, {y})"
+        );
+    }
+
+    // 2. Attach a TRANSLUCENT green lock surface (straight RGBA [0, 200, 0, 128]).
+    // Desktop red window and yellow overlay must NOT bleed through underneath!
+    let lock_wl = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&lock_client.qh, ());
+    let wl_out = lock_client.data.outputs[0].clone();
+    let _lock_surface = lock.get_lock_surface(&lock_wl, &wl_out, &lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lock_pool, lock_buf) =
+        lock_client.create_shm_buffer_fn(400, 300, |_, _| [0, 200, 0, 128]);
+    lock_wl.attach(Some(&lock_buf), 0, 0);
+    lock_wl.damage_buffer(0, 0, 400, 300);
+    lock_wl.commit();
+    lock_client.roundtrip(&mut comp);
+
+    let img_translucent = render_output_to_rgba(&mut renderer, &comp, dp1);
+    for (x, y) in [(40, 40), (250, 150)] {
+        let px = img_translucent.pixel(x, y);
+        assert_eq!(
+            px[0], 0,
+            "red channel must be 0 under translucent lock surface at ({x}, {y}); got {px:?}"
+        );
+        assert!(
+            px[1] >= 90 && px[1] <= 110,
+            "green channel should reflect translucent lock surface over black at ({x}, {y}); got {px:?}"
+        );
+        assert_eq!(
+            px[2], 0,
+            "blue channel must be 0 under translucent lock surface at ({x}, {y}); got {px:?}"
+        );
+    }
+
+    // 3. Hotplug a new output while locked -> must render 100% opaque black.
+    let hdmi = comp.add_output("HDMI-A-1", (200, 200), 1.0, (400, 0));
+    let img_hotplug = render_output_to_rgba(&mut renderer, &comp, hdmi);
+    for y in 0..200 {
+        for x in 0..200 {
+            assert_eq!(
+                img_hotplug.pixel(x, y),
+                [0, 0, 0, 255],
+                "hotplugged output while locked must be 100% opaque black at ({x}, {y})"
+            );
+        }
+    }
+
+    // 4. Abruptly crash/drop the lock client WITHOUT calling `unlock_and_destroy`.
+    // Every single pixel of DP-1's 400x300 framebuffer MUST be 100% opaque black!
+    drop(lock);
+    drop(lock_client);
+    comp.dispatch();
+    comp.dispatch();
+    assert!(matches!(
+        comp.state().session_lock,
+        SessionLockState::LockedClientDied
+    ));
+
+    let img_crashed = render_output_to_rgba(&mut renderer, &comp, dp1);
+    for y in 0..300 {
+        for x in 0..400 {
+            assert_eq!(
+                img_crashed.pixel(x, y),
+                [0, 0, 0, 255],
+                "LockedClientDied must render 100% opaque black at ({x}, {y}) with zero desktop leak"
+            );
+        }
+    }
+}
+
+#[test]
+fn offscreen_session_lock_unlock_restores_desktop() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (200, 200), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let _app_win = app_client.map_solid_window(&mut comp, [220, 30, 30, 255]);
+
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+
+    let lock_wl = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&lock_client.qh, ());
+    let wl_out = lock_client.data.outputs[0].clone();
+    let _lock_surface = lock.get_lock_surface(&lock_wl, &wl_out, &lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lock_pool, lock_buf) =
+        lock_client.create_shm_buffer_fn(200, 200, |_, _| [20, 60, 220, 255]);
+    lock_wl.attach(Some(&lock_buf), 0, 0);
+    lock_wl.damage_buffer(0, 0, 200, 200);
+    lock_wl.commit();
+    lock_client.roundtrip(&mut comp);
+
+    let mut renderer = create_offscreen_renderer();
+    let img_locked = render_output_to_rgba(&mut renderer, &comp, dp1);
+    assert_rgb_near(
+        img_locked.pixel(100, 100),
+        [20, 60, 220],
+        1,
+        "locked output renders opaque blue lock surface",
+    );
+
+    // Clean unlock restores desktop rendering.
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    assert!(!comp.state().is_session_locked());
+
+    let img_restored = render_output_to_rgba(&mut renderer, &comp, dp1);
+    assert_rgb_near(
+        img_restored.pixel(100, 100),
+        [220, 30, 30],
+        1,
+        "unlock_and_destroy restores red tiled window",
     );
 }
