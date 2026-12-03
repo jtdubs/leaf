@@ -3,6 +3,7 @@
 pub mod compositor;
 pub mod desktop_protocols;
 pub mod dmabuf;
+pub mod ext_workspace;
 pub mod layer_shell;
 pub mod output;
 pub mod screencopy;

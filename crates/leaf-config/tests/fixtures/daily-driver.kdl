@@ -77,19 +77,28 @@ window-rule {
     floating #true
 }
 
-// Passthrough ("default") bindings: locked-screen media keys & explicit chords.
+// Passthrough ("default") bindings: locked-screen media, brightness, and screenshot keys.
 binds {
-    XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
-    XF86AudioLowerVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
+    XF86MonBrightnessDown allow-when-locked=#true { spawn "brightnessctl" "set" "5%-" }
+    XF86MonBrightnessUp   allow-when-locked=#true { spawn "brightnessctl" "set" "5%+" }
+    XF86AudioMute         allow-when-locked=#true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle" }
+    XF86AudioRaiseVolume  allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
+    XF86AudioLowerVolume  allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
+    Print                 allow-when-locked=#true { spawn "sh" "-c" "notify-send \"$($HOME/bin/farge --stdout --no-preview | tee >(wl-copy))\"" }
+    Mod4+Print            allow-when-locked=#true { spawn "sh" "-c" "grim -g \"$(slurp -d)\"" }
 }
 
 // Normal mode (active while holding `Mod4` in Quasi-Normal, or hands-free after `Mod4+Escape`).
 mode "normal" {
-    // Navigate
+    // Navigate (vim + arrows)
     h { focus-direction "west" }
     j { focus-direction "south" }
     k { focus-direction "north" }
     l { focus-direction "east" }
+    Left  { focus-direction "west" }
+    Down  { focus-direction "south" }
+    Up    { focus-direction "north" }
+    Right { focus-direction "east" }
     u { focus-parent }
     d { focus-child }
     Tab { focus-mru }
@@ -120,7 +129,7 @@ mode "normal" {
     t { focus-layer-toggle }
     Shift+t { toggle-floating }
 
-    // Workspaces
+    // Workspaces 1..10
     "1" { workspace "1" }
     Shift+1 { move-to-workspace "1" }
     "2" { workspace "2" }
@@ -139,10 +148,17 @@ mode "normal" {
     Shift+8 { move-to-workspace "8" }
     "9" { workspace "9" }
     Shift+9 { move-to-workspace "9" }
+    "0" { workspace "10" }
+    Shift+0 { move-to-workspace "10" }
 
-    // Launch & Session
+    // Launchers, Apps & Session
     Return { spawn "alacritty" }
+    c { spawn "google-chrome-stable" }
+    p { spawn "sh" "-c" "tofi-drun --drun-launch=true" }
+    Shift+p { spawn "sh" "-c" "tofi-run | xargs -r sh -c 'exec \"$@\"' _" }
     Shift+c { reload-config }
+    Ctrl+Shift+l { spawn "swaylock" }
+    Shift+q { exit }
 
     // Mode escape hatch (latches from Quasi-Normal; exits from Latched Normal)
     Escape { step-back-mode }

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Waybar custom-module script for the `leaf` Wayland compositor.
+# Waybar custom-module script for `leaf` keybinding mode and monocle layout status.
 #
-# Consumes `leafctl subscribe workspace focus mode` and emits single-line
-# Waybar JSON objects (`text`, `tooltip`, `class`) reflecting:
-#   - active / occupied workspaces (highlighting focused and visible ones)
-#   - active workspace layout indicator (`tiled` / `monocle`)
-#   - active keybinding mode badge when not in `default`
+# Pair with Waybar's built-in `ext/workspaces` module (backed by `leaf`'s native
+# `ext-workspace-v1` protocol) for clickable sway-style workspace buttons.
+#
+# Emits empty `text` in `default` mode + `tiled` layout so the module stays hidden
+# (matching `sway/mode`), and displays a clean badge when in monocle layout or a
+# non-default keybinding mode (e.g. `preselect`, `leader`, `resize`).
 #
 # Dependencies: `leafctl` (in PATH or $LEAFCTL) and `jq`.
 
@@ -31,23 +32,14 @@ emit_status() {
     fi
 
     jq -cn --arg mode "$CURRENT_MODE" --argjson workspaces "$ws_json" '
-        ($workspaces | map(select(.focused or .monitor_id != null or .window_count > 0))) as $active
-        | ($workspaces | map(select(.focused)) | first) as $focused
+        ($workspaces | map(select(.focused)) | first) as $focused
         | ($focused.layout // "tiled") as $layout
         | (
-            $active
-            | map(
-                if .focused then "[" + .name + "]"
-                elif .monitor_id != null then "(" + .name + ")"
-                else .name
-                end
-            )
-            | join(" ")
-          ) as $ws_text
-        | (if $layout == "monocle" then " [M]" else " [T]" end) as $layout_badge
-        | (if $mode != "default" then " [" + $mode + "]" else "" end) as $mode_badge
+            (if $layout == "monocle" then ["monocle"] else [] end)
+            + (if $mode != "default" then [$mode] else [] end)
+          ) as $badges
         | {
-            text: ($ws_text + $layout_badge + $mode_badge),
+            text: ($badges | join(" · ")),
             tooltip: (
                 "Workspace: " + ($focused.name // "-")
                 + "\nLayout: " + $layout
@@ -61,10 +53,8 @@ emit_status() {
     '
 }
 
-# Emit initial state immediately so Waybar renders before the first event arrives.
 emit_status
 
-# Stream workspace, focus, and mode events from `leaf` and update on each event.
 "$LEAFCTL" subscribe --json workspace focus mode | while IFS= read -r line; do
     if [[ -z "$line" ]]; then
         continue

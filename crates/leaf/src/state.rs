@@ -18,7 +18,7 @@ use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::InputTime;
-use smithay::desktop::{self, LayerMap, PopupManager, WindowSurfaceType};
+use smithay::desktop::{self, PopupManager, WindowSurfaceType};
 use smithay::input::pointer::{CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
@@ -30,7 +30,7 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{IsAlive, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{IsAlive, Logical, Rectangle, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -54,6 +54,8 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 use tracing::{debug, info, warn};
 
 use crate::backend::output_config;
+use crate::handlers::ext_workspace::{self, ExtWorkspaceManagerState};
+use crate::handlers::layer_shell;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
@@ -176,6 +178,7 @@ pub struct LeafState {
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notifier_state: IdleNotifierState<Self>,
     pub screencopy_manager_state: ScreencopyManagerState,
+    pub ext_workspace_state: ExtWorkspaceManagerState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -201,6 +204,10 @@ pub struct LeafState {
     pub outputs: HashMap<MonitorId, Output>,
     pub output_globals: HashMap<MonitorId, GlobalId>,
     pub output_enabled_overrides: HashMap<String, bool>,
+    /// Spec-compliant arranged output-local geometries for mapped `wlr-layer-shell` surfaces.
+    pub layer_geometries: HashMap<ObjectId, Rectangle<i32, Logical>>,
+    /// Non-exclusive global logical workarea per monitor computed from `wlr-layer-shell` layers.
+    pub output_workareas: HashMap<MonitorId, Rect>,
 
     // Input, keybinding modes & pointer tracking
     pub keybinds: KeybindEngine,
@@ -289,6 +296,7 @@ impl LeafState {
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&display_handle);
         let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle.clone());
         let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
+        let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -324,6 +332,7 @@ impl LeafState {
             idle_inhibit_manager_state,
             idle_notifier_state,
             screencopy_manager_state,
+            ext_workspace_state,
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,
@@ -341,6 +350,8 @@ impl LeafState {
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
+            layer_geometries: HashMap::new(),
+            output_workareas: HashMap::new(),
             keybinds: KeybindEngine::default(),
             pointer: PointerState::default(),
             interactive_resize_active: false,
@@ -603,9 +614,11 @@ impl LeafState {
         {
             let map = desktop::layer_map_for_output(&output);
             for layer in map.layers() {
+                self.layer_geometries.remove(&layer.wl_surface().id());
                 layer.layer_surface().send_close();
             }
         }
+        self.output_workareas.remove(&monitor_id);
         let effects = self
             .core
             .apply_event(CoreEvent::MonitorRemoved { monitor_id });
@@ -642,17 +655,18 @@ impl LeafState {
         let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
         let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
-        let (workarea, layer_surfaces) = self
+        if let Some(mon) = self.core.monitors.get_mut(monitor_id) {
+            mon.geometry = geometry;
+        }
+        let workarea = layer_shell::arrange_output_layers(self, monitor_id).unwrap_or(geometry);
+        let layer_surfaces: Vec<WlSurface> = self
             .outputs
             .get(&monitor_id)
             .map(|output| {
-                let mut map = desktop::layer_map_for_output(output);
-                map.arrange();
-                let surfaces: Vec<WlSurface> =
-                    map.layers().map(|l| l.wl_surface().clone()).collect();
-                (compute_workarea_from_layer_map(&map, geometry), surfaces)
+                let map = desktop::layer_map_for_output(output);
+                map.layers().map(|l| l.wl_surface().clone()).collect()
             })
-            .unwrap_or((geometry, Vec::new()));
+            .unwrap_or_default();
         for surface in &layer_surfaces {
             self.sync_surface_output(surface, Some(monitor_id));
         }
@@ -677,21 +691,26 @@ impl LeafState {
         self.reevaluate_focus();
     }
 
-    /// Push the current non-exclusive `workarea` from `layer_map_for_output` into `leaf-core`
-    /// if it changed since the last arrangement.
+    /// Return the spec-compliant arranged output-local logical geometry for a mapped
+    /// `wlr-layer-shell` surface.
+    #[must_use]
+    pub fn layer_geometry(&self, surface: &WlSurface) -> Option<Rectangle<i32, Logical>> {
+        self.layer_geometries.get(&surface.id()).copied()
+    }
+
+    /// Push the current non-exclusive `workarea` computed by `layer_shell::arrange_output_layers`
+    /// into `leaf-core` if it changed since the last arrangement.
     pub fn sync_workarea_for_monitor(&mut self, monitor_id: MonitorId) {
         let Some(monitor) = self.core.monitors.get(monitor_id) else {
             return;
         };
         let geometry = monitor.geometry;
         let current_workarea = monitor.workarea;
-        let Some(output) = self.outputs.get(&monitor_id) else {
-            return;
-        };
-        let new_workarea = {
-            let map = desktop::layer_map_for_output(output);
-            compute_workarea_from_layer_map(&map, geometry)
-        };
+        let new_workarea = self
+            .output_workareas
+            .get(&monitor_id)
+            .copied()
+            .unwrap_or(geometry);
         if new_workarea != current_workarea {
             let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
                 monitor_id,
@@ -760,6 +779,7 @@ impl LeafState {
                 }
             }
         }
+        ext_workspace::sync_ext_workspaces(self);
     }
 
     /// Apply a `ConfigureWindow` effect to the corresponding `xdg_toplevel`, coalescing
@@ -1209,19 +1229,4 @@ fn parse_proc_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
     } else {
         Some(parts)
     }
-}
-
-/// Convert a Smithay `LayerMap`'s output-local `non_exclusive_zone()` into global logical
-/// `workarea` coordinates clamped inside `monitor_geometry`.
-fn compute_workarea_from_layer_map(map: &LayerMap, monitor_geometry: Rect) -> Rect {
-    if map.layers().next().is_none() {
-        return monitor_geometry;
-    }
-    let zone = map.non_exclusive_zone();
-    let x = (monitor_geometry.x + zone.loc.x).clamp(monitor_geometry.x, monitor_geometry.right());
-    let y = (monitor_geometry.y + zone.loc.y).clamp(monitor_geometry.y, monitor_geometry.bottom());
-    let right = (monitor_geometry.x + zone.loc.x + zone.size.w).clamp(x, monitor_geometry.right());
-    let bottom =
-        (monitor_geometry.y + zone.loc.y + zone.size.h).clamp(y, monitor_geometry.bottom());
-    Rect::new(x, y, (right - x).max(1), (bottom - y).max(1))
 }

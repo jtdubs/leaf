@@ -21,7 +21,7 @@ use smithay::utils::{
     Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
 };
 use smithay::wayland::compositor;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 use xcursor::CursorTheme;
 use xcursor::parser::Image as XCursorImage;
 
@@ -54,6 +54,46 @@ const FALLBACK_CURSOR_BITMAP: [&str; 16] = [
     ".....##.........",
 ];
 
+/// Built-in 16x16 horizontal resize cursor bitmap (`↔`, hotspot `(7, 7)`).
+const FALLBACK_EW_RESIZE_BITMAP: [&str; 16] = [
+    "................",
+    "................",
+    "................",
+    "....#......#....",
+    "...##......##...",
+    "..#W#......#W#..",
+    ".#WW########WW#.",
+    "#WWWWWWWWWWWWWW#",
+    ".#WW########WW#.",
+    "..#W#......#W#..",
+    "...##......##...",
+    "....#......#....",
+    "................",
+    "................",
+    "................",
+    "................",
+];
+
+/// Built-in 16x16 vertical resize cursor bitmap (`↕`, hotspot `(7, 7)`).
+const FALLBACK_NS_RESIZE_BITMAP: [&str; 16] = [
+    ".......#........",
+    "......#W#.......",
+    ".....#WWW#......",
+    "....#WWWWW#.....",
+    "...#WWWWWWW#....",
+    ".....##W##......",
+    "......#W#.......",
+    "......#W#.......",
+    "......#W#.......",
+    "......#W#.......",
+    ".....##W##......",
+    "...#WWWWWWW#....",
+    "....#WWWWW#.....",
+    ".....#WWW#......",
+    "......#W#.......",
+    ".......#........",
+];
+
 /// Cached GPU-uploadable cursor image and logical hotspot metadata.
 #[derive(Debug, Clone)]
 pub struct CachedCursorImage {
@@ -71,23 +111,63 @@ pub struct CursorThemeCache {
 }
 
 impl CursorThemeCache {
-    /// Initialize from `XCURSOR_THEME` (default `"default"`) and `XCURSOR_SIZE` (default `24`).
+    /// Initialize from `XCURSOR_THEME` (default `"default"`, falling back to `"Adwaita"` /
+    /// `"Yaru"` if the configured theme cannot resolve a default cursor) and `XCURSOR_SIZE`
+    /// (default `24`).
     #[must_use]
     pub fn from_env() -> Self {
-        let theme_name = env::var("XCURSOR_THEME")
+        let env_theme = env::var("XCURSOR_THEME")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "default".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let base_size = env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map_or(DEFAULT_CURSOR_SIZE, |s| s.clamp(8, 128));
 
-        let theme = CursorTheme::load(&theme_name);
-        debug!("initialized xcursor theme '{theme_name}' (base_size={base_size})");
+        let mut candidate_themes: Vec<String> = Vec::new();
+        if let Some(name) = env_theme {
+            candidate_themes.push(name);
+        }
+        for fallback in ["default", "Adwaita", "Yaru"] {
+            if !candidate_themes.iter().any(|t| t == fallback) {
+                candidate_themes.push(fallback.to_string());
+            }
+        }
+
+        let mut resolved: Option<(String, CursorTheme, String)> = None;
+        for theme_name in &candidate_themes {
+            let theme = CursorTheme::load(theme_name);
+            if let Some(path) = theme
+                .load_icon("default")
+                .or_else(|| theme.load_icon("left_ptr"))
+                && let Ok(bytes) = fs::read(&path)
+                && xcursor::parser::parse_xcursor(&bytes).is_some()
+            {
+                resolved = Some((
+                    theme_name.clone(),
+                    theme,
+                    path.to_string_lossy().into_owned(),
+                ));
+                break;
+            }
+        }
+
+        let theme = if let Some((name, theme, sample_path)) = resolved {
+            info!(
+                "initialized xcursor theme '{name}' (base_size={base_size}, sample={sample_path})"
+            );
+            Some(theme)
+        } else {
+            warn!(
+                "no usable xcursor theme found (tried {candidate_themes:?}); \
+                 using built-in fallback cursor bitmaps"
+            );
+            None
+        };
 
         Self {
-            theme: Some(theme),
+            theme,
             base_size,
             cache: HashMap::new(),
         }
@@ -125,7 +205,7 @@ impl CursorThemeCache {
         if !self.cache.contains_key(&key) {
             let loaded = self
                 .load_from_theme(icon, target_px)
-                .unwrap_or_else(|| build_fallback_cursor(self.base_size));
+                .unwrap_or_else(|| build_fallback_cursor_for_icon(icon, self.base_size));
             self.cache.insert(key, loaded);
         }
         self.cache
@@ -214,10 +294,28 @@ fn cached_from_xcursor(img: &XCursorImage, base_size: u32) -> Option<CachedCurso
 /// Generate the built-in crisp 16x16 arrow cursor (`Fourcc::Argb8888`, hotspot `(0, 0)`).
 #[must_use]
 pub fn build_fallback_cursor(base_size: u32) -> CachedCursorImage {
+    build_fallback_cursor_for_icon(CursorIcon::Default, base_size)
+}
+
+/// Generate a built-in crisp 16x16 fallback cursor matching `icon` (`Fourcc::Argb8888`).
+#[must_use]
+pub fn build_fallback_cursor_for_icon(icon: CursorIcon, base_size: u32) -> CachedCursorImage {
+    let (bitmap, hot_px) = match icon {
+        CursorIcon::EwResize
+        | CursorIcon::ColResize
+        | CursorIcon::EResize
+        | CursorIcon::WResize => (&FALLBACK_EW_RESIZE_BITMAP, (7.0, 7.0)),
+        CursorIcon::NsResize
+        | CursorIcon::RowResize
+        | CursorIcon::NResize
+        | CursorIcon::SResize => (&FALLBACK_NS_RESIZE_BITMAP, (7.0, 7.0)),
+        _ => (&FALLBACK_CURSOR_BITMAP, (0.0, 0.0)),
+    };
+
     let dim = FALLBACK_CURSOR_DIM as usize;
     let mut pixels = vec![0u8; dim * dim * 4];
 
-    for (y, row) in FALLBACK_CURSOR_BITMAP.iter().enumerate() {
+    for (y, row) in bitmap.iter().enumerate() {
         for (x, ch) in row.bytes().enumerate() {
             let idx = (y * dim + x) * 4;
             match ch {
@@ -242,6 +340,7 @@ pub fn build_fallback_cursor(base_size: u32) -> CachedCursorImage {
 
     let dim_i32 = FALLBACK_CURSOR_DIM as i32;
     let logical_dim = base_size.clamp(8, 128) as i32;
+    let scale = f64::from(logical_dim) / f64::from(dim_i32);
     let buffer = MemoryRenderBuffer::from_slice(
         &pixels,
         Fourcc::Argb8888,
@@ -255,7 +354,7 @@ pub fn build_fallback_cursor(base_size: u32) -> CachedCursorImage {
         buffer,
         src_size: Size::from((dim_i32, dim_i32)),
         logical_size: Size::from((logical_dim, logical_dim)),
-        hotspot_logical: Point::from((0.0, 0.0)),
+        hotspot_logical: Point::from((hot_px.0 * scale, hot_px.1 * scale)),
     }
 }
 
@@ -424,6 +523,21 @@ mod tests {
 
         let _ = cache.get_or_load(CursorIcon::ColResize, 1.5);
         assert_eq!(cache.cache.len(), 3);
+    }
+
+    #[test]
+    fn fallback_resize_cursors_have_centered_hotspots() {
+        let ew = build_fallback_cursor_for_icon(CursorIcon::EwResize, 24);
+        assert_eq!(ew.src_size, Size::from((16, 16)));
+        assert_eq!(ew.logical_size, Size::from((24, 24)));
+        assert!((ew.hotspot_logical.x - 10.5).abs() < 0.01);
+        assert!((ew.hotspot_logical.y - 10.5).abs() < 0.01);
+
+        let ns = build_fallback_cursor_for_icon(CursorIcon::NsResize, 24);
+        assert_eq!(ns.src_size, Size::from((16, 16)));
+        assert_eq!(ns.logical_size, Size::from((24, 24)));
+        assert!((ns.hotspot_logical.x - 10.5).abs() < 0.01);
+        assert!((ns.hotspot_logical.y - 10.5).abs() < 0.01);
     }
 
     #[test]

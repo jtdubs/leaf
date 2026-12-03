@@ -14,10 +14,11 @@ use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
-use smithay::reexports::winit::window::WindowAttributes;
+use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
 use smithay::utils::Transform;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
@@ -151,11 +152,17 @@ pub fn run_winit(
         })?;
 
     let start_time = Instant::now();
+    let mut last_winit_cursor: Option<(bool, CursorIcon)> = None;
 
     while state.running {
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
         display.dispatch_clients(&mut state)?;
         state.flush_ipc_events();
+        sync_winit_cursor(
+            backend.window(),
+            &state.cursor_status,
+            &mut last_winit_cursor,
+        );
 
         // Validate any queued `zwp_linux_dmabuf_v1` buffer imports against EGL/GlesRenderer.
         if !state.pending_dmabuf_imports.is_empty() {
@@ -201,4 +208,24 @@ pub fn run_winit(
     }
 
     Ok(())
+}
+
+fn sync_winit_cursor(
+    window: &dyn WinitWindow,
+    status: &CursorImageStatus,
+    last: &mut Option<(bool, CursorIcon)>,
+) {
+    let desired = match status {
+        CursorImageStatus::Hidden => (false, CursorIcon::Default),
+        CursorImageStatus::Named(icon) => (true, *icon),
+        CursorImageStatus::Surface(_) => (true, CursorIcon::Default),
+    };
+    if *last == Some(desired) {
+        return;
+    }
+    window.set_cursor_visible(desired.0);
+    if desired.0 {
+        window.set_cursor(desired.1.into());
+    }
+    *last = Some(desired);
 }

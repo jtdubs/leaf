@@ -820,7 +820,7 @@ fn direct_split_divider_drag_updates_ratio_cursor_and_coalesces_configures() {
     let div = &layout.dividers[0];
     let split_id = div.split_id;
 
-    // Hover over divider -> cursor becomes ColResize.
+    // Hover over divider -> cursor becomes EwResize.
     let div_pos = Point::<f64, Logical>::from((
         f64::from(div.rect.x + div.rect.width / 2),
         f64::from(div.rect.y + div.rect.height / 2),
@@ -828,7 +828,7 @@ fn direct_split_divider_drag_updates_ratio_cursor_and_coalesces_configures() {
     handle_pointer_motion_at(comp.state_mut(), div_pos, ts(100));
     assert_eq!(
         comp.state().cursor_status,
-        CursorImageStatus::Named(CursorIcon::ColResize)
+        CursorImageStatus::Named(CursorIcon::EwResize)
     );
 
     // Press left button to start divider drag, then send 20 rapid motion events to x = 700
@@ -887,10 +887,10 @@ fn direct_split_divider_drag_updates_ratio_cursor_and_coalesces_configures() {
     c2.roundtrip(&mut comp);
     assert_eq!(c2.data.configures.last().unwrap().width, 300);
     assert!(!comp.state().interactive_resize_active);
-    // Pointer is still positioned on the divider at x=700, so hover cursor stays ColResize.
+    // Pointer is still positioned on the divider at x=700, so hover cursor stays EwResize.
     assert_eq!(
         comp.state().cursor_status,
-        CursorImageStatus::Named(CursorIcon::ColResize)
+        CursorImageStatus::Named(CursorIcon::EwResize)
     );
     // Moving away from the divider restores the default cursor.
     handle_pointer_motion_at(comp.state_mut(), Point::from((200.0, 400.0)), ts(210));

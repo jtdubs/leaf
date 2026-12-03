@@ -423,7 +423,7 @@ fn hit_test_layer(
 
     // 1. Popup pass across all layer surfaces on `layer_kind` (matches render z-order).
     for layer in map.layers_on(layer_kind).rev() {
-        let Some(geo) = map.layer_geometry(layer) else {
+        let Some(geo) = state.layer_geometry(layer.wl_surface()) else {
             continue;
         };
         let layer_origin = Point::from((
@@ -453,7 +453,7 @@ fn hit_test_layer(
 
     // 2. Toplevel pass across all layer surfaces on `layer_kind`.
     for layer in map.layers_on(layer_kind).rev() {
-        let Some(geo) = map.layer_geometry(layer) else {
+        let Some(geo) = state.layer_geometry(layer.wl_surface()) else {
             continue;
         };
         let layer_origin = Point::from((
@@ -1008,8 +1008,8 @@ fn try_start_divider_drag(state: &mut LeafState, pos: Point<f64, Logical>) -> bo
         pair_rect,
     });
     let icon = match axis {
-        SplitAxis::Horizontal => CursorIcon::ColResize,
-        SplitAxis::Vertical => CursorIcon::RowResize,
+        SplitAxis::Horizontal => CursorIcon::EwResize,
+        SplitAxis::Vertical => CursorIcon::NsResize,
     };
     set_compositor_cursor(state, icon);
     true
@@ -1125,8 +1125,8 @@ fn try_start_mod_drag(
         });
         let icon = match (h_split.is_some(), v_split.is_some()) {
             (true, true) => CursorIcon::Move,
-            (true, false) => CursorIcon::ColResize,
-            (false, true) => CursorIcon::RowResize,
+            (true, false) => CursorIcon::EwResize,
+            (false, true) => CursorIcon::NsResize,
             (false, false) => CursorIcon::Default,
         };
         set_compositor_cursor(state, icon);
@@ -1473,8 +1473,8 @@ fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
         && let Some(divider) = hit_test_divider(&layout, pos)
     {
         let icon = match divider.axis {
-            SplitAxis::Horizontal => CursorIcon::ColResize,
-            SplitAxis::Vertical => CursorIcon::RowResize,
+            SplitAxis::Horizontal => CursorIcon::EwResize,
+            SplitAxis::Vertical => CursorIcon::NsResize,
         };
         set_compositor_cursor(state, icon);
         return;

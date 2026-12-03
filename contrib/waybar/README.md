@@ -1,24 +1,34 @@
 # Waybar Integration for `leaf`
 
-`leaf-waybar.sh` is a lightweight Waybar `custom` module script that streams
-live `workspace`, `focus`, and `mode` events from `leaf` via
-`leafctl subscribe workspace focus mode` and emits Waybar JSON lines.
+`leaf` implements the standard **`ext-workspace-v1`** Wayland protocol natively, so
+Waybar (>= 0.12) renders clickable per-workspace buttons via its built-in
+`ext/workspaces` module — matching `sway/workspaces` in appearance and behavior with
+zero polling scripts.
 
-## Requirements
+Pair it with `leaf-waybar.sh` (`custom/leaf`) for an optional `sway/mode`-style badge
+that stays hidden during normal tiled operation and appears only in monocle layout or
+non-default keybinding modes (`preselect`, `leader`, `resize`).
 
-- `leafctl` in `$PATH` (or override via `LEAFCTL=/path/to/leafctl`)
-- `jq`
-
-## Waybar Configuration (`~/.config/waybar/config.jsonc`)
+## Waybar Configuration (`~/.config/waybar/config`)
 
 ```jsonc
 {
   "layer": "top",
   "position": "top",
-  "modules-left": ["custom/leaf"],
+  "modules-left": [
+    "ext/workspaces",
+    "custom/leaf"
+  ],
+  "ext/workspaces": {
+    "format": "{name}",
+    "on-click": "activate",
+    "sort-by-coordinates": true
+  },
   "custom/leaf": {
+    "exec-if": "test -n \"$LEAF_SOCKET\"",
     "exec": "/path/to/leaf/contrib/waybar/leaf-waybar.sh",
     "return-type": "json",
+    "format": "<span style=\"italic\">{}</span>",
     "restart-interval": 2
   }
 }
@@ -26,28 +36,48 @@ live `workspace`, `focus`, and `mode` events from `leaf` via
 
 ## Styling (`~/.config/waybar/style.css`)
 
-The script emits CSS classes `"leaf"`, `"tiled"` or `"monocle"`, and
-`"mode-<name>"` whenever a non-default keybinding mode (e.g. `resize`) is active:
+`ext/workspaces` uses `#workspaces button` and `.active` (equivalent to `sway/workspaces`'s
+`.focused`):
 
 ```css
+#workspaces button {
+    padding: 0 8px;
+    background-color: transparent;
+    color: #ECEFF4;
+    border-bottom: 3px solid transparent;
+}
+
+#workspaces button:hover {
+    background: #222838;
+    box-shadow: inherit;
+    border-bottom: 3px solid #ECEFF4;
+}
+
+#workspaces button.focused,
+#workspaces button.active {
+    background-color: #28303D;
+    border-bottom: 3px solid #ECEFF4;
+}
+
+#workspaces button.urgent {
+    background-color: #D08770;
+}
+
 #custom-leaf {
-  padding: 0 10px;
+    padding: 0 10px;
+    margin: 0 4px;
+    color: #ECEFF4;
 }
 
 #custom-leaf.monocle {
-  font-weight: bold;
+    background-color: #28303D;
+    border-bottom: 3px solid #ECEFF4;
+    font-weight: bold;
 }
 
 #custom-leaf.mode-resize {
-  background-color: #d79921;
-  color: #1d2021;
+    background-color: #EBCB8B;
+    color: #161920;
+    font-weight: bold;
 }
 ```
-
-## Output Format
-
-- `[1]` — currently focused workspace
-- `(2)` — visible workspace on another monitor
-- `3` — background workspace with open windows
-- `[T]` / `[M]` — focused workspace layout mode (`tiled` / `monocle`)
-- `[resize]` — active keybinding mode badge (hidden in `default` mode)

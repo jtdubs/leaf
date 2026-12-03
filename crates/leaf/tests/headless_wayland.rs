@@ -45,6 +45,15 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_group_handle_v1::{
+    self, ExtWorkspaceGroupHandleV1,
+};
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
+    self, ExtWorkspaceHandleV1, State as ExtWorkspaceState,
+};
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::{
+    self, ExtWorkspaceManagerV1,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     self, WpCursorShapeDeviceV1,
 };
@@ -151,6 +160,7 @@ struct ClientData {
     xdg_activation: Option<XdgActivationV1>,
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
@@ -175,6 +185,10 @@ struct ClientData {
     primary_payload: Vec<u8>,
     activation_tokens: Vec<String>,
     idle_events: Vec<&'static str>,
+    ext_workspace_groups: Vec<ExtWorkspaceGroupHandleV1>,
+    ext_workspace_group_outputs: usize,
+    ext_workspaces: HashMap<u32, (ExtWorkspaceHandleV1, String, ExtWorkspaceState, bool)>,
+    ext_workspace_done_count: usize,
 }
 
 impl Dispatch<WlRegistry, ()> for ClientData {
@@ -251,6 +265,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "zwp_idle_inhibit_manager_v1" => {
                     state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_workspace_manager_v1" => {
+                    state.ext_workspace_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -1839,7 +1856,7 @@ fn layer_shell_background_preserves_divider_drag_and_empty_monitor_click_focus()
     assert!(
         matches!(
             comp.state().cursor_status,
-            CursorImageStatus::Named(CursorIcon::ColResize)
+            CursorImageStatus::Named(CursorIcon::EwResize)
         ),
         "Background layer (swaybg) must not suppress split-divider hover cursor"
     );
@@ -2898,4 +2915,212 @@ fn xdg_activation_focuses_target_window_and_respects_session_lock() {
 
     lock.unlock_and_destroy();
     lock_client.roundtrip(&mut comp);
+}
+
+impl Dispatch<ExtWorkspaceManagerV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtWorkspaceManagerV1,
+        event: ext_workspace_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_workspace_manager_v1::Event::WorkspaceGroup { workspace_group } => {
+                state.ext_workspace_groups.push(workspace_group);
+            }
+            ext_workspace_manager_v1::Event::Workspace { workspace } => {
+                let id = workspace.id().protocol_id();
+                state.ext_workspaces.insert(
+                    id,
+                    (workspace, String::new(), ExtWorkspaceState::empty(), false),
+                );
+            }
+            ext_workspace_manager_v1::Event::Done => {
+                state.ext_workspace_done_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, ()),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtWorkspaceGroupHandleV1,
+        event: ext_workspace_group_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_workspace_group_handle_v1::Event::OutputEnter { .. } => {
+                state.ext_workspace_group_outputs += 1;
+            }
+            ext_workspace_group_handle_v1::Event::OutputLeave { .. } => {
+                state.ext_workspace_group_outputs =
+                    state.ext_workspace_group_outputs.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtWorkspaceHandleV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtWorkspaceHandleV1,
+        event: ext_workspace_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let entry = state.ext_workspaces.entry(id).or_insert_with(|| {
+            (
+                proxy.clone(),
+                String::new(),
+                ExtWorkspaceState::empty(),
+                false,
+            )
+        });
+        match event {
+            ext_workspace_handle_v1::Event::Name { name } => {
+                entry.1 = name;
+            }
+            ext_workspace_handle_v1::Event::State {
+                state: WEnum::Value(bits),
+            } => {
+                entry.2 = bits;
+            }
+            ext_workspace_handle_v1::Event::Removed => {
+                entry.3 = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn layer_shell_opposite_edge_anchor_with_nonzero_size_centers_at_fractional_scale() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    // Laptop eDP-1: 2256x1504 @ 1.5x => logical 1504x1003.
+    let _edp = comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.queue.handle();
+    let wl_surface = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let layer_surface = client.data.layer_shell.as_ref().unwrap().get_layer_surface(
+        &wl_surface,
+        None,
+        ClientLayer::Overlay,
+        "launcher".to_string(),
+        &qh,
+        (),
+    );
+
+    // Exact `tofi` sequence: anchor = TOP|BOTTOM|LEFT|RIGHT, exclusive_zone = -1, size = 320x480.
+    layer_surface.set_anchor(
+        LayerAnchor::Top | LayerAnchor::Bottom | LayerAnchor::Left | LayerAnchor::Right,
+    );
+    layer_surface.set_exclusive_zone(-1);
+    layer_surface.set_size(320, 480);
+    layer_surface.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        client.data.layer_configures.len(),
+        1,
+        "tofi layer surface should receive a single initial configure"
+    );
+    let (cfg_w, cfg_h, _serial) = client.data.layer_configures[0];
+    assert_eq!(
+        (cfg_w, cfg_h),
+        (320, 480),
+        "non-zero requested size anchored to opposite edges must NOT be stretched to full output"
+    );
+
+    // Verify centered output-local placement on the 1504x1003 logical output.
+    let geo = comp
+        .state()
+        .layer_geometries
+        .values()
+        .next()
+        .copied()
+        .expect("arranged layer geometry must be recorded");
+    assert_eq!(geo.size.w, 320);
+    assert_eq!(geo.size.h, 480);
+    assert_eq!(geo.loc.x, (1504 - 320) / 2);
+    assert_eq!(geo.loc.y, (1003 - 480) / 2);
+}
+
+#[test]
+fn ext_workspace_v1_advertises_workspaces_and_handles_activate() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let _dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Create workspace 1 with a window, then switch to workspace 2 so both 1 (occupied)
+    // and 2 (focused) are advertised.
+    let mut app_client = TestClient::connect(&mut comp);
+    let _win = app_client.create_mapped_toplevel(&mut comp, "app-ws1", "WS1 App");
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+
+    // Connect a bar client (like Waybar) binding `ext_workspace_manager_v1`.
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert!(bar.data.ext_workspace_manager.is_some());
+    assert_eq!(bar.data.ext_workspace_groups.len(), 1);
+    assert_eq!(bar.data.ext_workspace_group_outputs, 1);
+    assert!(bar.data.ext_workspace_done_count >= 1);
+
+    let live_ws: HashMap<String, ExtWorkspaceState> = bar
+        .data
+        .ext_workspaces
+        .values()
+        .filter(|(_, _, _, removed)| !removed)
+        .map(|(_, name, st, _)| (name.clone(), *st))
+        .collect();
+    assert_eq!(live_ws.get("1"), Some(&ExtWorkspaceState::empty()));
+    assert_eq!(live_ws.get("2"), Some(&ExtWorkspaceState::Active));
+
+    // Click workspace "1" in the bar (`activate` + `commit`) -> switches active workspace to "1".
+    let ws1_handle = bar
+        .data
+        .ext_workspaces
+        .values()
+        .find(|(_, name, _, removed)| !removed && name == "1")
+        .map(|(h, _, _, _)| h.clone())
+        .expect("workspace 1 handle must exist");
+    ws1_handle.activate();
+    bar.data.ext_workspace_manager.as_ref().unwrap().commit();
+    bar.roundtrip(&mut comp);
+
+    let live_ws_after: HashMap<String, ExtWorkspaceState> = bar
+        .data
+        .ext_workspaces
+        .values()
+        .filter(|(_, _, _, removed)| !removed)
+        .map(|(_, name, st, _)| (name.clone(), *st))
+        .collect();
+    assert_eq!(live_ws_after.get("1"), Some(&ExtWorkspaceState::Active));
+    // Workspace 2 was empty and is no longer viewed, so it is pruned from the bar.
+    assert!(!live_ws_after.contains_key("2"));
 }
