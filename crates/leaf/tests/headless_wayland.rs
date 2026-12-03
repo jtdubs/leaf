@@ -1,12 +1,13 @@
 //! Headless `wayland-client` integration tests for `leaf` Phase 1 Batch 1.
 
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{env, process};
+use std::time::Duration;
+use std::{env, process, thread};
 
 use leaf::input::{keybinds, pointer};
 use leaf::render::cursor;
@@ -30,7 +31,13 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
+use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
+    self, ExtIdleNotificationV1,
+};
+use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
     self, ExtSessionLockSurfaceV1,
@@ -46,7 +53,23 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
+    self, ZwpPrimarySelectionDeviceV1,
+};
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+    self, ZwpPrimarySelectionOfferV1,
+};
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
+    self, ZwpPrimarySelectionSourceV1,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+    self, XdgActivationTokenV1,
+};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
     self, ZxdgToplevelDecorationV1,
@@ -58,6 +81,18 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
+use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::{
+    self, ZwlrDataControlDeviceV1,
+};
+use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::{
+    self, ZwlrDataControlOfferV1,
+};
+use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::{
+    self, ZwlrDataControlSourceV1,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     Layer as ClientLayer, ZwlrLayerShellV1,
 };
@@ -87,6 +122,13 @@ struct PopupConfigure {
     serial: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct XdgOutputInfo {
+    name: Option<String>,
+    logical_position: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
+}
+
 #[derive(Default)]
 struct ClientData {
     globals: HashSet<String>,
@@ -103,6 +145,12 @@ struct ClientData {
     viewporter: Option<WpViewporter>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     data_device_manager: Option<WlDataDeviceManager>,
+    xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    data_control_manager: Option<ZwlrDataControlManagerV1>,
+    primary_selection_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
+    xdg_activation: Option<XdgActivationV1>,
+    idle_notifier: Option<ExtIdleNotifierV1>,
+    idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
@@ -118,6 +166,15 @@ struct ClientData {
     keyboard_focus: Option<WlSurface>,
     pointer_focus: Option<WlSurface>,
     pointer_enter_serial: Option<u32>,
+    xdg_outputs: HashMap<u32, XdgOutputInfo>,
+    data_control_offer: Option<ZwlrDataControlOfferV1>,
+    data_control_offer_mimes: Vec<String>,
+    data_control_payload: Vec<u8>,
+    primary_offer: Option<ZwpPrimarySelectionOfferV1>,
+    primary_offer_mimes: Vec<String>,
+    primary_payload: Vec<u8>,
+    activation_tokens: Vec<String>,
+    idle_events: Vec<&'static str>,
 }
 
 impl Dispatch<WlRegistry, ()> for ClientData {
@@ -175,6 +232,25 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "wl_data_device_manager" => {
                     state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "zwlr_data_control_manager_v1" => {
+                    state.data_control_manager = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_primary_selection_device_manager_v1" => {
+                    state.primary_selection_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_activation_v1" => {
+                    state.xdg_activation = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_idle_notifier_v1" => {
+                    state.idle_notifier = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_idle_inhibit_manager_v1" => {
+                    state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -443,6 +519,176 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ZxdgOutputV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        xdg_output: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let entry = state
+            .xdg_outputs
+            .entry(xdg_output.id().protocol_id())
+            .or_default();
+        match event {
+            zxdg_output_v1::Event::Name { name } => entry.name = Some(name),
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                entry.logical_position = Some((x, y));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                entry.logical_size = Some((width, height));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.data_control_offer = id;
+            }
+            zwlr_data_control_device_v1::Event::DataOffer { .. } => {
+                state.data_control_offer_mimes.clear();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.data_control_offer_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_source_v1::Event::Send { fd, .. } = event {
+            let mut file = File::from(fd);
+            let _ = file.write_all(&state.data_control_payload);
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                state.primary_offer = id;
+            }
+            zwp_primary_selection_device_v1::Event::DataOffer { .. } => {
+                state.primary_offer_mimes.clear();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            state.primary_offer_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_source_v1::Event::Send { fd, .. } = event {
+            let mut file = File::from(fd);
+            let _ = file.write_all(&state.primary_payload);
+        }
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activation_tokens.push(token);
+        }
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_idle_notification_v1::Event::Idled => state.idle_events.push("idled"),
+            ext_idle_notification_v1::Event::Resumed => state.idle_events.push("resumed"),
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlRegion);
 delegate_noop!(ClientData: ignore WlSurface);
@@ -459,6 +705,13 @@ delegate_noop!(ClientData: ignore WpCursorShapeManagerV1);
 delegate_noop!(ClientData: ignore WpCursorShapeDeviceV1);
 delegate_noop!(ClientData: ignore WlDataDeviceManager);
 delegate_noop!(ClientData: ignore XdgPositioner);
+delegate_noop!(ClientData: ignore ZxdgOutputManagerV1);
+delegate_noop!(ClientData: ignore ZwlrDataControlManagerV1);
+delegate_noop!(ClientData: ignore ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(ClientData: ignore XdgActivationV1);
+delegate_noop!(ClientData: ignore ExtIdleNotifierV1);
+delegate_noop!(ClientData: ignore ZwpIdleInhibitManagerV1);
+delegate_noop!(ClientData: ignore ZwpIdleInhibitorV1);
 
 struct TestClient {
     conn: Connection,
@@ -2330,4 +2583,319 @@ fn session_lock_client_crash_enters_locked_client_died_and_output_hotplug() {
         Some(&app_wl),
         "desktop window focus must restore after clean unlock"
     );
+}
+
+#[test]
+fn xdg_output_reports_exact_logical_geometry_at_fractional_and_integer_scales() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+    comp.add_output("DP-1", (3840, 2160), 2.0, (1504, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    assert!(client.data.globals.contains("zxdg_output_manager_v1"));
+    assert_eq!(client.data.outputs.len(), 2);
+
+    let qh = client.queue.handle();
+    let mgr = client
+        .data
+        .xdg_output_manager
+        .clone()
+        .expect("zxdg_output_manager_v1 must be bound");
+    let xdg_outs: Vec<ZxdgOutputV1> = client
+        .data
+        .outputs
+        .iter()
+        .map(|wl_out| mgr.get_xdg_output(wl_out, &qh, ()))
+        .collect();
+    client.roundtrip(&mut comp);
+
+    let mut by_name = HashMap::new();
+    for xdg_out in &xdg_outs {
+        let info = client
+            .data
+            .xdg_outputs
+            .get(&xdg_out.id().protocol_id())
+            .expect("xdg_output info must be received");
+        if let Some(ref name) = info.name {
+            by_name.insert(name.clone(), info.clone());
+        }
+    }
+
+    let edp = by_name.get("eDP-1").expect("eDP-1 xdg_output missing");
+    assert_eq!(edp.logical_position, Some((0, 0)));
+    assert_eq!(edp.logical_size, Some((1504, 1003)));
+
+    let dp = by_name.get("DP-1").expect("DP-1 xdg_output missing");
+    assert_eq!(dp.logical_position, Some((1504, 0)));
+    assert_eq!(dp.logical_size, Some((1920, 1080)));
+}
+
+#[test]
+fn wlr_data_control_clipboard_set_and_read_roundtrip() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut writer = TestClient::connect(&mut comp);
+    let mut reader = TestClient::connect(&mut comp);
+    assert!(writer.data.globals.contains("zwlr_data_control_manager_v1"));
+
+    writer.data.data_control_payload = b"hello from leaf clipboard".to_vec();
+
+    let qh_w = writer.queue.handle();
+    let w_mgr = writer.data.data_control_manager.clone().unwrap();
+    let w_seat = writer.data.seat.clone().unwrap();
+    let w_dev = w_mgr.get_data_device(&w_seat, &qh_w, ());
+    let w_src = w_mgr.create_data_source(&qh_w, ());
+    w_src.offer("text/plain;charset=utf-8".to_string());
+    w_dev.set_selection(Some(&w_src));
+
+    let qh_r = reader.queue.handle();
+    let r_mgr = reader.data.data_control_manager.clone().unwrap();
+    let r_seat = reader.data.seat.clone().unwrap();
+    let _r_dev = r_mgr.get_data_device(&r_seat, &qh_r, ());
+
+    writer.roundtrip(&mut comp);
+    reader.roundtrip(&mut comp);
+
+    assert!(
+        reader
+            .data
+            .data_control_offer_mimes
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8"),
+        "reader must see offered MIME type, got {:?}",
+        reader.data.data_control_offer_mimes
+    );
+    let offer = reader
+        .data
+        .data_control_offer
+        .clone()
+        .expect("reader must receive data_control selection offer");
+
+    let (mut read_end, write_end) = UnixStream::pair().expect("UnixStream::pair failed");
+    offer.receive("text/plain;charset=utf-8".to_string(), write_end.as_fd());
+    drop(write_end);
+
+    reader.roundtrip(&mut comp);
+    writer.roundtrip(&mut comp);
+
+    let mut received = String::new();
+    read_end
+        .read_to_string(&mut received)
+        .expect("reading clipboard payload failed");
+    assert_eq!(received, "hello from leaf clipboard");
+}
+
+#[test]
+fn primary_selection_set_and_read_roundtrip() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+    assert!(
+        client_a
+            .data
+            .globals
+            .contains("zwp_primary_selection_device_manager_v1")
+    );
+
+    client_a.data.primary_payload = b"middle-click payload".to_vec();
+
+    // Map client A's window so client A has keyboard focus and can set primary selection.
+    let (_sa, _xa, _ta, _da, _fa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "term-a", "A");
+    let qh_a = client_a.queue.handle();
+    let a_mgr = client_a.data.primary_selection_manager.clone().unwrap();
+    let a_seat = client_a.data.seat.clone().unwrap();
+    let a_dev = a_mgr.get_device(&a_seat, &qh_a, ());
+    let a_src = a_mgr.create_source(&qh_a, ());
+    a_src.offer("text/plain".to_string());
+    a_dev.set_selection(Some(&a_src), 0);
+    client_a.roundtrip(&mut comp);
+
+    // Bind primary selection device on client B, then map client B's window so focus moves to B.
+    let qh_b = client_b.queue.handle();
+    let b_mgr = client_b.data.primary_selection_manager.clone().unwrap();
+    let b_seat = client_b.data.seat.clone().unwrap();
+    let _b_dev = b_mgr.get_device(&b_seat, &qh_b, ());
+    client_b.roundtrip(&mut comp);
+
+    let (_sb, _xb, _tb, _db, _fb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "term-b", "B");
+    client_b.roundtrip(&mut comp);
+
+    assert!(
+        client_b
+            .data
+            .primary_offer_mimes
+            .iter()
+            .any(|m| m == "text/plain"),
+        "client B must receive primary selection MIME type on focus, got {:?}",
+        client_b.data.primary_offer_mimes
+    );
+    let offer = client_b
+        .data
+        .primary_offer
+        .clone()
+        .expect("client B must receive primary selection offer");
+
+    let (mut read_end, write_end) = UnixStream::pair().expect("UnixStream::pair failed");
+    offer.receive("text/plain".to_string(), write_end.as_fd());
+    drop(write_end);
+
+    client_b.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+
+    let mut received = String::new();
+    read_end
+        .read_to_string(&mut received)
+        .expect("reading primary selection payload failed");
+    assert_eq!(received, "middle-click payload");
+}
+
+#[test]
+fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    assert!(client.data.globals.contains("ext_idle_notifier_v1"));
+    assert!(client.data.globals.contains("zwp_idle_inhibit_manager_v1"));
+
+    let (win_wl, _x, _t, _d, _f, _p, _b) =
+        client.create_mapped_toplevel(&mut comp, "mpv", "video player");
+
+    let qh = client.queue.handle();
+    let notifier = client.data.idle_notifier.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+    client.roundtrip(&mut comp);
+
+    // Wait past the 40ms idle timeout and dispatch -> expect `idled`.
+    thread::sleep(Duration::from_millis(65));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled"],
+        "idle notification must fire idled after timeout"
+    );
+
+    // Synthetic pointer activity -> expect `resumed`.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed"],
+        "input activity must fire resumed"
+    );
+
+    // Create an idle inhibitor on the visible window surface.
+    let inhibit_mgr = client.data.idle_inhibit_manager.clone().unwrap();
+    let inhibitor = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
+    client.roundtrip(&mut comp);
+
+    // Wait past timeout -> must remain suppressed (no new `idled`).
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed"],
+        "visible idle inhibitor must suppress idled transitions"
+    );
+
+    // Destroy inhibitor -> idle timer restarts and fires `idled` after timeout.
+    inhibitor.destroy();
+    client.roundtrip(&mut comp);
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed", "idled"],
+        "destroying idle inhibitor must allow idled transitions again"
+    );
+}
+
+#[test]
+fn xdg_activation_focuses_target_window_and_respects_session_lock() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+    assert!(client_a.data.globals.contains("xdg_activation_v1"));
+
+    let (win1_wl, _x1, _t1, _d1, _f1, _p1, _b1) =
+        client_a.create_mapped_toplevel(&mut comp, "app-1", "First");
+    let (win2_wl, _x2, _t2, _d2, _f2, _p2, _b2) =
+        client_b.create_mapped_toplevel(&mut comp, "app-2", "Second");
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    // Window 2 is currently focused.
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&win2_wl));
+    assert_eq!(client_a.data.keyboard_focus, None);
+
+    // Client B requests an activation token and hands it to Client A to activate Window 1.
+    let qh_b = client_b.queue.handle();
+    let act_b = client_b.data.xdg_activation.clone().unwrap();
+    let tok_obj = act_b.get_activation_token(&qh_b, ());
+    tok_obj.set_surface(&win2_wl);
+    tok_obj.commit();
+    client_b.roundtrip(&mut comp);
+    let token = client_b
+        .data
+        .activation_tokens
+        .pop()
+        .expect("xdg_activation_token_v1 must emit done(token)");
+
+    let act_a = client_a.data.xdg_activation.clone().unwrap();
+    act_a.activate(token, &win1_wl);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert_eq!(
+        client_a.data.keyboard_focus.as_ref(),
+        Some(&win1_wl),
+        "xdg_activation_v1 must focus the target window"
+    );
+    assert_eq!(client_b.data.keyboard_focus, None);
+
+    // Lock the session and verify xdg_activation_v1 cannot steal focus while locked.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let qh_l = lock_client.queue.handle();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh_l, ());
+    lock_client.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    assert_eq!(client_a.data.keyboard_focus, None);
+
+    let tok_obj2 = act_b.get_activation_token(&qh_b, ());
+    tok_obj2.commit();
+    client_b.roundtrip(&mut comp);
+    let token2 = client_b
+        .data
+        .activation_tokens
+        .pop()
+        .expect("second activation token must be emitted");
+    act_b.activate(token2, &win2_wl);
+    client_b.roundtrip(&mut comp);
+
+    assert_eq!(
+        client_b.data.keyboard_focus, None,
+        "xdg_activation_v1 must not focus desktop windows while session is locked"
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
 }

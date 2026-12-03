@@ -236,6 +236,7 @@ pub fn handle_key_event(
     time: InputTime,
 ) {
     state.reconcile_session_lock();
+    state.notify_idle_activity();
 
     let Some(keyboard) = state.seat.get_keyboard() else {
         warn!("keyboard event received but seat has no keyboard");

@@ -23,9 +23,11 @@ use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
 use crate::config_reload;
+use crate::handlers::screencopy;
 use crate::input;
 use crate::ipc;
 use crate::render;
+use crate::render::cursor::CursorThemeCache;
 use crate::state::{ClientState, LeafState};
 
 /// Run `leaf` nested inside an existing Wayland/X11 session using the `winit` backend.
@@ -106,10 +108,13 @@ pub fn run_winit(
         .expect("winit output must exist");
     state.redraw_requested.insert(monitor_id);
 
-    // Launch `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
+    // Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`) and launch
+    // `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
+    config_reload::export_session_environment(&state);
     config_reload::run_startup_commands(&state);
 
     let mut damage_tracker = OutputDamageTracker::from_output(winit_output);
+    let mut cursor_cache = CursorThemeCache::from_env();
 
     event_loop
         .handle()
@@ -180,6 +185,16 @@ pub fn run_winit(
             };
             backend.submit(render_damage.as_deref())?;
             render::send_output_frame_callbacks(&state, monitor_id, start_time.elapsed());
+        }
+
+        if !state.pending_screencopies.is_empty() {
+            screencopy::process_pending_screencopies(
+                &mut state,
+                backend.renderer(),
+                &mut cursor_cache,
+                monitor_id,
+                start_time.elapsed(),
+            );
         }
 
         display.flush_clients()?;

@@ -689,6 +689,7 @@ pub fn handle_pointer_motion_at(
     time: InputTime,
 ) {
     state.reconcile_session_lock();
+    state.notify_idle_activity();
     state.pointer.location = location;
     state.request_cursor_redraw();
 
@@ -772,6 +773,7 @@ pub fn handle_pointer_button_raw(
     time: InputTime,
 ) {
     state.reconcile_session_lock();
+    state.notify_idle_activity();
     let pos = state.pointer.location;
 
     if state.is_session_locked() {
@@ -908,6 +910,7 @@ pub fn handle_pointer_button_raw(
 /// Handle a pointer scroll/axis event from a backend.
 pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
     state.reconcile_session_lock();
+    state.notify_idle_activity();
 
     let Some(pointer) = state.seat.get_pointer() else {
         return;

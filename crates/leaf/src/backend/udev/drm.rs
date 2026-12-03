@@ -39,6 +39,7 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{DrmOutputSurface, VBlankState};
+use crate::handlers::screencopy;
 use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
 
@@ -712,6 +713,47 @@ impl DrmManager {
             && let Some(surface) = gpu.surfaces.get_mut(&crtc)
         {
             surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed);
+        }
+    }
+
+    /// Service any queued `zwlr_screencopy_frame_v1` requests using the primary GPU's renderer.
+    pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
+        if state.pending_screencopies.is_empty() {
+            return;
+        }
+        let monitor_ids: Vec<MonitorId> = state
+            .pending_screencopies
+            .iter()
+            .map(|req| req.monitor_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        for mid in monitor_ids {
+            let render_node = self
+                .monitor_to_crtc
+                .get(&mid)
+                .and_then(|(node, _)| self.devices.get(node))
+                .and_then(|gpu| gpu.render_node)
+                .or(self.primary_render_node);
+
+            let Some(render_node) = render_node else {
+                warn!("no render node available for screencopy; failing queued frames");
+                screencopy::fail_pending_screencopies(state, mid);
+                continue;
+            };
+            let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+                warn!("failed to acquire renderer for screencopy on {render_node}");
+                screencopy::fail_pending_screencopies(state, mid);
+                continue;
+            };
+            screencopy::process_pending_screencopies(
+                state,
+                renderer.as_mut(),
+                &mut self.cursor_cache,
+                mid,
+                elapsed,
+            );
         }
     }
 

@@ -226,7 +226,9 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         },
     );
 
-    // 7. Launch `spawn-at-startup` commands once Wayland, IPC, and outputs are initialized.
+    // 7. Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`) and launch
+    //    `spawn-at-startup` commands once Wayland, IPC, and outputs are initialized.
+    config_reload::export_session_environment(&state);
     config_reload::run_startup_commands(&state);
 
     let start_time = Instant::now();
@@ -341,7 +343,9 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         drm_manager.process_dmabuf_imports(&mut state);
 
         if session_active {
-            drm_manager.flush_redraws(&mut state, start_time.elapsed());
+            let elapsed = start_time.elapsed();
+            drm_manager.flush_redraws(&mut state, elapsed);
+            drm_manager.process_pending_screencopies(&mut state, elapsed);
         }
 
         display.flush_clients()?;

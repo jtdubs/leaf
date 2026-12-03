@@ -2,6 +2,8 @@
 //! execution.
 
 use std::collections::HashSet;
+use std::process::{Command, Stdio};
+use std::thread;
 
 use leaf_config::{Config, ConfigError, load_from_path};
 use leaf_core::{CoreEvent, MonitorId};
@@ -109,6 +111,41 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
     let monitor_ids: Vec<MonitorId> = state.outputs.keys().copied().collect();
     for mid in monitor_ids {
         state.redraw_requested.insert(mid);
+    }
+}
+
+/// Export `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP=leaf` to the D-Bus and systemd user
+/// activation environments on non-headless startup (best-effort, non-blocking) so companion
+/// services like `hyprpolkitagent` and `xdg-desktop-portal-*` connect cleanly.
+pub fn export_session_environment(state: &LeafState) {
+    let Some(ref wayland_display) = state.wayland_display else {
+        return;
+    };
+
+    let mut cmd = Command::new("dbus-update-activation-environment");
+    cmd.args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"])
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .env("XDG_CURRENT_DESKTOP", "leaf")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            info!(
+                "exported WAYLAND_DISPLAY={wayland_display} and XDG_CURRENT_DESKTOP=leaf via dbus-update-activation-environment"
+            );
+            let _ = thread::Builder::new()
+                .name("leaf-env-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => {
+            warn!(
+                "best-effort dbus-update-activation-environment failed (continuing startup): {err}"
+            );
+        }
     }
 }
 

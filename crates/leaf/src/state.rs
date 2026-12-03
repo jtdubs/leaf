@@ -36,8 +36,12 @@ use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
 use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
+use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
+use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
@@ -46,9 +50,11 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{Configure, ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::xdg_activation::XdgActivationState;
 use tracing::{debug, info, warn};
 
 use crate::backend::output_config;
+use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::PointerState;
@@ -164,6 +170,12 @@ pub struct LeafState {
     pub layer_shell_state: WlrLayerShellState,
     pub session_lock_manager_state: SessionLockManagerState,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub data_control_state: DataControlState,
+    pub xdg_activation_state: XdgActivationState,
+    pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub idle_notifier_state: IdleNotifierState<Self>,
+    pub screencopy_manager_state: ScreencopyManagerState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -171,6 +183,10 @@ pub struct LeafState {
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub popups: PopupManager,
+
+    // Idle inhibition & queued screencopy frames
+    pub idle_inhibiting_surfaces: Vec<WlSurface>,
+    pub pending_screencopies: Vec<PendingScreencopy>,
 
     // Top-level session lock state (`ext-session-lock-v1`)
     pub session_lock: SessionLockState,
@@ -256,13 +272,23 @@ impl LeafState {
         }
         seat.add_pointer();
 
-        let output_manager_state = OutputManagerState::new();
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
         let session_lock_manager_state =
             SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let data_control_state = DataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |_| true,
+        );
+        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
+        let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&display_handle);
+        let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle.clone());
+        let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -292,6 +318,12 @@ impl LeafState {
             layer_shell_state,
             session_lock_manager_state,
             data_device_state,
+            primary_selection_state,
+            data_control_state,
+            xdg_activation_state,
+            idle_inhibit_manager_state,
+            idle_notifier_state,
+            screencopy_manager_state,
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,
@@ -299,6 +331,8 @@ impl LeafState {
             viewporter_state,
             cursor_shape_manager_state,
             popups: PopupManager::default(),
+            idle_inhibiting_surfaces: Vec::new(),
+            pending_screencopies: Vec::new(),
             session_lock: SessionLockState::Unlocked,
             session_lock_ping,
             pending_toplevels: HashMap::new(),
@@ -866,6 +900,7 @@ impl LeafState {
     /// Re-evaluate Wayland keyboard focus via [`ShellFocusArbiter`].
     pub fn reevaluate_focus(&mut self) {
         self.reconcile_session_lock();
+        self.update_idle_inhibit_state();
 
         let target = if self.is_session_locked() {
             // Suppress all layer-shell & popup focus while locked; route keyboard strictly to
@@ -904,6 +939,65 @@ impl LeafState {
             );
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
+    }
+
+    /// Notify `ext_idle_notifier_v1` listeners that user input activity occurred on the seat.
+    pub fn notify_idle_activity(&mut self) {
+        self.idle_notifier_state.notify_activity(&self.seat);
+    }
+
+    /// Return `true` if `surface` is currently alive and visible on an active output.
+    #[must_use]
+    pub fn is_surface_visible(&self, surface: &WlSurface) -> bool {
+        if !surface.is_alive() {
+            return false;
+        }
+
+        if self.is_session_locked() {
+            return self.monitor_for_lock_surface(surface).is_some();
+        }
+
+        if let Some(&wid) = self.surface_to_window.get(&surface.id()) {
+            let Some(win) = self.core.windows.get(wid) else {
+                return false;
+            };
+            let Some(mid) = self.core.monitor_for_workspace(win.workspace) else {
+                return false;
+            };
+            let Some(layout) = compute_layout(&self.core, mid) else {
+                return false;
+            };
+            if let Some((fs_wid, _)) = layout.fullscreen {
+                return wid == fs_wid
+                    || layout
+                        .floating
+                        .iter()
+                        .any(|f| f.window_id == wid && f.above_fullscreen);
+            }
+            if let Some((monocle_wid, _)) = layout.monocle_window {
+                return wid == monocle_wid || layout.floating.iter().any(|f| f.window_id == wid);
+            }
+            return layout
+                .leaves
+                .iter()
+                .any(|leaf| leaf.content == LeafContent::Window(wid))
+                || layout.floating.iter().any(|f| f.window_id == wid);
+        }
+
+        self.outputs.values().any(|output| {
+            let map = desktop::layer_map_for_output(output);
+            map.layers().any(|layer| layer.wl_surface() == surface)
+        })
+    }
+
+    /// Reconcile `ext_idle_notifier_v1` inhibition state against live, visible inhibiting surfaces.
+    pub fn update_idle_inhibit_state(&mut self) {
+        self.idle_inhibiting_surfaces.retain(Resource::is_alive);
+        let inhibited = self
+            .idle_inhibiting_surfaces
+            .iter()
+            .any(|s| self.is_surface_visible(s));
+        self.idle_notifier_state.set_is_inhibited(inhibited);
     }
 
     /// Keep `focus_arbiter.exclusive_layer_surface` (highest `Overlay` → `Top` layer surface

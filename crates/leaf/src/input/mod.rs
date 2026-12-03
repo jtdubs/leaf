@@ -78,6 +78,7 @@ pub fn spawn_command_in_dir(
     }
     if let Some(ref wayland_display) = state.wayland_display {
         cmd.env("WAYLAND_DISPLAY", wayland_display);
+        cmd.env("XDG_CURRENT_DESKTOP", "leaf");
     }
     if let Some(ref leaf_socket) = state.leaf_socket {
         cmd.env("LEAF_SOCKET", leaf_socket);
@@ -103,6 +104,7 @@ pub fn spawn_command_in_dir(
 /// Handle a hardware switch toggle (e.g. laptop lid close/open) by dispatching configured
 /// `switches` actions through [`dispatch_shell_action`].
 pub fn handle_switch_toggle(state: &mut LeafState, switch: Switch, switch_state: SwitchState) {
+    state.notify_idle_activity();
     if switch != Switch::Lid {
         return;
     }
@@ -134,6 +136,13 @@ pub fn handle_input_event<B: InputBackend>(
         }
         InputEvent::PointerButton { event } => pointer::handle_pointer_button::<B>(state, event),
         InputEvent::PointerAxis { event } => pointer::handle_pointer_axis::<B>(state, event),
+        InputEvent::TouchDown { .. }
+        | InputEvent::TouchMotion { .. }
+        | InputEvent::TouchUp { .. }
+        | InputEvent::TouchCancel { .. }
+        | InputEvent::TouchFrame { .. } => {
+            state.notify_idle_activity();
+        }
         InputEvent::SwitchToggle { event } => {
             if let Some(switch) = event.switch() {
                 handle_switch_toggle(state, switch, event.state());

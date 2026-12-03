@@ -4,12 +4,13 @@
 //! border thickness at `1.5x` and `2.0x`, CSD `window_geometry` offset alignment, oversized
 //! client buffer clipping, and alpha-blended preselection + internal-`Split` overlays.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, process};
 
+use leaf::handlers::screencopy;
 use leaf::input::pointer;
 use leaf::render;
 use leaf::render::cursor::CursorThemeCache;
@@ -38,7 +39,7 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
     self, ExtSessionLockSurfaceV1,
@@ -57,6 +58,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor as LayerAnchor, ZwlrLayerSurfaceV1,
 };
+use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
+    self, ZwlrScreencopyFrameV1,
+};
+use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +72,16 @@ struct ConfigureState {
     serial: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ScreencopyFrameEvents {
+    buffer: Option<(wl_shm::Format, u32, u32, u32)>,
+    buffer_done: bool,
+    flags: Option<zwlr_screencopy_frame_v1::Flags>,
+    damage: Vec<(u32, u32, u32, u32)>,
+    ready: bool,
+    failed: bool,
+}
+
 #[derive(Default)]
 struct ClientData {
     compositor: Option<WlCompositor>,
@@ -74,6 +89,7 @@ struct ClientData {
     wm_base: Option<XdgWmBase>,
     layer_shell: Option<ZwlrLayerShellV1>,
     session_lock_manager: Option<ExtSessionLockManagerV1>,
+    screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     outputs: Vec<WlOutput>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
@@ -81,6 +97,7 @@ struct ClientData {
     last_configure: ConfigureState,
     lock_locked: bool,
     frame_done_count: u32,
+    screencopy: ScreencopyFrameEvents,
 }
 
 impl Dispatch<WlRegistry, ()> for ClientData {
@@ -118,6 +135,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "ext_session_lock_manager_v1" => {
                     state.session_lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -281,6 +301,51 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format: WEnum::Value(format),
+                width,
+                height,
+                stride,
+            } => {
+                state.screencopy.buffer = Some((format, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                state.screencopy.buffer_done = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Flags {
+                flags: WEnum::Value(flags),
+            } => {
+                state.screencopy.flags = Some(flags);
+            }
+            zwlr_screencopy_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.screencopy.damage.push((x, y, width, height));
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                state.screencopy.ready = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                state.screencopy.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
@@ -290,6 +355,7 @@ delegate_noop!(ClientData: ignore WlOutput);
 delegate_noop!(ClientData: ignore XdgPositioner);
 delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
 delegate_noop!(ClientData: ignore ExtSessionLockManagerV1);
+delegate_noop!(ClientData: ignore ZwlrScreencopyManagerV1);
 
 struct TestClient {
     conn: Connection,
@@ -1899,4 +1965,247 @@ fn offscreen_session_lock_unlock_restores_desktop() {
         1,
         "unlock_and_destroy restores red tiled window",
     );
+}
+
+fn create_readable_shm_buffer(
+    client: &TestClient,
+    width: u32,
+    height: u32,
+    format: wl_shm::Format,
+) -> (File, WlShmPool, WlBuffer) {
+    let stride = (width * 4) as i32;
+    let size = (stride as usize) * (height as usize);
+    let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!("leaf-screencopy-{}-{seq}.shm", process::id()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("failed to create screencopy shm file");
+    let _ = fs::remove_file(&path);
+    file.set_len(size as u64)
+        .expect("failed to size screencopy shm file");
+
+    let shm = client.data.shm.as_ref().expect("wl_shm not bound");
+    let pool = shm.create_pool(file.as_fd(), size as i32, &client.qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride,
+        format,
+        &client.qh,
+        (),
+    );
+    (file, pool, buffer)
+}
+
+fn read_shm_bgra_as_rgba(file: &mut File, width: u32, height: u32) -> FramebufferImage {
+    file.seek(SeekFrom::Start(0))
+        .expect("seek screencopy shm file failed");
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    file.read_to_end(&mut bgra)
+        .expect("read screencopy shm file failed");
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in bgra.as_chunks::<4>().0 {
+        // wl_shm Argb8888 (little-endian BGRA) -> RGBA for FramebufferImage helpers.
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    FramebufferImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+#[test]
+fn offscreen_screencopy_full_output_subregion_and_lock_security() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    // Map two tiled windows: red on left half (0..100), green on right half (100..200).
+    let mut app_left = TestClient::connect(&mut comp);
+    let _left = app_left.map_solid_window(&mut comp, [220, 20, 20, 255]);
+    let mut app_right = TestClient::connect(&mut comp);
+    let _right = app_right.map_solid_window(&mut comp, [20, 220, 20, 255]);
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    let mut capture_client = TestClient::connect(&mut comp);
+    let sc_mgr = capture_client
+        .data
+        .screencopy_manager
+        .clone()
+        .expect("zwlr_screencopy_manager_v1 must be bound");
+    let wl_out = capture_client.data.outputs[0].clone();
+
+    // 1. Full-output capture without cursor overlay.
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame1 = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        capture_client.data.screencopy.buffer,
+        Some((wl_shm::Format::Argb8888, 200, 100, 800))
+    );
+    assert!(capture_client.data.screencopy.buffer_done);
+
+    let (mut file1, _pool1, buf1) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Argb8888);
+    frame1.copy(&buf1);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(100),
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+    assert!(!capture_client.data.screencopy.failed);
+
+    let img1 = read_shm_bgra_as_rgba(&mut file1, 200, 100);
+    assert_rgb_near(
+        img1.pixel(50, 50),
+        [220, 20, 20],
+        2,
+        "full screencopy left half must be red",
+    );
+    assert_rgb_near(
+        img1.pixel(150, 50),
+        [20, 220, 20],
+        2,
+        "full screencopy right half must be green",
+    );
+    frame1.destroy();
+
+    // 2. Sub-region capture with `copy_with_damage` covering only the green right half.
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame2 = sc_mgr.capture_output_region(0, &wl_out, 110, 20, 80, 60, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    assert_eq!(
+        capture_client.data.screencopy.buffer,
+        Some((wl_shm::Format::Argb8888, 80, 60, 320))
+    );
+
+    let (mut file2, _pool2, buf2) =
+        create_readable_shm_buffer(&capture_client, 80, 60, wl_shm::Format::Argb8888);
+    frame2.copy_with_damage(&buf2);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(120),
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+    assert_eq!(capture_client.data.screencopy.damage, vec![(0, 0, 80, 60)]);
+
+    let img2 = read_shm_bgra_as_rgba(&mut file2, 80, 60);
+    assert_rgb_near(
+        img2.pixel(40, 30),
+        [20, 220, 20],
+        2,
+        "sub-region screencopy must capture green right window",
+    );
+    frame2.destroy();
+
+    // 3. `overlay_cursor = 1` composites the software cursor onto the captured frame.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((50.0, 50.0)),
+        InputTime::from_millis(130),
+    );
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame3 = sc_mgr.capture_output(1, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    let (mut file3, _pool3, buf3) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Argb8888);
+    frame3.copy(&buf3);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(140),
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+
+    let img3 = read_shm_bgra_as_rgba(&mut file3, 200, 100);
+    assert_rgb_near(
+        img3.pixel(50, 50),
+        [0, 0, 0],
+        2,
+        "overlay_cursor=1 must composite cursor tip onto red window",
+    );
+    frame3.destroy();
+
+    // 4. Security invariant: while session-locked (and after abrupt lock-client crash ->
+    //    `LockedClientDied`), screencopy MUST capture 100% opaque black — zero desktop pixels!
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    // Crash the lock client abruptly without calling `unlock_and_destroy`.
+    drop(lock);
+    drop(lock_client);
+    comp.dispatch();
+    comp.dispatch();
+    assert!(matches!(
+        comp.state().session_lock,
+        SessionLockState::LockedClientDied
+    ));
+
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame4 = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    let (mut file4, _pool4, buf4) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Argb8888);
+    frame4.copy(&buf4);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(160),
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+
+    let img4 = read_shm_bgra_as_rgba(&mut file4, 200, 100);
+    for (x, y) in [(10, 10), (50, 50), (150, 50), (190, 90)] {
+        assert_eq!(
+            img4.pixel(x, y),
+            [0, 0, 0, 255],
+            "screencopy during LockedClientDied must be 100% opaque black at ({x}, {y})"
+        );
+    }
+    frame4.destroy();
 }
