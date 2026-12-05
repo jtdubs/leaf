@@ -2,14 +2,15 @@
 //! contiguous slice selection (`select-extend` / `select-shrink`), and fullscreen auto-exit.
 
 use crate::geometry::Rect;
-use crate::id::{NodeId, WindowId, WorkspaceId};
+use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
+use crate::layout::compute_layout;
 use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, PreselectTarget, canonicalize_focus_slice, child_index_in_parent,
     collect_leaves, collect_window_leaves, find_window_node, is_ancestor, is_node_in_target,
     leftmost_window_leaf, node_rect_in_tree, target_rect_in_tree,
 };
-use crate::types::{Direction, FocusDirection, FocusTarget, LayoutMode};
+use crate::types::{Direction, FocusDirection, FocusTarget, LayoutMode, VisualAnchor};
 
 impl State {
     /// Derive the active concrete window for Wayland keyboard focus from
@@ -321,10 +322,28 @@ impl State {
                     let Some(parent_id) = self.nodes.get(nid).and_then(|n| n.parent) else {
                         return false;
                     };
-                    self.set_focus_target(ws_id, FocusTarget::TiledNode(parent_id))
+                    let depth = self.node_depth(parent_id);
+                    if self.set_focus_target(ws_id, FocusTarget::TiledNode(parent_id)) {
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.navigation_depth = Some(depth);
+                            ws.visual_anchor = None;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Some(FocusTarget::TiledSlice { parent, .. }) => {
-                    self.set_focus_target(ws_id, FocusTarget::TiledNode(parent))
+                    let depth = self.node_depth(parent);
+                    if self.set_focus_target(ws_id, FocusTarget::TiledNode(parent)) {
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.navigation_depth = Some(depth);
+                            ws.visual_anchor = None;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Some(FocusTarget::Floating(_)) | None => false,
             },
@@ -344,7 +363,20 @@ impl State {
                     let chosen = self
                         .mru_child_in_slice(ws_id, nid, &child_ids)
                         .unwrap_or(child_ids[0]);
-                    self.set_focus_target(ws_id, FocusTarget::TiledNode(chosen))
+                    let next_depth = self
+                        .nodes
+                        .get(chosen)
+                        .is_some_and(Node::is_split)
+                        .then(|| self.node_depth(chosen));
+                    if self.set_focus_target(ws_id, FocusTarget::TiledNode(chosen)) {
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.navigation_depth = next_depth;
+                            ws.visual_anchor = None;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Some(FocusTarget::TiledSlice { parent, start, end }) => {
                     let Some(Node {
@@ -364,7 +396,20 @@ impl State {
                     let chosen = self
                         .mru_child_in_slice(ws_id, parent, &child_ids)
                         .unwrap_or(child_ids[0]);
-                    self.set_focus_target(ws_id, FocusTarget::TiledNode(chosen))
+                    let next_depth = self
+                        .nodes
+                        .get(chosen)
+                        .is_some_and(Node::is_split)
+                        .then(|| self.node_depth(chosen));
+                    if self.set_focus_target(ws_id, FocusTarget::TiledNode(chosen)) {
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.navigation_depth = next_depth;
+                            ws.visual_anchor = None;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Some(FocusTarget::Floating(_)) | None => false,
             },
@@ -619,11 +664,35 @@ impl State {
         self.set_focus_target(ws_id, FocusTarget::TiledNode(next_nid))
     }
 
+    /// Depth of `nid` from its workspace root (`root` has depth `0`).
+    #[must_use]
+    pub fn node_depth(&self, nid: NodeId) -> usize {
+        let mut depth = 0;
+        let mut cur = self.nodes.get(nid).and_then(|n| n.parent);
+        while let Some(pid) = cur {
+            depth += 1;
+            cur = self.nodes.get(pid).and_then(|n| n.parent);
+        }
+        depth
+    }
+
     fn focus_cardinal(&mut self, ws_id: WorkspaceId, dir: Direction) -> bool {
         let Some(ws) = self.workspaces.get(ws_id) else {
             return false;
         };
-        match ws.focused_target {
+        let target_depth = ws.navigation_depth;
+        let focused = ws.focused_target;
+
+        if let Some(depth) = target_depth
+            && matches!(
+                focused,
+                Some(FocusTarget::TiledNode(_) | FocusTarget::TiledSlice { .. })
+            )
+        {
+            return self.focus_cardinal_elevated(ws_id, focused.unwrap(), dir, depth);
+        }
+
+        match focused {
             Some(FocusTarget::TiledNode(cur_nid)) => {
                 let Some(target_nid) =
                     self.find_tiled_neighbor_for_target(ws_id, PreselectTarget::Node(cur_nid), dir)
@@ -650,6 +719,335 @@ impl State {
             }
             None => false,
         }
+    }
+
+    /// Symmetric elevated tree navigation preserving `target_depth`.
+    /// Steps to the adjacent sibling along `dir.split_axis()` (walking up to the nearest
+    /// matching-axis ancestor if needed), then descends via MRU `focus_history` to
+    /// `min(target_depth, leaf_depth)`.
+    fn focus_cardinal_elevated(
+        &mut self,
+        ws_id: WorkspaceId,
+        current: FocusTarget,
+        dir: Direction,
+        target_depth: usize,
+    ) -> bool {
+        let desired_axis = dir.split_axis();
+        let toward_start = dir.is_first_child();
+
+        let mut sibling: Option<NodeId> = None;
+        let mut child: NodeId;
+        let mut cur_parent: Option<NodeId>;
+
+        match current {
+            FocusTarget::TiledSlice { parent, start, end } => {
+                if let Some(Node {
+                    kind: NodeKind::Split { axis, children },
+                    ..
+                }) = self.nodes.get(parent)
+                    && *axis == desired_axis
+                {
+                    if toward_start && start > 0 {
+                        sibling = Some(children[start - 1].node);
+                    } else if !toward_start && end < children.len() {
+                        sibling = Some(children[end].node);
+                    }
+                }
+                child = parent;
+                cur_parent = self.nodes.get(parent).and_then(|n| n.parent);
+            }
+            FocusTarget::TiledNode(nid) => {
+                child = nid;
+                cur_parent = self.nodes.get(nid).and_then(|n| n.parent);
+            }
+            FocusTarget::Floating(_) => return false,
+        }
+
+        if sibling.is_none() {
+            while let Some(pid) = cur_parent {
+                if let Some(Node {
+                    parent,
+                    kind: NodeKind::Split { axis, children },
+                }) = self.nodes.get(pid)
+                {
+                    if *axis == desired_axis
+                        && let Some(idx) = child_index_in_parent(&self.nodes, pid, child)
+                    {
+                        if toward_start && idx > 0 {
+                            sibling = Some(children[idx - 1].node);
+                            break;
+                        }
+                        if !toward_start && idx + 1 < children.len() {
+                            sibling = Some(children[idx + 1].node);
+                            break;
+                        }
+                    }
+                    child = pid;
+                    cur_parent = *parent;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let Some(mut next_nid) = sibling else {
+            return false;
+        };
+
+        // Descend toward target_depth along MRU history (stopping at leaves).
+        while self.node_depth(next_nid) < target_depth {
+            let Some(Node {
+                kind: NodeKind::Split { children, .. },
+                ..
+            }) = self.nodes.get(next_nid)
+            else {
+                break;
+            };
+            let child_ids: Vec<NodeId> = children.iter().map(|ch| ch.node).collect();
+            if child_ids.is_empty() {
+                break;
+            }
+            next_nid = self
+                .mru_child_in_slice(ws_id, next_nid, &child_ids)
+                .unwrap_or(child_ids[0]);
+        }
+
+        if self.set_focus_target(ws_id, FocusTarget::TiledNode(next_nid)) {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.navigation_depth = Some(target_depth);
+                ws.visual_anchor = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Collapse an elevated `Split` or `TiledSlice` selection back to its MRU leaf window
+    /// (or leftmost leaf if receptacle-only), clearing `navigation_depth`, `visual_anchor`,
+    /// and `resize_edge`. Preserves `self.mark`.
+    pub(crate) fn collapse_to_leaf(&mut self, ws_id: WorkspaceId) -> bool {
+        let Some(ws) = self.workspaces.get(ws_id) else {
+            return false;
+        };
+        let had_mode_state =
+            ws.navigation_depth.is_some() || ws.visual_anchor.is_some() || ws.resize_edge.is_some();
+        let current = ws.focused_target;
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.navigation_depth = None;
+            ws.visual_anchor = None;
+            ws.resize_edge = None;
+        }
+
+        let collapsed_leaf = match current {
+            Some(FocusTarget::TiledNode(nid))
+                if self.nodes.get(nid).is_some_and(Node::is_split) =>
+            {
+                self.derived_window_for_node(ws_id, nid)
+                    .and_then(|wid| find_window_node(&self.nodes, Some(nid), wid))
+                    .or_else(|| collect_leaves(&self.nodes, nid).into_iter().next())
+            }
+            Some(FocusTarget::TiledSlice { parent, start, end }) => self
+                .derived_window_for_slice(ws_id, parent, start, end)
+                .and_then(|wid| find_window_node(&self.nodes, Some(parent), wid))
+                .or_else(|| {
+                    let Node {
+                        kind: NodeKind::Split { children, .. },
+                        ..
+                    } = self.nodes.get(parent)?
+                    else {
+                        return None;
+                    };
+                    let first = children.get(start)?.node;
+                    collect_leaves(&self.nodes, first).into_iter().next()
+                }),
+            _ => None,
+        };
+
+        if let Some(leaf_nid) = collapsed_leaf {
+            self.set_focus_target(ws_id, FocusTarget::TiledNode(leaf_nid));
+            true
+        } else {
+            had_mode_state
+        }
+    }
+
+    /// Jump to the most recently focused *other* window in `ws.focus_history` (`Tab`).
+    pub(crate) fn focus_mru(&mut self, ws_id: WorkspaceId) -> bool {
+        let cur_wid = self.derived_focused_window_in_workspace(ws_id);
+        let candidate = self.workspaces.get(ws_id).and_then(|ws| {
+            ws.focus_history
+                .iter()
+                .rev()
+                .copied()
+                .find(|&wid| Some(wid) != cur_wid && self.windows.contains_key(wid))
+        });
+        let Some(target_wid) = candidate else {
+            return false;
+        };
+        if self.focus_window_in_workspace(ws_id, target_wid) {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Anchor Visual slice selection at the current tiled selection (`v`).
+    pub(crate) fn visual_start(&mut self, ws_id: WorkspaceId) -> bool {
+        let current = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
+        let anchor = match current {
+            Some(FocusTarget::TiledNode(nid)) => {
+                let Some(parent) = self.nodes.get(nid).and_then(|n| n.parent) else {
+                    return false;
+                };
+                let Some(idx) = child_index_in_parent(&self.nodes, parent, nid) else {
+                    return false;
+                };
+                VisualAnchor {
+                    parent,
+                    anchor_index: idx,
+                    head_index: idx,
+                }
+            }
+            Some(FocusTarget::TiledSlice { parent, start, end }) if start < end => VisualAnchor {
+                parent,
+                anchor_index: start,
+                head_index: end - 1,
+            },
+            _ => return false,
+        };
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.visual_anchor = Some(anchor);
+            return true;
+        }
+        false
+    }
+
+    /// Extend or contract Visual slice selection strictly along `parent.axis`.
+    /// Moving orthogonal to `parent.axis` is a clean no-op so every state is representable.
+    pub(crate) fn visual_move(&mut self, ws_id: WorkspaceId, dir: Direction) -> bool {
+        let Some(anchor) = self.workspaces.get(ws_id).and_then(|ws| ws.visual_anchor) else {
+            return false;
+        };
+        let Some(Node {
+            kind: NodeKind::Split { axis, children },
+            ..
+        }) = self.nodes.get(anchor.parent)
+        else {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.visual_anchor = None;
+            }
+            return false;
+        };
+        if *axis != dir.split_axis() {
+            return false;
+        }
+        let next_head = if dir.is_first_child() {
+            let Some(h) = anchor.head_index.checked_sub(1) else {
+                return false;
+            };
+            h
+        } else {
+            if anchor.head_index + 1 >= children.len() {
+                return false;
+            }
+            anchor.head_index + 1
+        };
+        let start = anchor.anchor_index.min(next_head);
+        let end = anchor.anchor_index.max(next_head) + 1;
+        let Some(target) = canonicalize_focus_slice(&self.nodes, anchor.parent, start, end) else {
+            return false;
+        };
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.visual_anchor = Some(VisualAnchor {
+                parent: anchor.parent,
+                anchor_index: anchor.anchor_index,
+                head_index: next_head,
+            });
+        }
+        self.set_focus_target(ws_id, target)
+    }
+
+    /// Exit Visual slice mode (clears anchor while preserving current selection).
+    pub(crate) fn visual_exit(&mut self, ws_id: WorkspaceId) -> bool {
+        if let Some(ws) = self.workspaces.get_mut(ws_id)
+            && ws.visual_anchor.is_some()
+        {
+            ws.visual_anchor = None;
+            return true;
+        }
+        false
+    }
+
+    /// Compute the minimal covering `FocusTarget` (`TiledNode` or canonical `TiledSlice`)
+    /// for all tiled leaves on `monitor_id` whose `raw_rect` intersects `rect`.
+    #[must_use]
+    pub fn select_marquee(&self, monitor_id: MonitorId, rect: Rect) -> Option<FocusTarget> {
+        let layout = compute_layout(self, monitor_id)?;
+        let hit_leaves: Vec<NodeId> = layout
+            .leaves
+            .iter()
+            .filter(|leaf| leaf.raw_rect.intersects(rect))
+            .map(|leaf| leaf.node_id)
+            .collect();
+
+        if hit_leaves.is_empty() {
+            return None;
+        }
+        if hit_leaves.len() == 1 {
+            return Some(FocusTarget::TiledNode(hit_leaves[0]));
+        }
+
+        // Build root-to-leaf ancestor paths for every intersected leaf.
+        let paths: Vec<Vec<NodeId>> = hit_leaves
+            .iter()
+            .map(|&leaf| {
+                let mut p = Vec::new();
+                let mut cur = Some(leaf);
+                while let Some(nid) = cur {
+                    p.push(nid);
+                    cur = self.nodes.get(nid).and_then(|n| n.parent);
+                }
+                p.reverse();
+                p
+            })
+            .collect();
+
+        let min_len = paths.iter().map(Vec::len).min().unwrap_or(0);
+        if min_len == 0 {
+            return None;
+        }
+
+        // Longest common prefix gives the lowest common ancestor (LCA).
+        let mut lca_idx = 0;
+        while lca_idx + 1 < min_len {
+            let candidate = paths[0][lca_idx + 1];
+            if paths.iter().all(|p| p[lca_idx + 1] == candidate) {
+                lca_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let lca = paths[0][lca_idx];
+
+        // Collect child indices of each leaf's branch directly under `lca`.
+        let mut min_child = usize::MAX;
+        let mut max_child = 0usize;
+        for path in &paths {
+            let Some(&branch_child) = path.get(lca_idx + 1) else {
+                return Some(FocusTarget::TiledNode(lca));
+            };
+            let idx = child_index_in_parent(&self.nodes, lca, branch_child)?;
+            min_child = min_child.min(idx);
+            max_child = max_child.max(idx);
+        }
+
+        canonicalize_focus_slice(&self.nodes, lca, min_child, max_child + 1)
     }
 
     /// Find the nearest tiled leaf in `dir` from `source_nid` (searching strictly outside

@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Size;
-use crate::id::{NodeId, WindowId};
+use crate::id::{NodeId, WindowId, WorkspaceId};
+use crate::tree::PreselectTarget;
 
 /// Cardinal direction in 2D screen space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,6 +116,21 @@ pub enum FocusTarget {
         end: usize,
     },
     Floating(WindowId),
+}
+
+/// Persistent secondary selection (single tiled node or canonical `TiledSlice`), tracked across workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Mark {
+    pub workspace_id: WorkspaceId,
+    pub target: PreselectTarget,
+}
+
+/// Active visual-mode anchor constraining slice extension strictly to `parent.axis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VisualAnchor {
+    pub parent: NodeId,
+    pub anchor_index: usize,
+    pub head_index: usize,
 }
 
 /// Navigation target for `node focus`.

@@ -7,8 +7,8 @@ use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId};
 use crate::rules::WindowRule;
 use crate::types::{
-    CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, LayoutSelection, MonitorTarget,
-    RotationAngle, SwapTarget, WindowMeta,
+    CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget, LayoutSelection,
+    MonitorTarget, RotationAngle, SwapTarget, WindowMeta,
 };
 
 /// Optional explicit target override for node/window commands (`--node <id>` or `--window <id>`).
@@ -110,6 +110,47 @@ pub enum CoreAction {
         rule: WindowRule,
     },
     ClearOneShotRules,
+    /// Toggle persistent `Mark` on the focused tiled selection (`Space`; `Space, Space` clears from anywhere).
+    ToggleMark,
+    /// Unconditionally clear any active `Mark`.
+    ClearMark,
+    /// Swap focused selection with `Mark` in place (consumes `Mark`; no-op without `Mark`).
+    SwapWithMark,
+    /// Move `Mark` into the focused `Receptacle` and collapse its old spot (consumes `Mark`).
+    MoveMarkToFocused,
+    /// Split the focused selection in `direction` (`West`/`East`/`North`/`South`) with a new focused `Receptacle`.
+    OpenReceptacle {
+        direction: Direction,
+    },
+    /// Collapse an elevated `Split`/`TiledSlice` cursor back to its MRU leaf and clear sticky depth/submode state (preserving `Mark`).
+    CollapseToLeaf,
+    /// Jump to the most recently focused other window in `focus_history` (`Tab`).
+    FocusMru,
+    /// Anchor Visual slice selection at the current selection (`v`).
+    VisualStart,
+    /// Extend/contract Visual slice strictly along `parent.axis` (no-op off-axis).
+    VisualMove {
+        direction: Direction,
+    },
+    /// Exit Visual slice mode (clears anchor while keeping current selection).
+    VisualExit,
+    /// Auto-select the first movable edge (`East` -> `West` -> `South` -> `North`) on entering Resize mode.
+    ResizeAutoEdge,
+    /// Select a specific edge of the focused node in Resize mode (`h/j/k/l`).
+    ResizeSelectEdge {
+        direction: Direction,
+    },
+    /// Push the currently selected Resize edge in the literal `direction` (`H/J/K/L`).
+    ResizePushEdge {
+        direction: Direction,
+        delta_px: i32,
+    },
+    /// Exit Resize mode (clears active resize edge).
+    ResizeExit,
+    /// Directly set `focused_target` on the focused workspace (e.g. pointer click or marquee LCA).
+    SetFocusTarget {
+        target: FocusTarget,
+    },
 }
 
 /// Shell-to-core lifecycle and environment events.

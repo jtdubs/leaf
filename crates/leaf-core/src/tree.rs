@@ -7,7 +7,7 @@ use slotmap::SlotMap;
 use crate::geometry::{Rect, clamp_ratio};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
-use crate::types::{AutomaticScheme, Direction, FocusTarget, SplitAxis};
+use crate::types::{AutomaticScheme, Direction, FocusTarget, Mark, SplitAxis};
 
 /// Target of a workspace preselection (any node or canonical contiguous sibling slice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -453,6 +453,28 @@ impl State {
                             _ => {}
                         }
                     }
+                    if ws.visual_anchor.is_some_and(|va| va.parent == nid) {
+                        ws.visual_anchor = None;
+                    }
+                }
+                if let Some(mark) = self.mark
+                    && mark.workspace_id == ws_id
+                {
+                    match mark.target {
+                        PreselectTarget::Node(id) if id == nid => {
+                            self.mark = Some(Mark {
+                                workspace_id: ws_id,
+                                target: PreselectTarget::Node(sole_child),
+                            });
+                        }
+                        PreselectTarget::Slice { parent, .. } if parent == nid => {
+                            self.mark = Some(Mark {
+                                workspace_id: ws_id,
+                                target: PreselectTarget::Node(sole_child),
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 return true;
             }
@@ -531,7 +553,7 @@ impl State {
                     stabilize_weights(children);
                 }
 
-                // Repair focused_target and preselect for the splice of `child_split_id` at `idx` (len `k`).
+                // Repair focused_target, preselect, and mark for the splice of `child_split_id` at `idx` (len `k`).
                 let cur_focus = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
                 let new_focus = cur_focus.and_then(|ft| match ft {
                     FocusTarget::TiledNode(id) if id == child_split_id => {
@@ -569,9 +591,40 @@ impl State {
                     mapped.map(|t| (t, presel))
                 });
 
+                if let Some(mark) = self.mark
+                    && mark.workspace_id == ws_id
+                {
+                    let mapped = match mark.target {
+                        PreselectTarget::Node(id) if id == child_split_id => {
+                            canonicalize_preselect_slice(&self.nodes, pid, idx, idx + k)
+                        }
+                        PreselectTarget::Slice { parent, start, end }
+                            if parent == child_split_id =>
+                        {
+                            canonicalize_preselect_slice(&self.nodes, pid, idx + start, idx + end)
+                        }
+                        PreselectTarget::Slice { parent, start, end } if parent == pid => {
+                            let ns = if idx < start { start + k - 1 } else { start };
+                            let ne = if idx < end { end + k - 1 } else { end };
+                            canonicalize_preselect_slice(&self.nodes, pid, ns, ne)
+                        }
+                        other => Some(other),
+                    };
+                    self.mark = mapped.map(|target| Mark {
+                        workspace_id: ws_id,
+                        target,
+                    });
+                }
+
                 if let Some(ws) = self.workspaces.get_mut(ws_id) {
                     ws.focused_target = new_focus;
                     ws.preselect = new_presel;
+                    if ws
+                        .visual_anchor
+                        .is_some_and(|va| va.parent == child_split_id || va.parent == pid)
+                    {
+                        ws.visual_anchor = None;
+                    }
                 }
                 return true;
             }
@@ -848,7 +901,7 @@ impl State {
                         );
                     }
 
-                    // Repair focused_target if it referenced a slice on `parent`.
+                    // Repair focused_target and mark if they referenced a slice on `parent`.
                     let cur_focus = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
                     if let Some(FocusTarget::TiledSlice {
                         parent: fp,
@@ -867,14 +920,39 @@ impl State {
                         }
                     }
 
+                    if let Some(mark) = self.mark
+                        && mark.workspace_id == ws_id
+                        && let PreselectTarget::Slice {
+                            parent: mp,
+                            start: ms,
+                            end: me,
+                        } = mark.target
+                        && mp == parent
+                    {
+                        self.mark = Some(Mark {
+                            workspace_id: ws_id,
+                            target: if ms == start && me == end {
+                                PreselectTarget::Node(inner_split)
+                            } else {
+                                PreselectTarget::Node(parent)
+                            },
+                        });
+                    }
+
+                    if let Some(ws) = self.workspaces.get_mut(ws_id)
+                        && ws.visual_anchor.is_some_and(|va| va.parent == parent)
+                    {
+                        ws.visual_anchor = None;
+                    }
+
                     self.normalize_workspace(ws_id);
                 }
             }
         }
     }
 
-    /// Shift any `TiledSlice` in `ws.focused_target` or `ws.preselect` referencing `parent_id`
-    /// after inserting a single child at `insert_idx`.
+    /// Shift any `TiledSlice` in `ws.focused_target`, `ws.preselect`, or `self.mark` referencing
+    /// `parent_id` after inserting a single child at `insert_idx`.
     fn shift_targets_for_insertion(
         &mut self,
         ws_id: WorkspaceId,
@@ -912,6 +990,30 @@ impl State {
             if let Some(ws) = self.workspaces.get_mut(ws_id) {
                 ws.preselect = repaired;
             }
+        }
+
+        if let Some(mark) = self.mark
+            && mark.workspace_id == ws_id
+            && let PreselectTarget::Slice { parent, start, end } = mark.target
+            && parent == parent_id
+        {
+            let ns = if insert_idx <= start {
+                start + 1
+            } else {
+                start
+            };
+            let ne = if insert_idx < end { end + 1 } else { end };
+            self.mark =
+                canonicalize_preselect_slice(&self.nodes, parent_id, ns, ne).map(|target| Mark {
+                    workspace_id: ws_id,
+                    target,
+                });
+        }
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id)
+            && ws.visual_anchor.is_some_and(|va| va.parent == parent_id)
+        {
+            ws.visual_anchor = None;
         }
     }
 
@@ -1095,6 +1197,56 @@ impl State {
         new_leaf
     }
 
+    /// Open a new empty `Receptacle` on the `direction` (`West`/`East`/`North`/`South`) side of
+    /// the current selection (`Leaf`, `Split`, or `TiledSlice`), focusing the new receptacle.
+    pub(crate) fn open_receptacle_in_workspace(
+        &mut self,
+        ws_id: WorkspaceId,
+        direction: Direction,
+    ) -> NodeId {
+        let new_leaf = self.nodes.insert(Node {
+            parent: None,
+            kind: NodeKind::Leaf(LeafContent::Receptacle),
+        });
+
+        let root_opt = self.workspaces.get(ws_id).and_then(|ws| ws.root);
+        let Some(root_id) = root_opt else {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.root = Some(new_leaf);
+                ws.focused_target = Some(FocusTarget::TiledNode(new_leaf));
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
+            }
+            return new_leaf;
+        };
+
+        let focused_target = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
+        let split_target = match focused_target {
+            Some(FocusTarget::TiledNode(nid)) if self.node_belongs_to_workspace(ws_id, nid) => {
+                PreselectTarget::Node(nid)
+            }
+            Some(FocusTarget::TiledSlice { parent, start, end })
+                if self.target_belongs_to_workspace(
+                    ws_id,
+                    PreselectTarget::Slice { parent, start, end },
+                ) =>
+            {
+                PreselectTarget::Slice { parent, start, end }
+            }
+            _ => PreselectTarget::Node(root_id),
+        };
+
+        self.insert_node_at_target(ws_id, split_target, new_leaf, direction, None);
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.focused_target = Some(FocusTarget::TiledNode(new_leaf));
+            ws.navigation_depth = None;
+            ws.visual_anchor = None;
+            ws.resize_edge = None;
+        }
+        new_leaf
+    }
+
     /// Remove a leaf node from `ws_id`'s tree with full N-ary collapse, slice repair,
     /// normalization, and focus repair.
     pub(crate) fn remove_tiled_leaf(
@@ -1119,6 +1271,11 @@ impl State {
                         ws.root = None;
                     }
                     ws.preselect = None;
+                    ws.visual_anchor = None;
+                    ws.navigation_depth = None;
+                }
+                if self.mark.is_some_and(|m| m.workspace_id == ws_id) {
+                    self.mark = None;
                 }
             }
             Some(parent_id) => {
@@ -1178,10 +1335,11 @@ impl State {
             self.repair_workspace_focus(ws_id, surviving_sibling);
         }
 
+        self.validate_or_clear_mark();
         Some(content)
     }
 
-    /// Repair `ws.focused_target` and `ws.preselect` after removing child `removed_node`
+    /// Repair `ws.focused_target`, `ws.preselect`, and `self.mark` after removing child `removed_node`
     /// at index `idx` from `parent_id` (before `normalize_workspace` collapses 1-child splits).
     pub(crate) fn repair_targets_for_child_removal(
         &mut self,
@@ -1221,9 +1379,63 @@ impl State {
             other => Some((other, presel)),
         });
 
+        if let Some(mark) = self.mark
+            && mark.workspace_id == ws_id
+        {
+            let new_mark_target = match mark.target {
+                PreselectTarget::Node(nid) if nid == removed_node => None,
+                PreselectTarget::Slice { parent, start, end } if parent == parent_id => {
+                    let ns = if idx < start { start - 1 } else { start };
+                    let ne = if idx < end { end - 1 } else { end };
+                    if ns >= ne {
+                        None
+                    } else {
+                        canonicalize_preselect_slice(&self.nodes, parent_id, ns, ne)
+                    }
+                }
+                other => Some(other),
+            };
+            self.mark = new_mark_target.map(|target| Mark {
+                workspace_id: ws_id,
+                target,
+            });
+        }
+
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.focused_target = new_focus;
             ws.preselect = new_presel;
+            if ws.visual_anchor.is_some_and(|va| va.parent == parent_id) {
+                ws.visual_anchor = None;
+            }
+        }
+    }
+
+    /// Clear `self.mark` if its workspace or target is no longer valid.
+    pub(crate) fn validate_or_clear_mark(&mut self) {
+        if let Some(mark) = self.mark
+            && (!self.workspaces.contains_key(mark.workspace_id)
+                || !self.target_belongs_to_workspace(mark.workspace_id, mark.target))
+        {
+            self.mark = None;
+        }
+    }
+
+    /// Clear `ws.visual_anchor` on `ws_id` if its parent is no longer a valid `Split` in `ws_id`
+    /// or either index is out of bounds.
+    pub(crate) fn validate_or_clear_visual_anchor(&mut self, ws_id: WorkspaceId) {
+        let Some(va) = self.workspaces.get(ws_id).and_then(|ws| ws.visual_anchor) else {
+            return;
+        };
+        let valid = self.node_belongs_to_workspace(ws_id, va.parent)
+            && matches!(
+                self.nodes.get(va.parent),
+                Some(Node {
+                    kind: NodeKind::Split { children, .. },
+                    ..
+                }) if va.anchor_index < children.len() && va.head_index < children.len()
+            );
+        if !valid && let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.visual_anchor = None;
         }
     }
 

@@ -91,6 +91,29 @@ enum Op {
     },
     ClearOneShotRules,
     ToggleScheme,
+    ToggleMark,
+    ClearMark,
+    SwapWithMark,
+    MoveMarkToFocused,
+    OpenReceptacle(Direction),
+    CollapseToLeaf,
+    FocusMru,
+    VisualStart,
+    VisualMove(Direction),
+    VisualExit,
+    ResizeAutoEdge,
+    ResizeSelectEdge(Direction),
+    ResizePushEdge {
+        dir: Direction,
+        delta: i32,
+    },
+    ResizeExit,
+    SelectMarquee {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
 }
 
 fn arb_direction() -> impl Strategy<Value = Direction> {
@@ -189,6 +212,22 @@ fn arb_op() -> impl Strategy<Value = Op> {
             .prop_map(|(floating, focus, ws_idx)| Op::AddOneShotRule { floating, focus, ws_idx }),
         1 => Just(Op::ClearOneShotRules),
         1 => Just(Op::ToggleScheme),
+        3 => Just(Op::ToggleMark),
+        1 => Just(Op::ClearMark),
+        3 => Just(Op::SwapWithMark),
+        3 => Just(Op::MoveMarkToFocused),
+        3 => arb_direction().prop_map(Op::OpenReceptacle),
+        2 => Just(Op::CollapseToLeaf),
+        2 => Just(Op::FocusMru),
+        2 => Just(Op::VisualStart),
+        3 => arb_direction().prop_map(Op::VisualMove),
+        1 => Just(Op::VisualExit),
+        2 => Just(Op::ResizeAutoEdge),
+        2 => arb_direction().prop_map(Op::ResizeSelectEdge),
+        2 => (arb_direction(), -200i32..200).prop_map(|(dir, delta)| Op::ResizePushEdge { dir, delta }),
+        1 => Just(Op::ResizeExit),
+        2 => (0i32..1600, 0i32..900, 10i32..800, 10i32..600)
+            .prop_map(|(x, y, w, h)| Op::SelectMarquee { x, y, w, h }),
     ]
 }
 
@@ -450,6 +489,58 @@ fn apply_op(state: &mut State, op: Op) {
                 config: cfg,
                 static_rules: state.static_rules.clone(),
             });
+        }
+        Op::ToggleMark => {
+            let _ = state.apply_action(CoreAction::ToggleMark);
+        }
+        Op::ClearMark => {
+            let _ = state.apply_action(CoreAction::ClearMark);
+        }
+        Op::SwapWithMark => {
+            let _ = state.apply_action(CoreAction::SwapWithMark);
+        }
+        Op::MoveMarkToFocused => {
+            let _ = state.apply_action(CoreAction::MoveMarkToFocused);
+        }
+        Op::OpenReceptacle(direction) => {
+            let _ = state.apply_action(CoreAction::OpenReceptacle { direction });
+        }
+        Op::CollapseToLeaf => {
+            let _ = state.apply_action(CoreAction::CollapseToLeaf);
+        }
+        Op::FocusMru => {
+            let _ = state.apply_action(CoreAction::FocusMru);
+        }
+        Op::VisualStart => {
+            let _ = state.apply_action(CoreAction::VisualStart);
+        }
+        Op::VisualMove(direction) => {
+            let _ = state.apply_action(CoreAction::VisualMove { direction });
+        }
+        Op::VisualExit => {
+            let _ = state.apply_action(CoreAction::VisualExit);
+        }
+        Op::ResizeAutoEdge => {
+            let _ = state.apply_action(CoreAction::ResizeAutoEdge);
+        }
+        Op::ResizeSelectEdge(direction) => {
+            let _ = state.apply_action(CoreAction::ResizeSelectEdge { direction });
+        }
+        Op::ResizePushEdge { dir, delta } => {
+            let _ = state.apply_action(CoreAction::ResizePushEdge {
+                direction: dir,
+                delta_px: delta,
+            });
+        }
+        Op::ResizeExit => {
+            let _ = state.apply_action(CoreAction::ResizeExit);
+        }
+        Op::SelectMarquee { x, y, w, h } => {
+            if let Some(mid) = state.focused_monitor
+                && let Some(target) = state.select_marquee(mid, Rect::new(x, y, w, h))
+            {
+                let _ = state.apply_action(CoreAction::SetFocusTarget { target });
+            }
         }
     }
 }

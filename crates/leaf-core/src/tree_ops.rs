@@ -10,11 +10,11 @@ use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild, child_index_in_parent,
     collect_leaves, collect_subtree, collect_window_leaves, find_window_node, is_ancestor,
-    node_rect_in_tree, replace_child_link, slice_rect_in_tree, stabilize_weights,
-    subtree_leaf_count,
+    is_node_in_target, node_rect_in_tree, replace_child_link, slice_rect_in_tree,
+    stabilize_weights, subtree_leaf_count,
 };
 use crate::types::{
-    Direction, DropPlacement, FlipAxis, FocusTarget, RotationAngle, SplitAxis, SwapTarget,
+    Direction, DropPlacement, FlipAxis, FocusTarget, Mark, RotationAngle, SplitAxis, SwapTarget,
 };
 
 impl State {
@@ -134,6 +134,7 @@ impl State {
         if ws_b != ws_a {
             self.normalize_workspace(ws_b);
         }
+        self.validate_or_clear_mark();
 
         Ok((ws_a, ws_b))
     }
@@ -195,6 +196,7 @@ impl State {
         if needs_focus_repair {
             self.repair_workspace_focus(ws_id, Some(incoming_node));
         }
+        self.validate_or_clear_visual_anchor(ws_id);
     }
 
     /// Resolve `SwapTarget` on `ws_id` from `source_nid` and swap.
@@ -458,6 +460,8 @@ impl State {
         if needs_focus_repair {
             self.repair_workspace_focus(ws_id, surviving_sibling);
         }
+        self.validate_or_clear_visual_anchor(ws_id);
+        self.validate_or_clear_mark();
     }
 
     /// Resolve the `Split` node to transform for `rotate` / `flip` / `balance` / `equalize`:
@@ -537,6 +541,9 @@ impl State {
             {
                 ws.preselect = None;
             }
+            if ws.visual_anchor.is_some_and(|va| va.parent == parent) {
+                ws.visual_anchor = None;
+            }
         }
         Some(wrapped)
     }
@@ -589,6 +596,7 @@ impl State {
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
         self.normalize_workspace(ws_id);
+        self.validate_or_clear_mark();
         true
     }
 
@@ -630,6 +638,7 @@ impl State {
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
         self.normalize_workspace(ws_id);
+        self.validate_or_clear_mark();
         true
     }
 
@@ -792,6 +801,67 @@ impl State {
         }
     }
 
+    /// Find the nearest ancestor `(split_id, divider_index)` on `dir.split_axis()` where
+    /// `target` has an adjacent sibling on the `dir` side.
+    pub(crate) fn find_resize_divider(
+        &self,
+        target: PreselectTarget,
+        dir: Direction,
+    ) -> Option<(NodeId, usize)> {
+        let desired_axis = dir.split_axis();
+        let want_after = matches!(dir, Direction::East | Direction::South);
+
+        let mut child: NodeId;
+        let mut cur_parent: Option<NodeId>;
+
+        match target {
+            PreselectTarget::Slice { parent, start, end } => {
+                if let Some(Node {
+                    kind: NodeKind::Split { axis, children },
+                    ..
+                }) = self.nodes.get(parent)
+                    && *axis == desired_axis
+                {
+                    if want_after && end < children.len() {
+                        return Some((parent, end - 1));
+                    } else if !want_after && start > 0 {
+                        return Some((parent, start - 1));
+                    }
+                }
+                child = parent;
+                cur_parent = self.nodes.get(parent).and_then(|n| n.parent);
+            }
+            PreselectTarget::Node(nid) => {
+                child = nid;
+                cur_parent = self.nodes.get(nid).and_then(|n| n.parent);
+            }
+        }
+
+        while let Some(pid) = cur_parent {
+            if let Some(Node {
+                parent,
+                kind: NodeKind::Split { axis, children },
+            }) = self.nodes.get(pid)
+            {
+                if *axis == desired_axis
+                    && let Some(idx) = child_index_in_parent(&self.nodes, pid, child)
+                {
+                    if want_after && idx + 1 < children.len() {
+                        return Some((pid, idx));
+                    }
+                    if !want_after && idx > 0 {
+                        return Some((pid, idx - 1));
+                    }
+                }
+                child = pid;
+                cur_parent = *parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
     /// Resize a tiled target's `dir` edge by `delta_px` logical pixels.
     /// Finds the nearest ancestor `Split` of matching axis where the target has an adjacent
     /// sibling on the `dir` side, and transfers weight strictly between that pair.
@@ -805,63 +875,7 @@ impl State {
         let desired_axis = dir.split_axis();
         let want_after = matches!(dir, Direction::East | Direction::South);
 
-        let mut chosen: Option<(NodeId, usize)> = None;
-
-        // First check if target is a slice on a matching-axis Split with a neighbor on `dir`.
-        let mut child: NodeId;
-        let mut cur_parent: Option<NodeId>;
-
-        match target {
-            PreselectTarget::Slice { parent, start, end } => {
-                if let Some(Node {
-                    kind: NodeKind::Split { axis, children },
-                    ..
-                }) = self.nodes.get(parent)
-                    && *axis == desired_axis
-                {
-                    if want_after && end < children.len() {
-                        chosen = Some((parent, end - 1));
-                    } else if !want_after && start > 0 {
-                        chosen = Some((parent, start - 1));
-                    }
-                }
-                child = parent;
-                cur_parent = self.nodes.get(parent).and_then(|n| n.parent);
-            }
-            PreselectTarget::Node(nid) => {
-                child = nid;
-                cur_parent = self.nodes.get(nid).and_then(|n| n.parent);
-            }
-        }
-
-        if chosen.is_none() {
-            while let Some(pid) = cur_parent {
-                if let Some(Node {
-                    parent,
-                    kind: NodeKind::Split { axis, children },
-                }) = self.nodes.get(pid)
-                {
-                    if *axis == desired_axis
-                        && let Some(idx) = child_index_in_parent(&self.nodes, pid, child)
-                    {
-                        if want_after && idx + 1 < children.len() {
-                            chosen = Some((pid, idx));
-                            break;
-                        }
-                        if !want_after && idx > 0 {
-                            chosen = Some((pid, idx - 1));
-                            break;
-                        }
-                    }
-                    child = pid;
-                    cur_parent = *parent;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let Some((split_id, divider_index)) = chosen else {
+        let Some((split_id, divider_index)) = self.find_resize_divider(target, dir) else {
             return false;
         };
 
@@ -947,5 +961,387 @@ impl State {
             }
             NodeKind::Leaf(_) => Err(CoreError::NotASplit(split_id)),
         }
+    }
+
+    /// Toggle persistent `Mark` on the focused tiled selection of `ws_id`.
+    /// Pressing on an already-marked selection clears `self.mark`.
+    pub(crate) fn toggle_mark(&mut self, ws_id: WorkspaceId) -> bool {
+        let target = match self.workspaces.get(ws_id).and_then(|ws| ws.focused_target) {
+            Some(FocusTarget::TiledNode(nid)) => PreselectTarget::Node(nid),
+            Some(FocusTarget::TiledSlice { parent, start, end }) => {
+                PreselectTarget::Slice { parent, start, end }
+            }
+            Some(FocusTarget::Floating(_)) | None => return false,
+        };
+        let candidate = Mark {
+            workspace_id: ws_id,
+            target,
+        };
+        if self.mark == Some(candidate) {
+            self.mark = None;
+        } else {
+            self.mark = Some(candidate);
+        }
+        true
+    }
+
+    /// Clear `self.mark` unconditionally. Returns `true` if a mark was cleared.
+    pub(crate) fn clear_mark(&mut self) -> bool {
+        self.mark.take().is_some()
+    }
+
+    /// Returns `true` if two targets in the same workspace overlap or have an ancestor/descendant
+    /// relationship (forbidden for swap).
+    fn targets_overlap(&self, a: PreselectTarget, b: PreselectTarget) -> bool {
+        match (a, b) {
+            (PreselectTarget::Node(na), PreselectTarget::Node(nb)) => {
+                na == nb || is_ancestor(&self.nodes, na, nb) || is_ancestor(&self.nodes, nb, na)
+            }
+            (PreselectTarget::Slice { parent, start, end }, PreselectTarget::Node(n))
+            | (PreselectTarget::Node(n), PreselectTarget::Slice { parent, start, end }) => {
+                if is_ancestor(&self.nodes, n, parent) {
+                    return true;
+                }
+                let Some(Node {
+                    kind: NodeKind::Split { children, .. },
+                    ..
+                }) = self.nodes.get(parent)
+                else {
+                    return true;
+                };
+                children.get(start..end).is_none_or(|slice| {
+                    slice.iter().any(|ch| {
+                        is_ancestor(&self.nodes, ch.node, n) || is_ancestor(&self.nodes, n, ch.node)
+                    })
+                })
+            }
+            (
+                PreselectTarget::Slice {
+                    parent: p1,
+                    start: s1,
+                    end: e1,
+                },
+                PreselectTarget::Slice {
+                    parent: p2,
+                    start: s2,
+                    end: e2,
+                },
+            ) => {
+                if p1 == p2 {
+                    s1 < e2 && s2 < e1
+                } else {
+                    is_node_in_target(
+                        &self.nodes,
+                        PreselectTarget::Slice {
+                            parent: p1,
+                            start: s1,
+                            end: e1,
+                        },
+                        p2,
+                    ) || is_node_in_target(
+                        &self.nodes,
+                        PreselectTarget::Slice {
+                            parent: p2,
+                            start: s2,
+                            end: e2,
+                        },
+                        p1,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Swap the focused tiled selection on `ws_id` with `self.mark` in place, consuming `self.mark`.
+    /// Returns `Some((ws_a, ws_b))` if swapped, or `None` if no mark / floating / cycle.
+    pub(crate) fn swap_with_mark(
+        &mut self,
+        ws_id: WorkspaceId,
+    ) -> Option<(WorkspaceId, WorkspaceId)> {
+        let mark = self.mark?;
+        let cur_pt = match self.workspaces.get(ws_id)?.focused_target? {
+            FocusTarget::TiledNode(nid) => PreselectTarget::Node(nid),
+            FocusTarget::TiledSlice { parent, start, end } => {
+                PreselectTarget::Slice { parent, start, end }
+            }
+            FocusTarget::Floating(_) => return None,
+        };
+
+        if !self.target_belongs_to_workspace(mark.workspace_id, mark.target) {
+            self.mark = None;
+            return None;
+        }
+        if mark.workspace_id == ws_id && self.targets_overlap(mark.target, cur_pt) {
+            return None;
+        }
+
+        // Materialize slices to concrete NodeIds. If both are slices on the same parent Split,
+        // wrap the higher-index slice first so the lower-index slice's indices remain valid.
+        let (node_mark, node_cur) = match (mark.target, cur_pt) {
+            (
+                PreselectTarget::Slice {
+                    parent: pm,
+                    start: sm,
+                    end: em,
+                },
+                PreselectTarget::Slice {
+                    parent: pc,
+                    start: sc,
+                    end: ec,
+                },
+            ) if mark.workspace_id == ws_id && pm == pc => {
+                if sm > sc {
+                    let nm = self.wrap_slice_into_split(mark.workspace_id, pm, sm, em)?;
+                    let nc = self.wrap_slice_into_split(ws_id, pc, sc, ec)?;
+                    (nm, nc)
+                } else {
+                    let nc = self.wrap_slice_into_split(ws_id, pc, sc, ec)?;
+                    let nm = self.wrap_slice_into_split(mark.workspace_id, pm, sm, em)?;
+                    (nm, nc)
+                }
+            }
+            (mt, ct) => {
+                let nm = match mt {
+                    PreselectTarget::Node(nid) => nid,
+                    PreselectTarget::Slice { parent, start, end } => {
+                        self.wrap_slice_into_split(mark.workspace_id, parent, start, end)?
+                    }
+                };
+                let nc = match ct {
+                    PreselectTarget::Node(nid) => nid,
+                    PreselectTarget::Slice { parent, start, end } => {
+                        self.wrap_slice_into_split(ws_id, parent, start, end)?
+                    }
+                };
+                (nm, nc)
+            }
+        };
+
+        // Consume mark and swap in place.
+        self.mark = None;
+        self.swap_nodes(node_mark, node_cur).ok()
+    }
+
+    /// Move `self.mark` into the focused `Receptacle` on `ws_id`, collapsing the mark's old
+    /// position cleanly and consuming `self.mark`.
+    /// Returns `Some((src_ws, dst_ws))` if moved, or `None` if no mark / not a receptacle / cycle.
+    pub(crate) fn move_mark_to_focused(
+        &mut self,
+        ws_id: WorkspaceId,
+    ) -> Option<(WorkspaceId, WorkspaceId)> {
+        let mark = self.mark?;
+        let Some(FocusTarget::TiledNode(rec_id)) = self.workspaces.get(ws_id)?.focused_target
+        else {
+            return None;
+        };
+        if !self.is_receptacle_in_workspace(ws_id, rec_id) {
+            return None;
+        }
+        if !self.target_belongs_to_workspace(mark.workspace_id, mark.target) {
+            self.mark = None;
+            return None;
+        }
+        if mark.workspace_id == ws_id && is_node_in_target(&self.nodes, mark.target, rec_id) {
+            return None;
+        }
+
+        let src_ws = mark.workspace_id;
+        let src_nid = match mark.target {
+            PreselectTarget::Node(nid) => nid,
+            PreselectTarget::Slice { parent, start, end } => {
+                self.wrap_slice_into_split(src_ws, parent, start, end)?
+            }
+        };
+
+        // Consume mark.
+        self.mark = None;
+
+        // 1. Detach `src_nid` from `src_ws`.
+        let src_parent = self.nodes.get(src_nid).and_then(|n| n.parent);
+        match src_parent {
+            None => {
+                if let Some(ws) = self.workspaces.get_mut(src_ws) {
+                    if ws.root == Some(src_nid) {
+                        ws.root = None;
+                    }
+                    ws.preselect = None;
+                    ws.visual_anchor = None;
+                    ws.navigation_depth = None;
+                }
+            }
+            Some(pid) => {
+                let removed_idx = if let Some(Node {
+                    kind: NodeKind::Split { children, .. },
+                    ..
+                }) = self.nodes.get_mut(pid)
+                {
+                    if let Some(idx) = children.iter().position(|ch| ch.node == src_nid) {
+                        children.remove(idx);
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(idx) = removed_idx {
+                    self.repair_targets_for_child_removal(src_ws, pid, idx, src_nid);
+                }
+            }
+        }
+
+        // 2. Replace `rec_id` in `ws_id` with `src_nid`.
+        let rec_parent = self.nodes.get(rec_id).and_then(|n| n.parent);
+        self.nodes.remove(rec_id);
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            replace_child_link(&mut self.nodes, &mut ws.root, rec_parent, rec_id, src_nid);
+            if ws
+                .preselect
+                .is_some_and(|(pt, _)| pt == PreselectTarget::Node(rec_id))
+            {
+                ws.preselect = None;
+            }
+            ws.focused_target = Some(FocusTarget::TiledNode(src_nid));
+            ws.visual_anchor = None;
+            ws.resize_edge = None;
+        }
+        if let Some(sn) = self.nodes.get_mut(src_nid) {
+            sn.parent = rec_parent;
+        }
+
+        // 3. Migrate window metadata if cross-workspace.
+        if src_ws != ws_id {
+            self.migrate_subtree_metadata(src_nid, src_ws, ws_id);
+        }
+
+        // 4. Normalize both workspaces (collapsing any 1-child splits & splicing same-axis splits).
+        if src_ws != ws_id {
+            let needs_presel_clear = self
+                .workspaces
+                .get(src_ws)
+                .and_then(|ws| ws.preselect)
+                .is_some_and(|(target, _)| !self.target_belongs_to_workspace(src_ws, target));
+            if needs_presel_clear && let Some(ws) = self.workspaces.get_mut(src_ws) {
+                ws.preselect = None;
+            }
+            self.normalize_workspace(src_ws);
+            self.validate_or_clear_visual_anchor(src_ws);
+            self.repair_workspace_focus(src_ws, None);
+            self.gc_workspace_if_eligible(src_ws);
+        }
+        self.normalize_workspace(ws_id);
+        self.validate_or_clear_visual_anchor(ws_id);
+
+        // Update navigation_depth based on resulting focused target.
+        let new_depth = match self.workspaces.get(ws_id).and_then(|ws| ws.focused_target) {
+            Some(FocusTarget::TiledNode(nid))
+                if self.nodes.get(nid).is_some_and(Node::is_split) =>
+            {
+                Some(self.node_depth(nid))
+            }
+            _ => None,
+        };
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.navigation_depth = new_depth;
+        }
+
+        Some((src_ws, ws_id))
+    }
+
+    /// Returns `true` if `dir` is a movable edge for the currently focused target on `ws_id`.
+    #[must_use]
+    pub fn can_resize_edge(&self, ws_id: WorkspaceId, dir: Direction) -> bool {
+        match self.workspaces.get(ws_id).and_then(|ws| ws.focused_target) {
+            Some(FocusTarget::Floating(_)) => true,
+            Some(FocusTarget::TiledNode(nid)) => self
+                .find_resize_divider(PreselectTarget::Node(nid), dir)
+                .is_some(),
+            Some(FocusTarget::TiledSlice { parent, start, end }) => self
+                .find_resize_divider(PreselectTarget::Slice { parent, start, end }, dir)
+                .is_some(),
+            None => false,
+        }
+    }
+
+    /// Auto-select the first movable edge (`East` -> `West` -> `South` -> `North`) on `ws_id`.
+    pub(crate) fn resize_auto_edge(&mut self, ws_id: WorkspaceId) -> bool {
+        let chosen = [
+            Direction::East,
+            Direction::West,
+            Direction::South,
+            Direction::North,
+        ]
+        .into_iter()
+        .find(|&dir| self.can_resize_edge(ws_id, dir));
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let changed = ws.resize_edge != chosen;
+            ws.resize_edge = chosen;
+            return changed;
+        }
+        false
+    }
+
+    /// Select a specific movable edge (`h/j/k/l`) in Resize mode on `ws_id`.
+    pub(crate) fn resize_select_edge(&mut self, ws_id: WorkspaceId, dir: Direction) -> bool {
+        if !self.can_resize_edge(ws_id, dir) {
+            return false;
+        }
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            let changed = ws.resize_edge != Some(dir);
+            ws.resize_edge = Some(dir);
+            return changed;
+        }
+        false
+    }
+
+    /// Push the currently selected Resize edge in the literal `dir` (`H/J/K/L`) by `delta_px`.
+    /// Orthogonal directions are a clean no-op.
+    pub(crate) fn resize_push_edge(
+        &mut self,
+        ws_id: WorkspaceId,
+        dir: Direction,
+        delta_px: i32,
+    ) -> bool {
+        let Some(ws) = self.workspaces.get(ws_id) else {
+            return false;
+        };
+        let Some(edge) = ws.resize_edge else {
+            return false;
+        };
+        if dir.split_axis() != edge.split_axis() {
+            return false;
+        }
+        let Some(target) = ws.focused_target else {
+            return false;
+        };
+        let signed_delta = if dir == edge {
+            delta_px
+        } else {
+            delta_px.saturating_neg()
+        };
+        match target {
+            FocusTarget::TiledNode(nid) => {
+                self.resize_tiled_edge(ws_id, PreselectTarget::Node(nid), edge, signed_delta)
+            }
+            FocusTarget::TiledSlice { parent, start, end } => self.resize_tiled_edge(
+                ws_id,
+                PreselectTarget::Slice { parent, start, end },
+                edge,
+                signed_delta,
+            ),
+            FocusTarget::Floating(wid) => self.resize_floating_edge(wid, edge, signed_delta),
+        }
+    }
+
+    /// Exit Resize mode on `ws_id` (clears `ws.resize_edge`).
+    pub(crate) fn resize_exit(&mut self, ws_id: WorkspaceId) -> bool {
+        if let Some(ws) = self.workspaces.get_mut(ws_id)
+            && ws.resize_edge.is_some()
+        {
+            ws.resize_edge = None;
+            return true;
+        }
+        false
     }
 }

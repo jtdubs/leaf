@@ -468,7 +468,13 @@ impl State {
             ws.fullscreen = None;
             ws.preselect = None;
             ws.focused_target = None;
+            ws.navigation_depth = None;
+            ws.visual_anchor = None;
+            ws.resize_edge = None;
             ws.focus_history.clear();
+        }
+        if self.mark.is_some_and(|m| m.workspace_id == ws_id) {
+            self.mark = None;
         }
 
         for wid in removed_windows {

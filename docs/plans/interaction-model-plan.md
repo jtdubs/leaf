@@ -6,7 +6,7 @@ Batches are ordered topologically along crate boundaries (`leaf-core` → `leaf-
 
 ---
 
-- [ ] **Batch 1: Pure `leaf-core` Mark, Sticky-Depth Navigation, Visual/Resize Primitives & Marquee LCA**
+- [x] **Batch 1: Pure `leaf-core` Mark, Sticky-Depth Navigation, Visual/Resize Primitives & Marquee LCA**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/state.rs`, `workspace.rs`, `focus.rs`, `tree_ops.rs`, `action.rs`, `types.rs`, `effect.rs`, `layout.rs`
     - `crates/leaf-core/tests/` (unit tests + `proptest` state-machine invariants)

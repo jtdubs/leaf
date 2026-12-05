@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{Preselect, PreselectTarget, find_window_node};
-use crate::types::{FocusTarget, LayoutMode, LayoutSelection};
+use crate::types::{Direction, FocusTarget, LayoutMode, LayoutSelection, VisualAnchor};
 
 /// A workspace in the global pool, independent of any specific monitor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +23,12 @@ pub struct Workspace {
     pub fullscreen: Option<WindowId>,
     pub preselect: Option<(PreselectTarget, Preselect)>,
     pub focused_target: Option<FocusTarget>,
+    /// Sticky target depth for symmetric elevated tree navigation (`None` at leaf level).
+    pub navigation_depth: Option<usize>,
+    /// Active visual-mode anchor constraining slice extension to `parent.axis`.
+    pub visual_anchor: Option<VisualAnchor>,
+    /// Active edge grabbed while in Resize mode.
+    pub resize_edge: Option<Direction>,
     /// Workspace-scoped MRU list of concrete windows (most recent last, deduplicated).
     pub focus_history: Vec<WindowId>,
 }
@@ -62,6 +68,9 @@ impl State {
             fullscreen: None,
             preselect: None,
             focused_target: None,
+            navigation_depth: None,
+            visual_anchor: None,
+            resize_edge: None,
             focus_history: Vec::new(),
         });
         self.workspace_order.push(ws_id);
@@ -145,6 +154,9 @@ impl State {
             self.workspaces.remove(ws_id);
             self.workspace_order.retain(|&id| id != ws_id);
             self.last_workspace_by_output.retain(|_, &mut v| v != ws_id);
+            if self.mark.is_some_and(|m| m.workspace_id == ws_id) {
+                self.mark = None;
+            }
         }
     }
 

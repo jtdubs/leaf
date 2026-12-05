@@ -38,8 +38,8 @@ pub use state::State;
 pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};
 pub use types::{
     AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,
-    LayoutMode, LayoutSelection, MonitorTarget, RotationAngle, SplitAxis, SwapTarget, WindowMeta,
-    WindowType,
+    LayoutMode, LayoutSelection, Mark, MonitorTarget, RotationAngle, SplitAxis, SwapTarget,
+    VisualAnchor, WindowMeta, WindowType,
 };
 pub use window::{Window, WindowLifecycle};
 pub use workspace::Workspace;

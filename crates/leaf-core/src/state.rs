@@ -15,7 +15,7 @@ use crate::tree::{
     LeafContent, Node, NodeKind, PreselectTarget, find_window_node, is_ancestor,
     is_valid_canonical_slice,
 };
-use crate::types::{CoreConfig, FocusTarget, LayoutMode, SplitAxis, WindowMeta, WindowType};
+use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, SplitAxis, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
 use crate::workspace::Workspace;
 
@@ -30,6 +30,8 @@ pub struct State {
     pub windows: SlotMap<WindowId, Window>,
     pub focused_monitor: Option<MonitorId>,
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
+    /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
+    pub mark: Option<Mark>,
     pub static_rules: Vec<WindowRule>,
     pub one_shot_rules: Vec<WindowRule>,
     pub config: CoreConfig,
@@ -54,6 +56,7 @@ impl State {
             windows: SlotMap::with_key(),
             focused_monitor: None,
             last_workspace_by_output: HashMap::new(),
+            mark: None,
             static_rules: Vec::new(),
             one_shot_rules: Vec::new(),
             config,
@@ -711,6 +714,196 @@ impl State {
             CoreAction::ClearOneShotRules => {
                 self.one_shot_rules.clear();
             }
+            CoreAction::ToggleMark => {
+                let prev_ws = self.mark.map(|m| m.workspace_id);
+                let ws_id = self.active_or_fallback_workspace();
+                if self.toggle_mark(ws_id) {
+                    if let Some(pws) = prev_ws
+                        && pws != ws_id
+                        && let Some(mid) = self.monitor_for_workspace(pws)
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::ClearMark => {
+                let prev_ws = self.mark.map(|m| m.workspace_id);
+                if self.clear_mark()
+                    && let Some(pws) = prev_ws
+                    && let Some(mid) = self.monitor_for_workspace(pws)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::SwapWithMark => {
+                let ws_id = self.active_or_fallback_workspace();
+                if let Some((ws_a, ws_b)) = self.swap_with_mark(ws_id) {
+                    if self.workspaces.contains_key(ws_a) {
+                        self.emit_workspace_configures(ws_a, &mut effects);
+                        if let Some(mid) = self.monitor_for_workspace(ws_a) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                    if ws_b != ws_a && self.workspaces.contains_key(ws_b) {
+                        self.emit_workspace_configures(ws_b, &mut effects);
+                        if let Some(mid) = self.monitor_for_workspace(ws_b) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                }
+            }
+            CoreAction::MoveMarkToFocused => {
+                let ws_id = self.active_or_fallback_workspace();
+                if let Some((src_ws, dst_ws)) = self.move_mark_to_focused(ws_id) {
+                    if self.workspaces.contains_key(src_ws) {
+                        self.emit_workspace_configures(src_ws, &mut effects);
+                        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                            workspace_id: src_ws,
+                        }));
+                        if let Some(mid) = self.monitor_for_workspace(src_ws) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                    if dst_ws != src_ws && self.workspaces.contains_key(dst_ws) {
+                        self.emit_workspace_configures(dst_ws, &mut effects);
+                        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                            workspace_id: dst_ws,
+                        }));
+                        if let Some(mid) = self.monitor_for_workspace(dst_ws) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                }
+            }
+            CoreAction::OpenReceptacle { direction } => {
+                let ws_id = self.active_or_fallback_workspace();
+                self.open_receptacle_in_workspace(ws_id, direction);
+                self.emit_workspace_configures(ws_id, &mut effects);
+                effects.push(Effect::ReevaluateFocus);
+                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                    workspace_id: ws_id,
+                }));
+                effects.push(self.focus_changed_event());
+                if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::CollapseToLeaf => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.collapse_to_leaf(ws_id) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::FocusMru => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.focus_mru(ws_id) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::VisualStart => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.visual_start(ws_id)
+                    && let Some(mid) = self.monitor_for_workspace(ws_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::VisualMove { direction } => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.visual_move(ws_id, direction) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::VisualExit => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.visual_exit(ws_id)
+                    && let Some(mid) = self.monitor_for_workspace(ws_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::ResizeAutoEdge => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.resize_auto_edge(ws_id)
+                    && let Some(mid) = self.monitor_for_workspace(ws_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::ResizeSelectEdge { direction } => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.resize_select_edge(ws_id, direction)
+                    && let Some(mid) = self.monitor_for_workspace(ws_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::ResizePushEdge {
+                direction,
+                delta_px,
+            } => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.resize_push_edge(ws_id, direction, delta_px) {
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreAction::ResizeExit => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.resize_exit(ws_id)
+                    && let Some(mid) = self.monitor_for_workspace(ws_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+            }
+            CoreAction::SetFocusTarget { target } => {
+                let ws_id = self.active_or_fallback_workspace();
+                if self.set_focus_target(ws_id, target) {
+                    let next_depth = match target {
+                        FocusTarget::TiledNode(nid)
+                            if self.nodes.get(nid).is_some_and(Node::is_split) =>
+                        {
+                            Some(self.node_depth(nid))
+                        }
+                        FocusTarget::TiledSlice { parent, .. } => Some(self.node_depth(parent) + 1),
+                        _ => None,
+                    };
+                    if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                        ws.navigation_depth = next_depth;
+                        ws.visual_anchor = None;
+                    }
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
         }
         Ok(effects)
     }
@@ -1032,6 +1225,29 @@ impl State {
                 }
             }
 
+            if let Some(va) = ws.visual_anchor {
+                let root = ws.root.ok_or_else(|| {
+                    format!("Invariant 5 violated: visual_anchor set on {ws_id:?} with no root")
+                })?;
+                if !is_ancestor(&self.nodes, root, va.parent) {
+                    return Err(format!(
+                        "Invariant 5 violated: visual_anchor parent {:?} not reachable from root {root:?}",
+                        va.parent
+                    ));
+                }
+                match self.nodes.get(va.parent) {
+                    Some(Node {
+                        kind: NodeKind::Split { children, .. },
+                        ..
+                    }) if va.anchor_index < children.len() && va.head_index < children.len() => {}
+                    _ => {
+                        return Err(format!(
+                            "Invariant 5 violated: visual_anchor {va:?} out of bounds on {ws_id:?}"
+                        ));
+                    }
+                }
+            }
+
             if let Some(fs_wid) = ws.fullscreen {
                 match window_locations.get(&fs_wid) {
                     Some(&(w_ws, _)) if w_ws == ws_id => {}
@@ -1058,6 +1274,22 @@ impl State {
                         ));
                     }
                 }
+            }
+        }
+
+        // Check persistent mark referential integrity.
+        if let Some(mark) = self.mark {
+            if !self.workspaces.contains_key(mark.workspace_id) {
+                return Err(format!(
+                    "Invariant 5 violated: mark references unknown workspace {:?}",
+                    mark.workspace_id
+                ));
+            }
+            if !self.target_belongs_to_workspace(mark.workspace_id, mark.target) {
+                return Err(format!(
+                    "Invariant 5 violated: mark target {:?} invalid on workspace {:?}",
+                    mark.target, mark.workspace_id
+                ));
             }
         }
 
