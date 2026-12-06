@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(No active work plans)* | — | — |
+| [audit-remediation-plan.md](audit-remediation-plan.md) | Post-Roadmap Audit Remediation (7 Batches) | Active |
