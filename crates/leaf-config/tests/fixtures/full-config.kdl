@@ -1,5 +1,5 @@
-// Realistic daily-driver configuration for `leaf` (desktop 4K + HiDPI laptop)
-// showcasing the `Mod4` quasi-mode + latched Layout/Visual/Resize interaction model.
+// Full-featured test fixture exercising the `leaf` KDL schema, outputs, switches,
+// window rules, and the `Mod4` quasi-mode + latched Layout/Visual/Resize interaction model.
 
 general {
     focus-follows-mouse #false

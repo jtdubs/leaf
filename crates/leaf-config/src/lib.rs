@@ -40,9 +40,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_and_validate_daily_driver_fixture() {
-        let path = fixture_path("daily-driver.kdl");
-        let cfg = load_from_path(&path).expect("daily-driver.kdl should parse and validate");
+    fn parse_and_validate_contrib_starter_config() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("contrib")
+            .join("config.kdl");
+        let cfg = load_from_path(&path).expect("contrib/config.kdl should parse and validate");
+        assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
+        assert_eq!(cfg.general.quasi_mode, "layout");
+        assert!(cfg.modes.contains_key("layout"));
+        assert!(cfg.modes.contains_key("visual"));
+        assert!(cfg.modes.contains_key("resize"));
+    }
+
+    #[test]
+    fn parse_and_validate_full_config_fixture() {
+        let path = fixture_path("full-config.kdl");
+        let cfg = load_from_path(&path).expect("full-config.kdl should parse and validate");
 
         // General & theme -> CoreConfig conversion
         assert!(!cfg.general.focus_follows_mouse);

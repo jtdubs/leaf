@@ -143,9 +143,9 @@ fn spawn_mock_state_server(
 }
 
 #[test]
-fn validate_succeeds_on_daily_driver_fixture() {
+fn validate_succeeds_on_full_config_fixture() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../leaf-config/tests/fixtures/daily-driver.kdl");
+        .join("../leaf-config/tests/fixtures/full-config.kdl");
     let output = leafctl_cmd()
         .args(["validate", "--config", fixture.to_str().unwrap()])
         .output()

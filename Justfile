@@ -16,11 +16,11 @@ test:
 
 presubmit: fmt-check clippy test
 
-run-nested:
-    cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl 2>&1 | tee leaf.log
+run-nested config="contrib/config.kdl":
+    cargo run --bin leaf -- --config {{config}} --nested-mod alt 2>&1 | tee leaf.log
 
 run:
-    RUST_LOG=info cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl --backend drm 2>&1 | tee leaf.log
+    RUST_LOG=info cargo run --bin leaf -- --backend drm 2>&1 | tee leaf.log
 
 # Build release binaries and install `leaf`, `leafctl`, and the Wayland session desktop entry.
 install:

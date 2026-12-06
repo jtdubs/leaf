@@ -1460,8 +1460,8 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
     const KEY_V: u32 = 47 + 8;
 
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../leaf-config/tests/fixtures/daily-driver.kdl");
-    let mut cfg = leaf_config::load_from_path(&fixture).expect("load daily-driver.kdl");
+        .join("../leaf-config/tests/fixtures/full-config.kdl");
+    let mut cfg = leaf_config::load_from_path(&fixture).expect("load full-config.kdl");
     cfg.theme.border_width = 0;
 
     let mut comp = HeadlessCompositor::new(cfg);
