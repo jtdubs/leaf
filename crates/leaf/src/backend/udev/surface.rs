@@ -83,7 +83,7 @@ impl OutputScanoutState {
 
         let monitor_rect = monitor.geometry;
         let has_override_redirect = state.override_redirect_windows.iter().any(|x11| {
-            if x11.wl_surface().is_none() {
+            if !x11.alive() || !x11.is_mapped() || x11.wl_surface().is_none() {
                 return false;
             }
             let geo = x11.geometry();
@@ -268,8 +268,11 @@ impl DrmOutputSurface {
                     warn!(
                         output = %self.connector_name,
                         enabled = want_vrr,
-                        "DrmCompositor::use_vrr failed: {err}"
+                        "DrmCompositor::use_vrr failed: {err}; disabling VRR until next mode change"
                     );
+                    if want_vrr {
+                        self.vrr_capable = false;
+                    }
                 }
             }
         }

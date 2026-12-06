@@ -24,7 +24,7 @@ use smithay::utils::{
 };
 use smithay::wayland::compositor;
 use tracing::{debug, info, warn};
-use xcursor::parser::Image as XCursorImage;
+use xcursor::parser::{self, Image as XCursorImage};
 
 use crate::render::LeafRenderElement;
 use crate::render::geometry::sanitize_scale;
@@ -191,7 +191,7 @@ fn find_first_usable_theme(
         for probe in ["default", "left_ptr", "arrow", "top_left_arrow"] {
             if let Some(path) = theme.load_icon(probe)
                 && let Ok(bytes) = fs::read(&path)
-                && xcursor::parser::parse_xcursor(&bytes).is_some()
+                && parser::parse_xcursor(&bytes).is_some()
             {
                 return Some((theme_name.clone(), path));
             }
@@ -213,13 +213,6 @@ impl CursorThemeCache {
     #[must_use]
     pub fn from_config(config: &CursorConfig) -> Self {
         Self::from_config_with_search_paths(config, collect_search_paths())
-    }
-
-    /// Initialize from environment variables (`XCURSOR_THEME`, `XCURSOR_SIZE`) and standard
-    /// system defaults.
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self::from_config(&CursorConfig::default())
     }
 
     /// Initialize from [`CursorConfig`] using explicit icon `search_paths` (used by unit tests).
@@ -319,7 +312,7 @@ impl CursorThemeCache {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            let Some(images) = xcursor::parser::parse_xcursor(&bytes) else {
+            let Some(images) = parser::parse_xcursor(&bytes) else {
                 continue;
             };
             if let Some(best) = select_best_image(&images, target_px)
@@ -490,8 +483,8 @@ fn expand_tilde(path: PathBuf, home_dir: Option<&Path>) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Parse all `Inherits=` theme names from an `index.theme` file (supporting comma, semicolon,
-/// and whitespace separators within `[Icon Theme]`).
+/// Parse all `Inherits=` theme names from an `index.theme` file (supporting comma and semicolon
+/// separators within `[Icon Theme]`, preserving theme names containing spaces).
 fn parse_index_theme_inherits(content: &str) -> Vec<String> {
     let mut in_icon_theme_section = true;
     let mut inherits = Vec::new();
@@ -511,7 +504,7 @@ fn parse_index_theme_inherits(content: &str) -> Vec<String> {
         if let Some(rest) = line.strip_prefix("Inherits") {
             let trimmed = rest.trim_start();
             if let Some(values) = trimmed.strip_prefix('=') {
-                for entry in values.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+                for entry in values.split([',', ';']) {
                     let name = entry.trim();
                     if !name.is_empty() && !inherits.iter().any(|e| e == name) {
                         inherits.push(name.to_string());
@@ -913,23 +906,26 @@ mod tests {
         let content = "\
 [Icon Theme]
 Name=MyTheme
-Inherits = missing-first, Adwaita; Yaru
+Inherits = missing-first, Breeze Snow; Adwaita
 [Other Section]
 Inherits=ShouldBeIgnored
 ";
         assert_eq!(
             parse_index_theme_inherits(content),
-            vec!["missing-first", "Adwaita", "Yaru"]
+            vec!["missing-first", "Breeze Snow", "Adwaita"]
         );
     }
 
     #[test]
     fn theme_inheritance_and_css_x11_alias_resolution() {
+        use std::process;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let unique = format!(
             "leaf-cursor-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         );
