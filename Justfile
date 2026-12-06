@@ -22,6 +22,13 @@ run-nested:
 run:
     RUST_LOG=info cargo run --bin leaf -- --config crates/leaf-config/tests/fixtures/daily-driver.kdl --backend drm 2>&1 | tee leaf.log
 
+# Build release binaries and install `leaf`, `leafctl`, and the Wayland session desktop entry.
+install:
+    cargo build --release --bin leaf --bin leafctl
+    sudo install -Dm755 target/release/leaf /usr/local/bin/leaf
+    sudo install -Dm755 target/release/leafctl /usr/local/bin/leafctl
+    sudo install -Dm644 contrib/leaf.desktop /usr/share/wayland-sessions/leaf.desktop
+
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.
 dev-reload *args:
     #!/usr/bin/env bash
