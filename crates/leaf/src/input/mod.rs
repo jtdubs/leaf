@@ -37,6 +37,9 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             if prev == "resize" && name != "resize" {
                 let _ = state.apply_core_action(CoreAction::ResizeExit);
             }
+            // Entering a named mode (e.g. `visual` or `resize` via `Mod4+v` / `Mod4+z`)
+            // auto-latches so releasing the quasi-modifier keeps the submode active until `Esc`.
+            state.keybinds.quasi_active = false;
             state.set_keybind_mode(name.clone());
             if name == "visual" {
                 let _ = state.apply_core_action(CoreAction::VisualStart);

@@ -1674,4 +1674,56 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
         Some(FocusTarget::TiledNode(nid)) if comp.state().core.nodes[nid].is_leaf()
     ));
     assert_eq!(comp.state().core.mark, Some(a_mark));
+
+    // 6. Auto-latching submodes from Quasi-Layout: `Mod4+z` (Resize) and `Mod4+v` (Visual)
+    //    must stay latched after releasing `Mod4`, until `Esc` steps back out.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(270),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
+    assert!(comp.state().keybinds.quasi_active);
+    tap(&mut comp, KEY_Z, 280);
+    assert_eq!(comp.state().keybinds.current_mode(), "resize");
+    assert!(!comp.state().keybinds.quasi_active);
+    // Releasing Mod4 must stay in latched Resize mode!
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(290),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "resize");
+    assert!(comp.state().core.workspaces[ws_id].resize_edge.is_some());
+    tap(&mut comp, KEY_ESC, 300);
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
+    tap(&mut comp, KEY_ESC, 310);
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+
+    // Same for `Mod4+v` (Visual): even tapping `l` while Mod4 is still held works, and releasing
+    // Mod4 keeps Visual mode latched.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(320),
+    );
+    tap(&mut comp, KEY_V, 330);
+    assert_eq!(comp.state().keybinds.current_mode(), "visual");
+    assert!(!comp.state().keybinds.quasi_active);
+    tap(&mut comp, KEY_L, 340);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(350),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "visual");
+    assert!(comp.state().core.workspaces[ws_id].visual_anchor.is_some());
+    tap(&mut comp, KEY_ESC, 360);
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
+    tap(&mut comp, KEY_ESC, 370);
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
 }

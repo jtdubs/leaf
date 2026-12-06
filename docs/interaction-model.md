@@ -35,9 +35,9 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
    - While `Mod4` is held (respecting `--nested-mod` in nested sessions), the compositor enters Layout mode.
    - Single-step chords (`Mod4+l`, `Mod4+1`, `Mod4+x`) and multi-step sequences (hold `Mod4`, tap `u` → `Space` → `l` → `s`, release `Mod4`) work identically.
    - Releasing `Mod4` returns to Passthrough, collapsing any elevated `Split`/`TiledSlice` cursor back to its MRU leaf window and exiting any active submode, while **preserving any `Mark`**.
-3. **Latched Layout (`Esc` while holding `Mod4`)**:
-   - Pressing `Esc` while in Quasi-Layout transitions cleanly into Latched Layout mode, preserving the current selection, `navigation_depth`, submode (`Visual`/`Resize`), and `Mark`.
-   - Releasing `Mod4` afterward stays in Latched Layout mode until `Esc` steps back out (`Visual`/`Resize` → `Layout` → `Passthrough`).
+3. **Latched Layout & Submodes (`Esc`, `v`/`V`, or `z`/`Z` while holding `Mod4`)**:
+   - Pressing `Esc` while in Quasi-Layout latches Layout mode, preserving the current selection, `navigation_depth`, and `Mark`.
+   - Entering `Visual` (`v`/`V`) or `Resize` (`z`/`Z`) from Quasi-Layout also auto-latches hands-free so releasing `Mod4` stays in that submode until `Esc` steps back out (`Visual`/`Resize` → `Layout` → `Passthrough`).
 4. **Safety resets**: VT switches, `ext-session-lock-v1` activation, and config reload always reset the mode stack to Passthrough so Quasi-Layout can never get stuck.
 
 ---

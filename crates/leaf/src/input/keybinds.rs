@@ -344,7 +344,7 @@ pub fn handle_key_event(
             }
 
             let current_mode = state.keybinds.current_mode.as_str();
-            let effective_mods = if state.keybinds.quasi_active {
+            let effective_mods = if current_mode != DEFAULT_MODE {
                 quasi_mod.map_or(*modifiers, |qm| modifiers_without(modifiers, qm))
             } else {
                 *modifiers
