@@ -375,6 +375,8 @@ pub struct LeafState {
     pub output_power_dirty: bool,
     /// Set whenever input config changes on reload and needs backend device reconciliation.
     pub input_config_dirty: bool,
+    /// Set whenever `cursor` config changes on reload and requires rebuilding `CursorThemeCache`.
+    pub cursor_config_dirty: bool,
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
     /// `test`/`apply` through `DrmManager` instead of mutating virtual outputs directly.
     pub udev_backend_active: bool,
@@ -530,6 +532,7 @@ impl LeafState {
             output_config_dirty: false,
             output_power_dirty: false,
             input_config_dirty: false,
+            cursor_config_dirty: false,
             udev_backend_active: false,
             running: true,
         }

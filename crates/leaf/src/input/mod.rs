@@ -13,6 +13,7 @@ use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, Swi
 use tracing::{info, warn};
 
 use crate::config_reload;
+use crate::render::cursor;
 use crate::state::LeafState;
 
 /// Dispatch a unified [`ShellAction`] against live [`LeafState`].
@@ -145,6 +146,11 @@ pub fn spawn_command_in_dir(
     if let Some(ref leaf_socket) = state.leaf_socket {
         cmd.env("LEAF_SOCKET", leaf_socket);
     }
+    let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
+    if let Some(theme) = cursor_theme {
+        cmd.env("XCURSOR_THEME", theme);
+    }
+    cmd.env("XCURSOR_SIZE", cursor_size.to_string());
 
     match cmd.spawn() {
         Ok(mut child) => {

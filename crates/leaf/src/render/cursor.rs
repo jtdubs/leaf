@@ -2,9 +2,11 @@
 //! and cursor render element assembly (`Named`, `Surface`, `Hidden`) with `Kind::Cursor`
 //! so `DrmCompositor` can promote cursors to DRM hardware planes or composite in software.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+use leaf_config::CursorConfig;
 use leaf_core::{MonitorId, Rect};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
@@ -21,15 +23,14 @@ use smithay::utils::{
     Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
 };
 use smithay::wayland::compositor;
-use tracing::{info, warn};
-use xcursor::CursorTheme;
+use tracing::{debug, info, warn};
 use xcursor::parser::Image as XCursorImage;
 
 use crate::render::LeafRenderElement;
 use crate::render::geometry::sanitize_scale;
 use crate::state::LeafState;
 
-/// Default logical cursor size in pixels when `XCURSOR_SIZE` is unset or invalid.
+/// Default logical cursor size in pixels when both `cursor.size` and `XCURSOR_SIZE` are unset.
 pub const DEFAULT_CURSOR_SIZE: u32 = 24;
 
 /// Built-in 16x16 crisp arrow cursor bitmap (`#` = opaque black outline, `W` = opaque white fill,
@@ -101,66 +102,146 @@ pub struct CachedCursorImage {
     pub src_size: Size<i32, Buffer>,
     pub logical_size: Size<i32, Logical>,
     pub hotspot_logical: Point<f64, Logical>,
+    /// `true` when loaded from an on-disk XCursor theme file rather than the built-in 16×16 bitmap.
+    pub from_xcursor_theme: bool,
+}
+
+/// Active resolved XCursor theme name and XDG icon search paths.
+#[derive(Debug, Clone)]
+struct ResolvedCursorTheme {
+    name: String,
+    search_paths: Vec<PathBuf>,
+}
+
+impl ResolvedCursorTheme {
+    /// Locate `icon_name` in `self.name` or any transitively inherited theme (`index.theme`
+    /// `Inherits=`, supporting multiple comma/semicolon-separated entries and cycle detection).
+    fn load_icon(&self, icon_name: &str) -> Option<PathBuf> {
+        let mut visited = HashSet::new();
+        resolve_icon_in_theme(&self.name, icon_name, &self.search_paths, &mut visited)
+    }
+}
+
+/// Resolve the effective `(XCURSOR_THEME, XCURSOR_SIZE)` values to export to child processes
+/// and `dbus-update-activation-environment`, honoring KDL `cursor` config first, then existing
+/// process environment variables, then standard defaults.
+#[must_use]
+pub fn effective_cursor_env(config: &CursorConfig) -> (Option<String>, u32) {
+    let base_size = resolve_base_size(config);
+    let theme = config
+        .theme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            env::var("XCURSOR_THEME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let search_paths = collect_search_paths();
+            find_first_usable_theme(&candidate_theme_names(config), &search_paths)
+                .map(|(name, _)| name)
+        });
+    (theme, base_size)
+}
+
+fn resolve_base_size(config: &CursorConfig) -> u32 {
+    if let Some(size) = config.size {
+        return size.clamp(8, 128);
+    }
+    env::var("XCURSOR_SIZE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_CURSOR_SIZE, |s| s.clamp(8, 128))
+}
+
+fn candidate_theme_names(config: &CursorConfig) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|existing| existing == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(ref cfg_theme) = config.theme {
+        push_unique(cfg_theme);
+    }
+    if let Ok(env_theme) = env::var("XCURSOR_THEME") {
+        push_unique(&env_theme);
+    }
+    for fallback in ["default", "Adwaita", "Yaru", "DMZ-White", "DMZ-Black"] {
+        push_unique(fallback);
+    }
+    candidates
+}
+
+fn find_first_usable_theme(
+    candidates: &[String],
+    search_paths: &[PathBuf],
+) -> Option<(String, PathBuf)> {
+    for theme_name in candidates {
+        let theme = ResolvedCursorTheme {
+            name: theme_name.clone(),
+            search_paths: search_paths.to_vec(),
+        };
+        for probe in ["default", "left_ptr", "arrow", "top_left_arrow"] {
+            if let Some(path) = theme.load_icon(probe)
+                && let Ok(bytes) = fs::read(&path)
+                && xcursor::parser::parse_xcursor(&bytes).is_some()
+            {
+                return Some((theme_name.clone(), path));
+            }
+        }
+    }
+    None
 }
 
 /// Loads and caches `MemoryRenderBuffer` cursor textures per `(CursorIcon, target_px)`.
 pub struct CursorThemeCache {
-    theme: Option<CursorTheme>,
+    theme: Option<ResolvedCursorTheme>,
     base_size: u32,
     cache: HashMap<(CursorIcon, u32), CachedCursorImage>,
 }
 
 impl CursorThemeCache {
-    /// Initialize from `XCURSOR_THEME` (default `"default"`, falling back to `"Adwaita"` /
-    /// `"Yaru"` if the configured theme cannot resolve a default cursor) and `XCURSOR_SIZE`
-    /// (default `24`).
+    /// Initialize from KDL [`CursorConfig`], falling back to `XCURSOR_THEME`/`XCURSOR_SIZE`
+    /// environment variables, then `"default"` → `"Adwaita"` → `"Yaru"`.
+    #[must_use]
+    pub fn from_config(config: &CursorConfig) -> Self {
+        Self::from_config_with_search_paths(config, collect_search_paths())
+    }
+
+    /// Initialize from environment variables (`XCURSOR_THEME`, `XCURSOR_SIZE`) and standard
+    /// system defaults.
     #[must_use]
     pub fn from_env() -> Self {
-        let env_theme = env::var("XCURSOR_THEME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let base_size = env::var("XCURSOR_SIZE")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .map_or(DEFAULT_CURSOR_SIZE, |s| s.clamp(8, 128));
+        Self::from_config(&CursorConfig::default())
+    }
 
-        let mut candidate_themes: Vec<String> = Vec::new();
-        if let Some(name) = env_theme {
-            candidate_themes.push(name);
-        }
-        for fallback in ["default", "Adwaita", "Yaru"] {
-            if !candidate_themes.iter().any(|t| t == fallback) {
-                candidate_themes.push(fallback.to_string());
-            }
-        }
+    /// Initialize from [`CursorConfig`] using explicit icon `search_paths` (used by unit tests).
+    #[must_use]
+    pub fn from_config_with_search_paths(
+        config: &CursorConfig,
+        search_paths: Vec<PathBuf>,
+    ) -> Self {
+        let base_size = resolve_base_size(config);
+        let candidate_themes = candidate_theme_names(config);
 
-        let mut resolved: Option<(String, CursorTheme, String)> = None;
-        for theme_name in &candidate_themes {
-            let theme = CursorTheme::load(theme_name);
-            if let Some(path) = theme
-                .load_icon("default")
-                .or_else(|| theme.load_icon("left_ptr"))
-                && let Ok(bytes) = fs::read(&path)
-                && xcursor::parser::parse_xcursor(&bytes).is_some()
-            {
-                resolved = Some((
-                    theme_name.clone(),
-                    theme,
-                    path.to_string_lossy().into_owned(),
-                ));
-                break;
-            }
-        }
-
-        let theme = if let Some((name, theme, sample_path)) = resolved {
+        let theme = if let Some((name, sample_path)) =
+            find_first_usable_theme(&candidate_themes, &search_paths)
+        {
             info!(
-                "initialized xcursor theme '{name}' (base_size={base_size}, sample={sample_path})"
+                "initialized xcursor theme '{name}' (base_size={base_size}, sample={})",
+                sample_path.display()
             );
-            Some(theme)
+            Some(ResolvedCursorTheme { name, search_paths })
         } else {
             warn!(
-                "no usable xcursor theme found (tried {candidate_themes:?}); \
+                "no usable xcursor theme found (tried {candidate_themes:?} in {search_paths:?}); \
                  using built-in fallback cursor bitmaps"
             );
             None
@@ -184,6 +265,12 @@ impl CursorThemeCache {
         }
     }
 
+    /// Return the resolved XCursor theme name, or `None` when using built-in fallback bitmaps.
+    #[must_use]
+    pub fn theme_name(&self) -> Option<&str> {
+        self.theme.as_ref().map(|t| t.name.as_str())
+    }
+
     /// Return the configured base logical cursor size in pixels.
     #[must_use]
     pub const fn base_size(&self) -> u32 {
@@ -203,9 +290,17 @@ impl CursorThemeCache {
         let target_px = self.target_pixel_size(scale);
         let key = (icon, target_px);
         if !self.cache.contains_key(&key) {
-            let loaded = self
-                .load_from_theme(icon, target_px)
-                .unwrap_or_else(|| build_fallback_cursor_for_icon(icon, self.base_size));
+            let loaded = self.load_from_theme(icon, target_px).unwrap_or_else(|| {
+                if let Some(ref theme) = self.theme {
+                    warn!(
+                        theme = %theme.name,
+                        ?icon,
+                        target_px,
+                        "xcursor icon missing in theme; falling back to built-in bitmap"
+                    );
+                }
+                build_fallback_cursor_for_icon(icon, self.base_size)
+            });
             self.cache.insert(key, loaded);
         }
         self.cache
@@ -215,13 +310,7 @@ impl CursorThemeCache {
 
     fn load_from_theme(&self, icon: CursorIcon, target_px: u32) -> Option<CachedCursorImage> {
         let theme = self.theme.as_ref()?;
-        let mut candidates: Vec<&str> = Vec::with_capacity(4 + icon.alt_names().len());
-        candidates.push(icon.name());
-        candidates.extend_from_slice(icon.alt_names());
-        if icon != CursorIcon::Default {
-            candidates.push(CursorIcon::Default.name());
-        }
-        candidates.push("left_ptr");
+        let candidates = icon_name_candidates(icon);
 
         for name in candidates {
             let Some(path) = theme.load_icon(name) else {
@@ -236,11 +325,248 @@ impl CursorThemeCache {
             if let Some(best) = select_best_image(&images, target_px)
                 && let Some(cached) = cached_from_xcursor(best, self.base_size)
             {
+                debug!(
+                    theme = %theme.name,
+                    ?icon,
+                    matched = name,
+                    path = %path.display(),
+                    target_px,
+                    nominal_size = best.size,
+                    width = best.width,
+                    height = best.height,
+                    "loaded xcursor icon"
+                );
                 return Some(cached);
             }
         }
         None
     }
+}
+
+/// Build the ordered list of CSS and legacy X11 cursor icon names to probe for `icon`.
+fn icon_name_candidates(icon: CursorIcon) -> Vec<&'static str> {
+    let mut candidates: Vec<&'static str> = Vec::with_capacity(12);
+    let mut push_unique = |name: &'static str| {
+        if !candidates.contains(&name) {
+            candidates.push(name);
+        }
+    };
+
+    push_unique(icon.name());
+    for &alt in icon.alt_names() {
+        push_unique(alt);
+    }
+
+    // Extra CSS <-> X11 cursor name aliases covering themes that ship only legacy X11 names
+    // or only CSS names (e.g., DMZ-White, Yaru, Adwaita).
+    let extra: &[&'static str] = match icon {
+        CursorIcon::Default => &["default", "left_ptr", "arrow", "top_left_arrow"],
+        CursorIcon::EwResize | CursorIcon::ColResize => &[
+            "ew-resize",
+            "col-resize",
+            "sb_h_double_arrow",
+            "h_double_arrow",
+            "size_hor",
+            "split_h",
+        ],
+        CursorIcon::NsResize | CursorIcon::RowResize => &[
+            "ns-resize",
+            "row-resize",
+            "sb_v_double_arrow",
+            "v_double_arrow",
+            "size_ver",
+            "split_v",
+        ],
+        CursorIcon::NwseResize => &[
+            "nwse-resize",
+            "bd_double_arrow",
+            "size_fdiag",
+            "nw-resize",
+            "se-resize",
+        ],
+        CursorIcon::NeswResize => &[
+            "nesw-resize",
+            "fd_double_arrow",
+            "size_bdiag",
+            "ne-resize",
+            "sw-resize",
+        ],
+        CursorIcon::Pointer => &["pointer", "hand2", "hand", "pointing_hand"],
+        CursorIcon::Text => &["text", "xterm", "ibeam"],
+        CursorIcon::Grab => &["grab", "openhand", "hand1"],
+        CursorIcon::Grabbing => &["grabbing", "closedhand", "dnd-none"],
+        CursorIcon::Move | CursorIcon::AllScroll => {
+            &["move", "fleur", "all-scroll", "all-resize", "size_all"]
+        }
+        CursorIcon::NotAllowed | CursorIcon::NoDrop => {
+            &["not-allowed", "no-drop", "crossed_circle", "forbidden"]
+        }
+        _ => &[],
+    };
+    for &alias in extra {
+        push_unique(alias);
+    }
+
+    if icon != CursorIcon::Default {
+        push_unique("default");
+        push_unique("left_ptr");
+        push_unique("arrow");
+    }
+
+    candidates
+}
+
+/// Collect XDG and XCursor icon theme search paths, always keeping standard system directories
+/// as fallbacks even when `XDG_DATA_DIRS` or `XCURSOR_PATH` omits them in a minimal TTY session.
+fn collect_search_paths() -> Vec<PathBuf> {
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
+    let home_dir = home.as_deref().map(Path::new);
+    let mut paths = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+
+    if let Ok(xcursor_path) = env::var("XCURSOR_PATH")
+        && !xcursor_path.is_empty()
+    {
+        for entry in xcursor_path.split(':').filter(|s| !s.is_empty()) {
+            if let Some(expanded) = expand_tilde(PathBuf::from(entry), home_dir) {
+                push_unique(expanded);
+            }
+        }
+    } else {
+        if let Ok(xdg_data_home) = env::var("XDG_DATA_HOME")
+            && !xdg_data_home.is_empty()
+        {
+            if let Some(mut p) = expand_tilde(PathBuf::from(xdg_data_home), home_dir) {
+                p.push("icons");
+                push_unique(p);
+            }
+        } else if let Some(home) = home_dir {
+            push_unique(home.join(".local/share/icons"));
+        }
+
+        if let Some(home) = home_dir {
+            push_unique(home.join(".icons"));
+        }
+
+        if let Ok(xdg_data_dirs) = env::var("XDG_DATA_DIRS")
+            && !xdg_data_dirs.is_empty()
+        {
+            for entry in xdg_data_dirs.split(':').filter(|s| !s.is_empty()) {
+                if let Some(mut p) = expand_tilde(PathBuf::from(entry), home_dir) {
+                    p.push("icons");
+                    push_unique(p);
+                }
+            }
+        }
+    }
+
+    // Always append standard system fallback paths so TTY sessions with sparse or custom
+    // `XDG_DATA_DIRS` never lose `/usr/share/icons`.
+    push_unique(PathBuf::from("/usr/local/share/icons"));
+    push_unique(PathBuf::from("/usr/share/icons"));
+    push_unique(PathBuf::from("/usr/share/pixmaps"));
+    if let Some(home) = home_dir {
+        push_unique(home.join(".cursors"));
+    }
+    push_unique(PathBuf::from("/usr/share/cursors/xorg-x11"));
+
+    paths
+}
+
+fn expand_tilde(path: PathBuf, home_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut components = path.iter();
+    if components.next().is_some_and(|c| c == "~") {
+        let home = home_dir?;
+        let mut expanded = home.to_path_buf();
+        for comp in components {
+            expanded.push(comp);
+        }
+        return Some(expanded);
+    }
+    Some(path)
+}
+
+/// Parse all `Inherits=` theme names from an `index.theme` file (supporting comma, semicolon,
+/// and whitespace separators within `[Icon Theme]`).
+fn parse_index_theme_inherits(content: &str) -> Vec<String> {
+    let mut in_icon_theme_section = true;
+    let mut inherits = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_icon_theme_section = line == "[Icon Theme]";
+            continue;
+        }
+        if !in_icon_theme_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Inherits") {
+            let trimmed = rest.trim_start();
+            if let Some(values) = trimmed.strip_prefix('=') {
+                for entry in values.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+                    let name = entry.trim();
+                    if !name.is_empty() && !inherits.iter().any(|e| e == name) {
+                        inherits.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    inherits
+}
+
+fn resolve_icon_in_theme(
+    theme_name: &str,
+    icon_name: &str,
+    search_paths: &[PathBuf],
+    visited: &mut HashSet<String>,
+) -> Option<PathBuf> {
+    if !visited.insert(theme_name.to_string()) {
+        return None;
+    }
+
+    let mut inherited_themes: Vec<String> = Vec::new();
+
+    for dir in search_paths {
+        let theme_dir = dir.join(theme_name);
+        if !theme_dir.is_dir() {
+            continue;
+        }
+        let icon_path = theme_dir.join("cursors").join(icon_name);
+        if icon_path.is_file() {
+            return Some(icon_path);
+        }
+
+        let index_path = theme_dir.join("index.theme");
+        if let Ok(content) = fs::read_to_string(&index_path) {
+            for parent in parse_index_theme_inherits(&content) {
+                if !inherited_themes.iter().any(|existing| existing == &parent) {
+                    inherited_themes.push(parent);
+                }
+            }
+        }
+    }
+
+    if inherited_themes.is_empty() && theme_name != "default" {
+        inherited_themes.push("default".to_string());
+    }
+
+    for parent in inherited_themes {
+        if let Some(found) = resolve_icon_in_theme(&parent, icon_name, search_paths, visited) {
+            return Some(found);
+        }
+    }
+
+    None
 }
 
 /// Select the `xcursor` image whose nominal `size` is closest to `target_px` (with valid pixel data).
@@ -288,6 +614,7 @@ fn cached_from_xcursor(img: &XCursorImage, base_size: u32) -> Option<CachedCurso
         src_size: Size::from((w, h)),
         logical_size: Size::from((logical_w, logical_h)),
         hotspot_logical: Point::from((hotspot_x, hotspot_y)),
+        from_xcursor_theme: true,
     })
 }
 
@@ -355,6 +682,7 @@ pub fn build_fallback_cursor_for_icon(icon: CursorIcon, base_size: u32) -> Cache
         src_size: Size::from((dim_i32, dim_i32)),
         logical_size: Size::from((logical_dim, logical_dim)),
         hotspot_logical: Point::from((hot_px.0 * scale, hot_px.1 * scale)),
+        from_xcursor_theme: false,
     }
 }
 
@@ -550,5 +878,140 @@ mod tests {
         assert!(!pointer_in_monitor(left, Point::from((1920.0, 500.0))));
         assert!(pointer_in_monitor(right, Point::from((1920.0, 500.0))));
         assert!(!pointer_in_monitor(right, Point::from((1919.9, 500.0))));
+    }
+
+    /// Construct a minimal valid XCursor binary containing a single `dim x dim` ARGB8888 image.
+    fn make_synthetic_xcursor(dim: u32, xhot: u32, yhot: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // Header: magic "Xcur", header_size=16, version=0x10000, ntoc=1
+        buf.extend_from_slice(b"Xcur");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        // TOC entry: type=0xfffd0002 (IMAGE), subtype=dim, pos=28 (16 + 12)
+        buf.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        buf.extend_from_slice(&dim.to_le_bytes());
+        buf.extend_from_slice(&28u32.to_le_bytes());
+        // Image header: header_size=36, type=0xfffd0002, subtype=dim, version=1
+        buf.extend_from_slice(&36u32.to_le_bytes());
+        buf.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        buf.extend_from_slice(&dim.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        // width, height, xhot, yhot, delay
+        buf.extend_from_slice(&dim.to_le_bytes());
+        buf.extend_from_slice(&dim.to_le_bytes());
+        buf.extend_from_slice(&xhot.to_le_bytes());
+        buf.extend_from_slice(&yhot.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Pixel data (opaque white ARGB8888)
+        buf.resize(buf.len() + (dim as usize) * (dim as usize) * 4, 0xFF);
+        buf
+    }
+
+    #[test]
+    fn parse_index_theme_inherits_handles_multiple_entries_and_sections() {
+        let content = "\
+[Icon Theme]
+Name=MyTheme
+Inherits = missing-first, Adwaita; Yaru
+[Other Section]
+Inherits=ShouldBeIgnored
+";
+        assert_eq!(
+            parse_index_theme_inherits(content),
+            vec!["missing-first", "Adwaita", "Yaru"]
+        );
+    }
+
+    #[test]
+    fn theme_inheritance_and_css_x11_alias_resolution() {
+        let unique = format!(
+            "leaf-cursor-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = env::temp_dir().join(unique);
+        let child_dir = root.join("child-theme");
+        let parent_dir = root.join("parent-theme");
+        fs::create_dir_all(child_dir.join("cursors")).unwrap();
+        fs::create_dir_all(parent_dir.join("cursors")).unwrap();
+
+        // Child inherits from a non-existent theme first, then `parent-theme` (testing multi-entry
+        // Inherits= parsing which `xcursor-0.3` drops after the first entry).
+        fs::write(
+            child_dir.join("index.theme"),
+            "[Icon Theme]\nName=Child\nInherits=nonexistent-base,parent-theme\n",
+        )
+        .unwrap();
+        // Parent cycles back to child to verify cycle protection.
+        fs::write(
+            parent_dir.join("index.theme"),
+            "[Icon Theme]\nName=Parent\nInherits=child-theme\n",
+        )
+        .unwrap();
+
+        let xcur_24 = make_synthetic_xcursor(24, 2, 3);
+        // Only legacy X11 names exist in `parent-theme`.
+        fs::write(parent_dir.join("cursors").join("left_ptr"), &xcur_24).unwrap();
+        fs::write(
+            parent_dir.join("cursors").join("sb_h_double_arrow"),
+            &xcur_24,
+        )
+        .unwrap();
+        fs::write(
+            parent_dir.join("cursors").join("sb_v_double_arrow"),
+            &xcur_24,
+        )
+        .unwrap();
+
+        let cfg = CursorConfig {
+            theme: Some("child-theme".to_string()),
+            size: Some(24),
+        };
+        let mut cache = CursorThemeCache::from_config_with_search_paths(&cfg, vec![root.clone()]);
+        assert_eq!(cache.theme_name(), Some("child-theme"));
+
+        let def = cache.get_or_load(CursorIcon::Default, 1.0);
+        assert!(def.from_xcursor_theme);
+        assert_eq!(def.src_size, Size::from((24, 24)));
+
+        let ew = cache.get_or_load(CursorIcon::EwResize, 1.0);
+        assert!(ew.from_xcursor_theme);
+        assert_eq!(ew.src_size, Size::from((24, 24)));
+
+        let ns = cache.get_or_load(CursorIcon::NsResize, 1.0);
+        assert!(ns.from_xcursor_theme);
+        assert_eq!(ns.src_size, Size::from((24, 24)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_xcursor_theme_loads_non_fallback_when_installed() {
+        let adwaita_default = Path::new("/usr/share/icons/Adwaita/cursors/default");
+        if !adwaita_default.is_file() {
+            return;
+        }
+        let cfg = CursorConfig {
+            theme: Some("Adwaita".to_string()),
+            size: Some(24),
+        };
+        let mut cache = CursorThemeCache::from_config(&cfg);
+        assert_eq!(cache.theme_name(), Some("Adwaita"));
+
+        for icon in [
+            CursorIcon::Default,
+            CursorIcon::EwResize,
+            CursorIcon::NsResize,
+        ] {
+            let img = cache.get_or_load(icon, 1.0);
+            assert!(
+                img.from_xcursor_theme,
+                "expected {icon:?} to load from system Adwaita theme rather than fallback bitmap"
+            );
+        }
     }
 }

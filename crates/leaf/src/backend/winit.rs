@@ -121,7 +121,7 @@ pub fn run_winit(
         .get(&monitor_id)
         .expect("winit output must exist");
     let mut damage_tracker = OutputDamageTracker::from_output(winit_output);
-    let mut cursor_cache = CursorThemeCache::from_env();
+    let mut cursor_cache = CursorThemeCache::from_config(&state.config.cursor);
 
     event_loop
         .handle()
@@ -166,6 +166,10 @@ pub fn run_winit(
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
         display.dispatch_clients(&mut state)?;
         state.flush_ipc_events();
+        if state.cursor_config_dirty {
+            state.cursor_config_dirty = false;
+            cursor_cache = CursorThemeCache::from_config(&state.config.cursor);
+        }
         sync_winit_cursor(
             backend.window(),
             &state.cursor_status,

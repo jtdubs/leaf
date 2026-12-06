@@ -3648,3 +3648,61 @@ fn wlr_output_power_management_toggles_dpms_and_fails_on_output_removal() {
     pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
     assert_eq!(data.power_failed_count, 1);
 }
+
+#[test]
+fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
+    use leaf::backend::udev::surface::{OutputScanoutState, desired_vrr_enabled};
+    use leaf::config_reload;
+    use leaf::state::SessionLockState;
+    use leaf_config::{CursorConfig, VrrMode};
+    use leaf_core::CoreAction;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.create_mapped_toplevel(&mut comp, "game.app", "Game");
+
+    // Tiled (non-fullscreen): direct scanout and VRR on-demand must be inactive.
+    let tiled_scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
+    assert!(!tiled_scanout.is_unoccluded_fullscreen());
+    assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, tiled_scanout));
+
+    // Toggle fullscreen: unoccluded fullscreen enables direct scanout and VRR on-demand.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let fs_scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
+    assert!(fs_scanout.is_unoccluded_fullscreen());
+    assert!(desired_vrr_enabled(VrrMode::OnDemand, true, fs_scanout));
+    assert!(!desired_vrr_enabled(VrrMode::Off, true, fs_scanout));
+    assert!(!desired_vrr_enabled(VrrMode::OnDemand, false, fs_scanout));
+
+    // Session lock: immediately disables direct scanout and VRR on-demand.
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    let locked_scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
+    assert!(locked_scanout.session_locked);
+    assert!(!locked_scanout.is_unoccluded_fullscreen());
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        true,
+        locked_scanout
+    ));
+    comp.state_mut().session_lock = SessionLockState::Unlocked;
+
+    // Cursor config reload marks `cursor_config_dirty` iff `cursor` config changed.
+    assert!(!comp.state().cursor_config_dirty);
+    let unchanged = comp.state().config.clone();
+    config_reload::apply_config(comp.state_mut(), unchanged);
+    assert!(!comp.state().cursor_config_dirty);
+
+    let mut updated = comp.state().config.clone();
+    updated.cursor = CursorConfig {
+        theme: Some("Adwaita".to_string()),
+        size: Some(32),
+    };
+    config_reload::apply_config(comp.state_mut(), updated);
+    assert!(comp.state().cursor_config_dirty);
+    assert_eq!(comp.state().config.cursor.theme.as_deref(), Some("Adwaita"));
+    assert_eq!(comp.state().config.cursor.size, Some(32));
+}

@@ -28,6 +28,11 @@ theme {
     mode-unfocused-border "#4C566A"
 }
 
+cursor {
+    theme "Adwaita"
+    size 24
+}
+
 input {
     keyboard {
         xkb-options "caps:escape"
@@ -49,6 +54,7 @@ output "DP-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
+    vrr "on-demand"
 }
 
 output "HDMI-A-1" {

@@ -10,6 +10,7 @@ use leaf_core::{CoreEvent, MonitorId};
 use tracing::{info, warn};
 
 use crate::input::{self, keybinds};
+use crate::render::cursor;
 use crate::state::LeafState;
 
 /// Atomically reload configuration from `state.config_path`.
@@ -84,9 +85,10 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
 
     // 3. Reconcile live keyboard XKB keymap and repeat parameters if changed.
     let kb_changed = state.config.input.keyboard != new_config.input.keyboard;
+    let cursor_changed = state.config.cursor != new_config.cursor;
     let new_kb = new_config.input.keyboard.clone();
 
-    // 4. Commit the new validated config (`general`, `theme`, `input`, `outputs`, `switches`, `modes`).
+    // 4. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `switches`, `modes`).
     state.config = new_config;
 
     if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
@@ -98,10 +100,14 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
         keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
     }
 
-    // 5. Mark backend output & input reconciliation dirty so DRM/libinput backends apply
-    //    updated connector and touchpad settings on the next tick.
+    // 5. Mark backend output, input, and cursor reconciliation dirty so DRM/libinput/winit
+    //    backends apply updated connector, touchpad, and cursor theme settings on the next tick.
     state.output_config_dirty = true;
     state.input_config_dirty = true;
+    if cursor_changed {
+        state.cursor_config_dirty = true;
+        export_cursor_activation_environment(state);
+    }
 
     // 6. Reset active keybinding mode to `"default"` and clear suppressed keys.
     state.keybinds.clear_suppressed();
@@ -114,10 +120,10 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
     }
 }
 
-/// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, and (when XWayland is active)
-/// `DISPLAY=:<n>` to the D-Bus and systemd user activation environments on non-headless
-/// startup (best-effort, non-blocking) so companion services like `hyprpolkitagent` and
-/// `xdg-desktop-portal-*` connect cleanly.
+/// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`, and
+/// (when XWayland is active) `DISPLAY=:<n>` to the D-Bus and systemd user activation environments
+/// on non-headless startup (best-effort, non-blocking) so companion services like
+/// `hyprpolkitagent` and `xdg-desktop-portal-*` connect cleanly.
 ///
 /// When XWayland is not active, also clears any stale `DISPLAY` left in `systemd --user`
 /// from a prior session (when `DISPLAY` is not set in `leaf`'s own environment) and refreshes
@@ -129,36 +135,37 @@ pub fn export_session_environment(state: &LeafState) {
 
     let x11_display = state.xwayland_display.map(|n| format!(":{n}"));
     let clear_stale_display = x11_display.is_none() && env::var_os("DISPLAY").is_none();
+    let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
 
     let mut cmd = Command::new("dbus-update-activation-environment");
-    if let Some(ref display) = x11_display {
-        cmd.args([
-            "--systemd",
-            "WAYLAND_DISPLAY",
-            "XDG_CURRENT_DESKTOP",
-            "DISPLAY",
-        ])
-        .env("DISPLAY", display);
-    } else {
-        cmd.args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]);
+    let mut vars = vec!["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XCURSOR_SIZE"];
+    if cursor_theme.is_some() {
+        vars.push("XCURSOR_THEME");
     }
+    if x11_display.is_some() {
+        vars.push("DISPLAY");
+    }
+    cmd.arg("--systemd").args(&vars);
     cmd.env("WAYLAND_DISPLAY", wayland_display)
         .env("XDG_CURRENT_DESKTOP", "leaf")
+        .env("XCURSOR_SIZE", cursor_size.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(ref theme) = cursor_theme {
+        cmd.env("XCURSOR_THEME", theme);
+    }
+    if let Some(ref display) = x11_display {
+        cmd.env("DISPLAY", display);
+    }
 
     match cmd.spawn() {
         Ok(mut child) => {
-            if let Some(ref x_display) = x11_display {
-                info!(
-                    "exported WAYLAND_DISPLAY={wayland_display}, XDG_CURRENT_DESKTOP=leaf, and DISPLAY={x_display} via dbus-update-activation-environment"
-                );
-            } else {
-                info!(
-                    "exported WAYLAND_DISPLAY={wayland_display} and XDG_CURRENT_DESKTOP=leaf via dbus-update-activation-environment"
-                );
-            }
+            info!(
+                "exported session environment via dbus-update-activation-environment \
+                 (WAYLAND_DISPLAY={wayland_display}, XDG_CURRENT_DESKTOP=leaf, \
+                 DISPLAY={x11_display:?}, XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
+            );
             let _ = thread::Builder::new()
                 .name("leaf-env-sync".into())
                 .spawn(move || {
@@ -188,6 +195,41 @@ pub fn export_session_environment(state: &LeafState) {
             warn!(
                 "best-effort dbus-update-activation-environment failed (continuing startup): {err}"
             );
+        }
+    }
+}
+
+/// Best-effort export of updated `XCURSOR_THEME` and `XCURSOR_SIZE` to D-Bus/systemd after
+/// `leafctl reload` when `cursor` config changes.
+fn export_cursor_activation_environment(state: &LeafState) {
+    if state.wayland_display.is_none() {
+        return;
+    }
+    let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
+    let mut cmd = Command::new("dbus-update-activation-environment");
+    let mut vars = vec!["XCURSOR_SIZE"];
+    if cursor_theme.is_some() {
+        vars.push("XCURSOR_THEME");
+    }
+    cmd.arg("--systemd")
+        .args(&vars)
+        .env("XCURSOR_SIZE", cursor_size.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(ref theme) = cursor_theme {
+        cmd.env("XCURSOR_THEME", theme);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let _ = thread::Builder::new()
+                .name("leaf-cursor-env-sync".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => {
+            warn!("best-effort cursor env export failed: {err}");
         }
     }
 }

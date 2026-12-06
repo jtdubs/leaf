@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use leaf_core::MonitorId;
+use leaf_config::VrrMode;
+use leaf_core::{MonitorId, Rect, compute_layout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
@@ -11,17 +12,148 @@ use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::MultiRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+use smithay::desktop::{self, PopupManager};
 use smithay::reexports::drm::control::{Mode as DrmMode, connector, crtc};
-use tracing::{debug, error, warn};
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
+use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::ActiveOutputSnapshot;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
-use crate::state::LeafState;
+use crate::state::{LeafState, ManagedWindow};
 
 /// Concrete `DrmCompositor` type used for every active CRTC surface in the `udev` backend.
 pub type LeafDrmCompositor =
     DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+
+/// Snapshot of an output's fullscreen and occlusion state used to gate direct scanout and VRR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputScanoutState {
+    pub session_locked: bool,
+    pub has_fullscreen_window: bool,
+    pub has_above_fullscreen_floating: bool,
+    pub has_overlay_layer: bool,
+    pub has_override_redirect: bool,
+    pub has_fullscreen_popups: bool,
+}
+
+impl OutputScanoutState {
+    /// Returns `true` iff the output is unlocked and displays a single unoccluded fullscreen
+    /// window (no overlay layer surfaces, override-redirect windows, above-fullscreen floating
+    /// dialogs, or popups above it).
+    #[must_use]
+    pub const fn is_unoccluded_fullscreen(self) -> bool {
+        !self.session_locked
+            && self.has_fullscreen_window
+            && !self.has_above_fullscreen_floating
+            && !self.has_overlay_layer
+            && !self.has_override_redirect
+            && !self.has_fullscreen_popups
+    }
+
+    /// Inspect live [`LeafState`] for `monitor_id` to determine fullscreen direct-scanout and
+    /// VRR (`on-demand`) eligibility.
+    #[must_use]
+    pub fn from_leaf_state(state: &LeafState, monitor_id: MonitorId) -> Self {
+        if state.is_session_locked() {
+            return Self {
+                session_locked: true,
+                ..Self::default()
+            };
+        }
+
+        let Some(monitor) = state.core.monitors.get(monitor_id) else {
+            return Self::default();
+        };
+        let Some(output) = state.outputs.get(&monitor_id) else {
+            return Self::default();
+        };
+        let Some(layout) = compute_layout(&state.core, monitor_id) else {
+            return Self::default();
+        };
+        let Some((fs_wid, _)) = layout.fullscreen else {
+            return Self::default();
+        };
+
+        let has_above_fullscreen_floating = layout.floating.iter().any(|f| f.above_fullscreen);
+        let has_overlay_layer = desktop::layer_map_for_output(output)
+            .layers_on(WlrLayer::Overlay)
+            .next()
+            .is_some();
+
+        let monitor_rect = monitor.geometry;
+        let has_override_redirect = state.override_redirect_windows.iter().any(|x11| {
+            if x11.wl_surface().is_none() {
+                return false;
+            }
+            let geo = x11.geometry();
+            let r = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            rects_intersect(r, monitor_rect)
+        });
+
+        let has_fullscreen_popups = state
+            .mapped_windows
+            .get(&fs_wid)
+            .and_then(ManagedWindow::toplevel)
+            .is_some_and(|toplevel| {
+                PopupManager::popups_for_surface(toplevel.wl_surface())
+                    .next()
+                    .is_some()
+            });
+
+        Self {
+            session_locked: false,
+            has_fullscreen_window: true,
+            has_above_fullscreen_floating,
+            has_overlay_layer,
+            has_override_redirect,
+            has_fullscreen_popups,
+        }
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0
+        && a.height > 0
+        && b.width > 0
+        && b.height > 0
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
+/// Compute whether DRM Variable Refresh Rate (VRR) should be enabled for the next frame.
+#[must_use]
+pub const fn desired_vrr_enabled(
+    mode: VrrMode,
+    vrr_capable: bool,
+    scanout: OutputScanoutState,
+) -> bool {
+    if !vrr_capable {
+        return false;
+    }
+    match mode {
+        VrrMode::Off => false,
+        VrrMode::On => true,
+        VrrMode::OnDemand => scanout.is_unoccluded_fullscreen(),
+    }
+}
+
+/// Build [`FrameFlags`] for `DrmCompositor::render_frame`, enabling
+/// `ALLOW_PRIMARY_PLANE_SCANOUT` only when `allow_primary_scanout` is `true` and
+/// `ALLOW_CURSOR_PLANE_SCANOUT` only when `use_hardware_cursor` is `true`.
+#[must_use]
+pub fn compute_frame_flags(use_hardware_cursor: bool, allow_primary_scanout: bool) -> FrameFlags {
+    let mut flags = FrameFlags::empty();
+    if use_hardware_cursor {
+        flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+    }
+    if allow_primary_scanout {
+        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT;
+    }
+    flags
+}
 
 /// Per-output page-flip / vblank scheduling state machine.
 ///
@@ -91,6 +223,10 @@ pub struct DrmOutputSurface {
     /// Attempt DRM hardware cursor plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`); automatically
     /// falls back to composited software cursor rendering if cursor plane presentation fails.
     pub use_hardware_cursor: bool,
+    /// Whether the DRM connector advertises VRR (`vrr_capable`).
+    pub vrr_capable: bool,
+    /// Whether the most recently rendered frame used primary-plane direct scanout.
+    pub direct_scanout_active: bool,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
     pub dpms_on: bool,
 }
@@ -110,6 +246,34 @@ impl DrmOutputSurface {
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
     ) {
+        let scanout_state = OutputScanoutState::from_leaf_state(state, self.monitor_id);
+        let vrr_mode = state
+            .config
+            .outputs
+            .iter()
+            .find(|o| o.name == self.connector_name)
+            .map_or(VrrMode::Off, |o| o.vrr);
+        let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr_capable, scanout_state);
+        if want_vrr != self.compositor.vrr_enabled() {
+            match self.compositor.use_vrr(want_vrr) {
+                Ok(()) => {
+                    info!(
+                        output = %self.connector_name,
+                        enabled = want_vrr,
+                        ?vrr_mode,
+                        "updated DRM VRR state"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        output = %self.connector_name,
+                        enabled = want_vrr,
+                        "DrmCompositor::use_vrr failed: {err}"
+                    );
+                }
+            }
+        }
+
         let elements = render::assemble_output_elements_with_cursor(
             renderer,
             state,
@@ -117,12 +281,8 @@ impl DrmOutputSurface {
             cursor_cache,
         );
         let clear_color = render::background_clear_color(&state.config.general);
-        let sw_cursor_flags = FrameFlags::DEFAULT & !FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
-        let frame_flags = if self.use_hardware_cursor {
-            FrameFlags::DEFAULT
-        } else {
-            sw_cursor_flags
-        };
+        let allow_primary_scanout = scanout_state.is_unoccluded_fullscreen();
+        let frame_flags = compute_frame_flags(self.use_hardware_cursor, allow_primary_scanout);
 
         let render_result = match self.compositor.render_frame(
             renderer,
@@ -131,6 +291,50 @@ impl DrmOutputSurface {
             frame_flags,
         ) {
             Ok(res) => res,
+            Err(err) if allow_primary_scanout => {
+                debug!(
+                    output = %self.connector_name,
+                    "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
+                     falling back to GL compositing"
+                );
+                let gl_flags = compute_frame_flags(self.use_hardware_cursor, false);
+                match self
+                    .compositor
+                    .render_frame(renderer, &elements, clear_color, gl_flags)
+                {
+                    Ok(res) => res,
+                    Err(gl_err) if self.use_hardware_cursor => {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame with hardware cursor plane failed ({gl_err}); \
+                             falling back to software cursor compositing"
+                        );
+                        self.use_hardware_cursor = false;
+                        match self.compositor.render_frame(
+                            renderer,
+                            &elements,
+                            clear_color,
+                            FrameFlags::empty(),
+                        ) {
+                            Ok(res) => res,
+                            Err(sw_err) => {
+                                warn!(
+                                    output = %self.connector_name,
+                                    "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Err(gl_err) => {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame failed after GL compositing fallback: {gl_err}"
+                        );
+                        return;
+                    }
+                }
+            }
             Err(err) if self.use_hardware_cursor => {
                 warn!(
                     output = %self.connector_name,
@@ -142,7 +346,7 @@ impl DrmOutputSurface {
                     renderer,
                     &elements,
                     clear_color,
-                    sw_cursor_flags,
+                    FrameFlags::empty(),
                 ) {
                     Ok(res) => res,
                     Err(sw_err) => {
@@ -162,6 +366,19 @@ impl DrmOutputSurface {
                 return;
             }
         };
+
+        let scanned_out = matches!(
+            render_result.primary_element,
+            PrimaryPlaneElement::Element(_)
+        );
+        if scanned_out != self.direct_scanout_active {
+            self.direct_scanout_active = scanned_out;
+            info!(
+                output = %self.connector_name,
+                active = scanned_out,
+                "fullscreen primary-plane direct scanout state changed"
+            );
+        }
 
         // Ensure GL rendering completes before KMS scanout and before any client explicit-sync
         // release point is signaled when previous frame buffer references are dropped.
@@ -258,5 +475,74 @@ mod tests {
         let _ = vb.request_redraw();
         vb.reset();
         assert_eq!(vb, VBlankState::Idle);
+    }
+
+    #[test]
+    fn direct_scanout_and_vrr_on_demand_eligibility_predicates() {
+        let unoccluded_fs = OutputScanoutState {
+            has_fullscreen_window: true,
+            ..OutputScanoutState::default()
+        };
+        assert!(unoccluded_fs.is_unoccluded_fullscreen());
+
+        // Session lock always disables direct scanout and VRR on-demand.
+        let locked = OutputScanoutState {
+            session_locked: true,
+            ..unoccluded_fs
+        };
+        assert!(!locked.is_unoccluded_fullscreen());
+        assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, locked));
+
+        // Any occlusion (overlay layer, popup, above-fullscreen floating, override-redirect)
+        // disables direct scanout and VRR on-demand.
+        for occluded in [
+            OutputScanoutState {
+                has_above_fullscreen_floating: true,
+                ..unoccluded_fs
+            },
+            OutputScanoutState {
+                has_overlay_layer: true,
+                ..unoccluded_fs
+            },
+            OutputScanoutState {
+                has_override_redirect: true,
+                ..unoccluded_fs
+            },
+            OutputScanoutState {
+                has_fullscreen_popups: true,
+                ..unoccluded_fs
+            },
+            OutputScanoutState::default(),
+        ] {
+            assert!(!occluded.is_unoccluded_fullscreen());
+            assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, occluded));
+        }
+
+        // VRR policy matrix.
+        assert!(!desired_vrr_enabled(VrrMode::Off, true, unoccluded_fs));
+        assert!(desired_vrr_enabled(
+            VrrMode::On,
+            true,
+            OutputScanoutState::default()
+        ));
+        assert!(!desired_vrr_enabled(VrrMode::On, false, unoccluded_fs));
+        assert!(desired_vrr_enabled(VrrMode::OnDemand, true, unoccluded_fs));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            false,
+            unoccluded_fs
+        ));
+
+        // FrameFlags gating.
+        let fs_hw = compute_frame_flags(true, true);
+        assert!(fs_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(fs_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+
+        let desktop_hw = compute_frame_flags(true, false);
+        assert!(!desktop_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(desktop_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+
+        let sw_only = compute_frame_flags(false, false);
+        assert!(sw_only.is_empty());
     }
 }

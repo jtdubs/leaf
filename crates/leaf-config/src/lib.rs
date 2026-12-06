@@ -11,9 +11,10 @@ pub use leaf_ipc;
 pub use miette;
 pub use parser::{load_from_path, parse_and_validate};
 pub use schema::{
-    Color, ColorParseError, Config, GeneralConfig, InputConfig, KeyChord, KeyChordParseError,
-    Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode, OutputModeParseError,
-    OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, WorkspaceConfig,
+    Color, ColorParseError, Config, CursorConfig, GeneralConfig, InputConfig, KeyChord,
+    KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
+    OutputModeParseError, OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, VrrMode,
+    WorkspaceConfig,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, SpanTable, ValidationIssue, validate_config,
@@ -83,6 +84,10 @@ mod tests {
         assert!(core_cfg.smart_gaps);
         assert!(core_cfg.smart_borders);
 
+        // Cursor
+        assert_eq!(cfg.cursor.theme.as_deref(), Some("Adwaita"));
+        assert_eq!(cfg.cursor.size, Some(24));
+
         // Input
         assert_eq!(
             cfg.input.keyboard.xkb_options.as_deref(),
@@ -97,10 +102,13 @@ mod tests {
         assert_eq!(cfg.outputs[0].name, "eDP-1");
         assert_eq!(cfg.outputs[0].position, Some(Point::new(1920, 0)));
         assert_eq!(cfg.outputs[0].scale, Some(1.5));
+        assert_eq!(cfg.outputs[0].vrr, VrrMode::Off);
         let edp_mode = cfg.outputs[0].mode.unwrap();
         assert_eq!(edp_mode.width, 2256);
         assert_eq!(edp_mode.height, 1504);
         assert!((edp_mode.refresh_hz.unwrap() - 59.999).abs() < 1e-6);
+        assert_eq!(cfg.outputs[1].name, "DP-1");
+        assert_eq!(cfg.outputs[1].vrr, VrrMode::OnDemand);
 
         // Workspaces
         assert_eq!(cfg.workspaces.len(), 2);
@@ -335,5 +343,74 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains("quasi-mode references unknown mode"))
         );
+    }
+
+    #[test]
+    fn parse_and_validate_cursor_and_vrr_options() {
+        let cfg = parse_and_validate(
+            "cursor-vrr.kdl",
+            r#"
+            cursor {
+                theme "Yaru"
+                size 32
+            }
+            output "DP-1" {
+                vrr "on-demand"
+            }
+            output "DP-2" {
+                vrr "on"
+            }
+            output "HDMI-A-1" {
+                vrr "off"
+            }
+            output "eDP-1" {
+                scale 1.5
+            }
+            "#,
+        )
+        .expect("valid cursor and vrr config should parse");
+
+        assert_eq!(cfg.cursor.theme.as_deref(), Some("Yaru"));
+        assert_eq!(cfg.cursor.size, Some(32));
+        assert_eq!(cfg.outputs[0].vrr, VrrMode::OnDemand);
+        assert_eq!(cfg.outputs[1].vrr, VrrMode::On);
+        assert_eq!(cfg.outputs[2].vrr, VrrMode::Off);
+        assert_eq!(cfg.outputs[3].vrr, VrrMode::Off);
+    }
+
+    #[test]
+    fn reject_invalid_cursor_and_vrr_values() {
+        let err = parse_and_validate(
+            "bad-cursor-vrr.kdl",
+            r#"
+            cursor {
+                theme "   "
+                size 4
+            }
+            output "DP-1" {
+                vrr "always"
+            }
+            "#,
+        )
+        .unwrap_err();
+
+        let ConfigError::Validation { errors, .. } = err else {
+            panic!("expected validation error, got {err:?}");
+        };
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("cursor theme")));
+        assert!(messages.iter().any(|m| m.contains("cursor size")));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("unknown output vrr mode"))
+        );
+
+        // Negative cursor size is also rejected clearly.
+        let neg_err = parse_and_validate("neg-cursor.kdl", "cursor { size -12 }").unwrap_err();
+        let ConfigError::Validation { errors, .. } = neg_err else {
+            panic!("expected validation error, got {neg_err:?}");
+        };
+        assert!(errors.iter().any(|e| e.message.contains("cursor size")));
     }
 }

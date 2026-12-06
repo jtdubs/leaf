@@ -10,13 +10,14 @@ use std::time::Duration;
 use std::{env, mem};
 
 use calloop::{LoopHandle, RegistrationToken};
+use leaf_config::CursorConfig;
 use leaf_core::MonitorId;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, VrrSupport};
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::GpuManager;
@@ -39,7 +40,7 @@ use crate::backend::output_config::{
     RuntimeOutputOverride,
 };
 use crate::backend::udev::UdevLoopEvent;
-use crate::backend::udev::surface::{DrmOutputSurface, VBlankState};
+use crate::backend::udev::surface::{DrmOutputSurface, LeafDrmCompositor, VBlankState};
 use crate::handlers::output_management::{self, OutputHeadState, PendingOutputConfig};
 use crate::handlers::screencopy;
 use crate::render::cursor::CursorThemeCache;
@@ -90,7 +91,7 @@ pub struct DrmManager {
 
 impl DrmManager {
     /// Create a new [`DrmManager`] anchored on `primary_gpu`.
-    pub fn new(primary_gpu: DrmNode) -> Result<Self, Box<dyn Error>> {
+    pub fn new(primary_gpu: DrmNode, cursor_config: &CursorConfig) -> Result<Self, Box<dyn Error>> {
         let gpus = GpuManager::new(GbmGlesBackend::default())?;
         Ok(Self {
             primary_gpu,
@@ -99,8 +100,13 @@ impl DrmManager {
             devices: HashMap::new(),
             monitor_to_crtc: HashMap::new(),
             dmabuf_initialized: false,
-            cursor_cache: CursorThemeCache::from_env(),
+            cursor_cache: CursorThemeCache::from_config(cursor_config),
         })
+    }
+
+    /// Rebuild the cached XCursor theme textures after a live `cursor` config reload.
+    pub fn rebuild_cursor_cache(&mut self, cursor_config: &CursorConfig) {
+        self.cursor_cache = CursorThemeCache::from_config(cursor_config);
     }
 
     /// Open a DRM device via `libseat`, initialize GBM/EGL/GlesRenderer, register its
@@ -430,6 +436,8 @@ impl DrmManager {
                     surface.drm_mode = new_drm_mode;
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
+                    surface.vrr_capable =
+                        query_vrr_capable(&surface.compositor, surface.connector, &resolved.name);
                     applied_mode = resolved.mode;
                 }
             }
@@ -547,8 +555,10 @@ impl DrmManager {
             }
         };
 
+        let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
+
         info!(
-            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?})",
+            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable})",
             resolved.name,
             resolved.mode.width,
             resolved.mode.height,
@@ -574,6 +584,8 @@ impl DrmManager {
             },
             drm_mode,
             use_hardware_cursor: env::var_os("LEAF_NO_HW_CURSOR").is_none(),
+            vrr_capable,
+            direct_scanout_active: false,
             dpms_on: true,
         };
 
@@ -1183,5 +1195,31 @@ fn map_drm_subpixel(subpixel: connector::SubPixel) -> Subpixel {
         connector::SubPixel::VerticalBgr => Subpixel::VerticalBgr,
         connector::SubPixel::None => Subpixel::None,
         _ => Subpixel::Unknown,
+    }
+}
+
+/// Query whether a DRM connector advertises VRR (`vrr_capable`) on `compositor`.
+fn query_vrr_capable(
+    compositor: &LeafDrmCompositor,
+    connector: connector::Handle,
+    output_name: &str,
+) -> bool {
+    match compositor.vrr_supported(connector) {
+        Ok(support @ (VrrSupport::Supported | VrrSupport::RequiresModeset)) => {
+            debug!(
+                output = %output_name,
+                ?support,
+                "DRM connector supports Variable Refresh Rate"
+            );
+            true
+        }
+        Ok(VrrSupport::NotSupported) => false,
+        Err(err) => {
+            debug!(
+                output = %output_name,
+                "vrr_supported query failed (treating as unsupported): {err}"
+            );
+            false
+        }
     }
 }

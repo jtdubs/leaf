@@ -13,9 +13,9 @@ use leaf_ipc::ShellAction;
 use miette::{NamedSource, SourceSpan};
 
 use crate::schema::{
-    Color, Config, GeneralConfig, InputConfig, KeyChord, Keybind, KeyboardConfig, ModeConfig,
-    Modifier, OutputConfig, OutputMode, OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig,
-    WorkspaceConfig,
+    Color, Config, CursorConfig, GeneralConfig, InputConfig, KeyChord, Keybind, KeyboardConfig,
+    ModeConfig, Modifier, OutputConfig, OutputMode, OutputTransform, SwitchConfig, ThemeConfig,
+    TouchpadConfig, VrrMode, WorkspaceConfig,
 };
 use crate::validate::{
     ConfigError, OutputSpans, SpanTable, ValidationIssue, WindowRuleSpans, validate_config,
@@ -89,6 +89,7 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
         match node.name().value() {
             "general" => parse_general(node, &mut config.general, ctx),
             "theme" => parse_theme(node, &mut config.theme, ctx),
+            "cursor" => parse_cursor(node, &mut config.cursor, ctx),
             "input" => parse_input(node, &mut config.input, ctx),
             "output" => {
                 if let Some((out_cfg, out_spans)) = parse_output(node, ctx) {
@@ -341,6 +342,44 @@ fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
     }
 }
 
+fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "cursor", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "theme" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    cursor.theme = Some(s.to_string());
+                    ctx.spans.cursor_theme = Some(span);
+                }
+            }
+            "size" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    if let Ok(sz) = u32::try_from(v) {
+                        cursor.size = Some(sz);
+                        ctx.spans.cursor_size = Some(span);
+                    } else {
+                        ctx.error_with_help(
+                            format!("cursor size must be within 8..=128 (got {v})"),
+                            "expected positive integer between 8 and 128",
+                            span,
+                            "set a positive cursor size such as 24 or 32",
+                        );
+                    }
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `cursor` block"),
+                    "unknown cursor option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
 fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut ParseCtx) {
     let Some(children) = expect_children(node, "input", ctx) else {
         return;
@@ -524,6 +563,19 @@ fn parse_output(node: &KdlNode, ctx: &mut ParseCtx) -> Option<(OutputConfig, Out
                                 "invalid transform",
                                 span,
                                 "expected one of: normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270",
+                            ),
+                        }
+                    }
+                }
+                "vrr" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        match VrrMode::parse(s) {
+                            Some(vrr) => cfg.vrr = vrr,
+                            None => ctx.error_with_help(
+                                format!("unknown output vrr mode '{s}'"),
+                                "invalid vrr mode",
+                                span,
+                                "expected one of: off, on, on-demand",
                             ),
                         }
                     }

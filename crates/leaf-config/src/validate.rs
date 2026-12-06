@@ -92,6 +92,8 @@ pub struct SpanTable {
     pub quasi_mode: Option<SourceSpan>,
     pub default_floating_size: Option<SourceSpan>,
     pub border_width: Option<SourceSpan>,
+    pub cursor_theme: Option<SourceSpan>,
+    pub cursor_size: Option<SourceSpan>,
     pub repeat_delay: Option<SourceSpan>,
     pub repeat_rate: Option<SourceSpan>,
     pub accel_speed: Option<SourceSpan>,
@@ -189,6 +191,28 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             ),
             "must be >= 0",
             spans.border_width.unwrap_or(fallback_span),
+            None,
+        ));
+    }
+
+    // Cursor bounds.
+    if let Some(theme) = &config.cursor.theme
+        && theme.trim().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            "cursor theme name cannot be empty",
+            "empty cursor theme",
+            spans.cursor_theme.unwrap_or(fallback_span),
+            None,
+        ));
+    }
+    if let Some(size) = config.cursor.size
+        && !(8..=128).contains(&size)
+    {
+        issues.push(ValidationIssue::new(
+            format!("cursor size must be within 8..=128 (got {size})"),
+            "expected value between 8 and 128",
+            spans.cursor_size.unwrap_or(fallback_span),
             None,
         ));
     }

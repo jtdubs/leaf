@@ -385,6 +385,35 @@ impl OutputTransform {
     }
 }
 
+/// Variable Refresh Rate (Adaptive Sync) policy for an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VrrMode {
+    #[default]
+    Off,
+    On,
+    OnDemand,
+}
+
+impl VrrMode {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            "on-demand" => Some(Self::OnDemand),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative cursor theme and logical base size configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorConfig {
+    pub theme: Option<String>,
+    pub size: Option<u32>,
+}
+
 /// Declarative per-output configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputConfig {
@@ -394,6 +423,7 @@ pub struct OutputConfig {
     pub scale: Option<f64>,
     pub enabled: bool,
     pub transform: OutputTransform,
+    pub vrr: VrrMode,
 }
 
 impl OutputConfig {
@@ -406,6 +436,7 @@ impl OutputConfig {
             scale: None,
             enabled: true,
             transform: OutputTransform::Normal,
+            vrr: VrrMode::Off,
         }
     }
 }
@@ -429,6 +460,7 @@ pub struct SwitchConfig {
 pub struct Config {
     pub general: GeneralConfig,
     pub theme: ThemeConfig,
+    pub cursor: CursorConfig,
     pub input: InputConfig,
     pub outputs: Vec<OutputConfig>,
     pub workspaces: Vec<WorkspaceConfig>,
@@ -452,6 +484,7 @@ impl Default for Config {
         Self {
             general: GeneralConfig::default(),
             theme: ThemeConfig::default(),
+            cursor: CursorConfig::default(),
             input: InputConfig::default(),
             outputs: Vec::new(),
             workspaces: Vec::new(),

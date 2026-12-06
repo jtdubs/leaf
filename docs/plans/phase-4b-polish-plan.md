@@ -26,7 +26,7 @@ Operational work plan for the high-ROI display, gaming, and desktop-polish items
   - **Verification Tier**: Tier 3: Bare-Metal TTY / Hardware Gate (`just presubmit` + Tier 2 headless tests + live `kanshi`/`wdisplays`/`wlopm` check on TTY).
   - **Suggested Worktree Name**: `.worktrees/phase4b-output-management`
 
-- [ ] **Batch 2: Fullscreen Direct Scanout, VRR (`on-demand`), & KDL `cursor` Theme Fix**
+- [x] **Batch 2: Fullscreen Direct Scanout, VRR (`on-demand`), & KDL `cursor` Theme Fix**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/schema.rs`, `parser.rs`, `validate.rs`, `tests/fixtures/daily-driver.kdl`:
       - Add `vrr "off" | "on" | "on-demand"` option to `output "<name>"` blocks (default `"off"`).

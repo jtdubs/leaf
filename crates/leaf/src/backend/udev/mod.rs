@@ -155,7 +155,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
     let primary_gpu_node = resolve_primary_gpu(&seat_name, &initial_devices)?;
     info!("selected primary GPU node: {primary_gpu_node}");
 
-    let mut drm_manager = DrmManager::new(primary_gpu_node)?;
+    let mut drm_manager = DrmManager::new(primary_gpu_node, &state.config.cursor)?;
 
     // Open primary GPU first so `zwp_linux_dmabuf_v1` feedback anchors on it.
     for (node, path) in &initial_devices {
@@ -335,6 +335,12 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         if state.input_config_dirty {
             state.input_config_dirty = false;
             device_tracker.apply_touchpad_config(&state.config.input.touchpad);
+        }
+
+        // Rebuild xcursor theme cache on live reload.
+        if state.cursor_config_dirty {
+            state.cursor_config_dirty = false;
+            drm_manager.rebuild_cursor_cache(&state.config.cursor);
         }
 
         // Reconcile outputs on live reload or `OutputEnable` / `OutputDisable` (e.g. lid switch)
