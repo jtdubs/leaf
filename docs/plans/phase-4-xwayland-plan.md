@@ -8,7 +8,7 @@ Operational work plan for the XWayland portion of **Phase 4** of [docs/roadmap.m
 
 ---
 
-- [ ] **Batch 1: XWayland Server, `ManagedWindow` Adapter, Override-Redirect Popups & X11 Clipboard Sync**
+- [x] **Batch 1: XWayland Server, `ManagedWindow` Adapter, Override-Redirect Popups & X11 Clipboard Sync**
   - **Scope & Primary Files**:
     - `Cargo.toml`: Enable Smithay `"xwayland"` feature.
     - `crates/leaf/src/state.rs`:

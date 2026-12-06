@@ -14,6 +14,7 @@ use smithay::wayland::dmabuf;
 use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
 use smithay::wayland::fractional_scale::{self, FractionalScaleHandler};
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::xwayland::XWaylandClientData;
 
 use crate::handlers::{layer_shell, session_lock, xdg_shell};
 use crate::state::{ClientState, LeafState};
@@ -24,6 +25,9 @@ impl CompositorHandler for LeafState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(state) = client.get_data::<XWaylandClientData>() {
+            return &state.compositor_state;
+        }
         &client
             .get_data::<ClientState>()
             .expect("ClientState missing from Wayland client")

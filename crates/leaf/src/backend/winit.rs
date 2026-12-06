@@ -103,17 +103,23 @@ pub fn run_winit(
             serial_number: "unknown".into(),
         },
     );
+    state.redraw_requested.insert(monitor_id);
+
+    // Eagerly spawn rootless XWayland so `DISPLAY=:<n>` is available to D-Bus/systemd and
+    // `spawn-at-startup` commands.
+    if let Err(err) = state.start_xwayland() {
+        warn!("failed to start XWayland (continuing without X11 support): {err}");
+    }
+
+    // Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`) and
+    // launch `spawn-at-startup` commands once Wayland, IPC, and XWayland sockets are bound.
+    config_reload::export_session_environment(&state);
+    config_reload::run_startup_commands(&state);
+
     let winit_output = state
         .outputs
         .get(&monitor_id)
         .expect("winit output must exist");
-    state.redraw_requested.insert(monitor_id);
-
-    // Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`) and launch
-    // `spawn-at-startup` commands once both Wayland and IPC sockets are bound.
-    config_reload::export_session_environment(&state);
-    config_reload::run_startup_commands(&state);
-
     let mut damage_tracker = OutputDamageTracker::from_output(winit_output);
     let mut cursor_cache = CursorThemeCache::from_env();
 

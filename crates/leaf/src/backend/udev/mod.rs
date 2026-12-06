@@ -226,8 +226,11 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         },
     );
 
-    // 7. Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`) and launch
-    //    `spawn-at-startup` commands once Wayland, IPC, and outputs are initialized.
+    // 7. Eagerly spawn rootless XWayland, export session environment (`WAYLAND_DISPLAY`,
+    //    `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`), and launch `spawn-at-startup` commands.
+    if let Err(err) = state.start_xwayland() {
+        warn!("failed to start XWayland (continuing without X11 support): {err}");
+    }
     config_reload::export_session_environment(&state);
     config_reload::run_startup_commands(&state);
 

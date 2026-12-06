@@ -17,7 +17,7 @@ use smithay::wayland::shell::xdg::{
 use tracing::warn;
 
 use crate::input::pointer;
-use crate::state::{LeafState, PendingToplevel};
+use crate::state::{LeafState, ManagedWindow, PendingToplevel};
 
 impl XdgShellHandler for LeafState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -193,7 +193,9 @@ pub fn handle_surface_commit(
             if let Some(pending) = state.pending_toplevels.get_mut(&surface_id) {
                 pending.core_window_id = Some(win_id);
             }
-            state.mapped_windows.insert(win_id, toplevel.clone());
+            state
+                .mapped_windows
+                .insert(win_id, ManagedWindow::Wayland(toplevel.clone()));
             state.surface_to_window.insert(surface_id.clone(), win_id);
             state.execute_effects(effects);
             if !toplevel.is_initial_configure_sent() {

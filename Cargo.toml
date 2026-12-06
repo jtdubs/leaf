@@ -39,6 +39,7 @@ smithay = { git = "https://github.com/jtdubs/smithay.git", rev = "8137aa236e6d5e
     "renderer_multi",
     "wayland_frontend",
     "desktop",
+    "xwayland",
     "use_system_lib",
 ] }
 thiserror = "2"

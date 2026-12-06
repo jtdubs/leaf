@@ -12,6 +12,7 @@ pub mod selection;
 pub mod session_lock;
 pub mod syncobj;
 pub mod xdg_shell;
+pub mod xwayland;
 
 use crate::state::LeafState;
 

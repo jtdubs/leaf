@@ -11,4 +11,7 @@ pub mod state;
 
 pub use backend::headless::HeadlessCompositor;
 pub use ipc::IpcServer;
-pub use state::{ClientState, LeafState, PendingToplevel, SessionLockState, ShellFocusArbiter};
+pub use state::{
+    ClientState, KeyboardFocusTarget, LeafState, ManagedWindow, PendingToplevel, SessionLockState,
+    ShellFocusArbiter,
+};

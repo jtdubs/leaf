@@ -27,7 +27,7 @@ use tracing::{debug, warn};
 
 use crate::input::keybinds;
 use crate::render;
-use crate::state::LeafState;
+use crate::state::{LeafState, ManagedWindow};
 
 /// Linux evdev button code for primary (left) mouse button.
 pub const BTN_LEFT: u32 = 0x110;
@@ -255,6 +255,12 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
 
     // 0. `Overlay` layer sits above everything (including fullscreen & transients).
     if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Overlay, pos) {
+        return Some(hit);
+    }
+
+    // 0.5 X11 override-redirect popups/menus sit above fullscreen, floating, and tiled windows
+    // without stealing tiling focus (`window_id: None, is_popup: true`).
+    if let Some(hit) = hit_test_override_redirect(state, monitor_id, pos) {
         return Some(hit);
     }
 
@@ -507,8 +513,55 @@ fn hit_test_layer(
     None
 }
 
-/// Hit-test a window's surface tree, offsetting by `-xdg_surface.window_geometry.loc` and
-/// clipping to `content_rect`.
+/// Hit-test mapped X11 override-redirect windows (menus, tooltips, dropdowns) at global
+/// logical coordinate `pos`, returning `window_id: None` and `is_popup: true` so interacting
+/// with them never steals tiling focus.
+fn hit_test_override_redirect(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    pos: Point<f64, Logical>,
+) -> Option<HitTestResult> {
+    for x11 in state.override_redirect_windows.iter().rev() {
+        if !x11.alive() || !x11.is_mapped() {
+            continue;
+        }
+        let Some(surface) = x11.wl_surface() else {
+            continue;
+        };
+        let geo = x11.geometry();
+        let origin = Point::<f64, Logical>::from((f64::from(geo.loc.x), f64::from(geo.loc.y)));
+        let rel = pos - origin;
+        if let Some((hit_surface, hit_loc)) =
+            utils::under_from_surface_tree(&surface, rel, (0, 0), WindowSurfaceType::ALL)
+        {
+            let hit_origin = Point::from((
+                origin.x + f64::from(hit_loc.x),
+                origin.y + f64::from(hit_loc.y),
+            ));
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: None,
+                surface: Some((hit_surface, hit_origin)),
+                is_popup: true,
+                layer_surface: None,
+            });
+        }
+        let global_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
+        if rect_contains_f64(global_rect, pos) {
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: None,
+                surface: Some((surface, origin)),
+                is_popup: true,
+                layer_surface: None,
+            });
+        }
+    }
+    None
+}
+
+/// Hit-test a window's surface tree, offsetting by `-xdg_surface.window_geometry.loc` (for
+/// Wayland toplevels) and clipping to `content_rect`.
 fn hit_test_window_surface(
     state: &LeafState,
     window_id: WindowId,
@@ -518,16 +571,20 @@ fn hit_test_window_surface(
     if !rect_contains_f64(content_rect, pos) {
         return None;
     }
-    let toplevel = state.mapped_windows.get(&window_id)?;
-    let surface = toplevel.wl_surface();
-    let geo_loc = render::window_geometry_loc(surface);
+    let window = state.mapped_windows.get(&window_id)?;
+    let surface = window.wl_surface()?;
+    let geo_loc = if window.is_x11() {
+        Point::from((0, 0))
+    } else {
+        render::window_geometry_loc(&surface)
+    };
     let surface_origin = Point::<f64, Logical>::from((
         f64::from(content_rect.x - geo_loc.x),
         f64::from(content_rect.y - geo_loc.y),
     ));
     let rel = pos - surface_origin;
     if let Some((hit_surface, hit_loc)) =
-        utils::under_from_surface_tree(surface, rel, (0, 0), WindowSurfaceType::ALL)
+        utils::under_from_surface_tree(&surface, rel, (0, 0), WindowSurfaceType::ALL)
     {
         let origin = Point::from((
             surface_origin.x + f64::from(hit_loc.x),
@@ -535,9 +592,9 @@ fn hit_test_window_surface(
         ));
         return Some((hit_surface, origin));
     }
-    // Fallback to the toplevel root surface when inside `content_rect` (e.g. headless tests
+    // Fallback to the root surface when inside `content_rect` (e.g. headless tests
     // where a minimal buffer or input region is committed).
-    Some((surface.clone(), surface_origin))
+    Some((surface, surface_origin))
 }
 
 /// Hit-test unclipped `xdg_popup`s owned by `window_id` (front-to-back).
@@ -547,7 +604,9 @@ fn hit_test_window_popups(
     parent_content_rect: Rect,
     pos: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
-    let toplevel = state.mapped_windows.get(&window_id)?;
+    let ManagedWindow::Wayland(toplevel) = state.mapped_windows.get(&window_id)? else {
+        return None;
+    };
     let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
     for (popup, popup_rel_loc) in popups.into_iter().rev() {
         let popup_surface = popup.wl_surface();

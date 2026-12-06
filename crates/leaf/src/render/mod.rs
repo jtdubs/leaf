@@ -29,13 +29,13 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
-use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface};
+use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::{
     PhysicalWindowFrame, round_rect_edges_in_output, sanitize_scale, surface_render_location,
 };
-use crate::state::LeafState;
+use crate::state::{LeafState, ManagedWindow};
 
 smithay::backend::renderer::element::render_elements! {
     /// Unified render element enum for `leaf` compositor outputs.
@@ -183,6 +183,9 @@ where
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
         push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
 
+        // 1.5 X11 override-redirect popups/menus above fullscreen & floating windows.
+        push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
+
         // 2. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
         for fl in above_fs.iter().rev() {
             let frame = PhysicalWindowFrame::from_logical(
@@ -261,8 +264,9 @@ where
 
     // Case B: Normal (non-fullscreen) composition.
 
-    // 1. `Overlay` and `Top` layers (and their popups) above all workspace windows.
+    // 1. `Overlay` layer, X11 override-redirect popups/menus, and `Top` layer above workspace windows.
     push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+    push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
     push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
 
     // 2. Unclipped popups for floating windows (topmost floating window first).
@@ -674,8 +678,19 @@ pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, ela
     }
 
     for wid in visible_windows_on_monitor(state, monitor_id) {
-        if let Some(toplevel) = state.mapped_windows.get(&wid) {
-            send_toplevel_frames(toplevel, output, elapsed);
+        if let Some(window) = state.mapped_windows.get(&wid) {
+            send_window_frames(window, output, elapsed);
+        }
+    }
+
+    for x11 in &state.override_redirect_windows {
+        if x11.alive()
+            && x11.is_mapped()
+            && let Some(surface) = x11.wl_surface()
+        {
+            send_frames_surface_tree(&surface, output, elapsed, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
         }
     }
 
@@ -721,48 +736,56 @@ pub fn send_fallback_frame_callbacks(
         }
     }
 
-    for (&wid, toplevel) in &state.mapped_windows {
+    for (&wid, window) in &state.mapped_windows {
         let throttle = if visible_on_active.contains(&wid) {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(16)
         };
-        send_toplevel_frames_throttled(toplevel, fallback_output, elapsed, throttle);
+        send_window_frames_throttled(window, fallback_output, elapsed, throttle);
     }
 }
 
-fn send_toplevel_frames(toplevel: &ToplevelSurface, output: &Output, elapsed: Duration) {
-    let surface = toplevel.wl_surface();
-    send_frames_surface_tree(surface, output, elapsed, Some(Duration::ZERO), |_, _| {
+fn send_window_frames(window: &ManagedWindow, output: &Output, elapsed: Duration) {
+    let Some(surface) = window.wl_surface() else {
+        return;
+    };
+    send_frames_surface_tree(&surface, output, elapsed, Some(Duration::ZERO), |_, _| {
         Some(output.clone())
     });
-    for (popup, _) in PopupManager::popups_for_surface(surface) {
-        send_frames_surface_tree(
-            popup.wl_surface(),
-            output,
-            elapsed,
-            Some(Duration::ZERO),
-            |_, _| Some(output.clone()),
-        );
+    if window.toplevel().is_some() {
+        for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            send_frames_surface_tree(
+                popup.wl_surface(),
+                output,
+                elapsed,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
     }
 }
 
-fn send_toplevel_frames_throttled(
-    toplevel: &ToplevelSurface,
+fn send_window_frames_throttled(
+    window: &ManagedWindow,
     output: &Output,
     elapsed: Duration,
     throttle: Duration,
 ) {
-    let surface = toplevel.wl_surface();
-    send_frames_surface_tree(surface, output, elapsed, Some(throttle), |_, _| None);
-    for (popup, _) in PopupManager::popups_for_surface(surface) {
-        send_frames_surface_tree(
-            popup.wl_surface(),
-            output,
-            elapsed,
-            Some(throttle),
-            |_, _| None,
-        );
+    let Some(surface) = window.wl_surface() else {
+        return;
+    };
+    send_frames_surface_tree(&surface, output, elapsed, Some(throttle), |_, _| None);
+    if window.toplevel().is_some() {
+        for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            send_frames_surface_tree(
+                popup.wl_surface(),
+                output,
+                elapsed,
+                Some(throttle),
+                |_, _| None,
+            );
+        }
     }
 }
 
@@ -847,7 +870,10 @@ fn push_window_elements<R>(
         push_border_strips(frame, output_phys_bounds, color, out);
     }
 
-    let Some(toplevel) = state.mapped_windows.get(&window_id) else {
+    let Some(window) = state.mapped_windows.get(&window_id) else {
+        return;
+    };
+    let Some(surface) = window.wl_surface() else {
         return;
     };
     let Some(clip_rect) = frame.content_phys.intersection(output_phys_bounds) else {
@@ -857,13 +883,16 @@ fn push_window_elements<R>(
         return;
     }
 
-    let surface = toplevel.wl_surface();
-    let geo_loc = window_geometry_loc(surface);
+    let geo_loc = if window.is_x11() {
+        Point::from((0, 0))
+    } else {
+        window_geometry_loc(&surface)
+    };
     let render_loc = surface_render_location(frame.content_phys.loc, geo_loc, scale);
 
     let surface_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
         renderer,
-        surface,
+        &surface,
         render_loc,
         Scale::from(scale),
         1.0,
@@ -874,6 +903,45 @@ fn push_window_elements<R>(
         if let Some(cropped) = CropRenderElement::from_element(elem, Scale::from(scale), clip_rect)
         {
             out.push(LeafRenderElement::CroppedSurface(cropped));
+        }
+    }
+}
+
+/// Emit unclipped render elements for mapped X11 override-redirect windows (menus, tooltips,
+/// dropdowns) at their self-requested global logical X11 coordinates.
+fn push_override_redirect_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    output_origin: (i32, i32),
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    for x11 in state.override_redirect_windows.iter().rev() {
+        if !x11.alive() || !x11.is_mapped() {
+            continue;
+        }
+        let Some(surface) = x11.wl_surface() else {
+            continue;
+        };
+        let geo = x11.geometry();
+        let render_loc = Point::from((
+            (f64::from(geo.loc.x - output_origin.0) * scale).round() as i32,
+            (f64::from(geo.loc.y - output_origin.1) * scale).round() as i32,
+        ));
+        let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
+            render_elements_from_surface_tree(
+                renderer,
+                &surface,
+                render_loc,
+                Scale::from(scale),
+                1.0,
+                Kind::Unspecified,
+            );
+        for elem in surface_elements {
+            out.push(LeafRenderElement::Surface(elem));
         }
     }
 }
@@ -940,7 +1008,7 @@ fn push_window_popups<R>(
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
-    let Some(toplevel) = state.mapped_windows.get(&window_id) else {
+    let Some(ManagedWindow::Wayland(toplevel)) = state.mapped_windows.get(&window_id) else {
         return;
     };
     push_surface_popups(

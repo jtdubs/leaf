@@ -139,6 +139,9 @@ pub fn spawn_command_in_dir(
         cmd.env("WAYLAND_DISPLAY", wayland_display);
         cmd.env("XDG_CURRENT_DESKTOP", "leaf");
     }
+    if let Some(xwayland_display) = state.xwayland_display {
+        cmd.env("DISPLAY", format!(":{xwayland_display}"));
+    }
     if let Some(ref leaf_socket) = state.leaf_socket {
         cmd.env("LEAF_SOCKET", leaf_socket);
     }

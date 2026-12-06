@@ -29,8 +29,8 @@ use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{IsAlive, SERIAL_COUNTER, Serial, Transform};
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+use smithay::utils::{IsAlive, Rectangle, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{self, CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -51,11 +51,14 @@ use smithay::wayland::shell::xdg::{Configure, ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::XdgActivationState;
+use smithay::wayland::xwayland_shell::XWaylandShellState;
+use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
 
 use crate::backend::output_config;
 use crate::handlers::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
+use crate::handlers::xwayland;
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, PointerGrab, PointerState};
@@ -106,6 +109,90 @@ pub enum SessionLockState {
     LockedClientDied,
 }
 
+/// Shell-level window surface adapter bridging Wayland `xdg_toplevel` and XWayland `X11Surface`.
+///
+/// `leaf-core` never sees this type; it tracks opaque [`WindowId`]s only.
+#[derive(Debug, Clone)]
+pub enum ManagedWindow {
+    Wayland(ToplevelSurface),
+    X11(Box<X11Surface>),
+}
+
+impl ManagedWindow {
+    /// Return the backing `wl_surface`, if currently associated.
+    ///
+    /// Wayland toplevels always have a `wl_surface`; X11 windows have `Some(surface)` once
+    /// XWayland associates the `xwayland_surface_v1` serial.
+    #[must_use]
+    pub fn wl_surface(&self) -> Option<WlSurface> {
+        match self {
+            Self::Wayland(toplevel) => Some(toplevel.wl_surface().clone()),
+            Self::X11(x11) => x11.wl_surface(),
+        }
+    }
+
+    /// Request the client to close gracefully (`xdg_toplevel.close` or `WM_DELETE_WINDOW`).
+    pub fn send_close(&self) {
+        match self {
+            Self::Wayland(toplevel) => toplevel.send_close(),
+            Self::X11(x11) => {
+                if let Err(err) = x11.close() {
+                    warn!("failed to send X11 close request: {err}");
+                }
+            }
+        }
+    }
+
+    /// Return the inner Wayland `ToplevelSurface` if this is a native Wayland window.
+    #[must_use]
+    pub fn toplevel(&self) -> Option<&ToplevelSurface> {
+        match self {
+            Self::Wayland(toplevel) => Some(toplevel),
+            Self::X11(_) => None,
+        }
+    }
+
+    /// Return the inner `X11Surface` if this is an XWayland window.
+    #[must_use]
+    pub fn x11_surface(&self) -> Option<&X11Surface> {
+        match self {
+            Self::Wayland(_) => None,
+            Self::X11(x11) => Some(x11),
+        }
+    }
+
+    /// Returns `true` when this window is backed by an XWayland `X11Surface`.
+    #[must_use]
+    pub const fn is_x11(&self) -> bool {
+        matches!(self, Self::X11(_))
+    }
+
+    /// Returns `true` if the underlying protocol object is still alive.
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        match self {
+            Self::Wayland(toplevel) => toplevel.alive(),
+            Self::X11(x11) => x11.alive(),
+        }
+    }
+
+    /// Resolve the owning client process ID, if available.
+    #[must_use]
+    pub fn client_pid(&self, display_handle: &DisplayHandle) -> Option<i32> {
+        match self {
+            Self::Wayland(toplevel) => {
+                let client = toplevel.wl_surface().client()?;
+                let creds = client.get_credentials(display_handle).ok()?;
+                (creds.pid > 0).then_some(creds.pid)
+            }
+            Self::X11(x11) => x11
+                .pid()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|&pid| pid > 0),
+        }
+    }
+}
+
 /// An `xdg_toplevel` tracked before its first non-null buffer commit.
 #[derive(Debug, Clone)]
 pub struct PendingToplevel {
@@ -113,6 +200,28 @@ pub struct PendingToplevel {
     /// `None` until the client performs its initial empty commit; `Some(id)` once
     /// registered as `WindowLifecycle::Pending` in `leaf-core` and sent its initial configure.
     pub core_window_id: Option<WindowId>,
+}
+
+/// Unified keyboard focus target bridging native Wayland surfaces and XWayland windows.
+///
+/// Routing X11 windows through `KeyboardFocusTarget::X11` ensures Smithay invokes
+/// `KeyboardTarget<LeafState> for X11Surface`, which delivers `XSetInputFocus` / `WM_TAKE_FOCUS`
+/// and schedules X11 focus release on `leave`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyboardFocusTarget {
+    Wayland(WlSurface),
+    X11(Box<X11Surface>),
+}
+
+impl KeyboardFocusTarget {
+    /// Return the underlying `WlSurface`, if currently associated.
+    #[must_use]
+    pub fn wl_surface(&self) -> Option<WlSurface> {
+        match self {
+            Self::Wayland(surface) => Some(surface.clone()),
+            Self::X11(x11) => x11.wl_surface(),
+        }
+    }
 }
 
 /// Shell-level Wayland keyboard focus arbiter.
@@ -132,19 +241,23 @@ pub struct ShellFocusArbiter {
 }
 
 impl ShellFocusArbiter {
-    /// Resolve the effective Wayland keyboard focus target from all shell tiers.
+    /// Resolve the effective keyboard focus target from all shell tiers.
     #[must_use]
-    pub fn resolve(&self, core_focused_surface: Option<WlSurface>) -> Option<WlSurface> {
+    pub fn resolve(
+        &self,
+        core_focused_target: Option<KeyboardFocusTarget>,
+    ) -> Option<KeyboardFocusTarget> {
         self.session_lock_surface
             .clone()
             .or_else(|| self.popup_grab_surface.clone())
             .or_else(|| self.exclusive_layer_surface.clone())
             .or_else(|| self.on_demand_layer_surface.clone())
-            .or(core_focused_surface)
+            .map(KeyboardFocusTarget::Wayland)
+            .or(core_focused_target)
     }
 }
 
-/// Queued `xdg_toplevel` configure parameters held during interactive resize coalescing.
+/// Queued window configure parameters held during interactive resize coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingConfigure {
     pub rect: Rect,
@@ -184,7 +297,16 @@ pub struct LeafState {
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub xwayland_shell_state: XWaylandShellState,
     pub popups: PopupManager,
+
+    // XWayland runtime state
+    pub xwm: Option<X11Wm>,
+    pub xwayland_display: Option<u32>,
+    pub xwayland_client: Option<Client>,
+    pub xwayland_enabled: bool,
+    pub xwayland_respawn_attempts: u32,
+    pub override_redirect_windows: Vec<X11Surface>,
 
     // Idle inhibition & queued screencopy frames
     pub idle_inhibiting_surfaces: Vec<WlSurface>,
@@ -196,8 +318,9 @@ pub struct LeafState {
 
     // Window & surface tracking
     pub pending_toplevels: HashMap<ObjectId, PendingToplevel>,
-    pub mapped_windows: HashMap<WindowId, ToplevelSurface>,
+    pub mapped_windows: HashMap<WindowId, ManagedWindow>,
     pub surface_to_window: HashMap<ObjectId, WindowId>,
+    pub x11_window_to_window: HashMap<u32, WindowId>,
 
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
@@ -297,6 +420,7 @@ impl LeafState {
             FractionalScaleManagerState::new::<Self>(&display_handle);
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
 
         let (session_lock_ping, ping_source) =
             ping::make_ping().expect("failed to create session-lock disconnect ping");
@@ -334,7 +458,14 @@ impl LeafState {
             fractional_scale_manager_state,
             viewporter_state,
             cursor_shape_manager_state,
+            xwayland_shell_state,
             popups: PopupManager::default(),
+            xwm: None,
+            xwayland_display: None,
+            xwayland_client: None,
+            xwayland_enabled: false,
+            xwayland_respawn_attempts: 0,
+            override_redirect_windows: Vec::new(),
             idle_inhibiting_surfaces: Vec::new(),
             pending_screencopies: Vec::new(),
             session_lock: SessionLockState::Unlocked,
@@ -342,6 +473,7 @@ impl LeafState {
             pending_toplevels: HashMap::new(),
             mapped_windows: HashMap::new(),
             surface_to_window: HashMap::new(),
+            x11_window_to_window: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
@@ -367,6 +499,13 @@ impl LeafState {
             input_config_dirty: false,
             running: true,
         }
+    }
+
+    /// Spawn `/usr/bin/Xwayland` in rootless mode and attach `X11Wm` on `calloop` (non-fatal if
+    /// `Xwayland` is unavailable). Enables automatic respawn on unexpected exit.
+    pub fn start_xwayland(&mut self) -> io::Result<u32> {
+        self.xwayland_enabled = true;
+        xwayland::start_xwayland(self)
     }
 
     /// Returns `true` when `ext-session-lock-v1` is active (including `LockedClientDied`).
@@ -762,8 +901,8 @@ impl LeafState {
                     self.configure_window(id, rect, tiled, fullscreen, activated);
                 }
                 Effect::CloseWindow { id } => {
-                    if let Some(toplevel) = self.mapped_windows.get(&id) {
-                        toplevel.send_close();
+                    if let Some(window) = self.mapped_windows.get(&id) {
+                        window.send_close();
                     }
                 }
                 Effect::ReevaluateFocus => {
@@ -781,9 +920,9 @@ impl LeafState {
         ext_workspace::sync_ext_workspaces(self);
     }
 
-    /// Apply a `ConfigureWindow` effect to the corresponding `xdg_toplevel`, coalescing
-    /// intermediate configures during interactive pointer resize so at most one configure
-    /// is in flight per window.
+    /// Apply a `ConfigureWindow` effect to the corresponding managed window, coalescing
+    /// intermediate configures for Wayland toplevels during interactive pointer resize so
+    /// at most one configure is in flight per window.
     fn configure_window(
         &mut self,
         id: WindowId,
@@ -805,9 +944,9 @@ impl LeafState {
         self.send_window_configure(id, cfg);
     }
 
-    /// Send an `xdg_toplevel` configure immediately and track its serial if sent.
+    /// Send a configure immediately to a Wayland `xdg_toplevel` or XWayland `X11Surface`.
     fn send_window_configure(&mut self, id: WindowId, cfg: PendingConfigure) {
-        let Some(toplevel) = self.mapped_windows.get(&id).cloned() else {
+        let Some(window) = self.mapped_windows.get(&id).cloned() else {
             return;
         };
 
@@ -820,49 +959,91 @@ impl LeafState {
             .and_then(|mid| self.core.monitors.get(mid))
             .map(|m| m.workarea.clamp_min_one());
 
-        // Sync output membership and `wp_fractional_scale_v1` preferred scale.
-        self.sync_surface_output(toplevel.wl_surface(), host_monitor);
-
         let clamped = cfg.rect.clamp_min_one();
-        toplevel.with_pending_state(|state| {
-            state.size = Some((clamped.width, clamped.height).into());
-            state.bounds = bounds.map(|b| (b.width, b.height).into());
-            if state.decoration_mode.is_none() {
-                state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-            }
-            if cfg.tiled {
-                state.states.set(xdg_toplevel::State::TiledLeft);
-                state.states.set(xdg_toplevel::State::TiledRight);
-                state.states.set(xdg_toplevel::State::TiledTop);
-                state.states.set(xdg_toplevel::State::TiledBottom);
-            } else {
-                state.states.unset(xdg_toplevel::State::TiledLeft);
-                state.states.unset(xdg_toplevel::State::TiledRight);
-                state.states.unset(xdg_toplevel::State::TiledTop);
-                state.states.unset(xdg_toplevel::State::TiledBottom);
-            }
-            if cfg.fullscreen {
-                state.states.set(xdg_toplevel::State::Fullscreen);
-            } else {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
-            }
-            if cfg.activated {
-                state.states.set(xdg_toplevel::State::Activated);
-            } else {
-                state.states.unset(xdg_toplevel::State::Activated);
-            }
-        });
 
-        let sent_serial = if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure()
-        } else {
-            Some(toplevel.send_configure())
-        };
+        match window {
+            ManagedWindow::Wayland(toplevel) => {
+                // Sync output membership and `wp_fractional_scale_v1` preferred scale.
+                self.sync_surface_output(toplevel.wl_surface(), host_monitor);
 
-        if self.interactive_resize_active
-            && let Some(serial) = sent_serial
-        {
-            self.in_flight_configures.insert(id, serial);
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((clamped.width, clamped.height).into());
+                    state.bounds = bounds.map(|b| (b.width, b.height).into());
+                    if state.decoration_mode.is_none() {
+                        state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                    }
+                    if cfg.tiled {
+                        state.states.set(xdg_toplevel::State::TiledLeft);
+                        state.states.set(xdg_toplevel::State::TiledRight);
+                        state.states.set(xdg_toplevel::State::TiledTop);
+                        state.states.set(xdg_toplevel::State::TiledBottom);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::TiledLeft);
+                        state.states.unset(xdg_toplevel::State::TiledRight);
+                        state.states.unset(xdg_toplevel::State::TiledTop);
+                        state.states.unset(xdg_toplevel::State::TiledBottom);
+                    }
+                    if cfg.fullscreen {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                    if cfg.activated {
+                        state.states.set(xdg_toplevel::State::Activated);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Activated);
+                    }
+                });
+
+                let sent_serial = if toplevel.is_initial_configure_sent() {
+                    toplevel.send_pending_configure()
+                } else {
+                    Some(toplevel.send_configure())
+                };
+
+                if self.interactive_resize_active
+                    && let Some(serial) = sent_serial
+                {
+                    self.in_flight_configures.insert(id, serial);
+                }
+            }
+            ManagedWindow::X11(x11) => {
+                if let Some(surface) = x11.wl_surface() {
+                    self.sync_surface_output(&surface, host_monitor);
+                }
+
+                // Pass global logical coordinates so X11 popups/menus (e.g. Steam dropdowns)
+                // anchor accurately relative to their parent window.
+                let x11_rect = Rectangle::new(
+                    (clamped.x, clamped.y).into(),
+                    (clamped.width, clamped.height).into(),
+                );
+                if let Err(err) = x11.configure(x11_rect) {
+                    warn!("failed to configure X11 window {}: {err}", x11.window_id());
+                }
+                if x11.is_fullscreen() != cfg.fullscreen
+                    && let Err(err) = x11.set_fullscreen(cfg.fullscreen)
+                {
+                    warn!(
+                        "failed to update X11 fullscreen state for {}: {err}",
+                        x11.window_id()
+                    );
+                }
+                if x11.is_activated() != cfg.activated
+                    && let Err(err) = x11.set_activated(cfg.activated)
+                {
+                    warn!(
+                        "failed to update X11 activated state for {}: {err}",
+                        x11.window_id()
+                    );
+                }
+                if cfg.activated
+                    && x11.is_mapped()
+                    && let Some(xwm) = self.xwm.as_mut()
+                {
+                    let _ = xwm.raise_window(x11.as_ref());
+                }
+            }
         }
     }
 
@@ -933,18 +1114,26 @@ impl LeafState {
                 .and_then(|mid| self.outputs.get(&mid))
                 .and_then(|output| self.lock_surface_for_output(output))
                 .map(|ls| ls.wl_surface().clone());
-            self.focus_arbiter.session_lock_surface.clone()
+            self.focus_arbiter
+                .session_lock_surface
+                .clone()
+                .map(KeyboardFocusTarget::Wayland)
         } else {
             self.focus_arbiter.session_lock_surface = None;
             self.sync_layer_focus_arbiter();
 
-            let core_focused_surface = self
+            let core_focused_target = self
                 .core
                 .derived_focused_window()
                 .and_then(|wid| self.mapped_windows.get(&wid))
-                .map(|toplevel| toplevel.wl_surface().clone());
+                .map(|window| match window {
+                    ManagedWindow::Wayland(toplevel) => {
+                        KeyboardFocusTarget::Wayland(toplevel.wl_surface().clone())
+                    }
+                    ManagedWindow::X11(x11) => KeyboardFocusTarget::X11(x11.clone()),
+                });
 
-            self.focus_arbiter.resolve(core_focused_surface)
+            self.focus_arbiter.resolve(core_focused_target)
         };
 
         let Some(keyboard) = self.seat.get_keyboard() else {
@@ -954,7 +1143,10 @@ impl LeafState {
         if keyboard.current_focus() != target {
             debug!(
                 "keyboard focus changed to {:?}",
-                target.as_ref().map(Resource::id)
+                target
+                    .as_ref()
+                    .and_then(KeyboardFocusTarget::wl_surface)
+                    .map(|s| s.id())
             );
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
@@ -1001,6 +1193,14 @@ impl LeafState {
                 .iter()
                 .any(|leaf| leaf.content == LeafContent::Window(wid))
                 || layout.floating.iter().any(|f| f.window_id == wid);
+        }
+
+        if self
+            .override_redirect_windows
+            .iter()
+            .any(|x11| x11.alive() && x11.is_mapped() && x11.wl_surface().as_ref() == Some(surface))
+        {
+            return true;
         }
 
         self.outputs.values().any(|output| {
@@ -1179,26 +1379,20 @@ impl LeafState {
     }
 }
 
-/// Resolve `(cmdline, cwd)` for a mapped Wayland window via `Client::get_credentials`
+/// Resolve `(cmdline, cwd)` for a mapped Wayland or X11 window via [`ManagedWindow::client_pid`]
 /// and `/proc/<pid>/{cmdline,cwd}`, gracefully returning `(None, None)` on any error.
 fn resolve_window_spawn_info(
-    mapped_windows: &HashMap<WindowId, ToplevelSurface>,
+    mapped_windows: &HashMap<WindowId, ManagedWindow>,
     display_handle: &DisplayHandle,
     window_id: WindowId,
 ) -> (Option<Vec<String>>, Option<String>) {
-    let Some(toplevel) = mapped_windows.get(&window_id) else {
+    let Some(window) = mapped_windows.get(&window_id) else {
         return (None, None);
     };
-    let Some(client) = toplevel.wl_surface().client() else {
+    let Some(pid) = window.client_pid(display_handle) else {
         return (None, None);
     };
-    let Ok(creds) = client.get_credentials(display_handle) else {
-        return (None, None);
-    };
-    if creds.pid <= 0 {
-        return (None, None);
-    }
-    read_proc_spawn_info(creds.pid)
+    read_proc_spawn_info(pid)
 }
 
 fn read_proc_spawn_info(pid: i32) -> (Option<Vec<String>>, Option<String>) {
