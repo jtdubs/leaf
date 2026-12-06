@@ -16,6 +16,7 @@ use smithay::wayland::shell::xdg::{
 };
 use tracing::warn;
 
+use crate::handlers::pointer_constraints;
 use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingToplevel};
 
@@ -39,6 +40,7 @@ impl XdgShellHandler for LeafState {
         let id = surface.wl_surface().id();
         self.pending_toplevels.remove(&id);
         if let Some(win_id) = self.surface_to_window.remove(&id) {
+            pointer_constraints::deactivate_constraint_for_surface(self, surface.wl_surface());
             self.mapped_windows.remove(&win_id);
             self.in_flight_configures.remove(&win_id);
             self.coalesced_configures.remove(&win_id);

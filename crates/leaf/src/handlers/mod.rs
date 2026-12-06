@@ -6,6 +6,7 @@ pub mod dmabuf;
 pub mod ext_workspace;
 pub mod layer_shell;
 pub mod output;
+pub mod pointer_constraints;
 pub mod screencopy;
 pub mod seat;
 pub mod selection;

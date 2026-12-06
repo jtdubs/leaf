@@ -25,6 +25,7 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 use tracing::{debug, warn};
 
+use crate::handlers::pointer_constraints::{self, ActiveConstraint};
 use crate::input::keybinds;
 use crate::render;
 use crate::state::{LeafState, ManagedWindow};
@@ -148,6 +149,9 @@ impl HitTestResult {
 pub struct PointerState {
     /// Current pointer location in global logical coordinates.
     pub location: Point<f64, Logical>,
+    /// Last raw absolute pointer coordinate (used by `winit`/headless to compute frame-to-frame
+    /// relative deltas even when `location` is pinned by a pointer lock).
+    pub last_absolute_location: Option<Point<f64, Logical>>,
     /// Active compositor interactive grab, if any.
     pub grab: Option<PointerGrab>,
     /// Last hovered window (used to debounce `focus_follows_mouse`).
@@ -719,33 +723,25 @@ pub fn compute_drop_placement(
 
 /// Handle a relative pointer motion event from a backend (e.g. `libinput`).
 pub fn handle_pointer_motion<B: InputBackend>(state: &mut LeafState, event: B::PointerMotionEvent) {
-    let delta = event.delta();
-    let new_loc = clamp_pointer_to_outputs(
+    handle_pointer_motion_relative(state, event.delta(), event.delta_unaccel(), event.time());
+}
+
+/// Process a relative pointer motion delta (used by `libinput` backend and tests).
+pub fn handle_pointer_motion_relative(
+    state: &mut LeafState,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    time: InputTime,
+) {
+    state.pointer.last_absolute_location = None;
+    let candidate = clamp_pointer_to_outputs(
         state,
         Point::from((
             state.pointer.location.x + delta.x,
             state.pointer.location.y + delta.y,
         )),
     );
-    let time = event.time();
-    let delta_unaccel = event.delta_unaccel();
-
-    handle_pointer_motion_at(state, new_loc, time);
-
-    if state.pointer.grab.is_none()
-        && let Some(pointer) = state.seat.get_pointer()
-        && let Some(hit) = hit_test(state, new_loc)
-    {
-        pointer.relative_motion(
-            state,
-            hit.surface,
-            &RelativeMotionEvent {
-                delta,
-                delta_unaccel,
-                time,
-            },
-        );
-    }
+    handle_pointer_motion_inner(state, candidate, delta, delta_unaccel, time);
 }
 
 /// Handle an absolute pointer motion event from a backend (e.g. `winit`).
@@ -770,12 +766,29 @@ pub fn handle_pointer_motion_at(
     location: Point<f64, Logical>,
     time: InputTime,
 ) {
+    let prev = state
+        .pointer
+        .last_absolute_location
+        .unwrap_or(state.pointer.location);
+    let delta = Point::from((location.x - prev.x, location.y - prev.y));
+    state.pointer.last_absolute_location = Some(location);
+    handle_pointer_motion_inner(state, location, delta, delta, time);
+}
+
+fn handle_pointer_motion_inner(
+    state: &mut LeafState,
+    location: Point<f64, Logical>,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    time: InputTime,
+) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
-    state.pointer.location = location;
-    state.request_cursor_redraw();
 
     if state.is_session_locked() {
+        state.pointer.location = location;
+        state.request_cursor_redraw();
+        pointer_constraints::deactivate_active_constraint(state, false);
         if state.pointer.grab.is_some() {
             cancel_active_grab(state);
         }
@@ -801,9 +814,85 @@ pub fn handle_pointer_motion_at(
     }
 
     if state.pointer.grab.is_some() {
+        state.pointer.location = location;
+        state.request_cursor_redraw();
+        pointer_constraints::deactivate_active_constraint(state, false);
         update_active_grab(state, location);
         return;
     }
+
+    // Enforce active `zwp_pointer_constraints_v1` lock or confinement.
+    if let Some(active) = pointer_constraints::active_constraint(state) {
+        match active {
+            ActiveConstraint::Locked { surface, origin } => {
+                // Pointer stays pinned at `state.pointer.location`; deliver relative motion only.
+                if let Some(pointer) = state.seat.get_pointer() {
+                    pointer.relative_motion(
+                        state,
+                        Some((surface, origin)),
+                        &RelativeMotionEvent {
+                            delta,
+                            delta_unaccel,
+                            time,
+                        },
+                    );
+                    pointer.frame(state);
+                }
+                return;
+            }
+            ActiveConstraint::Confined {
+                surface,
+                origin,
+                bounds,
+                region,
+            } => {
+                let prev_local = Point::from((
+                    state.pointer.location.x - origin.x,
+                    state.pointer.location.y - origin.y,
+                ));
+                let cand_local = Point::from((location.x - origin.x, location.y - origin.y));
+                let clamped_local = pointer_constraints::clamp_confined_position(
+                    cand_local,
+                    prev_local,
+                    bounds,
+                    region.as_ref(),
+                );
+                let clamped_global = clamp_pointer_to_outputs(
+                    state,
+                    Point::from((origin.x + clamped_local.x, origin.y + clamped_local.y)),
+                );
+                state.pointer.location = clamped_global;
+                state.request_cursor_redraw();
+
+                if let Some(pointer) = state.seat.get_pointer() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    pointer.motion(
+                        state,
+                        Some((surface.clone(), origin)),
+                        &MotionEvent {
+                            location: clamped_global,
+                            serial,
+                            time,
+                        },
+                    );
+                    pointer.relative_motion(
+                        state,
+                        Some((surface, origin)),
+                        &RelativeMotionEvent {
+                            delta,
+                            delta_unaccel,
+                            time,
+                        },
+                    );
+                    pointer.frame(state);
+                }
+                return;
+            }
+        }
+    }
+
+    state.pointer.location = location;
+    state.request_cursor_redraw();
 
     // Update divider hover cursor shape.
     update_hover_cursor(state, location);
@@ -831,15 +920,27 @@ pub fn handle_pointer_motion_at(
         let under = hit.and_then(|h| h.surface);
         pointer.motion(
             state,
-            under,
+            under.clone(),
             &MotionEvent {
                 location,
                 serial,
                 time,
             },
         );
+        pointer.relative_motion(
+            state,
+            under,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                time,
+            },
+        );
         pointer.frame(state);
     }
+
+    // Activate any pending pointer constraint whose region the pointer just entered.
+    pointer_constraints::sync_pointer_constraint(state);
 }
 
 /// Handle a pointer button event from a backend.
@@ -934,6 +1035,7 @@ pub fn handle_pointer_button_raw(
                     let drag_rect = normalized_drag_rect(pos, pos);
                     let (target, preview_rect) =
                         compute_marquee_preview(state, monitor_id, drag_rect);
+                    pointer_constraints::deactivate_active_constraint(state, false);
                     state.pointer.grab = Some(PointerGrab::MarqueeSelect {
                         monitor_id,
                         start_pos: pos,
@@ -950,7 +1052,9 @@ pub fn handle_pointer_button_raw(
                 if let Some(hit) = hit_test(state, pos) {
                     if let Some(wid) = hit.window_id {
                         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-                        let _ = try_start_mod_drag(state, wid, hit.monitor_id, button, pos);
+                        if try_start_mod_drag(state, wid, hit.monitor_id, button, pos) {
+                            pointer_constraints::deactivate_active_constraint(state, false);
+                        }
                     } else if button == BTN_LEFT {
                         // Allow selecting an empty tiled receptacle in Normal / Quasi-Normal mode.
                         let _ = focus_tiled_leaf_at(state, pos);
@@ -966,6 +1070,7 @@ pub fn handle_pointer_button_raw(
             && !hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer())
             && try_start_divider_drag(state, pos)
         {
+            pointer_constraints::deactivate_active_constraint(state, false);
             state.pointer.suppressed_buttons.insert(button);
             return;
         }
@@ -1799,7 +1904,10 @@ fn rect_contains_f64(rect: Rect, pos: Point<f64, Logical>) -> bool {
     pos.x >= x && pos.x < right && pos.y >= y && pos.y < bottom
 }
 
-fn clamp_pointer_to_outputs(state: &LeafState, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+pub(crate) fn clamp_pointer_to_outputs(
+    state: &LeafState,
+    pos: Point<f64, Logical>,
+) -> Point<f64, Logical> {
     if state.core.monitors.is_empty() {
         return pos;
     }

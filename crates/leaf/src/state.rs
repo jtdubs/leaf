@@ -39,6 +39,8 @@ use smithay::wayland::fractional_scale::{self, FractionalScaleManagerState};
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
@@ -57,6 +59,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::output_config;
 use crate::handlers::ext_workspace::{self, ExtWorkspaceManagerState};
+use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::xwayland;
 use crate::input;
@@ -297,6 +300,8 @@ pub struct LeafState {
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub pointer_constraints_state: PointerConstraintsState,
+    pub relative_pointer_manager_state: RelativePointerManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub popups: PopupManager,
 
@@ -420,6 +425,9 @@ impl LeafState {
             FractionalScaleManagerState::new::<Self>(&display_handle);
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let relative_pointer_manager_state =
+            RelativePointerManagerState::new::<Self>(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
 
         let (session_lock_ping, ping_source) =
@@ -458,6 +466,8 @@ impl LeafState {
             fractional_scale_manager_state,
             viewporter_state,
             cursor_shape_manager_state,
+            pointer_constraints_state,
+            relative_pointer_manager_state,
             xwayland_shell_state,
             popups: PopupManager::default(),
             xwm: None,
@@ -566,6 +576,7 @@ impl LeafState {
             pointer.frame(self);
         }
         self.pointer.last_hovered_window = None;
+        self.pointer.last_absolute_location = None;
     }
 
     /// Detect abrupt lock-client disconnect/crash without `unlock_and_destroy` and transition
@@ -595,6 +606,7 @@ impl LeafState {
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
             input::pointer::cancel_active_grab(self);
+            pointer_constraints::deactivate_active_constraint(self, false);
             self.clear_pointer_focus();
             self.reevaluate_focus();
             for &mid in self.outputs.keys() {
@@ -1150,6 +1162,8 @@ impl LeafState {
             );
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
+
+        pointer_constraints::sync_pointer_constraint(self);
     }
 
     /// Notify `ext_idle_notifier_v1` listeners that user input activity occurred on the seat.

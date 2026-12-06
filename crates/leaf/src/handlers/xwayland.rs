@@ -24,6 +24,7 @@ use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 use tracing::{debug, error, info, warn};
 
 use crate::config_reload;
+use crate::handlers::pointer_constraints;
 use crate::input::pointer::{self, PointerGrab};
 use crate::state::{KeyboardFocusTarget, LeafState, ManagedWindow};
 
@@ -237,7 +238,11 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
     for (_xid, win_id) in x11_windows {
-        state.mapped_windows.remove(&win_id);
+        if let Some(window) = state.mapped_windows.remove(&win_id)
+            && let Some(surface) = window.wl_surface()
+        {
+            pointer_constraints::deactivate_constraint_for_surface(state, &surface);
+        }
         state.surface_to_window.retain(|_, &mut w| w != win_id);
         state.in_flight_configures.remove(&win_id);
         state.coalesced_configures.remove(&win_id);
@@ -289,7 +294,11 @@ fn request_redraw_all(state: &mut LeafState) {
 
 fn unmap_managed_x11_window(state: &mut LeafState, x11_window_id: u32) {
     if let Some(win_id) = state.x11_window_to_window.remove(&x11_window_id) {
-        state.mapped_windows.remove(&win_id);
+        if let Some(window) = state.mapped_windows.remove(&win_id)
+            && let Some(surface) = window.wl_surface()
+        {
+            pointer_constraints::deactivate_constraint_for_surface(state, &surface);
+        }
         state.surface_to_window.retain(|_, &mut w| w != win_id);
         state.in_flight_configures.remove(&win_id);
         state.coalesced_configures.remove(&win_id);

@@ -24,7 +24,7 @@ use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
 use crate::config_reload;
-use crate::handlers::screencopy;
+use crate::handlers::{pointer_constraints, screencopy};
 use crate::input;
 use crate::ipc;
 use crate::render;
@@ -149,6 +149,8 @@ pub fn run_winit(
                 if !focused {
                     state.keybinds.clear_suppressed();
                     input::pointer::cancel_active_grab(state);
+                    pointer_constraints::deactivate_active_constraint(state, false);
+                    state.pointer.last_absolute_location = None;
                     state.pointer.suppressed_buttons.clear();
                 }
             }

@@ -1,0 +1,561 @@
+//! `zwp_pointer_constraints_v1` (pointer lock & confinement) handler and lifecycle management.
+//!
+//! Enforces:
+//! - Automatic activation when a surface has both pointer and keyboard focus and the pointer is
+//!   within the requested constraint region.
+//! - Automatic deactivation on keyboard/pointer focus change, window unmap, compositor pointer
+//!   grab, or `SessionLockState != Unlocked`.
+//! - `cursor_position_hint` warping on pointer unlock (only while unlocked and surface visible).
+//! - Region clamping for `zwp_confined_pointer_v1`.
+
+use leaf_core::{LeafContent, Rect, compute_layout};
+use smithay::backend::input::InputTime;
+use smithay::input::pointer::{MotionEvent, PointerHandle};
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::wayland::compositor::{self, RectangleKind, RegionAttributes, SubsurfaceCachedState};
+use smithay::wayland::pointer_constraints::{
+    ConstraintRemove, PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
+};
+use tracing::debug;
+
+use crate::input::pointer;
+use crate::render;
+use crate::state::LeafState;
+
+/// One `wl_fixed_t` quantum (`1 / 256` logical px) used to keep clamped coordinates strictly
+/// inside half-open `[min, max)` bounds without rounding up to `max` during Wayland serialization.
+const WL_FIXED_EPSILON: f64 = 1.0 / 256.0;
+
+/// Snapshot of an active pointer constraint for the currently focused pointer surface.
+#[derive(Debug, Clone)]
+pub enum ActiveConstraint {
+    /// Pointer is locked in place; logical position stays pinned while relative motion flows.
+    Locked {
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+    },
+    /// Pointer is confined to `region` (or full `bounds` when `region` is `None`).
+    Confined {
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+        bounds: Rect,
+        region: Option<RegionAttributes>,
+    },
+}
+
+/// Marker stored in surface `data_map` so our post-commit constraint sync hook is registered once.
+struct ConstraintPostCommitHookRegistered;
+
+impl PointerConstraintsHandler for LeafState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        debug!("new pointer constraint requested on {:?}", surface.id());
+        let needs_hook = compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(|| ConstraintPostCommitHookRegistered)
+        });
+        if needs_hook {
+            compositor::add_post_commit_hook::<Self, _>(surface, |state, _dh, _surface| {
+                sync_pointer_constraint(state);
+            });
+        }
+        maybe_activate_constraint(self, surface, pointer);
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        debug!(
+            "pointer lock cursor_position_hint committed for {:?}: ({:.2}, {:.2})",
+            surface.id(),
+            location.x,
+            location.y
+        );
+    }
+
+    fn remove_constraint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        constraint_remove: ConstraintRemove,
+    ) {
+        if let ConstraintRemove::Destroyed(constraint) = constraint_remove
+            && constraint.is_active()
+            && let PointerConstraint::Locked(locked) = constraint
+            && let Some(hint) = locked.cursor_position_hint()
+        {
+            apply_cursor_position_hint(self, surface, pointer, hint);
+        }
+    }
+}
+
+/// Inspect the currently pointer-focused surface and return its active constraint if still valid.
+///
+/// If an active constraint is no longer eligible (e.g. session locked, compositor grab active,
+/// keyboard focus moved away, or surface unmapped), it is immediately deactivated and `None` is
+/// returned.
+pub fn active_constraint(state: &mut LeafState) -> Option<ActiveConstraint> {
+    let pointer = state.seat.get_pointer()?;
+    let surface = pointer.current_focus()?;
+
+    let eligible = is_constraint_eligible(state, &surface);
+    let geo = if eligible {
+        surface_geometry_in_global(state, &surface)
+    } else {
+        None
+    };
+
+    let mut pending_hint: Option<Point<f64, Logical>> = None;
+    let active = with_pointer_constraint(&surface, &pointer, |constraint| {
+        let constraint = constraint?;
+        if !constraint.is_active() {
+            return None;
+        }
+        if let Some((origin, bounds)) = geo {
+            match &*constraint {
+                PointerConstraint::Locked(_) => Some(ActiveConstraint::Locked {
+                    surface: surface.clone(),
+                    origin,
+                }),
+                PointerConstraint::Confined(confined) => Some(ActiveConstraint::Confined {
+                    surface: surface.clone(),
+                    origin,
+                    bounds,
+                    region: confined.region().cloned(),
+                }),
+            }
+        } else {
+            if let PointerConstraint::Locked(locked) = &*constraint {
+                pending_hint = locked.cursor_position_hint();
+            }
+            constraint.deactivate();
+            None
+        }
+    });
+
+    if active.is_none()
+        && let Some(hint) = pending_hint
+    {
+        apply_cursor_position_hint(state, &surface, &pointer, hint);
+    }
+
+    active
+}
+
+/// Reconcile pointer constraint activation/deactivation after focus, motion, grab, or session-lock
+/// state transitions.
+pub fn sync_pointer_constraint(state: &mut LeafState) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let Some(surface) = pointer.current_focus() else {
+        return;
+    };
+
+    let eligible = is_constraint_eligible(state, &surface);
+    let geo = if eligible {
+        surface_geometry_in_global(state, &surface)
+    } else {
+        None
+    };
+
+    let mut pending_hint: Option<Point<f64, Logical>> = None;
+    let mut should_warp_hint = false;
+
+    with_pointer_constraint(&surface, &pointer, |constraint| {
+        let Some(constraint) = constraint else {
+            return;
+        };
+
+        if constraint.is_active() {
+            if geo.is_none() {
+                if let PointerConstraint::Locked(locked) = &*constraint {
+                    pending_hint = locked.cursor_position_hint();
+                    should_warp_hint = !state.is_session_locked();
+                }
+                debug!(
+                    "deactivating pointer constraint on {:?} (ineligible)",
+                    surface.id()
+                );
+                constraint.deactivate();
+            }
+        } else if let Some((origin, bounds)) = geo {
+            let local = Point::from((
+                state.pointer.location.x - origin.x,
+                state.pointer.location.y - origin.y,
+            ));
+            if point_in_constraint_region(local, bounds, constraint.region()) {
+                debug!("activating pointer constraint on {:?}", surface.id());
+                constraint.activate();
+            }
+        }
+    });
+
+    if should_warp_hint && let Some(hint) = pending_hint {
+        apply_cursor_position_hint(state, &surface, &pointer, hint);
+    }
+}
+
+/// Immediately deactivate any active pointer constraint on the currently focused pointer surface.
+///
+/// Pass `apply_hint = false` when deactivating due to session lock, window unmap, or host focus
+/// loss so the pointer is not warped.
+pub fn deactivate_active_constraint(state: &mut LeafState, apply_hint: bool) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let Some(surface) = pointer.current_focus() else {
+        return;
+    };
+
+    let mut pending_hint: Option<Point<f64, Logical>> = None;
+    with_pointer_constraint(&surface, &pointer, |constraint| {
+        if let Some(constraint) = constraint
+            && constraint.is_active()
+        {
+            if apply_hint && let PointerConstraint::Locked(locked) = &*constraint {
+                pending_hint = locked.cursor_position_hint();
+            }
+            debug!("deactivating pointer constraint on {:?}", surface.id());
+            constraint.deactivate();
+        }
+    });
+
+    if apply_hint && let Some(hint) = pending_hint {
+        apply_cursor_position_hint(state, &surface, &pointer, hint);
+    }
+}
+
+/// Deactivate any active pointer constraint belonging to `root_surface` (or one of its
+/// subsurfaces), used when a window is unmapped or destroyed.
+pub fn deactivate_constraint_for_surface(state: &mut LeafState, root_surface: &WlSurface) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let Some(focused) = pointer.current_focus() else {
+        return;
+    };
+
+    if root_surface_of(&focused) == *root_surface {
+        with_pointer_constraint(&focused, &pointer, |constraint| {
+            if let Some(constraint) = constraint
+                && constraint.is_active()
+            {
+                debug!(
+                    "deactivating pointer constraint on {:?} (window unmapped)",
+                    focused.id()
+                );
+                constraint.deactivate();
+            }
+        });
+    }
+}
+
+/// Attempt to activate a newly created constraint on `surface` if it is immediately eligible.
+fn maybe_activate_constraint(
+    state: &mut LeafState,
+    surface: &WlSurface,
+    pointer: &PointerHandle<LeafState>,
+) {
+    if pointer.current_focus().as_ref() != Some(surface) {
+        return;
+    }
+    if !is_constraint_eligible(state, surface) {
+        return;
+    }
+    let Some((origin, bounds)) = surface_geometry_in_global(state, surface) else {
+        return;
+    };
+
+    let local = Point::from((
+        state.pointer.location.x - origin.x,
+        state.pointer.location.y - origin.y,
+    ));
+
+    with_pointer_constraint(surface, pointer, |constraint| {
+        if let Some(constraint) = constraint
+            && !constraint.is_active()
+            && point_in_constraint_region(local, bounds, constraint.region())
+        {
+            debug!("activating new pointer constraint on {:?}", surface.id());
+            constraint.activate();
+        }
+    });
+}
+
+/// Returns `true` if `surface` is allowed to hold an active pointer constraint right now.
+fn is_constraint_eligible(state: &LeafState, surface: &WlSurface) -> bool {
+    if state.is_session_locked() || state.pointer.grab.is_some() || !surface.is_alive() {
+        return false;
+    }
+
+    let root = root_surface_of(surface);
+    if !state.is_surface_visible(&root) {
+        return false;
+    }
+
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return false;
+    };
+    let kb_surface = keyboard.current_focus().and_then(|f| f.wl_surface());
+    kb_surface.as_ref() == Some(&root)
+}
+
+/// Apply a committed `cursor_position_hint` when unlocking a `zwp_locked_pointer_v1`.
+fn apply_cursor_position_hint(
+    state: &mut LeafState,
+    surface: &WlSurface,
+    pointer_handle: &PointerHandle<LeafState>,
+    hint: Point<f64, Logical>,
+) {
+    if state.is_session_locked() || !surface.is_alive() {
+        return;
+    }
+    let root = root_surface_of(surface);
+    if !state.is_surface_visible(&root) {
+        return;
+    }
+    let Some((origin, bounds)) = surface_geometry_in_global(state, surface) else {
+        return;
+    };
+
+    let clamped_hint = clamp_point_to_rect(hint, bounds);
+    let target = Point::from((origin.x + clamped_hint.x, origin.y + clamped_hint.y));
+    let warped = pointer::clamp_pointer_to_outputs(state, target);
+    state.pointer.location = warped;
+    state.pointer.last_absolute_location = None;
+    state.request_cursor_redraw();
+
+    if pointer_handle.current_focus().as_ref() == Some(surface) {
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer_handle.motion(
+            state,
+            Some((surface.clone(), origin)),
+            &MotionEvent {
+                location: warped,
+                serial,
+                time: InputTime::from_millis(0),
+            },
+        );
+        pointer_handle.frame(state);
+    }
+}
+
+/// Walk up subsurface parents to find the root `WlSurface`.
+fn root_surface_of(surface: &WlSurface) -> WlSurface {
+    let mut cur = surface.clone();
+    while let Some(parent) = compositor::get_parent(&cur) {
+        cur = parent;
+    }
+    cur
+}
+
+/// Resolve the global logical origin and surface-local bounds of `surface`.
+fn surface_geometry_in_global(
+    state: &LeafState,
+    surface: &WlSurface,
+) -> Option<(Point<f64, Logical>, Rect)> {
+    let mut sub_offset = Point::<i32, Logical>::from((0, 0));
+    let mut cur = surface.clone();
+    while let Some(parent) = compositor::get_parent(&cur) {
+        let loc = compositor::with_states(&cur, |states| {
+            states
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .current()
+                .location
+        });
+        sub_offset += loc;
+        cur = parent;
+    }
+    let root = cur;
+
+    let &win_id = state.surface_to_window.get(&root.id())?;
+    let win = state.core.windows.get(win_id)?;
+    let mid = state.core.monitor_for_workspace(win.workspace)?;
+    let layout = compute_layout(&state.core, mid)?;
+
+    let content_rect = if let Some((fs_wid, fs_rect)) = layout.fullscreen
+        && fs_wid == win_id
+    {
+        fs_rect
+    } else if let Some(fl) = layout.floating.iter().find(|f| f.window_id == win_id) {
+        fl.content_rect
+    } else if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
+        && monocle_wid == win_id
+    {
+        monocle_rect
+    } else {
+        layout
+            .leaves
+            .iter()
+            .find(|leaf| leaf.content == LeafContent::Window(win_id))?
+            .content_rect
+    };
+
+    let window = state.mapped_windows.get(&win_id)?;
+    let geo_loc = if window.is_x11() {
+        Point::from((0, 0))
+    } else {
+        render::window_geometry_loc(&root)
+    };
+
+    let origin = Point::from((
+        f64::from(content_rect.x - geo_loc.x + sub_offset.x),
+        f64::from(content_rect.y - geo_loc.y + sub_offset.y),
+    ));
+    let bounds = Rect::new(
+        geo_loc.x - sub_offset.x,
+        geo_loc.y - sub_offset.y,
+        content_rect.width.max(1),
+        content_rect.height.max(1),
+    );
+    Some((origin, bounds))
+}
+
+/// Returns `true` if surface-local `point` falls inside `bounds` and (if specified) `region`.
+#[must_use]
+pub fn point_in_constraint_region(
+    point: Point<f64, Logical>,
+    bounds: Rect,
+    region: Option<&RegionAttributes>,
+) -> bool {
+    let in_bounds = point.x >= f64::from(bounds.x)
+        && point.x < f64::from(bounds.right())
+        && point.y >= f64::from(bounds.y)
+        && point.y < f64::from(bounds.bottom());
+    if !in_bounds {
+        return false;
+    }
+    match region {
+        None => true,
+        Some(region) => {
+            let pt_i32 = Point::from((point.x.floor() as i32, point.y.floor() as i32));
+            region.contains(pt_i32)
+        }
+    }
+}
+
+/// Clamp a candidate surface-local pointer position to `bounds` and (if specified) `region`.
+///
+/// Uses a `1 / 256` logical-pixel inset on right/bottom edges so the resulting coordinate stays
+/// strictly inside half-open `[min, max)` rectangles even after Wayland `wl_fixed_t` rounding.
+#[must_use]
+pub fn clamp_confined_position(
+    candidate_local: Point<f64, Logical>,
+    previous_local: Point<f64, Logical>,
+    bounds: Rect,
+    region: Option<&RegionAttributes>,
+) -> Point<f64, Logical> {
+    let bounds_clamped = clamp_point_to_rect(candidate_local, bounds);
+
+    let Some(region) = region else {
+        return bounds_clamped;
+    };
+
+    if point_in_constraint_region(bounds_clamped, bounds, Some(region)) {
+        return bounds_clamped;
+    }
+
+    let mut best: Option<(f64, Point<f64, Logical>)> = None;
+    for (kind, rect) in &region.rects {
+        if !matches!(kind, RectangleKind::Add) {
+            continue;
+        }
+        let Some(clipped) = intersect_rects(
+            bounds,
+            Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+        ) else {
+            continue;
+        };
+        let clamped = clamp_point_to_rect(candidate_local, clipped);
+        let pt_i32 = Point::from((clamped.x.floor() as i32, clamped.y.floor() as i32));
+        if !region.contains(pt_i32) {
+            continue;
+        }
+        let dx = clamped.x - candidate_local.x;
+        let dy = clamped.y - candidate_local.y;
+        let dist_sq = dx * dx + dy * dy;
+        if best.is_none_or(|(best_dist, _)| dist_sq < best_dist) {
+            best = Some((dist_sq, clamped));
+        }
+    }
+
+    best.map_or_else(|| clamp_point_to_rect(previous_local, bounds), |(_, pt)| pt)
+}
+
+fn clamp_point_to_rect(point: Point<f64, Logical>, rect: Rect) -> Point<f64, Logical> {
+    let min_x = f64::from(rect.x);
+    let max_x = (f64::from(rect.right()) - WL_FIXED_EPSILON).max(min_x);
+    let min_y = f64::from(rect.y);
+    let max_y = (f64::from(rect.bottom()) - WL_FIXED_EPSILON).max(min_y);
+    Point::from((point.x.clamp(min_x, max_x), point.y.clamp(min_y, max_y)))
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    if right > x && bottom > y {
+        Some(Rect::new(x, y, right - x, bottom - y))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::utils::Rectangle;
+
+    use super::*;
+
+    #[test]
+    fn clamp_without_region_stays_strictly_inside_bounds() {
+        let bounds = Rect::new(0, 0, 800, 600);
+        let clamped = clamp_confined_position(
+            Point::from((950.0, -25.0)),
+            Point::from((400.0, 300.0)),
+            bounds,
+            None,
+        );
+        assert!(clamped.x >= 0.0 && clamped.x < 800.0);
+        assert!((clamped.y - 0.0).abs() < f64::EPSILON);
+        assert!(point_in_constraint_region(clamped, bounds, None));
+    }
+
+    #[test]
+    fn clamp_with_subregion_clamps_to_subregion() {
+        let bounds = Rect::new(0, 0, 800, 600);
+        let region = RegionAttributes {
+            rects: vec![(
+                RectangleKind::Add,
+                Rectangle::new((100, 50).into(), (200, 150).into()),
+            )],
+        };
+        let clamped = clamp_confined_position(
+            Point::from((500.0, 10.0)),
+            Point::from((150.0, 100.0)),
+            bounds,
+            Some(&region),
+        );
+        assert!(clamped.x >= 100.0 && clamped.x < 300.0);
+        assert!((clamped.y - 50.0).abs() < f64::EPSILON);
+        assert!(point_in_constraint_region(clamped, bounds, Some(&region)));
+    }
+
+    #[test]
+    fn clamp_with_empty_region_falls_back_to_previous() {
+        let bounds = Rect::new(0, 0, 800, 600);
+        let region = RegionAttributes { rects: vec![] };
+        let prev = Point::from((120.0, 80.0));
+        let clamped =
+            clamp_confined_position(Point::from((500.0, 400.0)), prev, bounds, Some(&region));
+        assert_eq!(clamped, prev);
+    }
+}

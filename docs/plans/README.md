@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [phase-4-xwayland-plan.md](phase-4-xwayland-plan.md) | Phase 4a: XWayland (`ManagedWindow`, OR Popups, Clipboard) & Gaming Pointer Protocols | Pending (0/2) |
+| *(none)* | — | — |

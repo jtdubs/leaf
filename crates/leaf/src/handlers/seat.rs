@@ -12,7 +12,6 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Serial};
-use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     self, DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
@@ -125,8 +124,6 @@ impl SeatHandler for LeafState {
         }
     }
 }
-
-impl PointerConstraintsHandler for LeafState {}
 
 impl TabletSeatHandler for LeafState {
     type ToolFocus = WlSurface;
