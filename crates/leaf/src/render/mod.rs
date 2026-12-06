@@ -181,14 +181,7 @@ where
             .collect();
 
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
-        push_layer_elements(
-            renderer,
-            state,
-            output,
-            WlrLayer::Overlay,
-            scale,
-            &mut elements,
-        );
+        push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
 
         // 2. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
         for fl in above_fs.iter().rev() {
@@ -259,23 +252,9 @@ where
         );
 
         // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
-        push_layer_elements(renderer, state, output, WlrLayer::Top, scale, &mut elements);
-        push_layer_elements(
-            renderer,
-            state,
-            output,
-            WlrLayer::Bottom,
-            scale,
-            &mut elements,
-        );
-        push_layer_elements(
-            renderer,
-            state,
-            output,
-            WlrLayer::Background,
-            scale,
-            &mut elements,
-        );
+        push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
+        push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
+        push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
 
         return elements;
     }
@@ -283,15 +262,8 @@ where
     // Case B: Normal (non-fullscreen) composition.
 
     // 1. `Overlay` and `Top` layers (and their popups) above all workspace windows.
-    push_layer_elements(
-        renderer,
-        state,
-        output,
-        WlrLayer::Overlay,
-        scale,
-        &mut elements,
-    );
-    push_layer_elements(renderer, state, output, WlrLayer::Top, scale, &mut elements);
+    push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+    push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
 
     // 2. Unclipped popups for floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
@@ -627,22 +599,8 @@ where
     }
 
     // 6. `Bottom` and `Background` layers behind tiled/monocle windows.
-    push_layer_elements(
-        renderer,
-        state,
-        output,
-        WlrLayer::Bottom,
-        scale,
-        &mut elements,
-    );
-    push_layer_elements(
-        renderer,
-        state,
-        output,
-        WlrLayer::Background,
-        scale,
-        &mut elements,
-    );
+    push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
+    push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
 
     elements
 }
@@ -922,7 +880,6 @@ fn push_window_elements<R>(
 
 fn push_layer_elements<R>(
     renderer: &mut R,
-    state: &LeafState,
     output: &Output,
     layer_kind: WlrLayer,
     scale: f64,
@@ -936,7 +893,7 @@ fn push_layer_elements<R>(
         .layers_on(layer_kind)
         .rev()
         .filter_map(|layer| {
-            let geo = state.layer_geometry(layer.wl_surface())?;
+            let geo = map.layer_geometry(layer)?;
             Some((layer.wl_surface().clone(), geo.loc))
         })
         .collect();

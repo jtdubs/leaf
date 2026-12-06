@@ -446,7 +446,7 @@ fn hit_test_layer(
 
     // 1. Popup pass across all layer surfaces on `layer_kind` (matches render z-order).
     for layer in map.layers_on(layer_kind).rev() {
-        let Some(geo) = state.layer_geometry(layer.wl_surface()) else {
+        let Some(geo) = map.layer_geometry(layer) else {
             continue;
         };
         let layer_origin = Point::from((
@@ -476,7 +476,7 @@ fn hit_test_layer(
 
     // 2. Toplevel pass across all layer surfaces on `layer_kind`.
     for layer in map.layers_on(layer_kind).rev() {
-        let Some(geo) = state.layer_geometry(layer.wl_surface()) else {
+        let Some(geo) = map.layer_geometry(layer) else {
             continue;
         };
         let layer_origin = Point::from((

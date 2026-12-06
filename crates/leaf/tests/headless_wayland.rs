@@ -3011,7 +3011,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for ClientData {
 fn layer_shell_opposite_edge_anchor_with_nonzero_size_centers_at_fractional_scale() {
     let mut comp = HeadlessCompositor::new(Config::default());
     // Laptop eDP-1: 2256x1504 @ 1.5x => logical 1504x1003.
-    let _edp = comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+    let edp = comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
 
     let mut client = TestClient::connect(&mut comp);
     let qh = client.queue.handle();
@@ -3052,13 +3052,18 @@ fn layer_shell_opposite_edge_anchor_with_nonzero_size_centers_at_fractional_scal
         "non-zero requested size anchored to opposite edges must NOT be stretched to full output"
     );
 
-    // Verify centered output-local placement on the 1504x1003 logical output.
-    let geo = comp
-        .state()
-        .layer_geometries
-        .values()
-        .next()
-        .copied()
+    // Attach a 320x480 buffer (TestClient already auto-acked the configure).
+    let (_pool, buf) = client.create_shm_buffer(320, 480);
+    wl_surface.attach(Some(&buf), 0, 0);
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    // Verify centered output-local placement on the 1504x1003 logical output via Smithay's LayerMap.
+    let output = comp.state().outputs.get(&edp).unwrap().clone();
+    let map = smithay::desktop::layer_map_for_output(&output);
+    let layer = map.layers().next().expect("layer must be mapped");
+    let geo = map
+        .layer_geometry(layer)
         .expect("arranged layer geometry must be recorded");
     assert_eq!(geo.size.w, 320);
     assert_eq!(geo.size.h, 480);
