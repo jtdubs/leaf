@@ -9,6 +9,13 @@ use proptest::collection;
 use proptest::option;
 use proptest::prelude::*;
 
+#[derive(Debug, Clone, Copy)]
+enum TargetChoice {
+    Focused,
+    Node(usize),
+    Window(usize),
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     AddMonitor {
@@ -44,19 +51,37 @@ enum Op {
     Preselect {
         dir: Direction,
         ratio: Option<f32>,
+        target: TargetChoice,
     },
     PreselectCancel,
     InsertReceptacle,
     KillReceptacles,
-    Swap(SwapTarget),
-    Move(Direction),
-    Rotate(RotationAngle),
-    Flip(FlipAxis),
-    Balance,
-    Equalize,
+    Swap {
+        target: SwapTarget,
+        source: TargetChoice,
+    },
+    Move {
+        dir: Direction,
+        target: TargetChoice,
+    },
+    Rotate {
+        angle: RotationAngle,
+        target: TargetChoice,
+    },
+    Flip {
+        axis: FlipAxis,
+        target: TargetChoice,
+    },
+    Balance {
+        target: TargetChoice,
+    },
+    Equalize {
+        target: TargetChoice,
+    },
     Resize {
         dir: Direction,
         delta: i32,
+        target: TargetChoice,
     },
     SetSplitDivider {
         idx: usize,
@@ -68,17 +93,33 @@ enum Op {
         dst_idx: usize,
         placement: DropPlacement,
     },
-    Close {
-        use_explicit_node: bool,
+    MoveFloating {
         idx: usize,
+        dx: i32,
+        dy: i32,
     },
-    ToggleFloating,
-    ToggleFullscreen,
+    SetFloatingRect {
+        idx: usize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Close {
+        target: TargetChoice,
+    },
+    ToggleFloating {
+        target: TargetChoice,
+    },
+    ToggleFullscreen {
+        target: TargetChoice,
+    },
     FocusWorkspace {
         name_idx: u8,
     },
     MoveToWorkspace {
         name_idx: u8,
+        target: TargetChoice,
     },
     SetLayout(LayoutSelection),
     FocusMonitor {
@@ -88,6 +129,7 @@ enum Op {
         floating: Option<bool>,
         focus: Option<bool>,
         ws_idx: Option<u8>,
+        target_receptacle_idx: Option<usize>,
     },
     ClearOneShotRules,
     ToggleScheme,
@@ -176,6 +218,14 @@ fn arb_layout_selection() -> impl Strategy<Value = LayoutSelection> {
     ]
 }
 
+fn arb_target_choice() -> impl Strategy<Value = TargetChoice> {
+    prop_oneof![
+        4 => Just(TargetChoice::Focused),
+        1 => (0usize..16).prop_map(TargetChoice::Node),
+        1 => (0usize..12).prop_map(TargetChoice::Window),
+    ]
+}
+
 fn arb_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         2 => (0u8..4, 100i32..3840, 100i32..2160).prop_map(|(name_idx, w, h)| Op::AddMonitor { name_idx, w, h }),
@@ -188,28 +238,31 @@ fn arb_op() -> impl Strategy<Value = Op> {
         5 => arb_focus_direction().prop_map(Op::Focus),
         4 => arb_direction().prop_map(Op::SelectExtend),
         3 => Just(Op::SelectShrink),
-        3 => (arb_direction(), option::of(-0.5f32..1.5f32)).prop_map(|(dir, ratio)| Op::Preselect { dir, ratio }),
+        3 => (arb_direction(), option::of(-0.5f32..1.5f32), arb_target_choice()).prop_map(|(dir, ratio, target)| Op::Preselect { dir, ratio, target }),
         2 => Just(Op::PreselectCancel),
         3 => Just(Op::InsertReceptacle),
         2 => Just(Op::KillReceptacles),
-        3 => arb_swap_target().prop_map(Op::Swap),
-        3 => arb_direction().prop_map(Op::Move),
-        2 => arb_rotation().prop_map(Op::Rotate),
-        2 => arb_flip().prop_map(Op::Flip),
-        2 => Just(Op::Balance),
-        2 => Just(Op::Equalize),
-        3 => (arb_direction(), -500i32..500i32).prop_map(|(dir, delta)| Op::Resize { dir, delta }),
+        3 => (arb_swap_target(), arb_target_choice()).prop_map(|(target, source)| Op::Swap { target, source }),
+        3 => (arb_direction(), arb_target_choice()).prop_map(|(dir, target)| Op::Move { dir, target }),
+        2 => (arb_rotation(), arb_target_choice()).prop_map(|(angle, target)| Op::Rotate { angle, target }),
+        2 => (arb_flip(), arb_target_choice()).prop_map(|(axis, target)| Op::Flip { axis, target }),
+        2 => arb_target_choice().prop_map(|target| Op::Balance { target }),
+        2 => arb_target_choice().prop_map(|target| Op::Equalize { target }),
+        3 => (arb_direction(), -500i32..500i32, arb_target_choice()).prop_map(|(dir, delta, target)| Op::Resize { dir, delta, target }),
         2 => (0usize..16, 0usize..6, prop_oneof![-1.0f32..2.0f32, Just(f32::NAN)]).prop_map(|(idx, divider_index, ratio)| Op::SetSplitDivider { idx, divider_index, ratio }),
         3 => (0usize..16, 0usize..16, arb_placement()).prop_map(|(src_idx, dst_idx, placement)| Op::Reposition { src_idx, dst_idx, placement }),
-        2 => (any::<bool>(), 0usize..16).prop_map(|(use_explicit_node, idx)| Op::Close { use_explicit_node, idx }),
-        3 => Just(Op::ToggleFloating),
-        3 => Just(Op::ToggleFullscreen),
+        2 => (0usize..12, -1000i32..1000i32, -1000i32..1000i32).prop_map(|(idx, dx, dy)| Op::MoveFloating { idx, dx, dy }),
+        2 => (0usize..12, -2000i32..2000i32, -2000i32..2000i32, -10i32..1600i32, -10i32..1200i32)
+            .prop_map(|(idx, x, y, w, h)| Op::SetFloatingRect { idx, x, y, w, h }),
+        2 => arb_target_choice().prop_map(|target| Op::Close { target }),
+        3 => arb_target_choice().prop_map(|target| Op::ToggleFloating { target }),
+        3 => arb_target_choice().prop_map(|target| Op::ToggleFullscreen { target }),
         3 => (0u8..6).prop_map(|name_idx| Op::FocusWorkspace { name_idx }),
-        3 => (0u8..6).prop_map(|name_idx| Op::MoveToWorkspace { name_idx }),
+        3 => (0u8..6, arb_target_choice()).prop_map(|(name_idx, target)| Op::MoveToWorkspace { name_idx, target }),
         2 => arb_layout_selection().prop_map(Op::SetLayout),
         2 => (0u8..6).prop_map(|idx| Op::FocusMonitor { idx }),
-        2 => (option::of(any::<bool>()), option::of(any::<bool>()), option::of(0u8..5))
-            .prop_map(|(floating, focus, ws_idx)| Op::AddOneShotRule { floating, focus, ws_idx }),
+        2 => (option::of(any::<bool>()), option::of(any::<bool>()), option::of(0u8..5), option::of(0usize..16))
+            .prop_map(|(floating, focus, ws_idx, target_receptacle_idx)| Op::AddOneShotRule { floating, focus, ws_idx, target_receptacle_idx }),
         1 => Just(Op::ClearOneShotRules),
         1 => Just(Op::ToggleScheme),
         3 => Just(Op::ToggleMark),
@@ -248,6 +301,23 @@ fn monitor_name(idx: u8) -> String {
         1 => "DP-2".to_string(),
         2 => "eDP-1".to_string(),
         _ => "HDMI-A-1".to_string(),
+    }
+}
+
+fn resolve_choice(
+    choice: TargetChoice,
+    node_ids: &[leaf_core::NodeId],
+    window_ids: &[leaf_core::WindowId],
+) -> Option<NodeSelector> {
+    match choice {
+        TargetChoice::Focused => None,
+        TargetChoice::Node(idx) if !node_ids.is_empty() => {
+            Some(NodeSelector::Node(node_ids[idx % node_ids.len()]))
+        }
+        TargetChoice::Window(idx) if !window_ids.is_empty() => {
+            Some(NodeSelector::Window(window_ids[idx % window_ids.len()]))
+        }
+        _ => None,
     }
 }
 
@@ -336,11 +406,11 @@ fn apply_op(state: &mut State, op: Op) {
         Op::SelectShrink => {
             let _ = state.apply_action(CoreAction::SelectShrink);
         }
-        Op::Preselect { dir, ratio } => {
+        Op::Preselect { dir, ratio, target } => {
             let _ = state.apply_action(CoreAction::Preselect {
                 direction: dir,
                 ratio,
-                target: None,
+                target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
         Op::PreselectCancel => {
@@ -352,38 +422,45 @@ fn apply_op(state: &mut State, op: Op) {
         Op::KillReceptacles => {
             let _ = state.apply_action(CoreAction::KillReceptacles);
         }
-        Op::Swap(target) => {
+        Op::Swap { target, source } => {
             let _ = state.apply_action(CoreAction::Swap {
                 target,
-                source: None,
+                source: resolve_choice(source, &node_ids, &window_ids),
             });
         }
-        Op::Move(direction) => {
+        Op::Move { dir, target } => {
             let _ = state.apply_action(CoreAction::Move {
-                direction,
-                target: None,
+                direction: dir,
+                target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
-        Op::Rotate(angle) => {
+        Op::Rotate { angle, target } => {
             let _ = state.apply_action(CoreAction::Rotate {
                 angle,
-                target: None,
+                target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
-        Op::Flip(axis) => {
-            let _ = state.apply_action(CoreAction::Flip { axis, target: None });
+        Op::Flip { axis, target } => {
+            let _ = state.apply_action(CoreAction::Flip {
+                axis,
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
         }
-        Op::Balance => {
-            let _ = state.apply_action(CoreAction::Balance { target: None });
+        Op::Balance { target } => {
+            let _ = state.apply_action(CoreAction::Balance {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
         }
-        Op::Equalize => {
-            let _ = state.apply_action(CoreAction::Equalize { target: None });
+        Op::Equalize { target } => {
+            let _ = state.apply_action(CoreAction::Equalize {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
         }
-        Op::Resize { dir, delta } => {
+        Op::Resize { dir, delta, target } => {
             let _ = state.apply_action(CoreAction::Resize {
                 direction: dir,
                 delta_px: delta,
-                target: None,
+                target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
         Op::SetSplitDivider {
@@ -415,32 +492,45 @@ fn apply_op(state: &mut State, op: Op) {
                 });
             }
         }
-        Op::Close {
-            use_explicit_node,
-            idx,
-        } => {
-            let target = if use_explicit_node && !node_ids.is_empty() {
-                Some(NodeSelector::Node(node_ids[idx % node_ids.len()]))
-            } else {
-                None
-            };
-            let _ = state.apply_action(CoreAction::Close { target });
+        Op::MoveFloating { idx, dx, dy } => {
+            if !window_ids.is_empty() {
+                let window_id = window_ids[idx % window_ids.len()];
+                let _ = state.apply_action(CoreAction::MoveFloating { window_id, dx, dy });
+            }
         }
-        Op::ToggleFloating => {
-            let _ = state.apply_action(CoreAction::ToggleFloating { target: None });
+        Op::SetFloatingRect { idx, x, y, w, h } => {
+            if !window_ids.is_empty() {
+                let window_id = window_ids[idx % window_ids.len()];
+                let _ = state.apply_action(CoreAction::SetFloatingRect {
+                    window_id,
+                    rect: Rect::new(x, y, w, h),
+                });
+            }
         }
-        Op::ToggleFullscreen => {
-            let _ = state.apply_action(CoreAction::ToggleFullscreen { target: None });
+        Op::Close { target } => {
+            let _ = state.apply_action(CoreAction::Close {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
+        }
+        Op::ToggleFloating { target } => {
+            let _ = state.apply_action(CoreAction::ToggleFloating {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
+        }
+        Op::ToggleFullscreen { target } => {
+            let _ = state.apply_action(CoreAction::ToggleFullscreen {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
         }
         Op::FocusWorkspace { name_idx } => {
             let _ = state.apply_action(CoreAction::FocusWorkspace {
                 name: ws_name(name_idx),
             });
         }
-        Op::MoveToWorkspace { name_idx } => {
+        Op::MoveToWorkspace { name_idx, target } => {
             let _ = state.apply_action(CoreAction::MoveToWorkspace {
                 name: ws_name(name_idx),
-                target: None,
+                target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
         Op::SetLayout(selection) => {
@@ -461,7 +551,22 @@ fn apply_op(state: &mut State, op: Op) {
             floating,
             focus,
             ws_idx,
+            target_receptacle_idx,
         } => {
+            let target_receptacle = target_receptacle_idx.and_then(|idx| {
+                let recs: Vec<_> = state
+                    .nodes
+                    .iter()
+                    .filter_map(|(nid, n)| n.is_receptacle().then_some(nid))
+                    .collect();
+                if !recs.is_empty() {
+                    Some(recs[idx % recs.len()])
+                } else if !node_ids.is_empty() {
+                    Some(node_ids[idx % node_ids.len()])
+                } else {
+                    None
+                }
+            });
             let _ = state.apply_action(CoreAction::AddOneShotRule {
                 rule: WindowRule {
                     matcher: RuleMatcher::default(),
@@ -469,6 +574,7 @@ fn apply_op(state: &mut State, op: Op) {
                         floating,
                         focus,
                         workspace: ws_idx.map(ws_name),
+                        target_receptacle,
                         ..Default::default()
                     },
                     one_shot: true,

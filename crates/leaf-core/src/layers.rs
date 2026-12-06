@@ -3,7 +3,6 @@
 use crate::geometry::Rect;
 use crate::id::{WindowId, WorkspaceId};
 use crate::state::State;
-use crate::tree::find_window_node;
 use crate::types::{Direction, FocusTarget};
 
 impl State {
@@ -44,8 +43,7 @@ impl State {
             }
         } else {
             // Detach from BSP tree, restore or center floating rect, push onto floating stack.
-            let root = self.workspaces.get(ws_id).and_then(|ws| ws.root);
-            if let Some(nid) = find_window_node(&self.nodes, root, wid) {
+            if let Some(nid) = self.window_node(wid) {
                 self.remove_tiled_leaf(ws_id, nid);
             }
             let default_rect = self.default_floating_rect_for_workspace(ws_id, wid);

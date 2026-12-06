@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
-use crate::tree::{Preselect, PreselectTarget, find_window_node};
+use crate::tree::{Preselect, PreselectTarget};
 use crate::types::{Direction, FocusTarget, LayoutMode, LayoutSelection, VisualAnchor};
 
 /// A workspace in the global pool, independent of any specific monitor.
@@ -203,9 +203,7 @@ impl State {
         // Detach from source workspace.
         if is_floating {
             self.detach_floating_window(src_ws, win_id);
-        } else if let Some(nid) =
-            find_window_node(&self.nodes, self.workspaces.get(src_ws)?.root, win_id)
-        {
+        } else if let Some(nid) = self.window_node(win_id) {
             self.remove_tiled_leaf(src_ws, nid);
         }
 

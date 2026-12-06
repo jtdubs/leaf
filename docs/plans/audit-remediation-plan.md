@@ -12,7 +12,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
 
 ## Batches
 
-- [ ] **Batch 1: Pure Core Correctness, Invariants & O(N) Hot Paths (`leaf-core`)**
+- [x] **Batch 1: Pure Core Correctness, Invariants & O(N) Hot Paths (`leaf-core`)**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/tree.rs`, `tree_ops.rs`, `focus.rs`, `state.rs`, `geometry.rs`, `workspace.rs`, `rules.rs`
     - `crates/leaf-core/tests/proptest_invariants.rs`

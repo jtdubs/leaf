@@ -8,10 +8,9 @@ use crate::geometry::{Rect, clamp_ratio};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{
-    LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild, child_index_in_parent,
-    collect_leaves, collect_subtree, collect_window_leaves, find_window_node, is_ancestor,
-    is_node_in_target, node_rect_in_tree, replace_child_link, slice_rect_in_tree,
-    stabilize_weights, subtree_leaf_count,
+    LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild, TargetOp,
+    child_index_in_parent, collect_leaf_rects, collect_subtree, collect_window_leaves, is_ancestor,
+    is_node_in_target, replace_child_link, slice_rect_in_tree, stabilize_weights,
 };
 use crate::types::{
     Direction, DropPlacement, FlipAxis, FocusTarget, Mark, RotationAngle, SplitAxis, SwapTarget,
@@ -177,23 +176,7 @@ impl State {
             ws.preselect = None;
         }
 
-        let needs_focus_repair = self
-            .workspaces
-            .get(ws_id)
-            .and_then(|ws| ws.focused_target)
-            .is_some_and(|ft| match ft {
-                FocusTarget::TiledNode(nid) => !self.node_belongs_to_workspace(ws_id, nid),
-                FocusTarget::TiledSlice { parent, start, end } => !self
-                    .target_belongs_to_workspace(
-                        ws_id,
-                        PreselectTarget::Slice { parent, start, end },
-                    ),
-                FocusTarget::Floating(wid) => self
-                    .workspaces
-                    .get(ws_id)
-                    .is_some_and(|ws| !ws.floating.contains(&wid)),
-            });
-        if needs_focus_repair {
+        if self.needs_focus_repair(ws_id) {
             self.repair_workspace_focus(ws_id, Some(incoming_node));
         }
         self.validate_or_clear_visual_anchor(ws_id);
@@ -225,18 +208,14 @@ impl State {
             .and_then(|mid| self.monitors.get(mid))
             .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
 
-        collect_leaves(&self.nodes, root)
+        collect_leaf_rects(&self.nodes, root, workarea)
             .into_iter()
-            .filter(|&nid| {
+            .filter(|&(nid, _)| {
                 !is_ancestor(&self.nodes, source_nid, nid)
                     && !is_ancestor(&self.nodes, nid, source_nid)
             })
-            .filter_map(|nid| {
-                let area = node_rect_in_tree(&self.nodes, root, workarea, nid)?.area();
-                Some((area, nid))
-            })
-            .max_by_key(|&(area, nid)| (area, Reverse(nid.to_ffi())))
-            .map(|(_, nid)| nid)
+            .max_by_key(|&(nid, rect)| (rect.area(), Reverse(nid.to_ffi())))
+            .map(|(nid, _)| nid)
     }
 
     fn find_last_focused_other_node(
@@ -247,7 +226,8 @@ impl State {
         let ws = self.workspaces.get(ws_id)?;
         let root = ws.root?;
         for &wid in ws.focus_history.iter().rev() {
-            if let Some(nid) = find_window_node(&self.nodes, Some(root), wid)
+            if let Some(nid) = self.window_node(wid)
+                && is_ancestor(&self.nodes, root, nid)
                 && !is_ancestor(&self.nodes, source_nid, nid)
                 && !is_ancestor(&self.nodes, nid, source_nid)
             {
@@ -285,6 +265,7 @@ impl State {
             if let Some(target_node) = self.nodes.get_mut(target_nid) {
                 target_node.kind = NodeKind::Leaf(LeafContent::Window(wid));
             }
+            self.window_nodes.insert(wid, target_nid);
             if self.windows.get(wid).is_some_and(|w| w.is_active()) {
                 self.maybe_exit_fullscreen_for_focus(ws_id, wid);
                 self.push_focus_history(ws_id, wid);
@@ -438,26 +419,20 @@ impl State {
                 };
 
                 if let Some(idx) = removed_idx {
-                    self.repair_targets_for_child_removal(ws_id, parent_id, idx, subtree_root);
+                    self.repair_workspace_targets(
+                        ws_id,
+                        TargetOp::ChildRemoved {
+                            parent_id,
+                            idx,
+                            removed_node: subtree_root,
+                        },
+                    );
                 }
                 self.normalize_workspace(ws_id);
             }
         }
 
-        let needs_focus_repair = self.workspaces.get(ws_id).is_some_and(|ws| {
-            let non_empty = ws.root.is_some() || !ws.floating.is_empty();
-            match ws.focused_target {
-                None => non_empty,
-                Some(FocusTarget::TiledNode(nid)) => !self.node_belongs_to_workspace(ws_id, nid),
-                Some(FocusTarget::TiledSlice { parent, start, end }) => !self
-                    .target_belongs_to_workspace(
-                        ws_id,
-                        PreselectTarget::Slice { parent, start, end },
-                    ),
-                Some(FocusTarget::Floating(_)) => false,
-            }
-        });
-        if needs_focus_repair {
+        if self.needs_focus_repair(ws_id) {
             self.repair_workspace_focus(ws_id, surviving_sibling);
         }
         self.validate_or_clear_visual_anchor(ws_id);
@@ -531,20 +506,15 @@ impl State {
             );
         }
 
-        // Update focused_target / preselect if they pointed to this exact slice.
-        if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            if ws.focused_target == Some(FocusTarget::TiledSlice { parent, start, end }) {
-                ws.focused_target = Some(FocusTarget::TiledNode(wrapped));
-            }
-            if let Some((PreselectTarget::Slice { parent: p, .. }, _)) = ws.preselect
-                && p == parent
-            {
-                ws.preselect = None;
-            }
-            if ws.visual_anchor.is_some_and(|va| va.parent == parent) {
-                ws.visual_anchor = None;
-            }
-        }
+        self.repair_workspace_targets(
+            ws_id,
+            TargetOp::SliceWrapped {
+                parent_id: parent,
+                start,
+                end,
+                replacement: wrapped,
+            },
+        );
         Some(wrapped)
     }
 
@@ -683,7 +653,7 @@ impl State {
                 let slice_weight_sum: f64 = slice_nodes.iter().map(|&(_, w)| f64::from(w)).sum();
                 let leaf_counts: Vec<usize> = slice_nodes
                     .iter()
-                    .map(|&(cid, _)| subtree_leaf_count(&self.nodes, cid).max(1))
+                    .map(|&(cid, _)| self.balance_split_subtree(cid).max(1))
                     .collect();
                 let total_leaves: usize = leaf_counts.iter().sum();
                 if total_leaves == 0 {
@@ -700,40 +670,42 @@ impl State {
                     }
                     stabilize_weights(children);
                 }
-                for (cid, _) in slice_nodes {
-                    if self.nodes.get(cid).is_some_and(Node::is_split) {
-                        self.balance_split_subtree(cid);
-                    }
-                }
                 true
             }
         }
     }
 
-    fn balance_split_subtree(&mut self, split_root: NodeId) {
-        let subtree = collect_subtree(&self.nodes, split_root);
-        for nid in subtree {
-            let child_ids: Vec<NodeId> = match self.nodes.get(nid) {
-                Some(Node {
-                    kind: NodeKind::Split { children, .. },
-                    ..
-                }) => children.iter().map(|ch| ch.node).collect(),
-                _ => continue,
-            };
-            let counts: Vec<f32> = child_ids
-                .iter()
-                .map(|&cid| subtree_leaf_count(&self.nodes, cid).max(1) as f32)
-                .collect();
-            if let Some(Node {
+    fn balance_split_subtree(&mut self, split_root: NodeId) -> usize {
+        let child_ids: Vec<NodeId> = match self.nodes.get(split_root) {
+            Some(Node {
                 kind: NodeKind::Split { children, .. },
                 ..
-            }) = self.nodes.get_mut(nid)
-            {
-                for (ch, count) in children.iter_mut().zip(counts) {
-                    ch.weight = count;
-                }
+            }) => children.iter().map(|ch| ch.node).collect(),
+            Some(Node {
+                kind: NodeKind::Leaf(_),
+                ..
+            }) => return 1,
+            None => return 0,
+        };
+
+        let mut total = 0usize;
+        let mut counts = Vec::with_capacity(child_ids.len());
+        for cid in child_ids {
+            let count = self.balance_split_subtree(cid).max(1);
+            counts.push(count as f32);
+            total += count;
+        }
+
+        if let Some(Node {
+            kind: NodeKind::Split { children, .. },
+            ..
+        }) = self.nodes.get_mut(split_root)
+        {
+            for (ch, count) in children.iter_mut().zip(counts) {
+                ch.weight = count;
             }
         }
+        total
     }
 
     /// Reset all child weights in the target `Split` subtree to `1.0`, or equalize weights
@@ -1185,7 +1157,14 @@ impl State {
                     None
                 };
                 if let Some(idx) = removed_idx {
-                    self.repair_targets_for_child_removal(src_ws, pid, idx, src_nid);
+                    self.repair_workspace_targets(
+                        src_ws,
+                        TargetOp::ChildRemoved {
+                            parent_id: pid,
+                            idx,
+                            removed_node: src_nid,
+                        },
+                    );
                 }
             }
         }
@@ -1226,7 +1205,9 @@ impl State {
             }
             self.normalize_workspace(src_ws);
             self.validate_or_clear_visual_anchor(src_ws);
-            self.repair_workspace_focus(src_ws, None);
+            if self.needs_focus_repair(src_ws) {
+                self.repair_workspace_focus(src_ws, None);
+            }
             self.gc_workspace_if_eligible(src_ws);
         }
         self.normalize_workspace(ws_id);

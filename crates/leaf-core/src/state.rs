@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use slotmap::SlotMap;
+use slotmap::{SecondaryMap, SlotMap};
 
 use crate::action::{CoreAction, CoreError, CoreEvent, CoreMessage, NodeSelector};
 use crate::effect::{CoreIpcEvent, Effect};
@@ -12,8 +12,7 @@ use crate::layout::{compute_layout, compute_workspace_layout};
 use crate::monitor::Monitor;
 use crate::rules::{WindowRule, evaluate_rules};
 use crate::tree::{
-    LeafContent, Node, NodeKind, PreselectTarget, find_window_node, is_ancestor,
-    is_valid_canonical_slice,
+    LeafContent, Node, NodeKind, PreselectTarget, is_ancestor, is_valid_canonical_slice,
 };
 use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, SplitAxis, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
@@ -28,6 +27,8 @@ pub struct State {
     pub workspace_order: Vec<WorkspaceId>,
     pub nodes: SlotMap<NodeId, Node>,
     pub windows: SlotMap<WindowId, Window>,
+    /// O(1) reverse index from tiled `WindowId` to its `NodeKind::Leaf(LeafContent::Window)` node.
+    pub window_nodes: SecondaryMap<WindowId, NodeId>,
     pub focused_monitor: Option<MonitorId>,
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
     /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
@@ -54,6 +55,7 @@ impl State {
             workspace_order: Vec::new(),
             nodes: SlotMap::with_key(),
             windows: SlotMap::with_key(),
+            window_nodes: SecondaryMap::new(),
             focused_monitor: None,
             last_workspace_by_output: HashMap::new(),
             mark: None,
@@ -65,17 +67,30 @@ impl State {
         state
     }
 
+    /// O(1) lookup of the tiling tree `NodeId` holding `win_id` (or `None` if floating/unknown).
+    #[must_use]
+    pub fn window_node(&self, win_id: WindowId) -> Option<NodeId> {
+        self.window_nodes.get(win_id).copied()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_invariants(&self) {
+        if let Err(err) = self.check_invariants() {
+            panic!("leaf-core invariant violated: {err}");
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    pub(crate) fn assert_invariants(&self) {}
+
     /// Unified state transition entrypoint (`State + CoreMessage -> Result<Vec<Effect>, CoreError>`).
     pub fn apply(&mut self, msg: impl Into<CoreMessage>) -> Result<Vec<Effect>, CoreError> {
         let res = match msg.into() {
             CoreMessage::Action(action) => self.apply_action(action),
             CoreMessage::Event(event) => Ok(self.apply_event(event)),
         };
-        debug_assert!(
-            self.check_invariants().is_ok(),
-            "leaf-core invariant violated: {:?}",
-            self.check_invariants().err()
-        );
+        self.assert_invariants();
         res
     }
 
@@ -96,11 +111,7 @@ impl State {
         }));
         effects.push(self.focus_changed_event());
         effects.push(Effect::RequestRedraw { monitor_id: mid });
-        debug_assert!(
-            self.check_invariants().is_ok(),
-            "leaf-core invariant violated: {:?}",
-            self.check_invariants().err()
-        );
+        self.assert_invariants();
         (mid, effects)
     }
 
@@ -165,11 +176,7 @@ impl State {
         if let Some(mid) = self.monitor_for_workspace(target_ws) {
             effects.push(Effect::RequestRedraw { monitor_id: mid });
         }
-        debug_assert!(
-            self.check_invariants().is_ok(),
-            "leaf-core invariant violated: {:?}",
-            self.check_invariants().err()
-        );
+        self.assert_invariants();
         (win_id, effects)
     }
 
@@ -186,7 +193,26 @@ impl State {
                 return eff;
             }
             CoreEvent::MonitorRemoved { monitor_id } => {
+                let prev_mon = self.focused_monitor;
                 if self.remove_monitor(monitor_id).is_some() {
+                    if prev_mon != self.focused_monitor {
+                        if let Some(prev) = prev_mon
+                            && let Some(prev_ws) =
+                                self.monitors.get(prev).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(prev_ws, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: prev });
+                        }
+                        if let Some(new_mon) = self.focused_monitor
+                            && let Some(new_ws) =
+                                self.monitors.get(new_mon).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(new_ws, &mut effects);
+                            effects.push(Effect::RequestRedraw {
+                                monitor_id: new_mon,
+                            });
+                        }
+                    }
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
                         monitor_id,
@@ -260,13 +286,10 @@ impl State {
                 let ws_id = win.workspace;
                 if win.floating {
                     self.detach_floating_window(ws_id, window_id);
-                } else if let Some(nid) = find_window_node(
-                    &self.nodes,
-                    self.workspaces.get(ws_id).and_then(|ws| ws.root),
-                    window_id,
-                ) {
+                } else if let Some(nid) = self.window_node(window_id) {
                     self.remove_tiled_leaf(ws_id, nid);
                 }
+                self.window_nodes.remove(window_id);
                 self.gc_workspace_if_eligible(ws_id);
                 if self.workspaces.contains_key(ws_id) {
                     self.emit_workspace_configures(ws_id, &mut effects);
@@ -295,10 +318,21 @@ impl State {
                 let Some(ws_id) = self.windows.get(window_id).map(|w| w.workspace) else {
                     return effects;
                 };
+                let prev_mon = self.focused_monitor;
                 if let Some(mid) = self.monitor_for_workspace(ws_id) {
                     self.focused_monitor = Some(mid);
                 }
-                if self.focus_window_in_workspace(ws_id, window_id) {
+                let monitor_changed = prev_mon != self.focused_monitor;
+                let window_focused = self.focus_window_in_workspace(ws_id, window_id);
+                if monitor_changed || window_focused {
+                    if monitor_changed
+                        && let Some(prev) = prev_mon
+                        && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
+                        && prev_ws != ws_id
+                    {
+                        self.emit_workspace_configures(prev_ws, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: prev });
+                    }
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -697,13 +731,23 @@ impl State {
                 }
             }
             CoreAction::FocusMonitor { target } => {
+                let prev_mon = self.focused_monitor;
                 if self.focus_monitor(&target) {
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
-                    if let Some(mid) = self.focused_monitor {
-                        let ws_id = self.monitors[mid].active_workspace;
-                        self.emit_workspace_configures(ws_id, &mut effects);
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    if prev_mon != self.focused_monitor {
+                        if let Some(prev) = prev_mon
+                            && let Some(prev_ws) =
+                                self.monitors.get(prev).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(prev_ws, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: prev });
+                        }
+                        if let Some(mid) = self.focused_monitor {
+                            let ws_id = self.monitors[mid].active_workspace;
+                            self.emit_workspace_configures(ws_id, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
                     }
                 }
             }
@@ -933,12 +977,7 @@ impl State {
                 if win.floating {
                     Ok(Some((ws_id, FocusTarget::Floating(wid))))
                 } else {
-                    let nid = find_window_node(
-                        &self.nodes,
-                        self.workspaces.get(ws_id).and_then(|ws| ws.root),
-                        wid,
-                    )
-                    .ok_or(CoreError::UnknownWindow(wid))?;
+                    let nid = self.window_node(wid).ok_or(CoreError::UnknownWindow(wid))?;
                     Ok(Some((ws_id, FocusTarget::TiledNode(nid))))
                 }
             }
@@ -1053,7 +1092,7 @@ impl State {
             }
         }
 
-        // Invariant 5: Viewport bijection.
+        // Invariant 5: Viewport bijection, workspace_order bijection, and last_workspace_by_output validity.
         let mut viewed_workspaces = HashSet::new();
         for (mid, mon) in &self.monitors {
             if !self.workspaces.contains_key(mon.active_workspace) {
@@ -1070,9 +1109,39 @@ impl State {
             }
         }
 
+        let mut order_set = HashSet::with_capacity(self.workspace_order.len());
+        for &ws_id in &self.workspace_order {
+            if !self.workspaces.contains_key(ws_id) {
+                return Err(format!(
+                    "Invariant 5 violated: workspace_order contains unknown workspace {ws_id:?}"
+                ));
+            }
+            if !order_set.insert(ws_id) {
+                return Err(format!(
+                    "Invariant 5 violated: duplicate workspace {ws_id:?} in workspace_order"
+                ));
+            }
+        }
+        if order_set.len() != self.workspaces.len() {
+            return Err(format!(
+                "Invariant 5 violated: workspace_order len ({}) != workspaces len ({})",
+                order_set.len(),
+                self.workspaces.len()
+            ));
+        }
+
+        for (output_name, &ws_id) in &self.last_workspace_by_output {
+            if !self.workspaces.contains_key(ws_id) {
+                return Err(format!(
+                    "Invariant 5 violated: last_workspace_by_output[{output_name:?}] references unknown workspace {ws_id:?}"
+                ));
+            }
+        }
+
         // Invariant 1 & 2: Canonical N-ary tree validity and window exclusivity.
         let mut visited_nodes = HashSet::new();
         let mut window_locations: HashMap<WindowId, (WorkspaceId, bool)> = HashMap::new();
+        let mut tiled_window_nodes: HashMap<WindowId, NodeId> = HashMap::new();
 
         for (ws_id, ws) in &self.workspaces {
             if let Some(root) = ws.root {
@@ -1129,6 +1198,7 @@ impl State {
                                     "Invariant 2 violated: window {wid:?} appears more than once"
                                 ));
                             }
+                            tiled_window_nodes.insert(*wid, nid);
                         }
                         NodeKind::Leaf(LeafContent::Receptacle) => {}
                     }
@@ -1274,6 +1344,11 @@ impl State {
                         ));
                     }
                 }
+                if !self.windows.get(wid).is_some_and(Window::is_active) {
+                    return Err(format!(
+                        "Invariant 6 violated: focus_history window {wid:?} on {ws_id:?} is not Active"
+                    ));
+                }
             }
         }
 
@@ -1318,6 +1393,23 @@ impl State {
                 return Err(format!(
                     "Invariant 2 violated: window {wid:?} metadata (ws={:?}, floating={}) disagrees with placement (ws={loc_ws:?}, floating={loc_float})",
                     win.workspace, win.floating
+                ));
+            }
+        }
+
+        // Check O(1) window_nodes reverse index matches every tiled window leaf.
+        if self.window_nodes.len() != tiled_window_nodes.len() {
+            return Err(format!(
+                "Invariant 2 violated: window_nodes len ({}) != tiled window leaves ({})",
+                self.window_nodes.len(),
+                tiled_window_nodes.len()
+            ));
+        }
+        for (wid, expected_nid) in tiled_window_nodes {
+            if self.window_nodes.get(wid).copied() != Some(expected_nid) {
+                return Err(format!(
+                    "Invariant 2 violated: window_nodes[{wid:?}] = {:?} != expected {expected_nid:?}",
+                    self.window_nodes.get(wid).copied()
                 ));
             }
         }

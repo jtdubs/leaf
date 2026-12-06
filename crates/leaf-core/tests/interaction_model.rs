@@ -579,3 +579,234 @@ fn cross_workspace_move_mark_clears_dangling_preselect_and_visual_anchor() {
     assert_eq!(state.workspaces[ws1].visual_anchor, None);
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn orthogonal_open_receptacle_repairs_slice_preselect_on_same_parent() {
+    let (mut state, mid, [a, b, c, d]) = setup_horizontal_strip_4();
+    let ws_id = state.monitors[mid].active_workspace;
+    let root = state.workspaces[ws_id].root.unwrap();
+
+    // Case 1: preselect on exact focused slice [B, C] (1..3), then orthogonal OpenReceptacle(South).
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledSlice {
+                parent: root,
+                start: 1,
+                end: 3,
+            },
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        state.workspaces[ws_id].preselect,
+        Some((
+            PreselectTarget::Slice {
+                parent,
+                start: 1,
+                end: 3
+            },
+            _
+        )) if parent == root
+    ));
+
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::South,
+        })
+        .unwrap();
+    state.check_invariants().unwrap();
+
+    // Preselect should now point to the inner horizontal split wrapping [B, C].
+    let (repaired_pt, _) = state.workspaces[ws_id]
+        .preselect
+        .expect("preselect should be repaired rather than dangling");
+    let PreselectTarget::Node(inner_split) = repaired_pt else {
+        panic!("expected repaired PreselectTarget::Node, got {repaired_pt:?}");
+    };
+    let NodeKind::Split { axis, children } = &state.nodes[inner_split].kind else {
+        panic!("expected inner Split node");
+    };
+    assert_eq!(*axis, SplitAxis::Horizontal);
+    assert_eq!(children.len(), 2);
+    assert_eq!(state.nodes[children[0].node].window_id(), Some(b));
+    assert_eq!(state.nodes[children[1].node].window_id(), Some(c));
+
+    // Case 2: disjoint slice preselect on same parent shifts cleanly when earlier slice is wrapped.
+    let (mut state2, mid2, [_a2, _b2, c2, d2]) = setup_horizontal_strip_4();
+    let ws2 = state2.monitors[mid2].active_workspace;
+    let root2 = state2.workspaces[ws2].root.unwrap();
+
+    state2
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledSlice {
+                parent: root2,
+                start: 2,
+                end: 4,
+            },
+        })
+        .unwrap();
+    state2
+        .apply(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    state2
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledSlice {
+                parent: root2,
+                start: 0,
+                end: 2,
+            },
+        })
+        .unwrap();
+    state2
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::South,
+        })
+        .unwrap();
+    state2.check_invariants().unwrap();
+
+    // root2 now has 3 children: [V[H[A, B], Rec], C, D]; preselect on [C, D] shifted to (1..3).
+    let (shifted_pt, _) = state2.workspaces[ws2]
+        .preselect
+        .expect("disjoint preselect slice should survive");
+    assert_eq!(
+        shifted_pt,
+        PreselectTarget::Slice {
+            parent: root2,
+            start: 1,
+            end: 3,
+        }
+    );
+    let NodeKind::Split { children, .. } = &state2.nodes[root2].kind else {
+        panic!("expected root2 Split");
+    };
+    assert_eq!(state2.nodes[children[1].node].window_id(), Some(c2));
+    assert_eq!(state2.nodes[children[2].node].window_id(), Some(d2));
+    let _ = (a, d);
+}
+
+#[test]
+fn wrap_slice_into_split_repairs_mark_on_same_parent() {
+    let (mut state, mid, [a, b, c, d]) = setup_horizontal_strip_4();
+    let ws_id = state.monitors[mid].active_workspace;
+    let root = state.workspaces[ws_id].root.unwrap();
+
+    // Mark disjoint slice [C, D] at (2..4).
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledSlice {
+                parent: root,
+                start: 2,
+                end: 4,
+            },
+        })
+        .unwrap();
+    state.apply(CoreAction::ToggleMark).unwrap();
+    assert_eq!(
+        state.mark.map(|m| m.target),
+        Some(PreselectTarget::Slice {
+            parent: root,
+            start: 2,
+            end: 4,
+        })
+    );
+
+    // Focus slice [A, B] at (0..2) and rotate it 90° (calls wrap_slice_into_split).
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledSlice {
+                parent: root,
+                start: 0,
+                end: 2,
+            },
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::Rotate {
+            angle: RotationAngle::Deg90,
+            target: None,
+        })
+        .unwrap();
+    state.check_invariants().unwrap();
+
+    // root now has 3 children: [V[A, B], C, D]; mark must have shifted to (1..3) covering [C, D].
+    assert_eq!(
+        state.mark.map(|m| m.target),
+        Some(PreselectTarget::Slice {
+            parent: root,
+            start: 1,
+            end: 3,
+        })
+    );
+    let NodeKind::Split { children, .. } = &state.nodes[root].kind else {
+        panic!("expected root Split");
+    };
+    assert_eq!(state.nodes[children[1].node].window_id(), Some(c));
+    assert_eq!(state.nodes[children[2].node].window_id(), Some(d));
+    let _ = (a, b);
+}
+
+#[test]
+fn move_mark_to_focused_preserves_valid_source_workspace_focus() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws1 = state.monitors[mid].active_workspace;
+
+    let a = spawn_active_window(&mut state, "A");
+    let _b = spawn_active_window(&mut state, "B");
+    // Open a receptacle R on ws1 so we can focus R while B is in focus_history.
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let Some(FocusTarget::TiledNode(rec_on_ws1)) = state.workspaces[ws1].focused_target else {
+        panic!("expected receptacle focused on ws1");
+    };
+
+    // Mark A, then return focus to rec_on_ws1 on ws1.
+    let node_a = state.window_node(a).unwrap();
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledNode(node_a),
+        })
+        .unwrap();
+    state.apply(CoreAction::ToggleMark).unwrap();
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledNode(rec_on_ws1),
+        })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws1].focused_target,
+        Some(FocusTarget::TiledNode(rec_on_ws1))
+    );
+
+    // Switch to ws2, open a receptacle, and move marked A into it.
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    state.apply(CoreAction::MoveMarkToFocused).unwrap();
+    state.check_invariants().unwrap();
+
+    // ws1's valid focus on rec_on_ws1 must NOT have been clobbered to B!
+    assert_eq!(
+        state.workspaces[ws1].focused_target,
+        Some(FocusTarget::TiledNode(rec_on_ws1))
+    );
+}

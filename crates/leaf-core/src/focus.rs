@@ -7,8 +7,8 @@ use crate::layout::compute_layout;
 use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, PreselectTarget, canonicalize_focus_slice, child_index_in_parent,
-    collect_leaves, collect_window_leaves, find_window_node, is_ancestor, is_node_in_target,
-    leftmost_window_leaf, node_rect_in_tree, target_rect_in_tree,
+    collect_leaf_rects, collect_leaves, collect_window_leaves, is_ancestor, is_node_in_target,
+    target_rect_in_tree,
 };
 use crate::types::{Direction, FocusDirection, FocusTarget, LayoutMode, VisualAnchor};
 
@@ -51,7 +51,7 @@ impl State {
                     if !self.is_window_active(wid) {
                         continue;
                     }
-                    if let Some(wnid) = find_window_node(&self.nodes, Some(nid), wid)
+                    if let Some(wnid) = self.window_node(wid)
                         && is_ancestor(&self.nodes, nid, wnid)
                     {
                         return Some(wid);
@@ -89,7 +89,7 @@ impl State {
             if !self.is_window_active(wid) {
                 continue;
             }
-            if let Some(wnid) = find_window_node(&self.nodes, Some(parent), wid)
+            if let Some(wnid) = self.window_node(wid)
                 && slice
                     .iter()
                     .any(|ch| is_ancestor(&self.nodes, ch.node, wnid))
@@ -137,7 +137,9 @@ impl State {
                 return Some(wid);
             }
         }
-        leftmost_window_leaf(&self.nodes, root).and_then(|wid| self.active_window_or_none(wid))
+        collect_window_leaves(&self.nodes, root)
+            .into_iter()
+            .find_map(|(_, wid)| self.active_window_or_none(wid))
     }
 
     fn is_window_active(&self, wid: WindowId) -> bool {
@@ -198,11 +200,7 @@ impl State {
             }
             FocusTarget::Floating(wid)
         } else {
-            let Some(nid) = find_window_node(
-                &self.nodes,
-                self.workspaces.get(ws_id).and_then(|w| w.root),
-                wid,
-            ) else {
+            let Some(nid) = self.window_node(wid) else {
                 return false;
             };
             FocusTarget::TiledNode(nid)
@@ -258,6 +256,24 @@ impl State {
         }
     }
 
+    /// Returns `true` if `ws_id`'s `focused_target` is missing on a non-empty workspace
+    /// or no longer validly belongs to `ws_id`.
+    pub(crate) fn needs_focus_repair(&self, ws_id: WorkspaceId) -> bool {
+        self.workspaces.get(ws_id).is_some_and(|ws| {
+            let non_empty = ws.root.is_some() || !ws.floating.is_empty();
+            match ws.focused_target {
+                None => non_empty,
+                Some(FocusTarget::TiledNode(nid)) => !self.node_belongs_to_workspace(ws_id, nid),
+                Some(FocusTarget::TiledSlice { parent, start, end }) => !self
+                    .target_belongs_to_workspace(
+                        ws_id,
+                        PreselectTarget::Slice { parent, start, end },
+                    ),
+                Some(FocusTarget::Floating(wid)) => !ws.floating.contains(&wid),
+            }
+        })
+    }
+
     /// Repair `ws.focused_target` after a focused node or floating window was removed.
     /// Upholds Invariant 5: `focused_target` is `Some` iff `root.is_some() || !floating.is_empty()`.
     pub(crate) fn repair_workspace_focus(
@@ -280,7 +296,9 @@ impl State {
                         chosen = Some(FocusTarget::Floating(wid));
                         break;
                     }
-                } else if let Some(nid) = find_window_node(&self.nodes, ws.root, wid) {
+                } else if let Some(nid) = self.window_node(wid)
+                    && ws.root.is_some_and(|r| is_ancestor(&self.nodes, r, nid))
+                {
                     chosen = Some(FocusTarget::TiledNode(nid));
                     break;
                 }
@@ -553,12 +571,12 @@ impl State {
     fn mru_child_in_slice(
         &self,
         ws_id: WorkspaceId,
-        parent_id: NodeId,
+        _parent_id: NodeId,
         child_ids: &[NodeId],
     ) -> Option<NodeId> {
         let ws = self.workspaces.get(ws_id)?;
         for &wid in ws.focus_history.iter().rev() {
-            if let Some(wnid) = find_window_node(&self.nodes, Some(parent_id), wid) {
+            if let Some(wnid) = self.window_node(wid) {
                 for &cid in child_ids {
                     if is_ancestor(&self.nodes, cid, wnid) {
                         return Some(cid);
@@ -578,7 +596,9 @@ impl State {
         };
         // Pick most-recent tiled window in focus_history, else root.
         for &wid in ws.focus_history.iter().rev() {
-            if let Some(nid) = find_window_node(&self.nodes, Some(root), wid) {
+            if let Some(nid) = self.window_node(wid)
+                && is_ancestor(&self.nodes, root, nid)
+            {
                 return self.set_focus_target(ws_id, FocusTarget::TiledNode(nid));
             }
         }
@@ -621,7 +641,7 @@ impl State {
             Some(FocusTarget::TiledSlice { parent, start, end }) => {
                 let anchor = self
                     .derived_window_for_slice(ws_id, parent, start, end)
-                    .and_then(|wid| find_window_node(&self.nodes, ws.root, wid));
+                    .and_then(|wid| self.window_node(wid));
                 self.focus_cycle_tiled(ws_id, anchor, forward)
             }
             None => false,
@@ -684,12 +704,10 @@ impl State {
         let focused = ws.focused_target;
 
         if let Some(depth) = target_depth
-            && matches!(
-                focused,
-                Some(FocusTarget::TiledNode(_) | FocusTarget::TiledSlice { .. })
-            )
+            && let Some(target @ (FocusTarget::TiledNode(_) | FocusTarget::TiledSlice { .. })) =
+                focused
         {
-            return self.focus_cardinal_elevated(ws_id, focused.unwrap(), dir, depth);
+            return self.focus_cardinal_elevated(ws_id, target, dir, depth);
         }
 
         match focused {
@@ -845,12 +863,12 @@ impl State {
                 if self.nodes.get(nid).is_some_and(Node::is_split) =>
             {
                 self.derived_window_for_node(ws_id, nid)
-                    .and_then(|wid| find_window_node(&self.nodes, Some(nid), wid))
+                    .and_then(|wid| self.window_node(wid))
                     .or_else(|| collect_leaves(&self.nodes, nid).into_iter().next())
             }
             Some(FocusTarget::TiledSlice { parent, start, end }) => self
                 .derived_window_for_slice(ws_id, parent, start, end)
-                .and_then(|wid| find_window_node(&self.nodes, Some(parent), wid))
+                .and_then(|wid| self.window_node(wid))
                 .or_else(|| {
                     let Node {
                         kind: NodeKind::Split { children, .. },
@@ -1079,17 +1097,14 @@ impl State {
             .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
 
         let src_rect = target_rect_in_tree(&self.nodes, root, workarea, source)?;
-        let leaves = collect_leaves(&self.nodes, root);
+        let leaf_rects = collect_leaf_rects(&self.nodes, root, workarea);
 
         let mut best: Option<(i64, usize, NodeId)> = None;
-        for cand_nid in leaves {
+        for (cand_nid, cand_rect) in leaf_rects {
             // Exclude any leaf inside source's subtree / slice.
             if is_node_in_target(&self.nodes, source, cand_nid) {
                 continue;
             }
-            let Some(cand_rect) = node_rect_in_tree(&self.nodes, root, workarea, cand_nid) else {
-                continue;
-            };
             let Some(dist_score) = directional_distance(src_rect, cand_rect, dir) else {
                 continue;
             };
@@ -1149,47 +1164,63 @@ impl State {
 fn directional_distance(src: Rect, cand: Rect, dir: Direction) -> Option<i64> {
     let sc = src.center();
     let cc = cand.center();
+    let sx = i64::from(src.x);
+    let sy = i64::from(src.y);
+    let sr = i64::from(src.right());
+    let sb = i64::from(src.bottom());
+    let cx = i64::from(cand.x);
+    let cy = i64::from(cand.y);
+    let cr = i64::from(cand.right());
+    let cb = i64::from(cand.bottom());
+    let scx = i64::from(sc.x);
+    let scy = i64::from(sc.y);
+    let ccx = i64::from(cc.x);
+    let ccy = i64::from(cc.y);
 
     let (primary_gap, perp_overlap, perp_dist) = match dir {
         Direction::East => {
-            if cc.x <= sc.x {
+            if ccx <= scx {
                 return None;
             }
-            let gap = (cand.x - src.right()).max(0) as i64;
-            let overlap = (src.bottom().min(cand.bottom()) - src.y.max(cand.y)).max(0) as i64;
-            let perp = (cc.y - sc.y).abs() as i64;
+            let gap = (cx - sr).max(0);
+            let overlap = (sb.min(cb) - sy.max(cy)).max(0);
+            let perp = (ccy - scy).abs();
             (gap, overlap, perp)
         }
         Direction::West => {
-            if cc.x >= sc.x {
+            if ccx >= scx {
                 return None;
             }
-            let gap = (src.x - cand.right()).max(0) as i64;
-            let overlap = (src.bottom().min(cand.bottom()) - src.y.max(cand.y)).max(0) as i64;
-            let perp = (cc.y - sc.y).abs() as i64;
+            let gap = (sx - cr).max(0);
+            let overlap = (sb.min(cb) - sy.max(cy)).max(0);
+            let perp = (ccy - scy).abs();
             (gap, overlap, perp)
         }
         Direction::South => {
-            if cc.y <= sc.y {
+            if ccy <= scy {
                 return None;
             }
-            let gap = (cand.y - src.bottom()).max(0) as i64;
-            let overlap = (src.right().min(cand.right()) - src.x.max(cand.x)).max(0) as i64;
-            let perp = (cc.x - sc.x).abs() as i64;
+            let gap = (cy - sb).max(0);
+            let overlap = (sr.min(cr) - sx.max(cx)).max(0);
+            let perp = (ccx - scx).abs();
             (gap, overlap, perp)
         }
         Direction::North => {
-            if cc.y >= sc.y {
+            if ccy >= scy {
                 return None;
             }
-            let gap = (src.y - cand.bottom()).max(0) as i64;
-            let overlap = (src.right().min(cand.right()) - src.x.max(cand.x)).max(0) as i64;
-            let perp = (cc.x - sc.x).abs() as i64;
+            let gap = (sy - cb).max(0);
+            let overlap = (sr.min(cr) - sx.max(cx)).max(0);
+            let perp = (ccx - scx).abs();
             (gap, overlap, perp)
         }
     };
 
     // Strongly prefer candidates that share a perpendicular span (adjacent tiles) and have minimal gap.
-    let no_overlap_penalty = if perp_overlap > 0 { 0 } else { 100_000 };
-    Some(no_overlap_penalty + primary_gap * 100 + perp_dist)
+    let no_overlap_penalty: i64 = if perp_overlap > 0 { 0 } else { 100_000 };
+    Some(
+        no_overlap_penalty
+            .saturating_add(primary_gap.saturating_mul(100))
+            .saturating_add(perp_dist),
+    )
 }

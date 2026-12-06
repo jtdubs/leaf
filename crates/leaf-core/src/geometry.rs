@@ -96,7 +96,10 @@ impl Rect {
 
     #[must_use]
     pub const fn center(self) -> Point {
-        Point::new(self.x + self.width / 2, self.y + self.height / 2)
+        Point::new(
+            self.x.saturating_add(self.width / 2),
+            self.y.saturating_add(self.height / 2),
+        )
     }
 
     #[must_use]
@@ -143,8 +146,8 @@ impl Rect {
         let mx = m.min(max_mx);
         let my = m.min(max_my);
         Self {
-            x: self.x + mx,
-            y: self.y + my,
+            x: self.x.saturating_add(mx),
+            y: self.y.saturating_add(my),
             width: (self.width - 2 * mx).max(1),
             height: (self.height - 2 * my).max(1),
         }
@@ -153,32 +156,34 @@ impl Rect {
     /// Inset each side independently, clamping so resulting width and height are `>= 1`.
     #[must_use]
     pub fn inset_sides_clamped(self, left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        let l = left.max(0);
-        let r = right.max(0);
-        let t = top.max(0);
-        let b = bottom.max(0);
+        let l = i64::from(left.max(0));
+        let r = i64::from(right.max(0));
+        let t = i64::from(top.max(0));
+        let b = i64::from(bottom.max(0));
+        let w = i64::from(self.width);
+        let h = i64::from(self.height);
 
-        let (eff_l, eff_r) = if l + r < self.width {
+        let (eff_l, eff_r) = if l + r < w {
             (l, r)
         } else {
-            let avail = (self.width - 1).max(0);
+            let avail = (w - 1).max(0);
             let half = avail / 2;
             (half, avail - half)
         };
 
-        let (eff_t, eff_b) = if t + b < self.height {
+        let (eff_t, eff_b) = if t + b < h {
             (t, b)
         } else {
-            let avail = (self.height - 1).max(0);
+            let avail = (h - 1).max(0);
             let half = avail / 2;
             (half, avail - half)
         };
 
         Self {
-            x: self.x + eff_l,
-            y: self.y + eff_t,
-            width: (self.width - eff_l - eff_r).max(1),
-            height: (self.height - eff_t - eff_b).max(1),
+            x: self.x.saturating_add(eff_l as i32),
+            y: self.y.saturating_add(eff_t as i32),
+            width: (w - eff_l - eff_r).clamp(1, i64::from(i32::MAX)) as i32,
+            height: (h - eff_t - eff_b).clamp(1, i64::from(i32::MAX)) as i32,
         }
     }
 
@@ -193,8 +198,8 @@ impl Rect {
         let b1 = self.bottom();
         let b2 = other.bottom();
         let y2 = if b1 > b2 { b1 } else { b2 };
-        let w = x2 - x1;
-        let h = y2 - y1;
+        let w = x2.saturating_sub(x1);
+        let h = y2.saturating_sub(y1);
         Self::new(x1, y1, if w > 0 { w } else { 0 }, if h > 0 { h } else { 0 })
     }
 
@@ -351,5 +356,16 @@ mod tests {
         let tiny = Rect::new(0, 0, 4, 4);
         let inset = tiny.inset_clamped(100);
         assert!(inset.width >= 1 && inset.height >= 1);
+    }
+
+    #[test]
+    fn extreme_coords_do_not_overflow() {
+        let huge = Rect::new(i32::MAX - 10, i32::MAX - 10, i32::MAX, i32::MAX);
+        let _ = huge.center();
+        let inset = huge.inset_sides_clamped(i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+        assert!(inset.width >= 1 && inset.height >= 1);
+        let neg = Rect::new(i32::MIN + 10, i32::MIN + 10, 100, 100);
+        let u = neg.union(huge);
+        assert!(u.width >= 0 && u.height >= 0);
     }
 }

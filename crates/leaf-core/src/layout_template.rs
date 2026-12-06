@@ -432,11 +432,7 @@ impl State {
         effects.push(Effect::ReevaluateFocus);
         effects.push(self.focus_changed_event());
 
-        debug_assert!(
-            self.check_invariants().is_ok(),
-            "leaf-core invariant violated after restore_layout: {:?}",
-            self.check_invariants().err()
-        );
+        self.assert_invariants();
 
         Ok(RestorePlan {
             effects,
@@ -479,6 +475,7 @@ impl State {
 
         for wid in removed_windows {
             self.windows.remove(wid);
+            self.window_nodes.remove(wid);
             effects.push(Effect::CloseWindow { id: wid });
             effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                 window_id: wid,
