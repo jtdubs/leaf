@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
-use std::thread;
+use std::{env, thread};
 
 use leaf_config::{Config, ConfigError, load_from_path};
 use leaf_core::{CoreEvent, MonitorId};
@@ -117,11 +117,16 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
 /// Export `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP=leaf` to the D-Bus and systemd user
 /// activation environments on non-headless startup (best-effort, non-blocking) so companion
 /// services like `hyprpolkitagent` and `xdg-desktop-portal-*` connect cleanly.
+///
+/// Also clears any stale `DISPLAY` left in `systemd --user` from a prior session (when `DISPLAY`
+/// is not set in `leaf`'s own environment) and refreshes `xdg-desktop-portal.service` so clients
+/// like `waybar` never block on stale portal D-Bus timeouts.
 pub fn export_session_environment(state: &LeafState) {
     let Some(ref wayland_display) = state.wayland_display else {
         return;
     };
 
+    let clear_stale_display = env::var_os("DISPLAY").is_none();
     let mut cmd = Command::new("dbus-update-activation-environment");
     cmd.args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"])
         .env("WAYLAND_DISPLAY", wayland_display)
@@ -136,9 +141,28 @@ pub fn export_session_environment(state: &LeafState) {
                 "exported WAYLAND_DISPLAY={wayland_display} and XDG_CURRENT_DESKTOP=leaf via dbus-update-activation-environment"
             );
             let _ = thread::Builder::new()
-                .name("leaf-env-reaper".into())
+                .name("leaf-env-sync".into())
                 .spawn(move || {
                     let _ = child.wait();
+                    if clear_stale_display {
+                        let _ = Command::new("systemctl")
+                            .args(["--user", "unset-environment", "DISPLAY"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = Command::new("systemctl")
+                        .args([
+                            "--user",
+                            "try-restart",
+                            "--no-block",
+                            "xdg-desktop-portal.service",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 });
         }
         Err(err) => {
