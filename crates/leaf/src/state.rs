@@ -59,7 +59,7 @@ use crate::handlers::layer_shell;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
-use crate::input::pointer::PointerState;
+use crate::input::pointer::{self, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
 use crate::render::geometry;
 
@@ -490,7 +490,21 @@ impl LeafState {
             );
             self.keybinds.current_mode = mode.clone();
             self.ipc_events.push(IpcEvent::ModeChanged { mode });
+            for mid in self.core.monitors.keys() {
+                self.redraw_requested.insert(mid);
+            }
         }
+    }
+
+    /// Reset Quasi-Normal / latched modal state back to Passthrough (`"default"`), cancelling
+    /// any active marquee grab and collapsing elevated selections/submodes (while preserving `Mark`).
+    pub fn reset_interaction_mode(&mut self) {
+        self.keybinds.quasi_active = false;
+        self.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
+        if matches!(self.pointer.grab, Some(PointerGrab::MarqueeSelect { .. })) {
+            pointer::cancel_active_grab(self);
+        }
+        let _ = self.apply_core_action(CoreAction::CollapseToLeaf);
     }
 
     /// Advertise `zwp_linux_dmabuf_v1` with the given renderer-supported formats and enable

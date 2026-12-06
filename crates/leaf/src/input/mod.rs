@@ -26,19 +26,63 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             if name != keybinds::DEFAULT_MODE && !state.config.modes.contains_key(&name) {
                 return Err(format!("unknown keybinding mode '{name}'"));
             }
-            state.set_keybind_mode(name);
+            if name == keybinds::DEFAULT_MODE {
+                state.reset_interaction_mode();
+                return Ok(());
+            }
+            let prev = state.keybinds.current_mode.clone();
+            if prev == "visual" && name != "visual" {
+                let _ = state.apply_core_action(CoreAction::VisualExit);
+            }
+            if prev == "resize" && name != "resize" {
+                let _ = state.apply_core_action(CoreAction::ResizeExit);
+            }
+            state.set_keybind_mode(name.clone());
+            if name == "visual" {
+                let _ = state.apply_core_action(CoreAction::VisualStart);
+            } else if name == "resize" {
+                let _ = state.apply_core_action(CoreAction::ResizeAutoEdge);
+            }
             Ok(())
         }
         ShellAction::LatchNormal => {
-            let normal = state.config.general.quasi_mode.clone();
-            if normal == keybinds::DEFAULT_MODE || state.config.modes.contains_key(&normal) {
-                state.set_keybind_mode(normal);
+            state.keybinds.quasi_active = false;
+            if state.keybinds.current_mode == keybinds::DEFAULT_MODE {
+                let normal = state.config.general.quasi_mode.clone();
+                if normal == keybinds::DEFAULT_MODE || state.config.modes.contains_key(&normal) {
+                    state.set_keybind_mode(normal);
+                }
             }
             Ok(())
         }
         ShellAction::StepBackMode => {
-            state.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
-            let _ = state.apply_core_action(CoreAction::CollapseToLeaf);
+            if state.keybinds.quasi_active {
+                // Escape while holding Mod4 latches the current mode (Normal/Visual/Resize),
+                // preserving selection, navigation_depth, submode, and mark.
+                state.keybinds.quasi_active = false;
+                return Ok(());
+            }
+            let cur = state.keybinds.current_mode.clone();
+            let normal = state.config.general.quasi_mode.clone();
+            let normal_exists =
+                normal != keybinds::DEFAULT_MODE && state.config.modes.contains_key(&normal);
+            if cur == "visual" {
+                let _ = state.apply_core_action(CoreAction::VisualExit);
+                state.set_keybind_mode(if normal_exists {
+                    normal
+                } else {
+                    keybinds::DEFAULT_MODE.to_string()
+                });
+            } else if cur == "resize" {
+                let _ = state.apply_core_action(CoreAction::ResizeExit);
+                state.set_keybind_mode(if normal_exists {
+                    normal
+                } else {
+                    keybinds::DEFAULT_MODE.to_string()
+                });
+            } else {
+                state.reset_interaction_mode();
+            }
             Ok(())
         }
         ShellAction::Exit => {

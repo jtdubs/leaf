@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
-use leaf_core::{FocusTarget, LeafContent, MonitorId, Rect, WindowId, WorkspaceId, compute_layout};
+use leaf_core::{
+    Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
+    WorkspaceId, compute_layout,
+};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
@@ -217,6 +220,7 @@ where
                 fl.window_id,
                 ws_focused_window,
                 is_focused_monitor,
+                state.keybinds.current_mode(),
             );
             push_window_elements(
                 renderer,
@@ -302,6 +306,24 @@ where
         );
     }
 
+    // 1.5 Active Resize edge highlight bar for a focused FLOATING window (rendered above floating windows).
+    if let Some(ws) = state.core.workspaces.get(monitor.active_workspace)
+        && let Some(edge) = ws.resize_edge
+        && let Some(FocusTarget::Floating(wid)) = ws.focused_target
+        && let Some(fl) = layout.floating.iter().find(|f| f.window_id == wid)
+    {
+        let thickness = (state.config.theme.border_width * 2).max(4);
+        let bar = resize_edge_bar_rect(fl.frame_rect, edge, thickness);
+        push_solid_overlay(
+            bar,
+            output_origin,
+            output_phys_bounds,
+            scale,
+            color_to_premultiplied_f32(state.config.theme.resize_edge_color),
+            &mut elements,
+        );
+    }
+
     // 2. Floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
         let frame =
@@ -311,6 +333,7 @@ where
             fl.window_id,
             ws_focused_window,
             is_focused_monitor,
+            state.keybinds.current_mode(),
         );
         push_window_elements(
             renderer,
@@ -324,7 +347,70 @@ where
         );
     }
 
-    // 3. Translucent drag-and-drop reposition preview overlay (above tiled/monocle windows).
+    // 2.5 Active Resize edge highlight bar for TILED targets (hidden when monocle occludes tiled splits).
+    if layout.monocle_window.is_none()
+        && let Some(ws) = state.core.workspaces.get(monitor.active_workspace)
+        && let Some(edge) = ws.resize_edge
+        && let Some(ft) = ws.focused_target
+    {
+        let target_rect = match ft {
+            FocusTarget::TiledNode(nid) => state
+                .core
+                .target_raw_rect(monitor.active_workspace, PreselectTarget::Node(nid)),
+            FocusTarget::TiledSlice { parent, start, end } => state.core.target_raw_rect(
+                monitor.active_workspace,
+                PreselectTarget::Slice { parent, start, end },
+            ),
+            FocusTarget::Floating(_) => None,
+        };
+        if let Some(r) = target_rect {
+            let thickness = (state.config.theme.border_width * 2).max(4);
+            let bar = resize_edge_bar_rect(r, edge, thickness);
+            push_solid_overlay(
+                bar,
+                output_origin,
+                output_phys_bounds,
+                scale,
+                color_to_premultiplied_f32(state.config.theme.resize_edge_color),
+                &mut elements,
+            );
+        }
+    }
+
+    // 2.6 Persistent `Mark` border frame (high-contrast, visible even in Passthrough mode).
+    // In Monocle mode, only frame `monitor.workarea` if the active monocle window itself is marked
+    // (never draw occluded tiled-tree sub-rects over the monocle window).
+    if let Some(mark) = state.core.mark
+        && mark.workspace_id == monitor.active_workspace
+    {
+        let mark_rect = if let Some((monocle_wid, _)) = layout.monocle_window {
+            match mark.target {
+                PreselectTarget::Node(nid)
+                    if state.core.nodes.get(nid).and_then(Node::window_id) == Some(monocle_wid) =>
+                {
+                    Some(monitor.workarea)
+                }
+                _ => None,
+            }
+        } else {
+            state
+                .core
+                .target_raw_rect(monitor.active_workspace, mark.target)
+        };
+        if let Some(mark_rect) = mark_rect {
+            let mark_bw = state.config.theme.border_width.max(3);
+            let mark_frame =
+                PhysicalWindowFrame::from_logical(mark_rect, output_origin, mark_bw, scale);
+            push_border_strips(
+                &mark_frame,
+                output_phys_bounds,
+                color_to_premultiplied_f32(state.config.theme.mark_border),
+                &mut elements,
+            );
+        }
+    }
+
+    // 3. Translucent drag-and-drop reposition & marquee selection preview overlays (above tiled/monocle windows).
     if let Some(drop_rect) = state.pointer.drop_preview_rect_for_monitor(monitor_id) {
         push_solid_overlay(
             drop_rect,
@@ -332,6 +418,16 @@ where
             output_phys_bounds,
             scale,
             color_to_premultiplied_f32(state.config.theme.preselect_color),
+            &mut elements,
+        );
+    }
+    if let Some(marquee_rect) = state.pointer.marquee_preview_rect_for_monitor(monitor_id) {
+        push_solid_overlay(
+            marquee_rect,
+            output_origin,
+            output_phys_bounds,
+            scale,
+            selected_split_overlay_color(&state.config.theme),
             &mut elements,
         );
     }
@@ -348,7 +444,7 @@ where
         );
     }
 
-    // 5. Translucent internal-Split selection bounding-box highlight.
+    // 5. Translucent internal-Split / TiledSlice selection bounding-box highlight.
     if let Some(split_rect) = layout.selected_split_rect {
         push_solid_overlay(
             split_rect,
@@ -388,6 +484,7 @@ where
             monocle_wid,
             ws_focused_window,
             is_focused_monitor,
+            state.keybinds.current_mode(),
         );
         push_window_elements(
             renderer,
@@ -435,6 +532,7 @@ where
                         wid,
                         ws_focused_window,
                         is_focused_monitor,
+                        state.keybinds.current_mode(),
                     );
                     push_window_elements(
                         renderer,
@@ -454,8 +552,19 @@ where
                         &state.config.theme,
                         is_ws_focused,
                         is_focused_monitor,
+                        state.keybinds.current_mode(),
                     );
                     push_border_strips(&frame, output_phys_bounds, color, &mut elements);
+                    if is_ws_focused {
+                        push_solid_overlay(
+                            leaf.content_rect,
+                            output_origin,
+                            output_phys_bounds,
+                            scale,
+                            selected_split_overlay_color(&state.config.theme),
+                            &mut elements,
+                        );
+                    }
                 }
             }
         }
@@ -648,12 +757,14 @@ fn window_border_color(
     wid: WindowId,
     ws_focused_window: Option<WindowId>,
     is_focused_monitor: bool,
+    active_mode: &str,
 ) -> Option<Color32F> {
     let is_ws_focused = ws_focused_window == Some(wid);
     Some(border_color_for_focus(
         theme,
         is_ws_focused,
         is_focused_monitor,
+        active_mode,
     ))
 }
 
@@ -661,15 +772,41 @@ fn border_color_for_focus(
     theme: &ThemeConfig,
     is_ws_focused: bool,
     is_focused_monitor: bool,
+    active_mode: &str,
 ) -> Color32F {
     let color = if is_ws_focused && is_focused_monitor {
-        theme.focused_border
+        match active_mode {
+            "default" => theme.focused_border,
+            "visual" => theme.mode_visual_border,
+            "resize" => theme.mode_resize_border,
+            _ => theme.mode_normal_border,
+        }
     } else if is_ws_focused {
         theme.focused_inactive_border
     } else {
         theme.unfocused_border
     };
     color_to_premultiplied_f32(color)
+}
+
+fn resize_edge_bar_rect(rect: Rect, edge: Direction, thickness: i32) -> Rect {
+    let t = thickness.max(1);
+    match edge {
+        Direction::West => Rect::new(rect.x, rect.y, t.min(rect.width), rect.height),
+        Direction::East => Rect::new(
+            (rect.right() - t).max(rect.x),
+            rect.y,
+            t.min(rect.width),
+            rect.height,
+        ),
+        Direction::North => Rect::new(rect.x, rect.y, rect.width, t.min(rect.height)),
+        Direction::South => Rect::new(
+            rect.x,
+            (rect.bottom() - t).max(rect.y),
+            rect.width,
+            t.min(rect.height),
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

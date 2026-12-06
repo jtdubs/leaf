@@ -12,7 +12,7 @@ use smithay::wayland::session_lock::{
 };
 use tracing::{debug, info, warn};
 
-use crate::input::{keybinds, pointer};
+use crate::input::pointer;
 use crate::state::{ClientState, LeafState, SessionLockState};
 
 impl SessionLockHandler for LeafState {
@@ -38,7 +38,7 @@ impl SessionLockHandler for LeafState {
         self.focus_arbiter.on_demand_layer_surface = None;
         self.focus_arbiter.session_lock_surface = None;
         self.keybinds.clear_suppressed();
-        self.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
+        self.reset_interaction_mode();
         self.clear_pointer_focus();
 
         let lock = confirmation.ext_session_lock().clone();
@@ -66,6 +66,7 @@ impl SessionLockHandler for LeafState {
         self.session_lock = SessionLockState::Unlocked;
         self.focus_arbiter.session_lock_surface = None;
         self.keybinds.clear_suppressed();
+        self.keybinds.quasi_active = false;
         self.clear_pointer_focus();
         self.reevaluate_focus();
 

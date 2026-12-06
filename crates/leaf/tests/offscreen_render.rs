@@ -17,7 +17,9 @@ use leaf::render::cursor::CursorThemeCache;
 use leaf::render::geometry::{PhysicalWindowFrame, round_rect_edges};
 use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Color, Config};
-use leaf_core::{CoreAction, Direction, FocusDirection, LeafContent, compute_layout};
+use leaf_core::{
+    CoreAction, Direction, FocusDirection, LayoutSelection, LeafContent, Rect, compute_layout,
+};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::egl::context::EGLContext;
@@ -2208,4 +2210,167 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
         );
     }
     frame4.destroy();
+}
+
+#[test]
+fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 4;
+    config.theme.focused_border = Color::from_rgba(40, 40, 40, 255);
+    config.theme.unfocused_border = Color::from_rgba(10, 10, 10, 255);
+    config.theme.mode_normal_border = Color::from_rgba(0, 0, 255, 255);
+    config.theme.mark_border = Color::from_rgba(255, 255, 0, 255);
+    config.theme.resize_edge_color = Color::from_rgba(0, 255, 255, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+    // Window A occupies [0..100), Window B occupies [100..200).
+    let mut w1 = c1.map_solid_window(&mut comp, [120, 120, 120, 255]);
+    let mut w2 = c2.map_solid_window(&mut comp, [120, 120, 120, 255]);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [120, 120, 120, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [120, 120, 120, 255],
+    );
+
+    // Focus A (west of B).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+
+    // 1. Mode accent border: entering "normal" switches focused border on A from gray to pure blue.
+    comp.state_mut().set_keybind_mode("normal".to_string());
+    let img_normal = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_normal.pixel(1, 50),
+        [0, 0, 255],
+        2,
+        "focused border in normal mode must use mode_normal_border (blue)",
+    );
+
+    // 2. Persistent Mark border: mark A, move focus to B, return to "default" (Passthrough).
+    //    A's border must render bright yellow (mark_border) even in Passthrough!
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleMark)
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    comp.state_mut().set_keybind_mode("default".to_string());
+    let img_mark = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_mark.pixel(1, 50),
+        [255, 255, 0],
+        2,
+        "marked window A must render persistent yellow mark_border in Passthrough",
+    );
+
+    // 3. Active Resize edge highlight bar: clear mark, focus A, auto-select East edge (x=92..100).
+    //    East edge of A must render bright cyan (resize_edge_color)!
+    comp.state_mut()
+        .apply_core_action(CoreAction::ClearMark)
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    comp.state_mut().set_keybind_mode("resize".to_string());
+    comp.state_mut()
+        .apply_core_action(CoreAction::ResizeAutoEdge)
+        .unwrap();
+    let img_resize = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_resize.pixel(98, 50),
+        [0, 255, 255],
+        2,
+        "active Resize East edge must render bright cyan resize_edge_color",
+    );
+
+    // 4. Monocle occlusion: mark A, focus B, enter Monocle -> occluded tiled mark/resize on A
+    //    must NOT draw a yellow sub-rect over monocle window B at x=98!
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleMark)
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    c2.roundtrip(&mut comp);
+    let w2_mono_cfg = c2.data.last_configure.clone();
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_mono_cfg.width,
+        w2_mono_cfg.height,
+        [120, 120, 120, 255],
+    );
+    let img_monocle = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_monocle.pixel(98, 50),
+        [120, 120, 120],
+        2,
+        "occluded tiled mark/resize must not bleed through monocle window B",
+    );
+
+    // 5. Floating window Resize edge bar renders ABOVE floating window surface.
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Tiled,
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    let fl_wid = comp.state().core.derived_focused_window().unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: fl_wid,
+            rect: Rect::new(40, 20, 100, 60),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ResizeAutoEdge)
+        .unwrap();
+    let img_float_resize = render_output_to_rgba(&mut renderer, &comp, mid);
+    // East edge of floating rect [40..140, 20..80) -> x=138, y=50 must be bright cyan!
+    assert_rgb_near(
+        img_float_resize.pixel(138, 50),
+        [0, 255, 255],
+        2,
+        "floating window Resize East edge bar must render above the floating window",
+    );
 }

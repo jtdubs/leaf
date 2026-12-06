@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{env, process, thread};
@@ -11,12 +12,14 @@ use leaf::HeadlessCompositor;
 use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
-    BTN_LEFT, BTN_RIGHT, handle_pointer_button_raw, handle_pointer_motion_at,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_button_raw, handle_pointer_motion_at,
+    handle_pointer_scroll,
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier};
 use leaf_core::{
-    CoreAction, Direction, FocusDirection, LeafContent, NodeKind, Rect, WindowId, compute_layout,
+    CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, NodeKind, Rect, WindowId,
+    compute_layout,
 };
 use leaf_ipc::{IpcEvent, ShellAction};
 use smithay::backend::input::{ButtonState, InputTime, KeyState, Switch, SwitchState};
@@ -1446,4 +1449,228 @@ fn numlock_applied_on_init_and_reload_marks_dirty_flags() {
     );
     assert!(comp.state().output_config_dirty);
     assert!(comp.state().input_config_dirty);
+}
+
+#[test]
+fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
+    const KEY_U: u32 = 22 + 8;
+    const KEY_D: u32 = 32 + 8;
+    const KEY_L: u32 = 38 + 8;
+    const KEY_V: u32 = 47 + 8;
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../leaf-config/tests/fixtures/daily-driver.kdl");
+    let mut cfg = leaf_config::load_from_path(&fixture).expect("load daily-driver.kdl");
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let _mid = comp.add_output("DP-1", (1200, 800), 1.0, (0, 0));
+
+    // Spawn 3 tiled windows A, B, C in a horizontal strip H[A, B, C] (400px each).
+    let mut c1 = TestClient::connect(&mut comp);
+    let _w1 = c1.spawn_mapped_window(&mut comp, None);
+    comp.state_mut()
+        .apply_core_action(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let mut c2 = TestClient::connect(&mut comp);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+    comp.state_mut()
+        .apply_core_action(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let mut c3 = TestClient::connect(&mut comp);
+    let _w3 = c3.spawn_mapped_window(&mut comp, None);
+
+    let ws_id = comp.state().core.active_or_fallback_workspace();
+    let root = comp.state().core.workspaces[ws_id].root.unwrap();
+
+    let tap = |comp: &mut HeadlessCompositor, kc: u32, t: u32| {
+        handle_key_event(comp.state_mut(), Keycode::new(kc), KeyState::Pressed, ts(t));
+        handle_key_event(
+            comp.state_mut(),
+            Keycode::new(kc),
+            KeyState::Released,
+            ts(t + 5),
+        );
+    };
+
+    // 1. Hold Mod4 -> Quasi-Normal active; elevate with `u`; release Mod4 -> exits & collapses to leaf.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert!(comp.state().keybinds.quasi_active);
+
+    tap(&mut comp, KEY_U, 20);
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root))
+    );
+
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(30),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+    assert!(!comp.state().keybinds.quasi_active);
+    assert_ne!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root)),
+        "releasing Mod4 must collapse elevated Split selection back to MRU leaf"
+    );
+
+    // 2. Hold Mod4, mark with Space, elevate with `u`, press Esc to LATCH, then release Mod4.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(40),
+    );
+    tap(&mut comp, KEY_SPACE, 50);
+    let marked = comp.state().core.mark.expect("Space should set Mark");
+    tap(&mut comp, KEY_U, 60);
+    tap(&mut comp, KEY_ESC, 70);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(80),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert!(
+        !comp.state().keybinds.quasi_active,
+        "Esc in Quasi-Normal must latch into hands-free Normal"
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root)),
+        "latching must preserve elevated Split selection"
+    );
+    assert_eq!(comp.state().core.mark, Some(marked));
+
+    // 3. In Latched Normal: step down (`d`), move west to A (`h`, `h`), enter Visual (`v`),
+    //    extend east (`l`) -> TiledSlice [0..2], step back (`Esc`) -> normal, enter Resize (`Shift+r`),
+    //    step back (`Esc`) -> normal, step back (`Esc`) -> default (Mark STILL persists!).
+    tap(&mut comp, KEY_D, 90);
+    tap(&mut comp, KEY_H, 100);
+    tap(&mut comp, KEY_H, 110);
+    tap(&mut comp, KEY_V, 120);
+    assert_eq!(comp.state().keybinds.current_mode(), "visual");
+    assert!(comp.state().core.workspaces[ws_id].visual_anchor.is_some());
+    tap(&mut comp, KEY_L, 130);
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledSlice {
+            parent: root,
+            start: 0,
+            end: 2,
+        })
+    );
+    tap(&mut comp, KEY_ESC, 140);
+    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert!(comp.state().core.workspaces[ws_id].visual_anchor.is_none());
+
+    // Enter Resize mode via Shift+r.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Pressed,
+        ts(150),
+    );
+    tap(&mut comp, KEY_R, 155);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Released,
+        ts(165),
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "resize");
+    assert!(comp.state().core.workspaces[ws_id].resize_edge.is_some());
+
+    tap(&mut comp, KEY_ESC, 175);
+    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert!(comp.state().core.workspaces[ws_id].resize_edge.is_none());
+
+    tap(&mut comp, KEY_ESC, 185);
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+    assert_eq!(
+        comp.state().core.mark,
+        Some(marked),
+        "Mark must persist in Passthrough mode"
+    );
+
+    // 4. Unified mouse gestures in Latched Normal (no Mod4 held!):
+    dispatch_shell_action(comp.state_mut(), ShellAction::LatchNormal).unwrap();
+    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+
+    // Scroll up -> FocusParent (root), scroll down -> FocusChild (leaf).
+    assert!(handle_pointer_scroll(comp.state_mut(), -15.0));
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root))
+    );
+    assert!(handle_pointer_scroll(comp.state_mut(), 15.0));
+    assert_ne!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root))
+    );
+
+    // Middle-click on A (x=100, y=400) toggles Mark onto A.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((100.0, 400.0)), ts(200));
+    handle_pointer_button_raw(comp.state_mut(), BTN_MIDDLE, ButtonState::Pressed, ts(210));
+    handle_pointer_button_raw(comp.state_mut(), BTN_MIDDLE, ButtonState::Released, ts(220));
+    let a_mark = comp.state().core.mark.expect("middle-click should mark A");
+    assert_ne!(a_mark, marked);
+
+    // Shift + left-drag from A (x=100) to B (x=500) -> marquee selects TiledSlice [0..2]!
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Pressed,
+        ts(230),
+    );
+    handle_pointer_motion_at(comp.state_mut(), Point::from((100.0, 400.0)), ts(235));
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(240));
+    handle_pointer_motion_at(comp.state_mut(), Point::from((500.0, 400.0)), ts(250));
+    assert!(
+        comp.state()
+            .pointer
+            .marquee_preview_rect_for_monitor(_mid)
+            .is_some()
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(260));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Released,
+        ts(265),
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledSlice {
+            parent: root,
+            start: 0,
+            end: 2,
+        })
+    );
+
+    // 5. Safety reset: config reload while in Latched Normal with elevated TiledSlice must
+    //    reset to "default" AND collapse the elevated selection back to a leaf (preserving Mark).
+    let reloaded = comp.state().config.clone();
+    config_reload::apply_config(comp.state_mut(), reloaded);
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+    assert!(!comp.state().keybinds.quasi_active);
+    assert!(matches!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(nid)) if comp.state().core.nodes[nid].is_leaf()
+    ));
+    assert_eq!(comp.state().core.mark, Some(a_mark));
 }

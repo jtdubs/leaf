@@ -24,6 +24,10 @@ pub const DEFAULT_MODE: &str = "default";
 pub struct KeybindEngine {
     /// Active mode name (`"default"` at startup and after config reload).
     pub current_mode: String,
+    /// `true` while the configured `quasi_modifier` (`Mod4`, respecting `--nested-mod`) is
+    /// holding the compositor in Quasi-Normal (or a submode entered while holding `Mod4`).
+    /// When `false` and `current_mode != "default"`, the mode is **latched** (hands-free).
+    pub quasi_active: bool,
     /// Keycodes whose `Pressed` event was intercepted by the compositor so their
     /// corresponding `Released` event is also suppressed (zero key-leak to clients).
     suppressed_keycodes: HashSet<Keycode>,
@@ -33,6 +37,7 @@ impl Default for KeybindEngine {
     fn default() -> Self {
         Self {
             current_mode: DEFAULT_MODE.to_string(),
+            quasi_active: false,
             suppressed_keycodes: HashSet::new(),
         }
     }
@@ -43,6 +48,12 @@ impl KeybindEngine {
     #[must_use]
     pub fn current_mode(&self) -> &str {
         &self.current_mode
+    }
+
+    /// Returns `true` when in Quasi-Normal or any latched non-default mode.
+    #[must_use]
+    pub fn is_modal_active(&self) -> bool {
+        self.quasi_active || self.current_mode != DEFAULT_MODE
     }
 
     /// Clear any tracked suppressed keycodes (e.g. on focus/VT transitions).
@@ -59,6 +70,10 @@ enum KeybindDecision {
         action: Box<ShellAction>,
         auto_return_default: bool,
     },
+    /// Enter Quasi-Normal mode on `quasi_modifier` press.
+    EnterQuasiMode { mode: String },
+    /// Exit Quasi-Normal mode on `quasi_modifier` release (collapsing elevated selection, preserving mark).
+    ExitQuasiMode,
     /// Request a virtual terminal switch (`XF86Switch_VT_1..12` -> VT `1..=12`).
     SwitchVt(i32),
     /// Unmatched non-modifier key in a `one-shot` mode: cancel back to `"default"`.
@@ -226,6 +241,34 @@ pub fn handle_keyboard_event<B: InputBackend>(state: &mut LeafState, event: B::K
     handle_key_event(state, keycode, key_state, time);
 }
 
+/// Map a pure modifier keysym to its logical [`Modifier`], if any.
+#[must_use]
+pub fn modifier_for_keysym(sym: Keysym) -> Option<Modifier> {
+    match sym.raw() {
+        keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Some(Modifier::Shift),
+        keysyms::KEY_Control_L | keysyms::KEY_Control_R => Some(Modifier::Ctrl),
+        keysyms::KEY_Alt_L | keysyms::KEY_Alt_R | keysyms::KEY_Meta_L | keysyms::KEY_Meta_R => {
+            Some(Modifier::Alt)
+        }
+        keysyms::KEY_Super_L | keysyms::KEY_Super_R => Some(Modifier::Super),
+        _ => None,
+    }
+}
+
+/// Return a copy of `modifiers` with `masked` cleared (used to match bare/Shift chords while
+/// `quasi_modifier` is held in Quasi-Normal mode).
+#[must_use]
+fn modifiers_without(modifiers: &ModifiersState, masked: Modifier) -> ModifiersState {
+    let mut out = *modifiers;
+    match masked {
+        Modifier::Shift => out.shift = false,
+        Modifier::Ctrl => out.ctrl = false,
+        Modifier::Alt => out.alt = false,
+        Modifier::Super => out.logo = false,
+    }
+    out
+}
+
 /// Process a key press/release by raw [`Keycode`] through the seat keyboard and keybind engine.
 ///
 /// Used by both live backends (`winit`, future `libinput`) and headless synthetic input tests.
@@ -244,6 +287,8 @@ pub fn handle_key_event(
     };
 
     let serial = SERIAL_COUNTER.next_serial();
+    let mut quasi_transition: Option<KeybindDecision> = None;
+
     let decision = keyboard.input::<KeybindDecision, _>(
         state,
         keycode,
@@ -251,8 +296,21 @@ pub fn handle_key_event(
         serial,
         time,
         |state, modifiers, handle| {
+            let nested_mod = state.nested_mod;
+            let quasi_mod = state
+                .config
+                .general
+                .quasi_modifier
+                .map(|m| effective_modifier(m, nested_mod));
+
             // Suppress key releases for any key whose press was intercepted by the compositor.
             if key_state == KeyState::Released {
+                if state.keybinds.quasi_active
+                    && let Some(qm) = quasi_mod
+                    && !modifier_is_active(modifiers, qm)
+                {
+                    quasi_transition = Some(KeybindDecision::ExitQuasiMode);
+                }
                 if state.keybinds.suppressed_keycodes.remove(&keycode) {
                     return FilterResult::Intercept(KeybindDecision::Swallow);
                 }
@@ -267,8 +325,30 @@ pub fn handle_key_event(
             }
 
             let is_locked = state.is_session_locked();
+
+            // Entering Quasi-Normal when the configured `quasi_modifier` is pressed in default mode.
+            if !is_locked
+                && state.keybinds.current_mode == DEFAULT_MODE
+                && !state.keybinds.quasi_active
+                && let Some(qm) = quasi_mod
+                && modifier_for_keysym(handle.modified_sym()) == Some(qm)
+                && state
+                    .config
+                    .modes
+                    .contains_key(&state.config.general.quasi_mode)
+            {
+                quasi_transition = Some(KeybindDecision::EnterQuasiMode {
+                    mode: state.config.general.quasi_mode.clone(),
+                });
+                return FilterResult::Forward;
+            }
+
             let current_mode = state.keybinds.current_mode.as_str();
-            let nested_mod = state.nested_mod;
+            let effective_mods = if state.keybinds.quasi_active {
+                quasi_mod.map_or(*modifiers, |qm| modifiers_without(modifiers, qm))
+            } else {
+                *modifiers
+            };
 
             let Some(mode_cfg) = state.config.modes.get(current_mode) else {
                 return FilterResult::Forward;
@@ -278,7 +358,7 @@ pub fn handle_key_event(
                 if is_locked && !bind.allow_when_locked {
                     continue;
                 }
-                if chord_matches(&bind.chord, modifiers, &handle, nested_mod) {
+                if chord_matches(&bind.chord, &effective_mods, &handle, nested_mod) {
                     state.keybinds.suppressed_keycodes.insert(keycode);
                     let auto_return_default = mode_cfg.one_shot
                         && current_mode != DEFAULT_MODE
@@ -287,6 +367,26 @@ pub fn handle_key_event(
                         action: Box::new(bind.action.clone()),
                         auto_return_default,
                     });
+                }
+            }
+
+            // Also check `default` mode bindings that explicitly include the quasi_modifier
+            // (e.g. `Mod4+Print` allow-when-locked) while in Quasi-Normal.
+            if state.keybinds.quasi_active
+                && current_mode != DEFAULT_MODE
+                && let Some(default_cfg) = state.config.modes.get(DEFAULT_MODE)
+            {
+                for bind in &default_cfg.binds {
+                    if is_locked && !bind.allow_when_locked {
+                        continue;
+                    }
+                    if chord_matches(&bind.chord, modifiers, &handle, nested_mod) {
+                        state.keybinds.suppressed_keycodes.insert(keycode);
+                        return FilterResult::Intercept(KeybindDecision::Execute {
+                            action: Box::new(bind.action.clone()),
+                            auto_return_default: false,
+                        });
+                    }
                 }
             }
 
@@ -303,6 +403,21 @@ pub fn handle_key_event(
         },
     );
 
+    if let Some(transition) = quasi_transition {
+        match transition {
+            KeybindDecision::EnterQuasiMode { mode } => {
+                debug!("entering quasi-mode '{mode}'");
+                state.keybinds.quasi_active = true;
+                state.set_keybind_mode(mode);
+            }
+            KeybindDecision::ExitQuasiMode => {
+                debug!("exiting quasi-mode -> '{DEFAULT_MODE}'");
+                state.reset_interaction_mode();
+            }
+            _ => {}
+        }
+    }
+
     if let Some(decision) = decision {
         match decision {
             KeybindDecision::Execute {
@@ -314,18 +429,21 @@ pub fn handle_key_event(
                     warn!("keybind action failed: {err}");
                 }
                 if auto_return_default {
-                    state.set_keybind_mode(DEFAULT_MODE.to_string());
+                    state.reset_interaction_mode();
                 }
             }
             KeybindDecision::SwitchVt(vt) => {
                 debug!("VT switch requested: VT {vt}");
+                state.reset_interaction_mode();
                 state.pending_vt_switch = Some(vt);
             }
             KeybindDecision::CancelToDefault => {
                 debug!("unmatched key in one-shot mode; returning to default mode");
-                state.set_keybind_mode(DEFAULT_MODE.to_string());
+                state.reset_interaction_mode();
             }
-            KeybindDecision::Swallow => {}
+            KeybindDecision::EnterQuasiMode { .. }
+            | KeybindDecision::ExitQuasiMode
+            | KeybindDecision::Swallow => {}
         }
     }
 }

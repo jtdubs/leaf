@@ -105,7 +105,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
 
     // 6. Reset active keybinding mode to `"default"` and clear suppressed keys.
     state.keybinds.clear_suppressed();
-    state.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
+    state.reset_interaction_mode();
 
     // 7. Request redraw on all outputs so theme/background changes take effect immediately.
     let monitor_ids: Vec<MonitorId> = state.outputs.keys().copied().collect();

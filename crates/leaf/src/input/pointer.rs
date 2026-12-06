@@ -4,10 +4,12 @@
 
 use std::collections::HashSet;
 
-use leaf_core::tree::{self, NodeKind};
+use leaf_config::Modifier;
+use leaf_core::tree::{self, NodeKind, PreselectTarget};
 use leaf_core::{
-    CoreAction, CoreEvent, Direction, DropPlacement, LeafContent, MonitorId, MonitorTarget, NodeId,
-    Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout, geometry, layout,
+    CoreAction, CoreEvent, Direction, DropPlacement, FocusDirection, FocusTarget, LeafContent,
+    MonitorId, MonitorTarget, NodeId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout,
+    geometry, layout,
 };
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputTime,
@@ -95,6 +97,14 @@ pub enum PointerGrab {
         v_split: Option<TiledAxisResize>,
         start_pos: Point<f64, Logical>,
     },
+    /// Marquee range select (`Shift + left-drag` in Normal/Quasi-Normal mode), snapping live
+    /// to the minimal covering `FocusTarget` (`TiledNode` or canonical `TiledSlice`).
+    MarqueeSelect {
+        monitor_id: MonitorId,
+        start_pos: Point<f64, Logical>,
+        target: Option<FocusTarget>,
+        preview_rect: Option<Rect>,
+    },
 }
 
 impl PointerGrab {
@@ -161,6 +171,19 @@ impl PointerState {
                 drop_target: Some(preview),
                 ..
             }) if preview.monitor_id == monitor_id => Some(preview.preview_rect),
+            _ => None,
+        }
+    }
+
+    /// If a `Shift + left-drag` marquee selection preview is active on `monitor_id`, return its snapped rect.
+    #[must_use]
+    pub fn marquee_preview_rect_for_monitor(&self, monitor_id: MonitorId) -> Option<Rect> {
+        match &self.grab {
+            Some(PointerGrab::MarqueeSelect {
+                monitor_id: mid,
+                preview_rect,
+                ..
+            }) if *mid == monitor_id => *preview_rect,
             _ => None,
         }
     }
@@ -817,18 +840,65 @@ pub fn handle_pointer_button_raw(
     }
 
     if button_state == ButtonState::Pressed {
-        let floating_mod_held = is_floating_modifier_held(state);
+        let interaction_active = is_interaction_mode_active(state);
 
-        // 1. `Mod4 + left-drag` or `Mod4 + right-drag` interactive window manipulation.
-        if floating_mod_held && (button == BTN_LEFT || button == BTN_RIGHT) {
-            state.pointer.suppressed_buttons.insert(button);
-            if let Some(hit) = hit_test(state, pos)
-                && let Some(wid) = hit.window_id
-            {
-                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-                let _ = try_start_mod_drag(state, wid, hit.monitor_id, button, pos);
+        // 1. Unified Normal / Quasi-Normal pointer gestures (Mod4 held OR Latched Normal):
+        //    - `Middle-click`: focus clicked leaf and toggle persistent `Mark` (`Space`)
+        //    - `Shift + left-drag`: marquee range select (`select_marquee` LCA)
+        //    - `Left-click/drag` or `Right-drag`: select/move/reposition or resize
+        if interaction_active {
+            if button == BTN_MIDDLE {
+                state.pointer.suppressed_buttons.insert(button);
+                if focus_tiled_or_window_at(state, pos) {
+                    let _ = state.apply_core_action(CoreAction::ToggleMark);
+                }
+                return;
             }
-            return;
+            if button == BTN_LEFT && is_shift_held(state) {
+                state.pointer.suppressed_buttons.insert(button);
+                if !hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer())
+                    && let Some(monitor_id) = monitor_at(state, pos)
+                    && layout::compute_layout(&state.core, monitor_id)
+                        .is_some_and(|l| l.fullscreen.is_none() && l.monocle_window.is_none())
+                {
+                    if state.core.focused_monitor != Some(monitor_id)
+                        && let Some(mon_name) = state
+                            .core
+                            .monitors
+                            .get(monitor_id)
+                            .map(|m| m.output_name.clone())
+                    {
+                        let _ = state.apply_core_action(CoreAction::FocusMonitor {
+                            target: MonitorTarget::Name(mon_name),
+                        });
+                    }
+                    let drag_rect = normalized_drag_rect(pos, pos);
+                    let (target, preview_rect) =
+                        compute_marquee_preview(state, monitor_id, drag_rect);
+                    state.pointer.grab = Some(PointerGrab::MarqueeSelect {
+                        monitor_id,
+                        start_pos: pos,
+                        target,
+                        preview_rect,
+                    });
+                    state.redraw_requested.insert(monitor_id);
+                    set_compositor_cursor(state, CursorIcon::Crosshair);
+                }
+                return;
+            }
+            if button == BTN_LEFT || button == BTN_RIGHT {
+                state.pointer.suppressed_buttons.insert(button);
+                if let Some(hit) = hit_test(state, pos) {
+                    if let Some(wid) = hit.window_id {
+                        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+                        let _ = try_start_mod_drag(state, wid, hit.monitor_id, button, pos);
+                    } else if button == BTN_LEFT {
+                        // Allow selecting an empty tiled receptacle in Normal / Quasi-Normal mode.
+                        let _ = focus_tiled_leaf_at(state, pos);
+                    }
+                }
+                return;
+            }
         }
 
         // 2. Direct split-divider drag (left button on a divider, no modifier needed).
@@ -907,6 +977,21 @@ pub fn handle_pointer_button_raw(
     }
 }
 
+/// Handle a vertical scroll step in Normal / Quasi-Normal mode (`scroll up` -> `FocusParent`,
+/// `scroll down` -> `FocusChild`). Returns `true` if intercepted by the compositor.
+pub fn handle_pointer_scroll(state: &mut LeafState, vertical_amount: f64) -> bool {
+    if state.is_session_locked() || !is_interaction_mode_active(state) || vertical_amount == 0.0 {
+        return false;
+    }
+    let direction = if vertical_amount < 0.0 {
+        FocusDirection::Parent
+    } else {
+        FocusDirection::Child
+    };
+    let _ = state.apply_core_action(CoreAction::Focus { direction });
+    true
+}
+
 /// Handle a pointer scroll/axis event from a backend.
 pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
     state.reconcile_session_lock();
@@ -927,6 +1012,13 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
             .amount_v120(Axis::Vertical)
             .map_or(0.0, |v| v * 15.0 / 120.0)
     });
+
+    // In Normal / Quasi-Normal mode, vertical scroll steps up/down the tiling tree,
+    // and all scroll events (vertical & horizontal) are suppressed from Wayland clients.
+    if !state.is_session_locked() && is_interaction_mode_active(state) {
+        let _ = handle_pointer_scroll(state, vertical_amount);
+        return;
+    }
 
     let mut frame = AxisFrame::new(event.time()).source(source);
     if horizontal_amount != 0.0 {
@@ -959,6 +1051,108 @@ fn is_floating_modifier_held(state: &LeafState) -> bool {
     let target_mod =
         keybinds::effective_modifier(state.config.general.floating_modifier, state.nested_mod);
     keybinds::modifier_is_active(&mods, target_mod)
+}
+
+/// Returns `true` when unified WM pointer gestures are active (`floating_modifier` held,
+/// Quasi-Normal active, or any latched non-default mode).
+fn is_interaction_mode_active(state: &LeafState) -> bool {
+    is_floating_modifier_held(state) || state.keybinds.is_modal_active()
+}
+
+/// Check if `Shift` is currently held on the seat keyboard.
+fn is_shift_held(state: &LeafState) -> bool {
+    state
+        .seat
+        .get_keyboard()
+        .is_some_and(|kb| keybinds::modifier_is_active(&kb.modifier_state(), Modifier::Shift))
+}
+
+/// Focus the window or tiled leaf (including receptacles) under `pos`.
+fn focus_tiled_or_window_at(state: &mut LeafState, pos: Point<f64, Logical>) -> bool {
+    if let Some(hit) = hit_test(state, pos)
+        && let Some(wid) = hit.window_id
+    {
+        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+        return true;
+    }
+    focus_tiled_leaf_at(state, pos)
+}
+
+/// Focus any tiled leaf (window or receptacle) under `pos` on its monitor.
+fn focus_tiled_leaf_at(state: &mut LeafState, pos: Point<f64, Logical>) -> bool {
+    if hit_test(state, pos).is_some_and(|h| h.is_above_workspace_layer()) {
+        return false;
+    }
+    let Some(monitor_id) = monitor_at(state, pos) else {
+        return false;
+    };
+    let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+        return false;
+    };
+    if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
+        return false;
+    }
+    let Some(leaf_id) = layout
+        .leaves
+        .iter()
+        .find(|leaf| rect_contains_f64(leaf.raw_rect, pos))
+        .map(|leaf| leaf.node_id)
+    else {
+        return false;
+    };
+    if state.core.focused_monitor != Some(monitor_id)
+        && let Some(mon_name) = state
+            .core
+            .monitors
+            .get(monitor_id)
+            .map(|m| m.output_name.clone())
+    {
+        let _ = state.apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name(mon_name),
+        });
+    }
+    state
+        .apply_core_action(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledNode(leaf_id),
+        })
+        .is_ok()
+}
+
+/// Build a positive-area logical `Rect` spanning `start..end`.
+fn normalized_drag_rect(start: Point<f64, Logical>, end: Point<f64, Logical>) -> Rect {
+    let x0 = start.x.min(end.x).floor() as i32;
+    let y0 = start.y.min(end.y).floor() as i32;
+    let x1 = start.x.max(end.x).ceil() as i32;
+    let y1 = start.y.max(end.y).ceil() as i32;
+    Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+}
+
+/// Snap a marquee `drag_rect` on `monitor_id` to its minimal covering `FocusTarget` and raw bounding rect.
+fn compute_marquee_preview(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    drag_rect: Rect,
+) -> (Option<FocusTarget>, Option<Rect>) {
+    let Some(target) = state.core.select_marquee(monitor_id, drag_rect) else {
+        return (None, None);
+    };
+    let Some(ws_id) = state
+        .core
+        .monitors
+        .get(monitor_id)
+        .map(|m| m.active_workspace)
+    else {
+        return (Some(target), None);
+    };
+    let pt = match target {
+        FocusTarget::TiledNode(nid) => PreselectTarget::Node(nid),
+        FocusTarget::TiledSlice { parent, start, end } => {
+            PreselectTarget::Slice { parent, start, end }
+        }
+        FocusTarget::Floating(_) => return (Some(target), None),
+    };
+    let rect = state.core.target_raw_rect(ws_id, pt);
+    (Some(target), rect)
 }
 
 /// Attempt to start a direct split-divider drag at `pos`.
@@ -1326,6 +1520,27 @@ fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>) {
                 }
             }
         }
+        PointerGrab::MarqueeSelect {
+            monitor_id,
+            start_pos,
+            target: prev_target,
+            preview_rect: prev_rect,
+        } => {
+            let drag_rect = normalized_drag_rect(start_pos, pos);
+            let (new_target, new_rect) = compute_marquee_preview(state, monitor_id, drag_rect);
+            if new_target != prev_target || new_rect != prev_rect {
+                state.redraw_requested.insert(monitor_id);
+                if let Some(PointerGrab::MarqueeSelect {
+                    target,
+                    preview_rect,
+                    ..
+                }) = state.pointer.grab.as_mut()
+                {
+                    *target = new_target;
+                    *preview_rect = new_rect;
+                }
+            }
+        }
     }
 }
 
@@ -1362,12 +1577,17 @@ pub fn cancel_active_grab(state: &mut LeafState) {
     };
 
     let was_resize = grab.is_interactive_resize();
-    if let PointerGrab::RepositionTiled {
-        drop_target: Some(preview),
-        ..
-    } = grab
-    {
-        state.redraw_requested.insert(preview.monitor_id);
+    match grab {
+        PointerGrab::RepositionTiled {
+            drop_target: Some(preview),
+            ..
+        } => {
+            state.redraw_requested.insert(preview.monitor_id);
+        }
+        PointerGrab::MarqueeSelect { monitor_id, .. } => {
+            state.redraw_requested.insert(monitor_id);
+        }
+        _ => {}
     }
 
     if was_resize {
@@ -1419,6 +1639,9 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
             });
             h_invalid || v_invalid
         }
+        Some(PointerGrab::MarqueeSelect { monitor_id, .. }) => {
+            !state.core.monitors.contains_key(*monitor_id)
+        }
     };
 
     if invalid {
@@ -1434,19 +1657,31 @@ fn finish_active_grab(state: &mut LeafState) {
 
     let was_resize = grab.is_interactive_resize();
 
-    if let PointerGrab::RepositionTiled {
-        source_node_id,
-        drop_target: Some(preview),
-    } = grab
-    {
-        state.redraw_requested.insert(preview.monitor_id);
-        if let Err(err) = state.apply_core_action(CoreAction::RepositionNode {
-            source: source_node_id,
-            target: preview.target_node_id,
-            placement: preview.placement,
-        }) {
-            warn!("RepositionNode drop failed: {err}");
+    match grab {
+        PointerGrab::RepositionTiled {
+            source_node_id,
+            drop_target: Some(preview),
+        } => {
+            state.redraw_requested.insert(preview.monitor_id);
+            if let Err(err) = state.apply_core_action(CoreAction::RepositionNode {
+                source: source_node_id,
+                target: preview.target_node_id,
+                placement: preview.placement,
+            }) {
+                warn!("RepositionNode drop failed: {err}");
+            }
         }
+        PointerGrab::MarqueeSelect {
+            monitor_id, target, ..
+        } => {
+            state.redraw_requested.insert(monitor_id);
+            if let Some(target) = target
+                && let Err(err) = state.apply_core_action(CoreAction::SetFocusTarget { target })
+            {
+                warn!("MarqueeSelect SetFocusTarget failed: {err}");
+            }
+        }
+        _ => {}
     }
 
     if was_resize {
