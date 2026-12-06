@@ -34,6 +34,21 @@ const MAX_XWAYLAND_RESPAWN_ATTEMPTS: u32 = 5;
 /// Delay before respawning XWayland after an unexpected exit.
 const XWAYLAND_RESPAWN_DELAY: Duration = Duration::from_millis(500);
 
+/// Explicit lifecycle state for the rootless XWayland process, ensuring at most one spawn or
+/// respawn timer is ever in flight at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum XWaylandStatus {
+    /// No XWayland process or respawn timer is active.
+    #[default]
+    Stopped,
+    /// `XWayland::spawn` has been launched and is awaiting `XWaylandEvent::Ready`.
+    Starting,
+    /// `X11Wm` is attached and servicing X11 clients.
+    Running,
+    /// A delayed respawn timer is armed on `calloop`.
+    RespawnScheduled,
+}
+
 /// Normalized X11 window properties extracted from an [`X11Surface`] (or synthetic test input).
 #[derive(Debug, Clone, Default)]
 pub struct X11MetaInput<'a> {
@@ -164,7 +179,21 @@ pub fn x11_configure_request_to_local_floating_rect(
 /// Eagerly spawn `/usr/bin/Xwayland` in rootless mode and attach its readiness source to
 /// `state.loop_handle`. Returns the synchronously allocated X11 display number (e.g. `0` for `:0`).
 pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
-    let (xwayland, client) = XWayland::spawn(
+    match state.xwayland_status {
+        XWaylandStatus::Starting | XWaylandStatus::Running => {
+            if let Some(display) = state.xwayland_display {
+                return Ok(display);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "XWayland is already starting or running",
+            ));
+        }
+        XWaylandStatus::Stopped | XWaylandStatus::RespawnScheduled => {}
+    }
+
+    state.xwayland_status = XWaylandStatus::Starting;
+    let (xwayland, client) = match XWayland::spawn(
         &state.display_handle,
         None,
         iter::empty::<(String, String)>(),
@@ -173,14 +202,20 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
         Stdio::null(),
         Stdio::null(),
         |_| (),
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            state.xwayland_status = XWaylandStatus::Stopped;
+            return Err(err);
+        }
+    };
 
     let display_number = xwayland.display_number();
     state.xwayland_display = Some(display_number);
     state.xwayland_client = Some(client.clone());
 
     let display_handle = state.display_handle.clone();
-    state
+    if let Err(err) = state
         .loop_handle
         .insert_source(xwayland, move |event, _, data| match event {
             XWaylandEvent::Ready {
@@ -203,6 +238,7 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
                 ) {
                     Ok(wm) => {
                         data.xwm = Some(wm);
+                        data.xwayland_status = XWaylandStatus::Running;
                         info!("XWayland ready on DISPLAY=:{display_number}");
                         config_reload::export_session_environment(data);
                     }
@@ -223,7 +259,12 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
                 }
             }
         })
-        .map_err(|err| io::Error::other(format!("failed to register XWayland source: {err}")))?;
+    {
+        cleanup_xwayland_state(state);
+        return Err(io::Error::other(format!(
+            "failed to register XWayland source: {err}"
+        )));
+    }
 
     info!("spawned XWayland on DISPLAY=:{display_number} (waiting for Ready)");
     Ok(display_number)
@@ -234,6 +275,7 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
     state.xwm = None;
     state.xwayland_display = None;
     state.xwayland_client = None;
+    state.xwayland_status = XWaylandStatus::Stopped;
     state.override_redirect_windows.clear();
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
@@ -254,6 +296,10 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
 
 /// Schedule a delayed XWayland respawn after an unexpected crash/disconnect.
 fn schedule_xwayland_respawn(state: &mut LeafState) {
+    if state.xwayland_status != XWaylandStatus::Stopped {
+        return;
+    }
+
     state.xwayland_respawn_attempts = state.xwayland_respawn_attempts.saturating_add(1);
     if state.xwayland_respawn_attempts > MAX_XWAYLAND_RESPAWN_ATTEMPTS {
         error!(
@@ -268,9 +314,14 @@ fn schedule_xwayland_respawn(state: &mut LeafState) {
         "scheduling XWayland respawn (attempt {attempt}/{MAX_XWAYLAND_RESPAWN_ATTEMPTS}) in {}ms",
         XWAYLAND_RESPAWN_DELAY.as_millis()
     );
+    state.xwayland_status = XWaylandStatus::RespawnScheduled;
     if let Err(err) = state.loop_handle.insert_source(
         Timer::from_duration(XWAYLAND_RESPAWN_DELAY),
         |_, _, data| {
+            if data.xwayland_status != XWaylandStatus::RespawnScheduled {
+                return TimeoutAction::Drop;
+            }
+            data.xwayland_status = XWaylandStatus::Stopped;
             if data.xwayland_enabled
                 && data.running
                 && data.xwm.is_none()
@@ -282,6 +333,7 @@ fn schedule_xwayland_respawn(state: &mut LeafState) {
             TimeoutAction::Drop
         },
     ) {
+        state.xwayland_status = XWaylandStatus::Stopped;
         warn!("failed to schedule XWayland respawn timer: {err}");
     }
 }
@@ -519,17 +571,28 @@ impl XwmHandler for LeafState {
                     .get(win_id)
                     .and_then(|win| self.core.monitor_for_workspace(win.workspace))
                     .and_then(|mid| self.core.monitors.get(mid))
-                    .map_or(Rect::new(0, 0, 1, 1), |m| m.workarea);
+                    .map(|m| m.workarea);
                 let border = self.core.config.border_width.max(0);
-                let new_rect = x11_configure_request_to_local_floating_rect(
-                    current_local,
-                    workarea,
-                    border,
-                    x,
-                    y,
-                    w,
-                    h,
-                );
+                let new_rect = match workarea {
+                    Some(workarea) => x11_configure_request_to_local_floating_rect(
+                        current_local,
+                        workarea,
+                        border,
+                        x,
+                        y,
+                        w,
+                        h,
+                    ),
+                    None => x11_configure_request_to_local_floating_rect(
+                        current_local,
+                        Rect::new(0, 0, 1, 1),
+                        border,
+                        None,
+                        None,
+                        w,
+                        h,
+                    ),
+                };
                 let _ = self.apply_core_action(CoreAction::SetFloatingRect {
                     window_id: win_id,
                     rect: new_rect,
@@ -558,10 +621,10 @@ impl XwmHandler for LeafState {
             geo.loc.y = y;
         }
         if let Some(w) = w {
-            geo.size.w = (w as i32).max(1);
+            geo.size.w = i32::try_from(w).unwrap_or(i32::MAX).max(1);
         }
         if let Some(h) = h {
-            geo.size.h = (h as i32).max(1);
+            geo.size.h = i32::try_from(h).unwrap_or(i32::MAX).max(1);
         }
         let _ = window.configure(geo);
     }
@@ -680,13 +743,17 @@ impl XwmHandler for LeafState {
         if self.is_session_locked() || self.pointer.grab.is_some() {
             return;
         }
+        let Some(evdev_button) = resolve_x11_grab_button(self, button) else {
+            return;
+        };
         let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) else {
             return;
         };
         let is_floating = self.core.windows.get(win_id).is_some_and(|w| w.floating);
         if is_floating {
+            pointer_constraints::deactivate_active_constraint(self, false);
             self.pointer.grab = Some(pointer::ActivePointerGrab {
-                button: x11_button_to_evdev(button),
+                button: evdev_button,
                 kind: PointerGrab::MoveFloating {
                     window_id: win_id,
                     start_pos: self.pointer.location,
@@ -707,6 +774,9 @@ impl XwmHandler for LeafState {
         if self.is_session_locked() || self.pointer.grab.is_some() {
             return;
         }
+        let Some(evdev_button) = resolve_x11_grab_button(self, button) else {
+            return;
+        };
         let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) else {
             return;
         };
@@ -729,9 +799,10 @@ impl XwmHandler for LeafState {
             X11ResizeEdge::Top | X11ResizeEdge::TopLeft | X11ResizeEdge::TopRight
         );
 
+        pointer_constraints::deactivate_active_constraint(self, false);
         self.interactive_resize_active = true;
         self.pointer.grab = Some(pointer::ActivePointerGrab {
-            button: x11_button_to_evdev(button),
+            button: evdev_button,
             kind: PointerGrab::ResizeFloating {
                 window_id: win_id,
                 start_pos: self.pointer.location,
@@ -782,6 +853,10 @@ impl XwmHandler for LeafState {
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 new_selection while session is locked");
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 data_device::set_data_device_selection(
@@ -823,6 +898,26 @@ impl XwmHandler for LeafState {
         if self.xwayland_enabled && self.running {
             schedule_xwayland_respawn(self);
         }
+    }
+}
+
+/// Resolve the Linux evdev button code for an X11 `_NET_WM_MOVERESIZE` request, validating
+/// that the button is currently pressed on the seat. When `x11_button == 0`, selects the
+/// currently pressed button (preferring `BTN_LEFT`) so grab release always matches.
+fn resolve_x11_grab_button(state: &LeafState, x11_button: u32) -> Option<u32> {
+    if x11_button == 0 {
+        if state.pointer.pressed_buttons.contains(&pointer::BTN_LEFT) {
+            Some(pointer::BTN_LEFT)
+        } else {
+            state.pointer.pressed_buttons.iter().copied().next()
+        }
+    } else {
+        let evdev = x11_button_to_evdev(x11_button);
+        state
+            .pointer
+            .pressed_buttons
+            .contains(&evdev)
+            .then_some(evdev)
     }
 }
 

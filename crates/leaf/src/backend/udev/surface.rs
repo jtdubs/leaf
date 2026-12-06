@@ -234,6 +234,8 @@ pub struct DrmOutputSurface {
 impl DrmOutputSurface {
     /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for
     /// `self.monitor_id` and queue a DRM page-flip if the frame produced damage.
+    ///
+    /// Returns `true` when the frame produced non-empty output damage.
     pub fn render_and_queue(
         &mut self,
         renderer: &mut MultiRenderer<
@@ -245,7 +247,7 @@ impl DrmOutputSurface {
         state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
-    ) {
+    ) -> bool {
         let scanout_state = OutputScanoutState::from_leaf_state(state, self.monitor_id);
         let vrr_mode = state
             .config
@@ -325,7 +327,7 @@ impl DrmOutputSurface {
                                     output = %self.connector_name,
                                     "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
                                 );
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -334,7 +336,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "DrmCompositor::render_frame failed after GL compositing fallback: {gl_err}"
                         );
-                        return;
+                        return false;
                     }
                 }
             }
@@ -357,7 +359,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
                         );
-                        return;
+                        return false;
                     }
                 }
             }
@@ -366,7 +368,7 @@ impl DrmOutputSurface {
                     output = %self.connector_name,
                     "DrmCompositor::render_frame failed: {err}"
                 );
-                return;
+                return false;
             }
         };
 
@@ -398,7 +400,7 @@ impl DrmOutputSurface {
             // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
             render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
             state.flush_x11_coalesced_configures();
-            return;
+            return false;
         }
 
         match self.compositor.queue_frame(()) {
@@ -406,6 +408,7 @@ impl DrmOutputSurface {
                 self.vblank_state.on_frame_queued();
                 render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
                 state.flush_x11_coalesced_configures();
+                true
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);
@@ -426,6 +429,7 @@ impl DrmOutputSurface {
                         debug!(output = %self.connector_name, "frame already swapped");
                     }
                 }
+                false
             }
         }
     }

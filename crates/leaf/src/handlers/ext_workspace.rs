@@ -201,7 +201,7 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
             }
         }
 
-        // 2. Remove workspaces that are no longer active/occupied.
+        // 2. Remove workspaces that are no longer active/occupied, and prune dead handles.
         let removed_ws: Vec<WorkspaceId> = inst
             .workspaces
             .keys()
@@ -217,6 +217,7 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
                 changed = true;
             }
         }
+        inst.workspaces.retain(|_, (handle, _)| handle.is_alive());
 
         // 3. Create or update advertised workspaces.
         let manager_obj_id = inst.manager.id();
@@ -402,7 +403,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ExtWorkspaceHandleData> for LeafState {
     fn request(
         state: &mut Self,
         client: &Client,
-        _resource: &ExtWorkspaceHandleV1,
+        resource: &ExtWorkspaceHandleV1,
         request: ext_workspace_handle_v1::Request,
         data: &ExtWorkspaceHandleData,
         _dhandle: &DisplayHandle,
@@ -417,10 +418,18 @@ impl Dispatch<ExtWorkspaceHandleV1, ExtWorkspaceHandleData> for LeafState {
                     inst.pending_activate = Some(data.workspace_id);
                 }
             }
+            ext_workspace_handle_v1::Request::Destroy => {
+                if let Some(inst) = state.ext_workspace_state.instances.iter_mut().find(|inst| {
+                    inst.manager.client().as_ref() == Some(client)
+                        && object_id_tag(&inst.manager.id()) == data.manager_id_index
+                }) {
+                    inst.workspaces
+                        .retain(|_, (handle, _)| handle != resource && handle.is_alive());
+                }
+            }
             ext_workspace_handle_v1::Request::Deactivate
             | ext_workspace_handle_v1::Request::Remove
-            | ext_workspace_handle_v1::Request::Assign { .. }
-            | ext_workspace_handle_v1::Request::Destroy => {}
+            | ext_workspace_handle_v1::Request::Assign { .. } => {}
             _ => {}
         }
     }

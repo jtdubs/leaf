@@ -2,7 +2,7 @@
 //! (`swayidle`, `wlopm`) Wayland protocol handlers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_configuration_head_v1::{
@@ -937,6 +937,10 @@ impl GlobalDispatch<ZwlrOutputManagerV1, ()> for LeafState {
             }
         }
         manager.done(state.output_management_state.serial);
+        state
+            .output_management_state
+            .managers
+            .retain(|m| m.resource.is_alive());
         state.output_management_state.managers.push(TrackedManager {
             resource: manager,
             heads: client_heads,
@@ -1024,7 +1028,7 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for LeafState {
                     .data::<OutputHeadData>()
                     .map(|d| d.name.clone())
                     .unwrap_or_default();
-                let mut inner = data.inner.lock().expect("output config mutex poisoned");
+                let mut inner = data.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if inner.used {
                     resource.post_error(
                         zwlr_output_configuration_v1::Error::AlreadyUsed,
@@ -1077,7 +1081,7 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for LeafState {
                     .data::<OutputHeadData>()
                     .map(|d| d.name.clone())
                     .unwrap_or_default();
-                let mut inner = data.inner.lock().expect("output config mutex poisoned");
+                let mut inner = data.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if inner.used {
                     resource.post_error(
                         zwlr_output_configuration_v1::Error::AlreadyUsed,
@@ -1107,7 +1111,7 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for LeafState {
             | zwlr_output_configuration_v1::Request::Apply => {
                 let is_apply = matches!(request, zwlr_output_configuration_v1::Request::Apply);
                 let requests = {
-                    let mut inner = data.inner.lock().expect("output config mutex poisoned");
+                    let mut inner = data.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     if inner.used {
                         resource.post_error(
                             zwlr_output_configuration_v1::Error::AlreadyUsed,
@@ -1155,7 +1159,11 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for LeafState {
                     resource.succeeded();
                 }
             }
-            zwlr_output_configuration_v1::Request::Destroy => {}
+            zwlr_output_configuration_v1::Request::Destroy => {
+                state
+                    .pending_output_configs
+                    .retain(|pending| pending.config != *resource);
+            }
             _ => {}
         }
     }
@@ -1171,7 +1179,7 @@ impl Dispatch<ZwlrOutputConfigurationHeadV1, OutputConfigHeadData> for LeafState
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        let mut inner = data.inner.lock().expect("output config mutex poisoned");
+        let mut inner = data.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.used {
             return;
         }
@@ -1341,12 +1349,13 @@ impl Dispatch<ZwlrOutputPowerManagerV1, ()> for LeafState {
                     } else {
                         OutputPowerMode::Off
                     };
-                    state
+                    let controls = state
                         .output_power_manager_state
                         .controls
                         .entry(name)
-                        .or_default()
-                        .push(power_res.clone());
+                        .or_default();
+                    controls.retain(Resource::is_alive);
+                    controls.push(power_res.clone());
                     power_res.mode(mode);
                 } else {
                     power_res.failed();

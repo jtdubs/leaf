@@ -177,6 +177,9 @@ pub struct PointerState {
     /// Pointer button codes whose `Pressed` event was intercepted by the compositor so
     /// their matching `Released` event is also suppressed (zero button-leak to clients).
     pub suppressed_buttons: HashSet<u32>,
+    /// Pointer button codes currently held down on the seat (used to validate client-initiated
+    /// interactive move/resize requests).
+    pub pressed_buttons: HashSet<u32>,
 }
 
 impl PointerState {
@@ -1034,6 +1037,14 @@ pub fn handle_pointer_button_raw(
 ) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
+    match button_state {
+        ButtonState::Pressed => {
+            state.pointer.pressed_buttons.insert(button);
+        }
+        ButtonState::Released => {
+            state.pointer.pressed_buttons.remove(&button);
+        }
+    }
     let pos = state.pointer.location;
 
     if state.is_session_locked() {
@@ -1974,6 +1985,9 @@ pub fn cancel_active_grab(state: &mut LeafState) {
 }
 
 /// Cancel the active pointer grab if its target window or tree node no longer exists in `leaf-core`.
+///
+/// Also clears `RepositionTiled.drop_target` if its target node or monitor was removed while the
+/// source node remains alive.
 pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
     let invalid = match state.pointer.grab.as_ref().map(|g| &g.kind) {
         None => return,
@@ -2019,6 +2033,59 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
     };
 
     if invalid {
+        cancel_active_grab(state);
+        return;
+    }
+
+    if let Some(ActivePointerGrab {
+        kind: PointerGrab::RepositionTiled { drop_target, .. },
+        ..
+    }) = state.pointer.grab.as_mut()
+        && let Some(preview) = *drop_target
+        && (!state.core.nodes.contains_key(preview.target_node_id)
+            || !state.core.monitors.contains_key(preview.monitor_id))
+    {
+        *drop_target = None;
+        if state.core.monitors.contains_key(preview.monitor_id) {
+            state.redraw_requested.insert(preview.monitor_id);
+        }
+    }
+}
+
+/// Cancel geometry-dependent grabs (`SplitDivider`, `ResizeTiled`, `MarqueeSelect`) when
+/// `monitor_id`'s geometry changes so cached `pair_rect` / marquee coordinates never go stale.
+pub fn cancel_geometry_dependent_grab_for_monitor(state: &mut LeafState, monitor_id: MonitorId) {
+    let monitor_root = state
+        .core
+        .monitors
+        .get(monitor_id)
+        .and_then(|m| state.core.workspaces.get(m.active_workspace))
+        .and_then(|ws| ws.root);
+
+    let node_on_monitor = |node_id: NodeId| -> bool {
+        let mut cur = node_id;
+        while let Some(parent) = state.core.nodes.get(cur).and_then(|n| n.parent) {
+            cur = parent;
+        }
+        monitor_root == Some(cur) || !state.core.nodes.contains_key(node_id)
+    };
+
+    let should_cancel = match state.pointer.grab.as_ref().map(|g| &g.kind) {
+        Some(PointerGrab::MarqueeSelect {
+            monitor_id: grab_mid,
+            ..
+        }) => *grab_mid == monitor_id,
+        Some(PointerGrab::SplitDivider { split_id, .. }) => node_on_monitor(*split_id),
+        Some(PointerGrab::ResizeTiled {
+            h_split, v_split, ..
+        }) => {
+            h_split.is_some_and(|s| node_on_monitor(s.split_id))
+                || v_split.is_some_and(|s| node_on_monitor(s.split_id))
+        }
+        _ => false,
+    };
+
+    if should_cancel {
         cancel_active_grab(state);
     }
 }

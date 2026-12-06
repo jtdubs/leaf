@@ -22,7 +22,7 @@ use tracing::debug;
 
 use crate::input::pointer;
 use crate::render;
-use crate::state::LeafState;
+use crate::state::{LeafState, root_surface_of};
 
 /// One `wl_fixed_t` quantum (`1 / 256` logical px) used to keep clamped coordinates strictly
 /// inside half-open `[min, max)` bounds without rounding up to `max` during Wayland serialization.
@@ -363,15 +363,6 @@ fn apply_cursor_position_hint(
         );
         pointer_handle.frame(state);
     }
-}
-
-/// Walk up subsurface parents to find the root `WlSurface`.
-fn root_surface_of(surface: &WlSurface) -> WlSurface {
-    let mut cur = surface.clone();
-    while let Some(parent) = compositor::get_parent(&cur) {
-        cur = parent;
-    }
-    cur
 }
 
 /// Resolve the global logical origin and surface-local bounds of `surface`.

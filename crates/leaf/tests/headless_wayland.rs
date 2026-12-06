@@ -30,6 +30,8 @@ use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
@@ -116,6 +118,10 @@ use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configurat
 use wayland_protocols_wlr::output_management::v1::client::zwlr_output_head_v1::{
     self, ZwlrOutputHeadV1,
 };
+use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
+    self, ZwlrScreencopyFrameV1,
+};
+use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 use wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::{
     self, ZwlrOutputManagerV1,
 };
@@ -159,6 +165,7 @@ struct XdgOutputInfo {
 struct ClientData {
     globals: HashSet<String>,
     compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
     shm: Option<WlShm>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
@@ -178,6 +185,7 @@ struct ClientData {
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
+    screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
@@ -185,6 +193,9 @@ struct ClientData {
     toplevel_configures: Vec<ToplevelConfigure>,
     last_popup_configure: PopupConfigure,
     popup_configures: Vec<PopupConfigure>,
+    popup_done_count: usize,
+    screencopy_buffer: Option<(wl_shm::Format, u32, u32, u32)>,
+    screencopy_failed: bool,
     layer_configures: Vec<(u32, u32, u32)>,
     lock_locked: bool,
     lock_finished: bool,
@@ -227,6 +238,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
@@ -285,6 +299,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "ext_workspace_manager_v1" => {
                     state.ext_workspace_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 _ => {}
             }
@@ -464,17 +481,22 @@ impl Dispatch<XdgPopup, ()> for ClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_popup::Event::Configure {
-            x,
-            y,
-            width,
-            height,
-        } = event
-        {
-            state.last_popup_configure.x = x;
-            state.last_popup_configure.y = y;
-            state.last_popup_configure.width = width;
-            state.last_popup_configure.height = height;
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.last_popup_configure.x = x;
+                state.last_popup_configure.y = y;
+                state.last_popup_configure.width = width;
+                state.last_popup_configure.height = height;
+            }
+            xdg_popup::Event::PopupDone => {
+                state.popup_done_count += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -723,7 +745,36 @@ impl Dispatch<ExtIdleNotificationV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format: WEnum::Value(fmt),
+                width,
+                height,
+                stride,
+            } => {
+                state.screencopy_buffer = Some((fmt, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                state.screencopy_failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
+delegate_noop!(ClientData: ignore WlSubcompositor);
+delegate_noop!(ClientData: ignore WlSubsurface);
+delegate_noop!(ClientData: ignore ZwlrScreencopyManagerV1);
 delegate_noop!(ClientData: ignore WlRegion);
 delegate_noop!(ClientData: ignore WlSurface);
 delegate_noop!(ClientData: ignore WlShm);
@@ -3972,4 +4023,257 @@ fn nested_popup_constrained_in_immediate_parent_coordinates() {
         "nested popup global right edge {} exceeds monitor width 1000",
         p1_cfg.x + p2_cfg.x + p2_cfg.width
     );
+}
+
+#[test]
+fn hidden_workspace_and_locked_session_commits_do_not_request_redraw() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (s_hidden, _x, _t, _d, _fs, _pool, buf) =
+        client.create_mapped_toplevel(&mut comp, "bg.app", "Background");
+
+    // Switch DP-1 away from workspace "1" to workspace "2" so `s_hidden` is on a hidden workspace.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    comp.state_mut().redraw_requested.clear();
+
+    // Commit a new buffer on the hidden-workspace window -> must NOT schedule redraw on DP-1.
+    s_hidden.attach(Some(&buf), 0, 0);
+    s_hidden.damage_buffer(0, 0, 10, 10);
+    s_hidden.commit();
+    client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "commit on hidden workspace must not schedule redraw on active output"
+    );
+
+    // Switch back to workspace "1" and lock the session -> commits while locked must NOT redraw.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    let mut lock_client = TestClient::connect(&mut comp);
+    let _lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_client.qh(), ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    comp.state_mut().redraw_requested.clear();
+
+    s_hidden.attach(Some(&buf), 0, 0);
+    s_hidden.damage_buffer(0, 0, 10, 10);
+    s_hidden.commit();
+    client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "desktop window commit while session-locked must not schedule redraw"
+    );
+}
+
+#[test]
+fn subsurface_idle_inhibitor_suppresses_idle_notification() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (win_wl, _x, _t, _d, _f, _p, _b) =
+        client.create_mapped_toplevel(&mut comp, "mpv", "subsurface video");
+
+    let qh = client.qh();
+    let sub_surface = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let _sub =
+        client
+            .data
+            .subcompositor
+            .as_ref()
+            .unwrap()
+            .get_subsurface(&sub_surface, &win_wl, &qh, ());
+    sub_surface.commit();
+    win_wl.commit();
+    client.roundtrip(&mut comp);
+
+    let notifier = client.data.idle_notifier.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+
+    // Attach idle inhibitor to the child `wl_subsurface` (not the root toplevel).
+    let inhibit_mgr = client.data.idle_inhibit_manager.clone().unwrap();
+    let inhibitor = inhibit_mgr.create_inhibitor(&sub_surface, &qh, ());
+    client.roundtrip(&mut comp);
+
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.idle_events.is_empty(),
+        "idle inhibitor on a visible subsurface must suppress idled transitions"
+    );
+
+    // Destroying the subsurface inhibitor allows idle notification to fire.
+    inhibitor.destroy();
+    client.roundtrip(&mut comp);
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled"],
+        "destroying subsurface idle inhibitor must allow idled transitions"
+    );
+}
+
+#[test]
+fn popup_grab_validates_focus_and_clears_on_parent_toplevel_destroy() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+
+    let (s_a, x_a, _t_a, _da, _fa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "App A");
+    let (s_b, x_b, t_b, _db, _fb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "App B");
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    // Client B holds keyboard focus; Client A's popup grab MUST be rejected with `popup_done`.
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&s_b));
+    let qh_a = client_a.qh();
+    let pos_a = client_a
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh_a, ());
+    pos_a.set_size(100, 100);
+    pos_a.set_anchor_rect(10, 10, 10, 10);
+    let s_popup_a = client_a
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_a, ());
+    let x_popup_a = client_a
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&s_popup_a, &qh_a, true);
+    let popup_a = x_popup_a.get_popup(Some(&x_a), &pos_a, &qh_a, ());
+    popup_a.grab(client_a.data.seat.as_ref().unwrap(), 1);
+    s_popup_a.commit();
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.popup_done_count, 1,
+        "unfocused client's popup grab must be dismissed with popup_done"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_surface.is_none());
+    popup_a.destroy();
+    x_popup_a.destroy();
+    s_popup_a.destroy();
+    client_a.roundtrip(&mut comp);
+
+    // Focused Client B's popup grab succeeds, then destroying B's parent toplevel must clear
+    // `popup_grab_surface` and return keyboard focus to Client A's remaining window.
+    let qh_b = client_b.qh();
+    let pos_b = client_b
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh_b, ());
+    pos_b.set_size(100, 100);
+    pos_b.set_anchor_rect(10, 10, 10, 10);
+    let s_popup_b = client_b
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_b, ());
+    let x_popup_b = client_b
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&s_popup_b, &qh_b, true);
+    let _popup_b = x_popup_b.get_popup(Some(&x_b), &pos_b, &qh_b, ());
+    _popup_b.grab(client_b.data.seat.as_ref().unwrap(), 2);
+    s_popup_b.commit();
+    client_b.roundtrip(&mut comp);
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&s_popup_b));
+    assert!(comp.state().focus_arbiter.popup_grab_surface.is_some());
+
+    // Destroy Client B's parent toplevel while popup still exists.
+    t_b.destroy();
+    x_b.destroy();
+    s_b.destroy();
+    client_b.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().focus_arbiter.popup_grab_surface.is_none(),
+        "popup_grab_surface must be cleared when parent toplevel is destroyed"
+    );
+    assert_eq!(
+        client_a.data.keyboard_focus.as_ref(),
+        Some(&s_a),
+        "keyboard focus must return to remaining window after parent toplevel destruction"
+    );
+}
+
+#[test]
+fn remove_output_fails_pending_screencopies_for_monitor() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let sc_mgr = client
+        .data
+        .screencopy_manager
+        .clone()
+        .expect("zwlr_screencopy_manager_v1 must be advertised");
+    let wl_out = client.data.outputs[0].clone();
+    let qh = client.qh();
+
+    let frame = sc_mgr.capture_output(0, &wl_out, &qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.screencopy_buffer,
+        Some((wl_shm::Format::Argb8888, 200, 100, 800))
+    );
+
+    let (_pool, buf) = client.create_shm_buffer(200, 100);
+    frame.copy(&buf);
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().pending_screencopies.len(), 1);
+    assert!(!client.data.screencopy_failed);
+
+    // Removing the output must drain and fail the pending screencopy targeting `dp1`.
+    assert!(comp.remove_output(dp1));
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pending_screencopies.is_empty(),
+        "pending screencopies for removed monitor must be drained"
+    );
+    assert!(
+        client.data.screencopy_failed,
+        "pending screencopy client must receive zwlr_screencopy_frame_v1.failed on output removal"
+    );
+    frame.destroy();
 }

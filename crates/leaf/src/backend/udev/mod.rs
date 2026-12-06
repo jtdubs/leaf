@@ -254,6 +254,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     state.reset_interaction_mode();
                     leaf_input::pointer::cancel_active_grab(&mut state);
                     state.pointer.suppressed_buttons.clear();
+                    state.pointer.pressed_buttons.clear();
                 }
                 UdevLoopEvent::Session(SessionEvent::ActivateSession) => {
                     info!("libseat session activated (VT switch back)");

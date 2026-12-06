@@ -31,6 +31,7 @@ use smithay::reexports::drm::control::{
 };
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{DeviceFd, Transform};
 use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use tracing::{debug, error, info, warn};
@@ -87,6 +88,7 @@ pub struct DrmManager {
     pub monitor_to_crtc: HashMap<MonitorId, (DrmNode, crtc::Handle)>,
     pub dmabuf_initialized: bool,
     pub cursor_cache: CursorThemeCache,
+    pub damaged_monitors: HashSet<MonitorId>,
 }
 
 impl DrmManager {
@@ -101,6 +103,7 @@ impl DrmManager {
             monitor_to_crtc: HashMap::new(),
             dmabuf_initialized: false,
             cursor_cache: CursorThemeCache::from_config(cursor_config),
+            damaged_monitors: HashSet::new(),
         })
     }
 
@@ -945,13 +948,18 @@ impl DrmManager {
         };
         if let Some(gpu) = self.devices.get_mut(&node)
             && let Some(surface) = gpu.surfaces.get_mut(&crtc)
+            && surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed)
         {
-            surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed);
+            self.damaged_monitors.insert(surface.monitor_id);
         }
     }
 
     /// Service any queued `zwlr_screencopy_frame_v1` requests using the primary GPU's renderer.
     pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
+        let damaged_monitors = std::mem::take(&mut self.damaged_monitors);
+        state
+            .pending_screencopies
+            .retain(|req| req.frame.is_alive());
         if state.pending_screencopies.is_empty() {
             return;
         }
@@ -964,6 +972,15 @@ impl DrmManager {
             .collect();
 
         for mid in monitor_ids {
+            let damaged = damaged_monitors.contains(&mid);
+            let has_actionable = state
+                .pending_screencopies
+                .iter()
+                .any(|req| req.monitor_id == mid && (!req.with_damage || damaged));
+            if !has_actionable {
+                continue;
+            }
+
             let render_node = self
                 .monitor_to_crtc
                 .get(&mid)
@@ -987,6 +1004,7 @@ impl DrmManager {
                 &mut self.cursor_cache,
                 mid,
                 elapsed,
+                damaged,
             );
         }
     }

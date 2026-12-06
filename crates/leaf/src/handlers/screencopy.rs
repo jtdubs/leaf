@@ -293,7 +293,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for LeafState {
             overlay_cursor: spec.overlay_cursor,
             with_damage,
         });
-        state.redraw_requested.insert(spec.monitor_id);
+        if !with_damage {
+            state.redraw_requested.insert(spec.monitor_id);
+        }
     }
 }
 
@@ -312,7 +314,10 @@ pub fn fail_pending_screencopies(state: &mut LeafState, monitor_id: MonitorId) {
     state.pending_screencopies = remaining;
 }
 
-/// Service all queued `zwlr_screencopy_frame_v1` requests for `monitor_id` using `renderer`.
+/// Service queued `zwlr_screencopy_frame_v1` requests for `monitor_id` using `renderer`.
+///
+/// Requests queued via `copy_with_damage` remain pending until `damaged` is `true` (an actual
+/// damaged frame was rendered on `monitor_id`), preventing busy-loop redraws on idle outputs.
 ///
 /// Strictly honors `SessionLockState`: when the session is locked (including `LockedClientDied`),
 /// only the lock surface over solid opaque black is rendered — desktop windows are never captured.
@@ -322,12 +327,18 @@ pub fn process_pending_screencopies(
     cursor_cache: &mut CursorThemeCache,
     monitor_id: MonitorId,
     timestamp: Duration,
+    damaged: bool,
 ) {
     let mut matching = Vec::new();
     let mut remaining = Vec::new();
     for pending in state.pending_screencopies.drain(..) {
         if pending.monitor_id == monitor_id {
-            if pending.frame.is_alive() {
+            if !pending.frame.is_alive() {
+                continue;
+            }
+            if pending.with_damage && !damaged {
+                remaining.push(pending);
+            } else {
                 matching.push(pending);
             }
         } else {

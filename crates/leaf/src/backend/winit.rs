@@ -152,6 +152,7 @@ pub fn run_winit(
                     pointer_constraints::deactivate_active_constraint(state, false);
                     state.pointer.last_absolute_location = None;
                     state.pointer.suppressed_buttons.clear();
+                    state.pointer.pressed_buttons.clear();
                 }
             }
             WinitEvent::Input(input_event) => {
@@ -192,6 +193,7 @@ pub fn run_winit(
             }
         }
 
+        let mut frame_damaged = false;
         if state.redraw_requested.remove(&monitor_id) {
             let age = backend.buffer_age().unwrap_or(0);
             let render_damage = {
@@ -202,6 +204,7 @@ pub fn run_winit(
                     damage_tracker.render_output(renderer, &mut fb, age, &elements, clear_color)?;
                 res.damage.cloned()
             };
+            frame_damaged = render_damage.as_ref().is_some_and(|d| !d.is_empty());
             backend.submit(render_damage.as_deref())?;
             render::send_output_frame_callbacks(&state, monitor_id, start_time.elapsed());
             state.flush_x11_coalesced_configures();
@@ -214,6 +217,7 @@ pub fn run_winit(
                 &mut cursor_cache,
                 monitor_id,
                 start_time.elapsed(),
+                frame_damaged,
             );
         }
 

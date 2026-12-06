@@ -44,7 +44,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/audit-batch2-input`
 
-- [ ] **Batch 3: Protocol Correctness, Lifecycle Cleanup & XWayland Hardening**
+- [x] **Batch 3: Protocol Correctness, Lifecycle Cleanup & XWayland Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/state.rs`, `crates/leaf/src/handlers/compositor.rs`, `xdg_shell.rs`, `layer_shell.rs`, `screencopy.rs`, `xwayland.rs`, `output_management.rs`, `ext_workspace.rs`, `desktop_protocols.rs`
     - `crates/leaf/tests/headless_wayland.rs`, `crates/leaf/tests/offscreen_render.rs`

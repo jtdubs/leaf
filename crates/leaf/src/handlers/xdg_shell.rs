@@ -1,5 +1,7 @@
 //! `xdg-shell` (`xdg_toplevel`, `xdg_popup`) and `zxdg_decoration_manager_v1` handlers.
 
+use std::collections::HashSet;
+
 use leaf_core::{CoreAction, CoreEvent, Effect, NodeSelector, WindowMeta, WindowType};
 use smithay::desktop::{self, PopupKind};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -7,7 +9,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Serial};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -51,6 +53,7 @@ impl XdgShellHandler for LeafState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
         self.pending_toplevels.remove(&id);
+        clear_popup_grab_for_root(self, surface.wl_surface());
         if let Some(win_id) = self.surface_to_window.remove(&id) {
             pointer_constraints::deactivate_constraint_for_surface(self, surface.wl_surface());
             self.mapped_windows.remove(&win_id);
@@ -90,6 +93,39 @@ impl XdgShellHandler for LeafState {
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
+        if self.is_session_locked() {
+            surface.send_popup_done();
+            return;
+        }
+        let root_surface = desktop::find_popup_root_surface(&PopupKind::Xdg(surface.clone()))
+            .ok()
+            .or_else(|| surface.get_parent_surface());
+        let Some(root) = root_surface else {
+            surface.send_popup_done();
+            return;
+        };
+        if !self.is_surface_visible(&root) {
+            surface.send_popup_done();
+            return;
+        }
+
+        let root_client = root.client();
+        let kb_matches = self
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .and_then(|f| f.wl_surface())
+            .is_some_and(|s| s == root || (root_client.is_some() && s.client() == root_client));
+        let ptr_matches = self
+            .seat
+            .get_pointer()
+            .and_then(|p| p.current_focus())
+            .is_some_and(|s| s == root || (root_client.is_some() && s.client() == root_client));
+        if !kb_matches && !ptr_matches {
+            surface.send_popup_done();
+            return;
+        }
+
         self.focus_arbiter.popup_grab_surface = Some(surface.wl_surface().clone());
         self.reevaluate_focus();
     }
@@ -234,8 +270,8 @@ pub fn handle_surface_commit(
                         target: Some(NodeSelector::Window(win_id)),
                     })
                 {
-                    effects.retain(|e| !matches!(e, Effect::ConfigureWindow { .. }));
                     effects.extend(fs_effects);
+                    dedup_configure_window_effects(&mut effects);
                 }
             }
 
@@ -267,6 +303,7 @@ pub fn handle_surface_commit(
             Some(ManagedWindow::Wayland(_))
         )
     {
+        clear_popup_grab_for_root(state, surface);
         state.surface_to_window.remove(&surface_id);
         let Some(ManagedWindow::Wayland(toplevel)) = state.mapped_windows.remove(&win_id) else {
             return;
@@ -294,6 +331,46 @@ pub fn handle_surface_commit(
     {
         warn!("failed to send initial xdg_popup configure: {err}");
     }
+}
+
+/// Clear `focus_arbiter.popup_grab_surface` if the active popup grab belongs to `root_surface`
+/// (or is already dead).
+fn clear_popup_grab_for_root(state: &mut LeafState, root_surface: &WlSurface) {
+    let should_clear = state
+        .focus_arbiter
+        .popup_grab_surface
+        .as_ref()
+        .is_some_and(|popup_surf| {
+            !popup_surf.alive()
+                || state
+                    .popups
+                    .find_popup(popup_surf)
+                    .and_then(|popup| desktop::find_popup_root_surface(&popup).ok())
+                    .is_none_or(|root| root == *root_surface)
+        });
+    if should_clear {
+        state.focus_arbiter.popup_grab_surface = None;
+    }
+}
+
+/// Deduplicate `Effect::ConfigureWindow` entries by `WindowId`, retaining only the latest
+/// configure for each window while preserving all other effects (and sibling configures) in order.
+fn dedup_configure_window_effects(effects: &mut Vec<Effect>) {
+    let mut seen = HashSet::new();
+    let mut keep = vec![true; effects.len()];
+    for (idx, effect) in effects.iter().enumerate().rev() {
+        if let Effect::ConfigureWindow { id, .. } = effect
+            && !seen.insert(*id)
+        {
+            keep[idx] = false;
+        }
+    }
+    let mut idx = 0;
+    effects.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 /// Extract normalized `WindowMeta` from an `xdg_toplevel`, synthesizing `WindowType::Dialog`

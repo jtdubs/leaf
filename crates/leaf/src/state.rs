@@ -13,8 +13,8 @@ use calloop::ping::{self, Ping};
 use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::{Config, Modifier};
 use leaf_core::{
-    CoreAction, CoreError, CoreEvent, Effect, LayoutTemplate, LeafContent, MonitorId, Rect, State,
-    WindowId, compute_layout,
+    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, LayoutTemplate, LeafContent, MonitorId,
+    Rect, State, WindowId, compute_layout,
 };
 use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
@@ -66,8 +66,8 @@ use crate::handlers::output_management::{
     self, OutputManagementState, OutputPowerManagerState, PendingOutputConfig,
 };
 use crate::handlers::pointer_constraints;
-use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
-use crate::handlers::xwayland;
+use crate::handlers::screencopy::{self, PendingScreencopy, ScreencopyManagerState};
+use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
@@ -322,6 +322,7 @@ pub struct LeafState {
     pub xwayland_display: Option<u32>,
     pub xwayland_client: Option<Client>,
     pub xwayland_enabled: bool,
+    pub xwayland_status: XWaylandStatus,
     pub xwayland_respawn_attempts: u32,
     pub override_redirect_windows: Vec<X11Surface>,
 
@@ -509,6 +510,7 @@ impl LeafState {
             xwayland_display: None,
             xwayland_client: None,
             xwayland_enabled: false,
+            xwayland_status: XWaylandStatus::Stopped,
             xwayland_respawn_attempts: 0,
             override_redirect_windows: Vec::new(),
             idle_inhibiting_surfaces: Vec::new(),
@@ -937,6 +939,7 @@ impl LeafState {
         let output_name = output.name();
         self.output_power_modes.remove(&output_name);
         output_management::notify_output_power_removed(self, &output_name);
+        screencopy::fail_pending_screencopies(self, monitor_id);
         if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
             surfaces.remove(&output);
         }
@@ -946,10 +949,9 @@ impl LeafState {
                 layer.layer_surface().send_close();
             }
         }
-        let effects = self
-            .core
-            .apply_event(CoreEvent::MonitorRemoved { monitor_id });
-        self.execute_effects(effects);
+        pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
+        self.apply_core_event(CoreEvent::MonitorRemoved { monitor_id });
+        pointer::cancel_grab_if_invalidated(self);
         self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
         self.reevaluate_focus();
         true
@@ -1049,6 +1051,7 @@ impl LeafState {
             workarea,
         });
         self.execute_effects(effects);
+        pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
         self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
         self.reevaluate_focus();
     }
@@ -1117,6 +1120,7 @@ impl LeafState {
 
     /// Translate synchronous `leaf-core` [`Effect`]s into Smithay protocol operations.
     pub fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let mut sync_workspaces = false;
         for effect in effects {
             match effect {
                 Effect::ConfigureWindow {
@@ -1138,6 +1142,14 @@ impl LeafState {
                     self.reevaluate_focus();
                 }
                 Effect::EmitIpcEvent(event) => {
+                    if matches!(
+                        event,
+                        CoreIpcEvent::WorkspaceChanged { .. }
+                            | CoreIpcEvent::MonitorChanged { .. }
+                            | CoreIpcEvent::FocusChanged { .. }
+                    ) {
+                        sync_workspaces = true;
+                    }
                     self.ipc_events.push(IpcEvent::from(event));
                 }
                 Effect::RequestRedraw { monitor_id } => {
@@ -1145,7 +1157,9 @@ impl LeafState {
                 }
             }
         }
-        ext_workspace::sync_ext_workspaces(self);
+        if sync_workspaces {
+            ext_workspace::sync_ext_workspaces(self);
+        }
     }
 
     /// Apply a `ConfigureWindow` effect to the corresponding managed window, coalescing
@@ -1381,6 +1395,17 @@ impl LeafState {
                 .map(KeyboardFocusTarget::Wayland)
         } else {
             self.focus_arbiter.session_lock_surface = None;
+            if let Some(ref popup_surface) = self.focus_arbiter.popup_grab_surface {
+                let still_valid = popup_surface.alive()
+                    && self
+                        .popups
+                        .find_popup(popup_surface)
+                        .and_then(|popup| desktop::find_popup_root_surface(&popup).ok())
+                        .is_some_and(|root| self.is_surface_visible(&root));
+                if !still_valid {
+                    self.focus_arbiter.popup_grab_surface = None;
+                }
+            }
             self.sync_layer_focus_arbiter();
 
             let core_focused_target = self
@@ -1420,18 +1445,23 @@ impl LeafState {
         self.idle_notifier_state.notify_activity(&self.seat);
     }
 
-    /// Return `true` if `surface` is currently alive and visible on an active output.
+    /// Return `true` if `surface` (or its root surface, for subsurfaces) is currently alive and
+    /// visible on an active output.
     #[must_use]
     pub fn is_surface_visible(&self, surface: &WlSurface) -> bool {
         if !surface.is_alive() {
             return false;
         }
-
-        if self.is_session_locked() {
-            return self.monitor_for_lock_surface(surface).is_some();
+        let root = root_surface_of(surface);
+        if !root.is_alive() {
+            return false;
         }
 
-        if let Some(&wid) = self.surface_to_window.get(&surface.id()) {
+        if self.is_session_locked() {
+            return self.monitor_for_lock_surface(&root).is_some();
+        }
+
+        if let Some(&wid) = self.surface_to_window.get(&root.id()) {
             let Some(win) = self.core.windows.get(wid) else {
                 return false;
             };
@@ -1461,14 +1491,14 @@ impl LeafState {
         if self
             .override_redirect_windows
             .iter()
-            .any(|x11| x11.alive() && x11.is_mapped() && x11.wl_surface().as_ref() == Some(surface))
+            .any(|x11| x11.alive() && x11.is_mapped() && x11.wl_surface().as_ref() == Some(&root))
         {
             return true;
         }
 
         self.outputs.values().any(|output| {
             let map = desktop::layer_map_for_output(output);
-            map.layers().any(|layer| layer.wl_surface() == surface)
+            map.layers().any(|layer| layer.wl_surface() == &root)
         })
     }
 
@@ -1700,4 +1730,14 @@ fn compute_workarea_from_layer_map(map: &LayerMap, monitor_geometry: Rect) -> Re
     let bottom =
         (monitor_geometry.y + zone.loc.y + zone.size.h).clamp(y, monitor_geometry.bottom());
     Rect::new(x, y, (right - x).max(1), (bottom - y).max(1))
+}
+
+/// Walk up subsurface parents to find the root `WlSurface`.
+#[must_use]
+pub fn root_surface_of(surface: &WlSurface) -> WlSurface {
+    let mut cur = surface.clone();
+    while let Some(parent) = compositor::get_parent(&cur) {
+        cur = parent;
+    }
+    cur
 }

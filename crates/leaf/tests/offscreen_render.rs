@@ -2073,6 +2073,7 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
         &mut cursor_cache,
         dp1,
         Duration::from_millis(100),
+        false,
     );
     capture_client.roundtrip(&mut comp);
     assert!(capture_client.data.screencopy.ready);
@@ -2094,6 +2095,7 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
     frame1.destroy();
 
     // 2. Sub-region capture with `copy_with_damage` covering only the green right half.
+    comp.state_mut().redraw_requested.clear();
     capture_client.data.screencopy = ScreencopyFrameEvents::default();
     let frame2 = sc_mgr.capture_output_region(0, &wl_out, 110, 20, 80, 60, &capture_client.qh, ());
     capture_client.roundtrip(&mut comp);
@@ -2107,12 +2109,33 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
     frame2.copy_with_damage(&buf2);
     capture_client.roundtrip(&mut comp);
 
+    // `copy_with_damage` MUST NOT immediately schedule a redraw or fulfill on an undamaged frame.
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "copy_with_damage must not force a redraw on an idle output"
+    );
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(115),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(
+        !capture_client.data.screencopy.ready,
+        "copy_with_damage must remain pending until output damage occurs"
+    );
+
+    // Once output damage occurs (`damaged = true`), the queued frame fulfills.
     screencopy::process_pending_screencopies(
         comp.state_mut(),
         &mut renderer,
         &mut cursor_cache,
         dp1,
         Duration::from_millis(120),
+        true,
     );
     capture_client.roundtrip(&mut comp);
     assert!(capture_client.data.screencopy.ready);
@@ -2149,6 +2172,7 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
         &mut cursor_cache,
         dp1,
         Duration::from_millis(140),
+        false,
     );
     capture_client.roundtrip(&mut comp);
     assert!(capture_client.data.screencopy.ready);
@@ -2198,6 +2222,7 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
         &mut cursor_cache,
         dp1,
         Duration::from_millis(160),
+        false,
     );
     capture_client.roundtrip(&mut comp);
     assert!(capture_client.data.screencopy.ready);

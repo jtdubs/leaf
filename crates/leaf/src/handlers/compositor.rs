@@ -2,6 +2,7 @@
 
 use calloop::Interest;
 use smithay::backend::renderer::utils;
+use smithay::desktop;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -17,7 +18,7 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
 
 use crate::handlers::{layer_shell, session_lock, xdg_shell};
-use crate::state::{ClientState, LeafState};
+use crate::state::{ClientState, LeafState, root_surface_of};
 
 impl CompositorHandler for LeafState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -122,13 +123,32 @@ impl CompositorHandler for LeafState {
         xdg_shell::handle_surface_commit(self, surface, buffer_commit);
 
         if needs_redraw && !self.pending_toplevels.contains_key(&surface.id()) {
-            if let Some(&wid) = self.surface_to_window.get(&surface.id())
-                && let Some(win) = self.core.windows.get(wid)
-                && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
-            {
+            if self.is_session_locked() {
+                return;
+            }
+            let root = root_surface_of(surface);
+            if let Some(&wid) = self.surface_to_window.get(&root.id()) {
+                if let Some(win) = self.core.windows.get(wid)
+                    && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
+                {
+                    self.redraw_requested.insert(mid);
+                }
+            } else if let Some(mid) = self.monitor_for_layer_surface(&root) {
                 self.redraw_requested.insert(mid);
+            } else if let Some(popup) = self.popups.find_popup(&root)
+                && let Ok(popup_root) = desktop::find_popup_root_surface(&popup)
+            {
+                if let Some(&wid) = self.surface_to_window.get(&popup_root.id()) {
+                    if let Some(win) = self.core.windows.get(wid)
+                        && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
+                    {
+                        self.redraw_requested.insert(mid);
+                    }
+                } else if let Some(mid) = self.monitor_for_layer_surface(&popup_root) {
+                    self.redraw_requested.insert(mid);
+                }
             } else {
-                // Subsurface or popup commit: request redraw on all connected outputs.
+                // Cursor surface or untracked surface: request redraw on all connected outputs.
                 for mid in self.outputs.keys().copied() {
                     self.redraw_requested.insert(mid);
                 }

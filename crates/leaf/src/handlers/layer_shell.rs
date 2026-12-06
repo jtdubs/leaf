@@ -108,7 +108,7 @@ pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface) -> Opti
                 states
                     .data_map
                     .get::<LayerSurfaceData>()
-                    .map(|data| data.lock().unwrap().initial_configure_sent)
+                    .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
             })
             .unwrap_or(false);
             if !initial_configure_sent {
@@ -123,7 +123,9 @@ pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface) -> Opti
     state.sync_surface_output(surface, Some(mid));
     state.sync_workarea_for_monitor(mid);
     state.reevaluate_focus();
-    state.redraw_requested.insert(mid);
+    if !state.is_session_locked() {
+        state.redraw_requested.insert(mid);
+    }
     Some(mid)
 }
 

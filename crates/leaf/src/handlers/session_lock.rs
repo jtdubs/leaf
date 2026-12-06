@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::handlers::pointer_constraints;
 use crate::input::pointer;
-use crate::state::{ClientState, LeafState, SessionLockState};
+use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
 impl SessionLockHandler for LeafState {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
@@ -132,12 +132,14 @@ impl SessionLockHandler for LeafState {
     }
 }
 
-/// Handle `wl_surface.commit` for an active `ext-session-lock-v1` lock surface.
+/// Handle `wl_surface.commit` for an active `ext-session-lock-v1` lock surface (or its
+/// subsurfaces).
 ///
 /// Returns `Some(monitor_id)` if `surface` belongs to an active lock surface.
 pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface) -> Option<MonitorId> {
     state.reconcile_session_lock();
-    let monitor_id = state.monitor_for_lock_surface(surface)?;
+    let root = root_surface_of(surface);
+    let monitor_id = state.monitor_for_lock_surface(&root)?;
     state.sync_surface_output(surface, Some(monitor_id));
     state.reevaluate_focus();
     state.redraw_requested.insert(monitor_id);
