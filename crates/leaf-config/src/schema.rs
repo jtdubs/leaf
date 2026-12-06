@@ -185,7 +185,7 @@ pub struct GeneralConfig {
     pub floating_modifier: Modifier,
     /// Optional modifier that activates [`quasi_mode`](Self::quasi_mode) while held (`None` disables quasi-mode).
     pub quasi_modifier: Option<Modifier>,
-    /// Named mode entered while [`quasi_modifier`](Self::quasi_modifier) is held (defaults to `"normal"`).
+    /// Named mode entered while [`quasi_modifier`](Self::quasi_modifier) is held (defaults to `"layout"`).
     pub quasi_mode: String,
     pub automatic_scheme: AutomaticScheme,
     pub smart_borders: bool,
@@ -202,7 +202,7 @@ impl Default for GeneralConfig {
             focus_follows_mouse: false,
             floating_modifier: Modifier::Super,
             quasi_modifier: None,
-            quasi_mode: "normal".to_string(),
+            quasi_mode: "layout".to_string(),
             automatic_scheme: AutomaticScheme::LongestSide,
             smart_borders: true,
             smart_gaps: true,
@@ -226,12 +226,15 @@ pub struct ThemeConfig {
     pub mark_border: Color,
     /// Bright highlight color for the grabbed edge in Resize mode.
     pub resize_edge_color: Color,
-    /// Accent border color when Normal / Quasi-Normal mode is active.
-    pub mode_normal_border: Color,
+    /// Accent border color when Layout / Quasi-Layout mode is active.
+    pub mode_layout_border: Color,
     /// Accent border color when Visual slice mode is active.
     pub mode_visual_border: Color,
     /// Accent border color when Resize edge mode is active.
     pub mode_resize_border: Color,
+    /// Visible border color for unfocused windows and receptacles while in any interaction mode
+    /// (`layout`, `visual`, `resize`).
+    pub mode_unfocused_border: Color,
 }
 
 impl Default for ThemeConfig {
@@ -244,9 +247,10 @@ impl Default for ThemeConfig {
             preselect_color: Color::from_rgba(0x4C, 0x56, 0x6A, 0x80),
             mark_border: Color::from_rgba(0xEB, 0xCB, 0x8B, 0xFF),
             resize_edge_color: Color::from_rgba(0x88, 0xC0, 0xD0, 0xFF),
-            mode_normal_border: Color::from_rgba(0x81, 0xA1, 0xC1, 0xFF),
+            mode_layout_border: Color::from_rgba(0x81, 0xA1, 0xC1, 0xFF),
             mode_visual_border: Color::from_rgba(0xB4, 0x8E, 0xAD, 0xFF),
             mode_resize_border: Color::from_rgba(0xD0, 0x87, 0x70, 0xFF),
+            mode_unfocused_border: Color::from_rgba(0x4C, 0x56, 0x6A, 0xFF),
         }
     }
 }

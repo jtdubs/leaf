@@ -310,9 +310,9 @@ fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
                     theme.resize_edge_color = c;
                 }
             }
-            "mode-normal-border" => {
+            "mode-layout-border" => {
                 if let Some(c) = expect_single_color(child, ctx) {
-                    theme.mode_normal_border = c;
+                    theme.mode_layout_border = c;
                 }
             }
             "mode-visual-border" => {
@@ -323,6 +323,11 @@ fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
             "mode-resize-border" => {
                 if let Some(c) = expect_single_color(child, ctx) {
                     theme.mode_resize_border = c;
+                }
+            }
+            "mode-unfocused-border" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.mode_unfocused_border = c;
                 }
             }
             other => {

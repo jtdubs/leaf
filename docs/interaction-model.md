@@ -4,24 +4,24 @@ This document defines the keyboard and mouse interaction model for `leaf`: a **s
 
 ---
 
-## 1. Core Thesis: Quasi-Mode + Latched Normal Mode
+## 1. Core Thesis: Quasi-Mode + Latched Layout Mode
 
-Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and full modal switching, `leaf` treats **holding `Mod4` as a temporary Normal mode (quasi-mode)** with a clean escape hatch into **Latched Normal mode**:
+Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and full modal switching, `leaf` treats **holding `Mod4` as a temporary Layout mode (quasi-mode)** with a clean escape hatch into **Latched Layout mode**:
 
 ```text
                     hold Mod4
   ┌─────────────┐ ─────────────► ┌──────────────┐
-  │ Passthrough │                │ Quasi-Normal │ ──┐
+  │ Passthrough │                │ Quasi-Layout │ ──┐
   │  (default)  │ ◄───────────── │ (Mod4 held)  │   │ press Esc while Mod4 held
   └─────────────┘  release Mod4  └──────────────┘   │ (preserves selection, depth,
          ▲                                          │  submode, and mark)
          │ press Esc                                ▼
-         │ (from Normal)              ┌───────────────────┐
-         └─────────────────────────── │  Latched Normal   │
+         │ (from Layout)              ┌───────────────────┐
+         └─────────────────────────── │  Latched Layout   │
                                       │ (hands-free mode) │
                                       └───────────────────┘
                                          ▲             │
-                                 Esc     │             │ v (Visual) / R (Resize)
+                                 Esc     │             │ v/V (Visual) / z/Z (Resize)
                                          │             ▼
                                       ┌───────────────────┐
                                       │ Submode: Visual / │
@@ -31,14 +31,14 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
 
 ### Lifecycle Rules
 1. **Passthrough (default)**: All keyboard and mouse input flows normally to Wayland clients.
-2. **Quasi-Normal (hold `Mod4`)**:
-   - While `Mod4` is held (respecting `--nested-mod` in nested sessions), the compositor enters Normal mode.
+2. **Quasi-Layout (hold `Mod4`)**:
+   - While `Mod4` is held (respecting `--nested-mod` in nested sessions), the compositor enters Layout mode.
    - Single-step chords (`Mod4+l`, `Mod4+1`, `Mod4+x`) and multi-step sequences (hold `Mod4`, tap `u` → `Space` → `l` → `s`, release `Mod4`) work identically.
    - Releasing `Mod4` returns to Passthrough, collapsing any elevated `Split`/`TiledSlice` cursor back to its MRU leaf window and exiting any active submode, while **preserving any `Mark`**.
-3. **Latched Normal (`Esc` while holding `Mod4`)**:
-   - Pressing `Esc` while in Quasi-Normal transitions cleanly into Latched Normal mode, preserving the current selection, `navigation_depth`, submode (`Visual`/`Resize`), and `Mark`.
-   - Releasing `Mod4` afterward stays in Latched Normal mode until `Esc` steps back out (`Visual`/`Resize` → `Normal` → `Passthrough`).
-4. **Safety resets**: VT switches, `ext-session-lock-v1` activation, and config reload always reset the mode stack to Passthrough so Quasi-Normal can never get stuck.
+3. **Latched Layout (`Esc` while holding `Mod4`)**:
+   - Pressing `Esc` while in Quasi-Layout transitions cleanly into Latched Layout mode, preserving the current selection, `navigation_depth`, submode (`Visual`/`Resize`), and `Mark`.
+   - Releasing `Mod4` afterward stays in Latched Layout mode until `Esc` steps back out (`Visual`/`Resize` → `Layout` → `Passthrough`).
+4. **Safety resets**: VT switches, `ext-session-lock-v1` activation, and config reload always reset the mode stack to Passthrough so Quasi-Layout can never get stuck.
 
 ---
 
@@ -51,29 +51,31 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
    - **Persistence & consumption**: The mark persists across mode exit (even in Passthrough, with a clear visual indicator) and across workspace switches. Structural binary verbs (`s` swap, `m` move) **consume** (clear) the mark upon execution.
    - **Integrity**: If a marked node is closed, collapsed, or normalized, `leaf-core` repairs or clears the mark automatically.
 
-### Tight Keyboard Vocabulary (Normal & Quasi-Normal)
+### Tight Keyboard Vocabulary (Layout & Quasi-Layout)
 
 | Group | Keys | Action | Notes |
 | :--- | :--- | :--- | :--- |
 | **Navigate** | `h` / `j` / `k` / `l` | Directional focus | Geometric leaf nav at leaf level; sticky-depth symmetric nav when elevated (see §3) |
+| | `H` / `J` / `K` / `L` | Swap with neighbor | Direct shorthand to swap active selection with its neighbor in that direction |
 | | `u` / `d` | Focus parent / child | `u` steps up to parent `Split` (sets target depth); `d` steps down to MRU descendant |
 | | `Tab` | Focus MRU window | Jumps to most recent window in `focus_history` |
-| **Select & Mark** | `v` | Enter Visual mode | Anchors current selection for `TiledSlice` extension along `parent.axis` |
+| **Select & Mark** | `v` / `V` | Enter Visual mode | Anchors current selection for `TiledSlice` extension along `parent.axis` |
 | | `Space` | Toggle mark | Marks current selection, or clears if already marked |
 | **Open Splits** | `i` / `a` / `O` / `o` | Open receptacle W / E / N / S | Splits current selection (`Leaf`, `Split`, or `TiledSlice`) with a new focused **receptacle** |
 | **Structure** | `s` | Swap cursor ↔ mark | Exchanges cursor and mark in place (cycle-guarded, cross-workspace); consumes mark; no-op without mark |
 | | `m` | Move mark into receptacle | Moves marked node/subtree into the focused receptacle and collapses its old spot cleanly; consumes mark |
-| | `r` | Rotate 90° | Flips `Horizontal ↔ Vertical` on target `Split` (or parent/wrapped slice) |
+| | `/` | Rotate 90° | Flips `Horizontal ↔ Vertical` on target `Split` (or parent/wrapped slice) |
 | | `=` | Balance / equalize | Equalizes sibling weights in target `Split` / `TiledSlice` |
-| **Resize** | `R` | Enter Resize mode | `h/j/k/l` selects an edge; `H/J/K/L` pushes that edge (see §4) |
+| **Resize** | `z` / `Z` | Enter Resize mode | `h/j/k/l` selects an edge; `H/J/K/L` pushes that edge (see §4) |
 | **Window / Layer** | `x` | Close | Closes focused window or deletes focused receptacle (no-op on `Split`/`TiledSlice` for safety) |
-| | `F11` | Toggle fullscreen | Force-toggles compositor fullscreen in Normal/Quasi-Normal; bare `F11` in Passthrough goes to the app |
-| | `z` | Toggle monocle | "Zoom" current workspace between `Tiled` and `Monocle` |
+| | `F11` | Toggle fullscreen | Force-toggles compositor fullscreen in Layout/Quasi-Layout; bare `F11` in Passthrough goes to the app |
+| | `f` | Toggle monocle | Toggles current workspace between `Tiled` and `Monocle` |
 | | `t` / `T` | Layer toggle / toggle floating | `t` switches focus between tiled and floating layers; `T` toggles floating on focused window |
 | **Workspaces** | `1..9` | Focus workspace | Brings workspace onto focused monitor (swapping if viewed elsewhere) |
 | | `Shift+1..9` | Send to workspace | Moves focused selection to target workspace |
 | **Launch** | `Return` | Spawn terminal | New window lands directly in focused receptacle if one is selected |
-| **Mode** | `Esc` | Latch / step back | In Quasi-Normal: latch Normal; in latched submode: back to Normal; in latched Normal: exit to Passthrough |
+| | `r` / `R` | App / command launcher | `r` launches `tofi-drun`; `R` launches `tofi-run` |
+| **Mode** | `Esc` | Latch / step back | In Quasi-Layout: latch Layout; in latched submode: back to Layout; in latched Layout: exit to Passthrough |
 
 *(All bindings remain declarative and overridable in `config.kdl`.)*
 
@@ -89,18 +91,18 @@ In an alternating N-ary tree such as `H[ V[A, B], C ]`, `V[A, B]` and `C` are si
 - **Elevated (`navigation_depth == Some(d)`)**: Entering via `u` (focus parent) records the resulting node's depth `d`:
   - Moving **along `parent.axis`** steps to the adjacent sibling in `parent.children` (`V[A, B]` → `C` → `V[A, B]` is 100% symmetric).
   - Moving **orthogonal to `parent.axis`** walks up to the nearest ancestor matching that axis with a neighbor in that direction, steps to that neighbor, and descends toward `min(d, leaf_depth)` using `focus_history`.
-- Stepping down with `d` updates `navigation_depth` (clearing to `None` once a leaf is reached). Exiting Normal / Quasi-Normal mode collapses an elevated selection to its MRU leaf and clears `navigation_depth`.
+- Stepping down with `d` updates `navigation_depth` (clearing to `None` once a leaf is reached). Exiting Layout / Quasi-Layout mode collapses an elevated selection to its MRU leaf and clears `navigation_depth`.
 
-### Visual Mode (`v`)
-Pressing `v` enters **Visual mode**, anchoring the current selection inside its `parent`:
+### Visual Mode (`v` / `V`)
+Pressing `v` or `V` enters **Visual mode**, anchoring the current selection inside its `parent`:
 - Moving along `parent.axis` (`h`/`l` for `Horizontal`, `j`/`k` for `Vertical`) extends or contracts the contiguous `TiledSlice` `[min(anchor, head)..=max(anchor, head)]`.
 - Moving orthogonal to `parent.axis` is a no-op so every navigation produces a valid, representable selection.
 - Selecting all children of `parent` canonicalizes cleanly to `TiledNode(parent)`.
-- Example: on `H[A, B, C, D]` starting at `A`, `{l, v, l, O}` selects `[B, C]` and opens a focused receptacle above them (`H[A, V[ <receptacle>, H[B, C] ], D]`). Adding `Space` on `A` beforehand and `m` at the end (`{Space, l, v, l, O, m}`) moves `A` cleanly above `[B, C]`.
+- Example: on `H[A, B, C, D]` starting at `A`, `{l, V, l, O}` selects `[B, C]` and opens a focused receptacle above them (`H[A, V[ <receptacle>, H[B, C] ], D]`). Adding `Space` on `A` beforehand and `m` at the end (`{Space, l, V, l, O, m}`) moves `A` cleanly above `[B, C]`.
 
 ---
 
-## 4. Resize Mode (`R`)
+## 4. Resize Mode (`z` / `Z`)
 
 Entering **Resize mode** constrains actions to the currently selected node (`Leaf`, `Split`, `TiledSlice`, or `Floating`):
 1. On entry, `leaf-core` auto-selects the first movable edge (preferring `east`, falling back to `west` → `south` → `north`).
@@ -112,12 +114,12 @@ Entering **Resize mode** constrains actions to the currently selected node (`Lea
 
 ## 5. Unified Mouse Vocabulary
 
-Mouse gestures behave identically whether **`Mod4` is held (Quasi-Normal)** or **Latched Normal mode** is active (no modifier needed):
+Mouse gestures behave identically whether **`Mod4` is held (Quasi-Layout)** or **Latched Layout mode** is active (no modifier needed):
 
 | Gesture | Behavior |
 | :--- | :--- |
 | **Left-click** | Select clicked leaf |
-| **Scroll wheel** | Step `u` (scroll up) / `d` (scroll down) through the tiling tree (suppressed from clients while in Normal/Quasi-Normal) |
+| **Scroll wheel** | Step `u` (scroll up) / `d` (scroll down) through the tiling tree (suppressed from clients while in Layout/Quasi-Layout) |
 | **Middle-click** | Toggle `Mark` (`Space`) on clicked leaf |
 | **Left-drag** | Reposition/swap node with live commit-on-drop zone preview |
 | **`Shift` + Left-drag** | Marquee range select — live-snaps to the **minimal covering `FocusTarget`** (LCA `Split` + contiguous child slice) of all tiled leaves intersecting the drag box |
@@ -128,7 +130,7 @@ Mouse gestures behave identically whether **`Mod4` is held (Quasi-Normal)** or *
 ## 6. Visual Legibility Requirements
 
 Modal tree editing must be unmistakable at a glance. The renderer and IPC layer expose four distinct visual cues:
-1. **Active Mode**: Distinct accent/border state + `mode_changed` IPC event (`default`, `normal`, `visual`, `resize`) for status bars (`waybar`).
+1. **Active Mode & Always-Visible Borders**: Distinct accent border state (`mode-layout-border`, `mode-visual-border`, `mode-resize-border`) + visible unfocused window/receptacle outlines (`mode-unfocused-border`) that appear even when `smart-borders` or `border-width 0` hides borders in Passthrough, plus `mode_changed` IPC events (`default`, `layout`, `visual`, `resize`) for status bars (`waybar`).
 2. **Elevated Selection & Receptacles**: Clear bounding outline/tint around any selected `Split`, `TiledSlice`, or focused `Receptacle` so the user always sees the exact structural unit being targeted.
 3. **Persistent Mark**: High-contrast border/badge on the marked node or slice that remains visible even in Passthrough until consumed (`s`/`m`) or cleared (`Space`).
 4. **Active Resize Edge**: Bright, thick highlight along the currently grabbed edge/divider while in Resize mode.

@@ -1,11 +1,11 @@
 // Realistic daily-driver configuration for `leaf` (desktop 4K + HiDPI laptop)
-// showcasing the `Mod4` quasi-mode + latched Normal/Visual/Resize interaction model.
+// showcasing the `Mod4` quasi-mode + latched Layout/Visual/Resize interaction model.
 
 general {
     focus-follows-mouse #false
     floating-modifier "Mod4"
     quasi-modifier "Mod4"
-    quasi-mode "normal"
+    quasi-mode "layout"
     automatic-scheme "longest-side"
     smart-borders #true
     smart-gaps #true
@@ -22,9 +22,10 @@ theme {
     preselect-color "#4C566A80"
     mark-border "#EBCB8B"
     resize-edge-color "#88C0D0"
-    mode-normal-border "#81A1C1"
+    mode-layout-border "#81A1C1"
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
+    mode-unfocused-border "#4C566A"
 }
 
 input {
@@ -88,8 +89,8 @@ binds {
     Mod4+Print            allow-when-locked=#true { spawn "sh" "-c" "grim -g \"$(slurp -d)\"" }
 }
 
-// Normal mode (active while holding `Mod4` in Quasi-Normal, or hands-free after `Mod4+Escape`).
-mode "normal" {
+// Layout mode (active while holding `Mod4` in Quasi-Layout, or hands-free after `Mod4+Escape`).
+mode "layout" {
     // Navigate (vim + arrows)
     h { focus-direction "west" }
     j { focus-direction "south" }
@@ -103,9 +104,20 @@ mode "normal" {
     d { focus-child }
     Tab { focus-mru }
 
+    // Swap with neighbor (vim + arrows)
+    Shift+h { swap "west" }
+    Shift+j { swap "south" }
+    Shift+k { swap "north" }
+    Shift+l { swap "east" }
+    Shift+Left  { swap "west" }
+    Shift+Down  { swap "south" }
+    Shift+Up    { swap "north" }
+    Shift+Right { swap "east" }
+
     // Select & Mark
-    v { enter-mode "visual" }
-    Space { toggle-mark }
+    v       { enter-mode "visual" }
+    Shift+v { enter-mode "visual" }
+    Space   { toggle-mark }
 
     // Open Splits (Receptacles)
     i { open-receptacle "west" }
@@ -116,16 +128,17 @@ mode "normal" {
     // Structure
     s { swap-mark }
     m { move-mark }
-    r { rotate 90 }
+    slash { rotate 90 }
     equal { equalize }
 
     // Resize submode
-    Shift+r { enter-mode "resize" }
+    z       { enter-mode "resize" }
+    Shift+z { enter-mode "resize" }
 
     // Window & Layer controls
     x { close-window }
     F11 { toggle-fullscreen }
-    z { toggle-monocle }
+    f { toggle-monocle }
     t { focus-layer-toggle }
     Shift+t { toggle-floating }
 
@@ -154,13 +167,13 @@ mode "normal" {
     // Launchers, Apps & Session
     Return { spawn "alacritty" }
     c { spawn "google-chrome-stable" }
-    p { spawn "sh" "-c" "tofi-drun --drun-launch=true" }
-    Shift+p { spawn "sh" "-c" "tofi-run | xargs -r sh -c 'exec \"$@\"' _" }
+    r { spawn "sh" "-c" "tofi-drun --drun-launch=true" }
+    Shift+r { spawn "sh" "-c" "tofi-run | xargs -r sh -c 'exec \"$@\"' _" }
     Shift+c { reload-config }
     Ctrl+Shift+l { spawn "swaylock" }
     Shift+q { exit }
 
-    // Mode escape hatch (latches from Quasi-Normal; exits from Latched Normal)
+    // Mode escape hatch (latches from Quasi-Layout; exits from Latched Layout)
     Escape { step-back-mode }
 }
 
@@ -176,7 +189,7 @@ mode "visual" {
     Shift+o { open-receptacle "north" }
     o { open-receptacle "south" }
     s { swap-mark }
-    r { rotate 90 }
+    slash { rotate 90 }
     equal { equalize }
     Escape { step-back-mode }
 }

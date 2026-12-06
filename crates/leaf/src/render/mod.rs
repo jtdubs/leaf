@@ -63,11 +63,12 @@ pub fn background_clear_color(general: &GeneralConfig) -> Color32F {
     Color32F::new(r, g, b, 1.0)
 }
 
-/// Translucent highlight color used for the selected internal `NodeKind::Split` bounding box.
+/// Translucent highlight color used for the selected internal `NodeKind::Split`,
+/// `TiledSlice`, marquee preview, and focused `Receptacle` bounding box.
 #[must_use]
-pub fn selected_split_overlay_color(theme: &ThemeConfig) -> Color32F {
-    let fb = theme.focused_border;
-    color_to_premultiplied_f32(Color::from_rgba(fb.r, fb.g, fb.b, 0x66))
+pub fn selected_split_overlay_color(theme: &ThemeConfig, active_mode: &str) -> Color32F {
+    let accent = mode_accent_color(theme, active_mode);
+    color_to_premultiplied_f32(Color::from_rgba(accent.r, accent.g, accent.b, 0x66))
 }
 
 /// Read the client-committed `xdg_surface.window_geometry.loc` (defaulting to `(0, 0)`).
@@ -324,6 +325,10 @@ where
         );
     }
 
+    let active_mode = state.keybinds.current_mode();
+    let in_interaction_mode = active_mode != "default";
+    let mode_overlay_bw = state.config.theme.border_width.max(2);
+
     // 2. Floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
         let frame =
@@ -333,8 +338,20 @@ where
             fl.window_id,
             ws_focused_window,
             is_focused_monitor,
-            state.keybinds.current_mode(),
+            active_mode,
         );
+        if in_interaction_mode
+            && fl.border_width == 0
+            && let Some(color) = border_color
+        {
+            let overlay_frame = PhysicalWindowFrame::from_logical(
+                fl.frame_rect,
+                output_origin,
+                mode_overlay_bw,
+                scale,
+            );
+            push_border_strips(&overlay_frame, output_phys_bounds, color, &mut elements);
+        }
         push_window_elements(
             renderer,
             state,
@@ -427,7 +444,7 @@ where
             output_origin,
             output_phys_bounds,
             scale,
-            selected_split_overlay_color(&state.config.theme),
+            selected_split_overlay_color(&state.config.theme, active_mode),
             &mut elements,
         );
     }
@@ -451,7 +468,7 @@ where
             output_origin,
             output_phys_bounds,
             scale,
-            selected_split_overlay_color(&state.config.theme),
+            selected_split_overlay_color(&state.config.theme, active_mode),
             &mut elements,
         );
     }
@@ -484,8 +501,20 @@ where
             monocle_wid,
             ws_focused_window,
             is_focused_monitor,
-            state.keybinds.current_mode(),
+            active_mode,
         );
+        if in_interaction_mode
+            && monocle_border == 0
+            && let Some(color) = border_color
+        {
+            let overlay_frame = PhysicalWindowFrame::from_logical(
+                monitor.workarea,
+                output_origin,
+                mode_overlay_bw,
+                scale,
+            );
+            push_border_strips(&overlay_frame, output_phys_bounds, color, &mut elements);
+        }
         push_window_elements(
             renderer,
             state,
@@ -532,8 +561,25 @@ where
                         wid,
                         ws_focused_window,
                         is_focused_monitor,
-                        state.keybinds.current_mode(),
+                        active_mode,
                     );
+                    if in_interaction_mode
+                        && leaf.border_width == 0
+                        && let Some(color) = border_color
+                    {
+                        let overlay_frame = PhysicalWindowFrame::from_logical(
+                            leaf.frame_rect,
+                            output_origin,
+                            mode_overlay_bw,
+                            scale,
+                        );
+                        push_border_strips(
+                            &overlay_frame,
+                            output_phys_bounds,
+                            color,
+                            &mut elements,
+                        );
+                    }
                     push_window_elements(
                         renderer,
                         state,
@@ -552,16 +598,26 @@ where
                         &state.config.theme,
                         is_ws_focused,
                         is_focused_monitor,
-                        state.keybinds.current_mode(),
+                        active_mode,
                     );
-                    push_border_strips(&frame, output_phys_bounds, color, &mut elements);
+                    let receptacle_frame = if in_interaction_mode && leaf.border_width == 0 {
+                        PhysicalWindowFrame::from_logical(
+                            leaf.frame_rect,
+                            output_origin,
+                            mode_overlay_bw,
+                            scale,
+                        )
+                    } else {
+                        frame
+                    };
+                    push_border_strips(&receptacle_frame, output_phys_bounds, color, &mut elements);
                     if is_ws_focused {
                         push_solid_overlay(
                             leaf.content_rect,
                             output_origin,
                             output_phys_bounds,
                             scale,
-                            selected_split_overlay_color(&state.config.theme),
+                            selected_split_overlay_color(&state.config.theme, active_mode),
                             &mut elements,
                         );
                     }
@@ -768,6 +824,15 @@ fn window_border_color(
     ))
 }
 
+fn mode_accent_color(theme: &ThemeConfig, active_mode: &str) -> Color {
+    match active_mode {
+        "default" => theme.focused_border,
+        "visual" => theme.mode_visual_border,
+        "resize" => theme.mode_resize_border,
+        _ => theme.mode_layout_border,
+    }
+}
+
 fn border_color_for_focus(
     theme: &ThemeConfig,
     is_ws_focused: bool,
@@ -775,12 +840,9 @@ fn border_color_for_focus(
     active_mode: &str,
 ) -> Color32F {
     let color = if is_ws_focused && is_focused_monitor {
-        match active_mode {
-            "default" => theme.focused_border,
-            "visual" => theme.mode_visual_border,
-            "resize" => theme.mode_resize_border,
-            _ => theme.mode_normal_border,
-        }
+        mode_accent_color(theme, active_mode)
+    } else if active_mode != "default" {
+        theme.mode_unfocused_border
     } else if is_ws_focused {
         theme.focused_inactive_border
     } else {

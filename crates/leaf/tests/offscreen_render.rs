@@ -2225,7 +2225,8 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
     config.theme.border_width = 4;
     config.theme.focused_border = Color::from_rgba(40, 40, 40, 255);
     config.theme.unfocused_border = Color::from_rgba(10, 10, 10, 255);
-    config.theme.mode_normal_border = Color::from_rgba(0, 0, 255, 255);
+    config.theme.mode_layout_border = Color::from_rgba(0, 0, 255, 255);
+    config.theme.mode_unfocused_border = Color::from_rgba(180, 0, 180, 255);
     config.theme.mark_border = Color::from_rgba(255, 255, 0, 255);
     config.theme.resize_edge_color = Color::from_rgba(0, 255, 255, 255);
 
@@ -2263,14 +2264,21 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         })
         .unwrap();
 
-    // 1. Mode accent border: entering "normal" switches focused border on A from gray to pure blue.
-    comp.state_mut().set_keybind_mode("normal".to_string());
-    let img_normal = render_output_to_rgba(&mut renderer, &comp, mid);
+    // 1. Mode accent & unfocused borders: entering "layout" switches focused border on A to pure
+    //    blue (mode_layout_border) and unfocused border on B to magenta (mode_unfocused_border).
+    comp.state_mut().set_keybind_mode("layout".to_string());
+    let img_layout = render_output_to_rgba(&mut renderer, &comp, mid);
     assert_rgb_near(
-        img_normal.pixel(1, 50),
+        img_layout.pixel(1, 50),
         [0, 0, 255],
         2,
-        "focused border in normal mode must use mode_normal_border (blue)",
+        "focused border in layout mode must use mode_layout_border (blue)",
+    );
+    assert_rgb_near(
+        img_layout.pixel(198, 50),
+        [180, 0, 180],
+        2,
+        "unfocused border in layout mode must use mode_unfocused_border (magenta)",
     );
 
     // 2. Persistent Mark border: mark A, move focus to B, return to "default" (Passthrough).
@@ -2372,5 +2380,43 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         [0, 255, 255],
         2,
         "floating window Resize East edge bar must render above the floating window",
+    );
+
+    // 6. Always-visible border overlay in interaction modes even when `smart_borders` sets
+    //    `border_width == 0` on a single tiled window (restored to borderless in Passthrough).
+    comp.state_mut().core.config.smart_borders = true;
+    comp.state_mut()
+        .apply_core_action(CoreAction::ClearMark)
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::ToggleLayer,
+        })
+        .unwrap();
+    // Reattach A to full workarea (200x100) since it is now the sole tiled window with border=0.
+    c1.roundtrip(&mut comp);
+    let w1_single_cfg = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_single_cfg.width,
+        w1_single_cfg.height,
+        [120, 120, 120, 255],
+    );
+    comp.state_mut().set_keybind_mode("layout".to_string());
+    let img_smart_layout = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_smart_layout.pixel(1, 50),
+        [0, 0, 255],
+        2,
+        "layout mode must draw mode_layout_border overlay even when smart_borders sets border=0",
+    );
+    comp.state_mut().set_keybind_mode("default".to_string());
+    let img_smart_default = render_output_to_rgba(&mut renderer, &comp, mid);
+    assert_rgb_near(
+        img_smart_default.pixel(1, 50),
+        [120, 120, 120],
+        2,
+        "Passthrough must restore borderless smart_borders appearance",
     );
 }

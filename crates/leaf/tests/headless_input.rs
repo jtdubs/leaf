@@ -50,6 +50,7 @@ const KEY_P: u32 = 25 + 8;
 const KEY_A: u32 = 30 + 8;
 const KEY_H: u32 = 35 + 8;
 const KEY_LEFTSHIFT: u32 = 42 + 8;
+const KEY_Z: u32 = 44 + 8;
 const KEY_X: u32 = 45 + 8;
 const KEY_LEFTALT: u32 = 56 + 8;
 const KEY_SPACE: u32 = 57 + 8;
@@ -1504,7 +1505,7 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
         KeyState::Pressed,
         ts(10),
     );
-    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
     assert!(comp.state().keybinds.quasi_active);
 
     tap(&mut comp, KEY_U, 20);
@@ -1544,7 +1545,7 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
         KeyState::Released,
         ts(80),
     );
-    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
     assert!(
         !comp.state().keybinds.quasi_active,
         "Esc in Quasi-Normal must latch into hands-free Normal"
@@ -1575,17 +1576,17 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
         })
     );
     tap(&mut comp, KEY_ESC, 140);
-    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
     assert!(comp.state().core.workspaces[ws_id].visual_anchor.is_none());
 
-    // Enter Resize mode via Shift+r.
+    // Enter Resize mode via Shift+z.
     handle_key_event(
         comp.state_mut(),
         Keycode::new(KEY_LEFTSHIFT),
         KeyState::Pressed,
         ts(150),
     );
-    tap(&mut comp, KEY_R, 155);
+    tap(&mut comp, KEY_Z, 155);
     handle_key_event(
         comp.state_mut(),
         Keycode::new(KEY_LEFTSHIFT),
@@ -1596,7 +1597,7 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
     assert!(comp.state().core.workspaces[ws_id].resize_edge.is_some());
 
     tap(&mut comp, KEY_ESC, 175);
-    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
     assert!(comp.state().core.workspaces[ws_id].resize_edge.is_none());
 
     tap(&mut comp, KEY_ESC, 185);
@@ -1609,7 +1610,7 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
 
     // 4. Unified mouse gestures in Latched Normal (no Mod4 held!):
     dispatch_shell_action(comp.state_mut(), ShellAction::LatchNormal).unwrap();
-    assert_eq!(comp.state().keybinds.current_mode(), "normal");
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
 
     // Scroll up -> FocusParent (root), scroll down -> FocusChild (leaf).
     assert!(handle_pointer_scroll(comp.state_mut(), -15.0));

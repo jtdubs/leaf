@@ -123,7 +123,7 @@ mod tests {
 
         // Quasi-mode config
         assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
-        assert_eq!(cfg.general.quasi_mode, "normal");
+        assert_eq!(cfg.general.quasi_mode, "layout");
 
         // Modes & binds
         let default_mode = cfg.default_mode().unwrap();
@@ -134,26 +134,56 @@ mod tests {
                 && matches!(&b.action, ShellAction::Spawn { argv } if argv.len() == 3)
         }));
 
-        let normal_mode = cfg.modes.get("normal").unwrap();
-        assert!(!normal_mode.one_shot);
-        assert!(normal_mode.binds.iter().any(|b| {
+        let layout_mode = cfg.modes.get("layout").unwrap();
+        assert!(!layout_mode.one_shot);
+        assert!(layout_mode.binds.iter().any(|b| {
             b.chord.key == "h"
                 && b.action
                     == ShellAction::Core(CoreAction::Focus {
                         direction: FocusDirection::West,
                     })
         }));
-        assert!(normal_mode.binds.iter().any(|b| {
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "h"
+                && b.chord.modifiers.contains(&Modifier::Shift)
+                && matches!(b.action, ShellAction::Core(CoreAction::Swap { .. }))
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "slash"
+                && matches!(b.action, ShellAction::Core(CoreAction::Rotate { .. }))
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "v"
+                && b.chord.modifiers.contains(&Modifier::Shift)
+                && b.action
+                    == ShellAction::EnterMode {
+                        name: "visual".to_string(),
+                    }
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "z"
+                && b.chord.modifiers.is_empty()
+                && b.action
+                    == ShellAction::EnterMode {
+                        name: "resize".to_string(),
+                    }
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "r"
+                && b.chord.modifiers.is_empty()
+                && matches!(b.action, ShellAction::Spawn { .. })
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
             b.chord.key == "m" && b.action == ShellAction::Core(CoreAction::MoveMarkToFocused)
         }));
-        assert!(normal_mode.binds.iter().any(|b| {
-            b.chord.key == "z"
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "f"
                 && b.action
                     == ShellAction::Core(CoreAction::SetLayout {
                         selection: LayoutSelection::Toggle,
                     })
         }));
-        assert!(normal_mode.binds.iter().any(|b| {
+        assert!(layout_mode.binds.iter().any(|b| {
             b.chord.key == "F11"
                 && b.action == ShellAction::Core(CoreAction::ToggleFullscreen { target: None })
         }));

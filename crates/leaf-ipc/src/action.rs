@@ -19,7 +19,7 @@ pub enum ShellAction {
     ReloadConfig,
     /// Gracefully exit the compositor session.
     Exit,
-    /// Switch the keybinding engine to a named mode (e.g. `"default"`, `"normal"`, `"visual"`, `"resize"`).
+    /// Switch the keybinding engine to a named mode (e.g. `"default"`, `"layout"`, `"visual"`, `"resize"`).
     EnterMode { name: String },
     /// Latch Quasi-Normal into hands-free Latched Normal mode, preserving selection, depth, submode, and mark.
     LatchNormal,
