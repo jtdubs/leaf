@@ -397,6 +397,7 @@ impl DrmOutputSurface {
         if render_result.is_empty {
             // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
             render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
+            state.flush_x11_coalesced_configures();
             return;
         }
 
@@ -404,6 +405,7 @@ impl DrmOutputSurface {
             Ok(()) => {
                 self.vblank_state.on_frame_queued();
                 render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
+                state.flush_x11_coalesced_configures();
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);

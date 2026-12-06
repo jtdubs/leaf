@@ -983,7 +983,7 @@ fn e2e_startup_commands_inherit_env_and_socket_cleaned_up_on_drop() {
             .expect("start IPC server");
         assert!(socket_path.exists());
 
-        config_reload::run_startup_commands(comp.state());
+        config_reload::run_startup_commands(comp.state_mut());
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {

@@ -26,7 +26,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
   - **Verification Tier**: Tier 1: Host (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/audit-batch1-core`
 
-- [ ] **Batch 2: Input 1000 Hz Hot Path, Grab Robustness & Keymap Compilation**
+- [x] **Batch 2: Input 1000 Hz Hot Path, Grab Robustness & Keymap Compilation**
   - **Scope & Primary Files**:
     - `crates/leaf/src/input/pointer.rs`, `crates/leaf/src/input/keybinds.rs`, `crates/leaf/src/input/mod.rs`
     - `crates/leaf/src/handlers/pointer_constraints.rs`, `crates/leaf/src/state.rs`

@@ -233,7 +233,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         warn!("failed to start XWayland (continuing without X11 support): {err}");
     }
     config_reload::export_session_environment(&state);
-    config_reload::run_startup_commands(&state);
+    config_reload::run_startup_commands(&mut state);
 
     let start_time = Instant::now();
     let mut session_active = session.is_active();

@@ -2274,3 +2274,257 @@ fn cross_monitor_pointer_seam_clamping_across_mismatched_outputs() {
         Some(dp1)
     );
 }
+
+#[test]
+fn mid_grab_secondary_button_does_not_overwrite_resize_or_leak_state() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("HEADLESS-1", (1280, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surface, _xdg, _top, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    let win_id = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("focused window");
+
+    // Make window floating at a known rect.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .expect("toggle floating");
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(200, 150, 400, 300),
+        })
+        .expect("set floating rect");
+    client.roundtrip(&mut comp);
+    client.data.pointer_buttons.clear();
+
+    // Move pointer into the bottom-right quadrant of the floating window and hold Mod4.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((550.0, 400.0)), ts(10));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(15),
+    );
+
+    // Start `ResizeFloating` with `Mod4 + BTN_RIGHT`.
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Pressed, ts(20));
+    assert!(comp.state().interactive_resize_active);
+    assert!(matches!(
+        comp.state().pointer.grab,
+        Some(leaf::input::pointer::ActivePointerGrab {
+            button: BTN_RIGHT,
+            kind: leaf::input::pointer::PointerGrab::ResizeFloating { .. },
+        })
+    ));
+
+    // Press `BTN_LEFT` while `BTN_RIGHT` resize grab is active: must be swallowed without
+    // overwriting the grab or leaking to the client.
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(25));
+    client.roundtrip(&mut comp);
+    assert!(comp.state().interactive_resize_active);
+    assert!(matches!(
+        comp.state().pointer.grab,
+        Some(leaf::input::pointer::ActivePointerGrab {
+            button: BTN_RIGHT,
+            kind: leaf::input::pointer::PointerGrab::ResizeFloating { .. },
+        })
+    ));
+    assert!(
+        client.data.pointer_buttons.is_empty(),
+        "secondary press during active grab must not leak to client"
+    );
+
+    // Release `BTN_LEFT`: must NOT finish the `BTN_RIGHT` resize grab or leak to the client.
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(30));
+    client.roundtrip(&mut comp);
+    assert!(comp.state().interactive_resize_active);
+    assert!(matches!(
+        comp.state().pointer.grab,
+        Some(leaf::input::pointer::ActivePointerGrab {
+            button: BTN_RIGHT,
+            kind: leaf::input::pointer::PointerGrab::ResizeFloating { .. },
+        })
+    ));
+    assert!(
+        client.data.pointer_buttons.is_empty(),
+        "secondary release during active grab must not leak to client"
+    );
+
+    // Drag further and release the initiating `BTN_RIGHT`: resize completes and clears state.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((600.0, 440.0)), ts(35));
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Released, ts(40));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(45),
+    );
+    client.roundtrip(&mut comp);
+
+    assert!(comp.state().pointer.grab.is_none());
+    assert!(
+        !comp.state().interactive_resize_active,
+        "interactive_resize_active must be cleared when initiating button releases"
+    );
+    assert_eq!(
+        comp.state().core.windows[win_id].floating_rect,
+        Rect::new(200, 150, 450, 340)
+    );
+    assert!(client.data.pointer_buttons.is_empty());
+}
+
+#[test]
+fn non_finite_pointer_motion_does_not_poison_location() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("HEADLESS-1", (1280, 800), 1.0, (0, 0));
+
+    let initial = Point::from((200.0, 150.0));
+    handle_pointer_motion_at(comp.state_mut(), initial, ts(10));
+    assert_eq!(comp.state().pointer.location, initial);
+
+    // Non-finite relative deltas and unaccelerated deltas must be ignored.
+    for (delta, unaccel) in [
+        (Point::from((f64::NAN, 5.0)), Point::from((0.0, 5.0))),
+        (Point::from((5.0, f64::INFINITY)), Point::from((5.0, 0.0))),
+        (
+            Point::from((5.0, 5.0)),
+            Point::from((f64::NEG_INFINITY, 5.0)),
+        ),
+        (Point::from((5.0, 5.0)), Point::from((5.0, f64::NAN))),
+    ] {
+        handle_pointer_motion_relative(comp.state_mut(), delta, unaccel, ts(20));
+        assert_eq!(comp.state().pointer.location, initial);
+    }
+
+    // Non-finite absolute locations must be ignored.
+    for bad_loc in [
+        Point::from((f64::NAN, 100.0)),
+        Point::from((100.0, f64::INFINITY)),
+        Point::from((f64::NEG_INFINITY, f64::NAN)),
+    ] {
+        handle_pointer_motion_at(comp.state_mut(), bad_loc, ts(30));
+        assert_eq!(comp.state().pointer.location, initial);
+    }
+
+    // Subsequent valid relative motion must still work normally.
+    handle_pointer_motion_relative(
+        comp.state_mut(),
+        Point::from((10.0, 5.0)),
+        Point::from((10.0, 5.0)),
+        ts(40),
+    );
+    assert_eq!(comp.state().pointer.location, Point::from((210.0, 155.0)));
+}
+
+#[test]
+fn compiled_keymap_updates_cleanly_on_config_reload() {
+    let initial_cfg = leaf_config::parse_and_validate(
+        "initial.kdl",
+        r#"
+        general {
+            quasi-modifier "none"
+        }
+        binds {
+            Mod4+h { workspace "2"; }
+        }
+        "#,
+    )
+    .expect("valid initial config");
+
+    let mut comp = HeadlessCompositor::new(initial_cfg);
+    let mid = comp.add_output("HEADLESS-1", (1280, 800), 1.0, (0, 0));
+
+    let active_ws_name = |comp: &HeadlessCompositor| {
+        let ws_id = comp.state().core.monitors[mid].active_workspace;
+        comp.state().core.workspaces[ws_id].name.clone()
+    };
+    assert_eq!(active_ws_name(&comp), "1");
+
+    // Trigger initial `Mod4+h` binding -> switches to workspace "2".
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(15),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(20),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(25),
+    );
+    assert_eq!(active_ws_name(&comp), "2");
+
+    // Reload config replacing `Mod4+h` with `Mod4+a` -> workspace "3".
+    let reloaded_cfg = leaf_config::parse_and_validate(
+        "reloaded.kdl",
+        r#"
+        general {
+            quasi-modifier "none"
+        }
+        binds {
+            Mod4+a { workspace "3"; }
+        }
+        "#,
+    )
+    .expect("valid reloaded config");
+    config_reload::apply_config(comp.state_mut(), reloaded_cfg);
+
+    // Old binding `Mod4+h` must no longer trigger after recompilation.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(35),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(40),
+    );
+    assert_eq!(active_ws_name(&comp), "2");
+
+    // New binding `Mod4+a` must trigger immediately -> switches to workspace "3".
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Pressed,
+        ts(45),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Released,
+        ts(50),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(55),
+    );
+    assert_eq!(active_ws_name(&comp), "3");
+}

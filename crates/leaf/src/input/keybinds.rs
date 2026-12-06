@@ -1,14 +1,13 @@
 //! Mode-capable keybinding engine supporting `"default"` chords, persistent modes,
 //! `one-shot=#true` leaders, `--nested-mod` remapping, and XKB configuration.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use leaf_config::{KeyChord, KeyboardConfig, Modifier};
+use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
 use leaf_ipc::ShellAction;
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::keyboard::{
-    FilterResult, KeyboardHandle, Keycode, Keysym, KeysymHandle, ModifiersState, XkbConfig,
-    keysyms, xkb,
+    FilterResult, KeyboardHandle, Keycode, Keysym, ModifiersState, XkbConfig, keysyms, xkb,
 };
 use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, warn};
@@ -18,6 +17,121 @@ use crate::state::LeafState;
 
 /// Default keybinding mode name.
 pub const DEFAULT_MODE: &str = "default";
+
+const MOD_SHIFT: u8 = 1 << 0;
+const MOD_CTRL: u8 = 1 << 1;
+const MOD_ALT: u8 = 1 << 2;
+const MOD_SUPER: u8 = 1 << 3;
+
+#[inline]
+fn modifier_bit(modifier: Modifier) -> u8 {
+    match modifier {
+        Modifier::Shift => MOD_SHIFT,
+        Modifier::Ctrl => MOD_CTRL,
+        Modifier::Alt => MOD_ALT,
+        Modifier::Super => MOD_SUPER,
+    }
+}
+
+#[inline]
+fn modifiers_state_mask(modifiers: &ModifiersState) -> u8 {
+    let mut mask = 0;
+    if modifiers.shift {
+        mask |= MOD_SHIFT;
+    }
+    if modifiers.ctrl {
+        mask |= MOD_CTRL;
+    }
+    if modifiers.alt {
+        mask |= MOD_ALT;
+    }
+    if modifiers.logo {
+        mask |= MOD_SUPER;
+    }
+    mask
+}
+
+#[inline]
+fn apply_nested_mod(mask: u8, nested_mod: Option<Modifier>) -> u8 {
+    if let Some(nm) = nested_mod
+        && (mask & MOD_SUPER) != 0
+    {
+        (mask & !MOD_SUPER) | modifier_bit(nm)
+    } else {
+        mask
+    }
+}
+
+/// Pre-resolved keybinding entry ready for zero-FFI hot-path matching.
+#[derive(Debug, Clone)]
+struct CompiledBind {
+    /// Raw modifier bitmask from config (before `--nested-mod` remapping).
+    mod_mask: u8,
+    /// Pre-resolved XKB keysym.
+    keysym: Keysym,
+    /// Lowercase ASCII character for Shift case-insensitive alphabetic matching.
+    lower_ascii: Option<char>,
+    allow_when_locked: bool,
+    action: ShellAction,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledMode {
+    one_shot: bool,
+    binds: Vec<CompiledBind>,
+}
+
+/// Pre-compiled keybinding table mapping mode names to pre-resolved bindings.
+///
+/// Built once at startup and rebuilt on every config reload so keypress handling
+/// never invokes `xkb::keysym_from_name` FFI on the hot path.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledKeymap {
+    modes: HashMap<String, CompiledMode>,
+}
+
+impl CompiledKeymap {
+    /// Compile all modes and bindings from `modes`.
+    #[must_use]
+    pub fn compile(modes: &BTreeMap<String, ModeConfig>) -> Self {
+        let compiled_modes = modes
+            .iter()
+            .map(|(name, mode_cfg)| {
+                let binds = mode_cfg
+                    .binds
+                    .iter()
+                    .filter_map(|bind| {
+                        let keysym = parse_keysym(&bind.chord.key)?;
+                        let mut mod_mask = 0u8;
+                        for &m in &bind.chord.modifiers {
+                            mod_mask |= modifier_bit(m);
+                        }
+                        let lower_ascii = char::from_u32(xkb::keysym_to_utf32(keysym))
+                            .filter(|&c| c != '\0')
+                            .map(|c| c.to_ascii_lowercase());
+                        Some(CompiledBind {
+                            mod_mask,
+                            keysym,
+                            lower_ascii,
+                            allow_when_locked: bind.allow_when_locked,
+                            action: bind.action.clone(),
+                        })
+                    })
+                    .collect();
+                (
+                    name.clone(),
+                    CompiledMode {
+                        one_shot: mode_cfg.one_shot,
+                        binds,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            modes: compiled_modes,
+        }
+    }
+}
 
 /// Runtime state of the mode-capable keybinding engine.
 #[derive(Debug, Clone)]
@@ -31,6 +145,8 @@ pub struct KeybindEngine {
     /// Keycodes whose `Pressed` event was intercepted by the compositor so their
     /// corresponding `Released` event is also suppressed (zero key-leak to clients).
     suppressed_keycodes: HashSet<Keycode>,
+    /// Pre-compiled keymap built at startup and rebuilt on every config reload.
+    keymap: CompiledKeymap,
 }
 
 impl Default for KeybindEngine {
@@ -39,11 +155,26 @@ impl Default for KeybindEngine {
             current_mode: DEFAULT_MODE.to_string(),
             quasi_active: false,
             suppressed_keycodes: HashSet::new(),
+            keymap: CompiledKeymap::default(),
         }
     }
 }
 
 impl KeybindEngine {
+    /// Construct a [`KeybindEngine`] with pre-compiled bindings from `modes`.
+    #[must_use]
+    pub fn new(modes: &BTreeMap<String, ModeConfig>) -> Self {
+        Self {
+            keymap: CompiledKeymap::compile(modes),
+            ..Self::default()
+        }
+    }
+
+    /// Rebuild the pre-compiled keymap from `modes` (called on config reload).
+    pub fn recompile(&mut self, modes: &BTreeMap<String, ModeConfig>) {
+        self.keymap = CompiledKeymap::compile(modes);
+    }
+
     /// Current active keybinding mode name.
     #[must_use]
     pub fn current_mode(&self) -> &str {
@@ -178,54 +309,36 @@ pub fn is_modifier_keysym(sym: Keysym) -> bool {
     )
 }
 
-/// Check whether a configured [`KeyChord`] matches the active XKB modifiers and keysym handle.
+/// Check whether a pre-compiled [`CompiledBind`] matches the active modifier bitmask and keysyms.
 #[must_use]
-pub fn chord_matches(
-    chord: &KeyChord,
-    modifiers: &ModifiersState,
-    handle: &KeysymHandle<'_>,
+fn compiled_bind_matches(
+    bind: &CompiledBind,
+    active_mask: u8,
+    modified_sym: Keysym,
+    raw_syms: &[Keysym],
+    mod_lower_ascii: &mut Option<Option<char>>,
     nested_mod: Option<Modifier>,
 ) -> bool {
-    let mut expected_shift = false;
-    let mut expected_ctrl = false;
-    let mut expected_alt = false;
-    let mut expected_super = false;
-
-    for &m in &chord.modifiers {
-        match effective_modifier(m, nested_mod) {
-            Modifier::Shift => expected_shift = true,
-            Modifier::Ctrl => expected_ctrl = true,
-            Modifier::Alt => expected_alt = true,
-            Modifier::Super => expected_super = true,
-        }
-    }
-
-    if modifiers.shift != expected_shift
-        || modifiers.ctrl != expected_ctrl
-        || modifiers.alt != expected_alt
-        || modifiers.logo != expected_super
-    {
+    let expected_mask = apply_nested_mod(bind.mod_mask, nested_mod);
+    if active_mask != expected_mask {
         return false;
     }
 
-    let Some(target_sym) = parse_keysym(&chord.key) else {
-        return false;
-    };
-
-    if handle.modified_sym() == target_sym || handle.raw_syms().contains(&target_sym) {
+    if modified_sym == bind.keysym || raw_syms.contains(&bind.keysym) {
         return true;
     }
 
     // Handle case differences when Shift is held on alphabetic keys (e.g. `Mod4+Shift+t`
-    // where `modified_sym` is `T` and `target_sym` is `t`).
-    if expected_shift {
-        let mod_ch = char::from_u32(xkb::keysym_to_utf32(handle.modified_sym()))
-            .filter(|&c| c != '\0')
-            .map(|c| c.to_ascii_lowercase());
-        let target_ch = char::from_u32(xkb::keysym_to_utf32(target_sym))
-            .filter(|&c| c != '\0')
-            .map(|c| c.to_ascii_lowercase());
-        if mod_ch.is_some() && mod_ch == target_ch {
+    // where `modified_sym` is `T` and `bind.keysym` is `t`).
+    if (expected_mask & MOD_SHIFT) != 0
+        && let Some(target_ch) = bind.lower_ascii
+    {
+        let mod_ch = *mod_lower_ascii.get_or_insert_with(|| {
+            char::from_u32(xkb::keysym_to_utf32(modified_sym))
+                .filter(|&c| c != '\0')
+                .map(|c| c.to_ascii_lowercase())
+        });
+        if mod_ch == Some(target_ch) {
             return true;
         }
     }
@@ -253,20 +366,6 @@ pub fn modifier_for_keysym(sym: Keysym) -> Option<Modifier> {
         keysyms::KEY_Super_L | keysyms::KEY_Super_R => Some(Modifier::Super),
         _ => None,
     }
-}
-
-/// Return a copy of `modifiers` with `masked` cleared (used to match bare/Shift chords while
-/// `quasi_modifier` is held in Quasi-Normal mode).
-#[must_use]
-fn modifiers_without(modifiers: &ModifiersState, masked: Modifier) -> ModifiersState {
-    let mut out = *modifiers;
-    match masked {
-        Modifier::Shift => out.shift = false,
-        Modifier::Ctrl => out.ctrl = false,
-        Modifier::Alt => out.alt = false,
-        Modifier::Super => out.logo = false,
-    }
-    out
 }
 
 /// Process a key press/release by raw [`Keycode`] through the seat keyboard and keybind engine.
@@ -317,9 +416,11 @@ pub fn handle_key_event(
                 return FilterResult::Forward;
             }
 
+            let modified_sym = handle.modified_sym();
+
             // Intercept VT switch keysyms (`Ctrl+Alt+F1..F12` -> `XF86Switch_VT_1..12`) in any
             // mode (including when session-locked) so they never leak to focused Wayland clients.
-            if let Some(vt) = vt_number_for_keysym(handle.modified_sym()) {
+            if let Some(vt) = vt_number_for_keysym(modified_sym) {
                 state.keybinds.suppressed_keycodes.insert(keycode);
                 return FilterResult::Intercept(KeybindDecision::SwitchVt(vt));
             }
@@ -331,9 +432,10 @@ pub fn handle_key_event(
                 && state.keybinds.current_mode == DEFAULT_MODE
                 && !state.keybinds.quasi_active
                 && let Some(qm) = quasi_mod
-                && modifier_for_keysym(handle.modified_sym()) == Some(qm)
+                && modifier_for_keysym(modified_sym) == Some(qm)
                 && state
-                    .config
+                    .keybinds
+                    .keymap
                     .modes
                     .contains_key(&state.config.general.quasi_mode)
             {
@@ -344,56 +446,84 @@ pub fn handle_key_event(
             }
 
             let current_mode = state.keybinds.current_mode.as_str();
-            let effective_mods = if current_mode != DEFAULT_MODE {
-                quasi_mod.map_or(*modifiers, |qm| modifiers_without(modifiers, qm))
+            let raw_mask = modifiers_state_mask(modifiers);
+            let effective_mask = if current_mode != DEFAULT_MODE {
+                quasi_mod.map_or(raw_mask, |qm| raw_mask & !modifier_bit(qm))
             } else {
-                *modifiers
+                raw_mask
             };
 
-            let Some(mode_cfg) = state.config.modes.get(current_mode) else {
+            let raw_syms = handle.raw_syms();
+            let mut mod_lower_ascii: Option<Option<char>> = None;
+
+            let Some(mode_cfg) = state.keybinds.keymap.modes.get(current_mode) else {
                 return FilterResult::Forward;
             };
+            let mode_one_shot = mode_cfg.one_shot;
 
-            for bind in &mode_cfg.binds {
-                if is_locked && !bind.allow_when_locked {
-                    continue;
-                }
-                if chord_matches(&bind.chord, &effective_mods, &handle, nested_mod) {
-                    state.keybinds.suppressed_keycodes.insert(keycode);
-                    let auto_return_default = mode_cfg.one_shot
+            let matched = mode_cfg
+                .binds
+                .iter()
+                .find(|bind| {
+                    (!is_locked || bind.allow_when_locked)
+                        && compiled_bind_matches(
+                            bind,
+                            effective_mask,
+                            modified_sym,
+                            &raw_syms,
+                            &mut mod_lower_ascii,
+                            nested_mod,
+                        )
+                })
+                .map(|bind| {
+                    let auto_return_default = mode_one_shot
                         && current_mode != DEFAULT_MODE
                         && !matches!(bind.action, ShellAction::EnterMode { .. });
-                    return FilterResult::Intercept(KeybindDecision::Execute {
-                        action: Box::new(bind.action.clone()),
-                        auto_return_default,
-                    });
-                }
+                    (bind.action.clone(), auto_return_default)
+                });
+
+            if let Some((action, auto_return_default)) = matched {
+                state.keybinds.suppressed_keycodes.insert(keycode);
+                return FilterResult::Intercept(KeybindDecision::Execute {
+                    action: Box::new(action),
+                    auto_return_default,
+                });
             }
 
             // Also check `default` mode bindings that explicitly include the quasi_modifier
             // (e.g. `Mod4+Print` allow-when-locked) while in Quasi-Normal.
             if state.keybinds.quasi_active
                 && current_mode != DEFAULT_MODE
-                && let Some(default_cfg) = state.config.modes.get(DEFAULT_MODE)
+                && let Some(default_cfg) = state.keybinds.keymap.modes.get(DEFAULT_MODE)
             {
-                for bind in &default_cfg.binds {
-                    if is_locked && !bind.allow_when_locked {
-                        continue;
-                    }
-                    if chord_matches(&bind.chord, modifiers, &handle, nested_mod) {
-                        state.keybinds.suppressed_keycodes.insert(keycode);
-                        return FilterResult::Intercept(KeybindDecision::Execute {
-                            action: Box::new(bind.action.clone()),
-                            auto_return_default: false,
-                        });
-                    }
+                let default_match = default_cfg
+                    .binds
+                    .iter()
+                    .find(|bind| {
+                        (!is_locked || bind.allow_when_locked)
+                            && compiled_bind_matches(
+                                bind,
+                                raw_mask,
+                                modified_sym,
+                                &raw_syms,
+                                &mut mod_lower_ascii,
+                                nested_mod,
+                            )
+                    })
+                    .map(|bind| bind.action.clone());
+                if let Some(action) = default_match {
+                    state.keybinds.suppressed_keycodes.insert(keycode);
+                    return FilterResult::Intercept(KeybindDecision::Execute {
+                        action: Box::new(action),
+                        auto_return_default: false,
+                    });
                 }
             }
 
             // In non-default modes, never leak non-modifier key presses to focused clients.
-            if current_mode != DEFAULT_MODE && !is_modifier_keysym(handle.modified_sym()) {
+            if current_mode != DEFAULT_MODE && !is_modifier_keysym(modified_sym) {
                 state.keybinds.suppressed_keycodes.insert(keycode);
-                if mode_cfg.one_shot {
+                if mode_one_shot {
                     return FilterResult::Intercept(KeybindDecision::CancelToDefault);
                 }
                 return FilterResult::Intercept(KeybindDecision::Swallow);

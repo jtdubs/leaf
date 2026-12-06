@@ -57,7 +57,16 @@ impl PointerConstraintsHandler for LeafState {
                 .insert_if_missing_threadsafe(|| ConstraintPostCommitHookRegistered)
         });
         if needs_hook {
-            compositor::add_post_commit_hook::<Self, _>(surface, |state, _dh, _surface| {
+            compositor::add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+                let Some(pointer) = state.seat.get_pointer() else {
+                    return;
+                };
+                if pointer.current_focus().as_ref() != Some(surface) {
+                    return;
+                }
+                if !with_pointer_constraint(surface, &pointer, |c| c.is_some()) {
+                    return;
+                }
                 sync_pointer_constraint(state);
             });
         }
@@ -102,6 +111,11 @@ impl PointerConstraintsHandler for LeafState {
 pub fn active_constraint(state: &mut LeafState) -> Option<ActiveConstraint> {
     let pointer = state.seat.get_pointer()?;
     let surface = pointer.current_focus()?;
+
+    // Fast path: skip eligibility checks and `compute_layout()` when no active constraint exists.
+    if !with_pointer_constraint(&surface, &pointer, |c| c.is_some_and(|c| c.is_active())) {
+        return None;
+    }
 
     let eligible = is_constraint_eligible(state, &surface);
     let geo = if eligible {
@@ -157,6 +171,11 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
         return;
     };
 
+    // Fast path: skip eligibility checks and `compute_layout()` when no constraint is attached.
+    if !with_pointer_constraint(&surface, &pointer, |c| c.is_some()) {
+        return;
+    }
+
     let eligible = is_constraint_eligible(state, &surface);
     let geo = if eligible {
         surface_geometry_in_global(state, &surface)
@@ -176,7 +195,7 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
             if geo.is_none() {
                 if let PointerConstraint::Locked(locked) = &*constraint {
                     pending_hint = locked.cursor_position_hint();
-                    should_warp_hint = !state.is_session_locked();
+                    should_warp_hint = !state.is_session_locked() && state.pointer.grab.is_none();
                 }
                 debug!(
                     "deactivating pointer constraint on {:?} (ineligible)",
@@ -313,7 +332,7 @@ fn apply_cursor_position_hint(
     pointer_handle: &PointerHandle<LeafState>,
     hint: Point<f64, Logical>,
 ) {
-    if state.is_session_locked() || !surface.is_alive() {
+    if state.is_session_locked() || state.pointer.grab.is_some() || !surface.is_alive() {
         return;
     }
     let root = root_surface_of(surface);

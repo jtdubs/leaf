@@ -90,6 +90,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
 
     // 4. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `switches`, `modes`).
     state.config = new_config;
+    state.keybinds.recompile(&state.config.modes);
 
     if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
         let xkb_cfg = keybinds::xkb_config_from_keyboard(&new_kb);
@@ -201,7 +202,7 @@ pub fn export_session_environment(state: &LeafState) {
 
 /// Best-effort export of updated `XCURSOR_THEME` and `XCURSOR_SIZE` to D-Bus/systemd after
 /// `leafctl reload` when `cursor` config changes.
-fn export_cursor_activation_environment(state: &LeafState) {
+fn export_cursor_activation_environment(state: &mut LeafState) {
     if state.wayland_display.is_none() {
         return;
     }
@@ -221,12 +222,8 @@ fn export_cursor_activation_environment(state: &LeafState) {
         cmd.env("XCURSOR_THEME", theme);
     }
     match cmd.spawn() {
-        Ok(mut child) => {
-            let _ = thread::Builder::new()
-                .name("leaf-cursor-env-sync".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+        Ok(child) => {
+            state.track_spawned_child(child);
         }
         Err(err) => {
             warn!("best-effort cursor env export failed: {err}");
@@ -236,8 +233,9 @@ fn export_cursor_activation_environment(state: &LeafState) {
 
 /// Execute `spawn-at-startup` commands once at compositor startup after both the Wayland
 /// listening socket (`WAYLAND_DISPLAY`) and IPC socket (`LEAF_SOCKET`) are bound.
-pub fn run_startup_commands(state: &LeafState) {
-    for argv in &state.config.spawn_at_startup {
+pub fn run_startup_commands(state: &mut LeafState) {
+    let commands = state.config.spawn_at_startup.clone();
+    for argv in &commands {
         if let Err(err) = input::spawn_command(state, argv) {
             warn!("spawn-at-startup command failed: {err}");
         }

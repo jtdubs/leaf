@@ -111,14 +111,14 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
 }
 
 /// Spawn a child process inheriting the compositor's `WAYLAND_DISPLAY` and `LEAF_SOCKET`.
-pub fn spawn_command(state: &LeafState, argv: &[String]) -> Result<(), String> {
+pub fn spawn_command(state: &mut LeafState, argv: &[String]) -> Result<(), String> {
     spawn_command_in_dir(state, argv, None)
 }
 
 /// Spawn a child process in an optional working directory, inheriting `WAYLAND_DISPLAY`
 /// and `LEAF_SOCKET`.
 pub fn spawn_command_in_dir(
-    state: &LeafState,
+    state: &mut LeafState,
     argv: &[String],
     cwd: Option<&str>,
 ) -> Result<(), String> {
@@ -153,13 +153,9 @@ pub fn spawn_command_in_dir(
     cmd.env("XCURSOR_SIZE", cursor_size.to_string());
 
     match cmd.spawn() {
-        Ok(mut child) => {
+        Ok(child) => {
             info!("spawned '{program}' (pid {})", child.id());
-            let _ = std::thread::Builder::new()
-                .name("leaf-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+            state.track_spawned_child(child);
             Ok(())
         }
         Err(err) => {

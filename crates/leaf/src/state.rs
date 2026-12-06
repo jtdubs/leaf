@@ -3,11 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::Mutex;
+use std::time::Duration;
 use std::{fs, io};
 
 use calloop::LoopHandle;
 use calloop::ping::{self, Ping};
+use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::{Config, Modifier};
 use leaf_core::{
     CoreAction, CoreError, CoreEvent, Effect, LayoutTemplate, LeafContent, MonitorId, Rect, State,
@@ -67,7 +70,7 @@ use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::xwayland;
 use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
-use crate::input::pointer::{self, PointerGrab, PointerState};
+use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
 use crate::render::{SolidElementCache, geometry};
 
@@ -385,6 +388,10 @@ pub struct LeafState {
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
     /// `test`/`apply` through `DrmManager` instead of mutating virtual outputs directly.
     pub udev_backend_active: bool,
+    /// Spawned child processes tracked for non-blocking zombie reaping on the `calloop` event loop.
+    pub pending_children: Vec<Child>,
+    /// Whether the periodic non-blocking child-reaper `calloop` timer is currently armed.
+    reaper_timer_armed: bool,
     pub running: bool,
 }
 
@@ -462,6 +469,8 @@ impl LeafState {
             warn!("failed to register session-lock disconnect ping source: {err}");
         }
 
+        let keybinds = KeybindEngine::new(&config.modes);
+
         Self {
             core,
             config,
@@ -516,7 +525,7 @@ impl LeafState {
             wlr_output_overrides: HashMap::new(),
             output_power_modes: HashMap::new(),
             pending_output_configs: Vec::new(),
-            keybinds: KeybindEngine::default(),
+            keybinds,
             pointer: PointerState::default(),
             interactive_resize_active: false,
             in_flight_configures: HashMap::new(),
@@ -540,8 +549,41 @@ impl LeafState {
             input_config_dirty: false,
             cursor_config_dirty: false,
             udev_backend_active: false,
+            pending_children: Vec::new(),
+            reaper_timer_armed: false,
             running: true,
         }
+    }
+
+    /// Track a spawned child process for non-blocking zombie reaping on the `calloop` event loop,
+    /// avoiding per-child OS reaper threads.
+    pub fn track_spawned_child(&mut self, child: Child) {
+        self.reap_exited_children();
+        self.pending_children.push(child);
+        if !self.reaper_timer_armed {
+            let timer = Timer::from_duration(Duration::from_secs(1));
+            if self
+                .loop_handle
+                .insert_source(timer, |_, _, state: &mut LeafState| {
+                    state.reap_exited_children();
+                    if state.pending_children.is_empty() {
+                        state.reaper_timer_armed = false;
+                        TimeoutAction::Drop
+                    } else {
+                        TimeoutAction::ToDuration(Duration::from_secs(1))
+                    }
+                })
+                .is_ok()
+            {
+                self.reaper_timer_armed = true;
+            }
+        }
+    }
+
+    /// Reap any exited child processes without blocking.
+    pub fn reap_exited_children(&mut self) {
+        self.pending_children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 
     /// Spawn `/usr/bin/Xwayland` in rootless mode and attach `X11Wm` on `calloop` (non-fatal if
@@ -678,7 +720,13 @@ impl LeafState {
     pub fn reset_interaction_mode(&mut self) {
         self.keybinds.quasi_active = false;
         self.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
-        if matches!(self.pointer.grab, Some(PointerGrab::MarqueeSelect { .. })) {
+        if matches!(
+            self.pointer.grab,
+            Some(ActivePointerGrab {
+                kind: PointerGrab::MarqueeSelect { .. },
+                ..
+            })
+        ) {
             pointer::cancel_active_grab(self);
         }
         let _ = self.apply_core_action(CoreAction::CollapseToLeaf);
@@ -1101,8 +1149,8 @@ impl LeafState {
     }
 
     /// Apply a `ConfigureWindow` effect to the corresponding managed window, coalescing
-    /// intermediate configures for Wayland toplevels during interactive pointer resize so
-    /// at most one configure is in flight per window.
+    /// intermediate configures during interactive pointer resize so Wayland toplevels have at
+    /// most one configure in flight and X11 windows are frame-coalesced.
     fn configure_window(
         &mut self,
         id: WindowId,
@@ -1117,9 +1165,15 @@ impl LeafState {
             fullscreen,
             activated,
         };
-        if self.interactive_resize_active && self.in_flight_configures.contains_key(&id) {
-            self.coalesced_configures.insert(id, cfg);
-            return;
+        if self.interactive_resize_active {
+            let is_x11 = self
+                .mapped_windows
+                .get(&id)
+                .is_some_and(ManagedWindow::is_x11);
+            if is_x11 || self.in_flight_configures.contains_key(&id) {
+                self.coalesced_configures.insert(id, cfg);
+                return;
+            }
         }
         self.send_window_configure(id, cfg);
     }
@@ -1261,6 +1315,29 @@ impl LeafState {
             self.coalesced_configures.drain().collect();
         for (id, cfg) in pending {
             self.send_window_configure(id, cfg);
+        }
+    }
+
+    /// Flush any frame-coalesced `ManagedWindow::X11` configures (called once per output frame
+    /// tick during interactive resize so X11 windows receive at most one configure per frame).
+    pub fn flush_x11_coalesced_configures(&mut self) {
+        if self.coalesced_configures.is_empty() {
+            return;
+        }
+        let x11_ids: Vec<WindowId> = self
+            .coalesced_configures
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.mapped_windows
+                    .get(id)
+                    .is_some_and(ManagedWindow::is_x11)
+            })
+            .collect();
+        for id in x11_ids {
+            if let Some(cfg) = self.coalesced_configures.remove(&id) {
+                self.send_window_configure(id, cfg);
+            }
         }
     }
 

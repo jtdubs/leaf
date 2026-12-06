@@ -114,7 +114,7 @@ pub fn run_winit(
     // Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`) and
     // launch `spawn-at-startup` commands once Wayland, IPC, and XWayland sockets are bound.
     config_reload::export_session_environment(&state);
-    config_reload::run_startup_commands(&state);
+    config_reload::run_startup_commands(&mut state);
 
     let winit_output = state
         .outputs
@@ -204,6 +204,7 @@ pub fn run_winit(
             };
             backend.submit(render_damage.as_deref())?;
             render::send_output_frame_callbacks(&state, monitor_id, start_time.elapsed());
+            state.flush_x11_coalesced_configures();
         }
 
         if !state.pending_screencopies.is_empty() {

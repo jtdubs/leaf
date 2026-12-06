@@ -1887,7 +1887,10 @@ fn layer_shell_background_preserves_divider_drag_and_empty_monitor_click_focus()
     assert!(
         matches!(
             comp.state().pointer.grab,
-            Some(pointer::PointerGrab::SplitDivider { .. })
+            Some(pointer::ActivePointerGrab {
+                kind: pointer::PointerGrab::SplitDivider { .. },
+                ..
+            })
         ),
         "Background layer (swaybg) must not block direct split-divider drag"
     );

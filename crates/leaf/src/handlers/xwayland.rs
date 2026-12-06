@@ -676,7 +676,7 @@ impl XwmHandler for LeafState {
         let _ = window.set_maximized(false);
     }
 
-    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
         if self.is_session_locked() || self.pointer.grab.is_some() {
             return;
         }
@@ -685,11 +685,14 @@ impl XwmHandler for LeafState {
         };
         let is_floating = self.core.windows.get(win_id).is_some_and(|w| w.floating);
         if is_floating {
-            self.pointer.grab = Some(PointerGrab::MoveFloating {
-                window_id: win_id,
-                start_pos: self.pointer.location,
-                last_applied_dx: 0,
-                last_applied_dy: 0,
+            self.pointer.grab = Some(pointer::ActivePointerGrab {
+                button: x11_button_to_evdev(button),
+                kind: PointerGrab::MoveFloating {
+                    window_id: win_id,
+                    start_pos: self.pointer.location,
+                    last_applied_dx: 0,
+                    last_applied_dy: 0,
+                },
             });
         }
     }
@@ -698,7 +701,7 @@ impl XwmHandler for LeafState {
         &mut self,
         _xwm: XwmId,
         window: X11Surface,
-        _button: u32,
+        button: u32,
         edges: X11ResizeEdge,
     ) {
         if self.is_session_locked() || self.pointer.grab.is_some() {
@@ -726,12 +729,17 @@ impl XwmHandler for LeafState {
             X11ResizeEdge::Top | X11ResizeEdge::TopLeft | X11ResizeEdge::TopRight
         );
 
-        self.pointer.grab = Some(PointerGrab::ResizeFloating {
-            window_id: win_id,
-            start_pos: self.pointer.location,
-            start_rect,
-            resize_left,
-            resize_top,
+        self.interactive_resize_active = true;
+        self.pointer.grab = Some(pointer::ActivePointerGrab {
+            button: x11_button_to_evdev(button),
+            kind: PointerGrab::ResizeFloating {
+                window_id: win_id,
+                start_pos: self.pointer.location,
+                start_rect,
+                last_applied_rect: start_rect,
+                resize_left,
+                resize_top,
+            },
         });
     }
 
@@ -815,5 +823,15 @@ impl XwmHandler for LeafState {
         if self.xwayland_enabled && self.running {
             schedule_xwayland_respawn(self);
         }
+    }
+}
+
+/// Map an X11 `_NET_WM_MOVERESIZE` button index (1=left, 2=middle, 3=right) to its
+/// corresponding Linux evdev button code.
+fn x11_button_to_evdev(x11_button: u32) -> u32 {
+    match x11_button {
+        2 => pointer::BTN_MIDDLE,
+        3 => pointer::BTN_RIGHT,
+        _ => pointer::BTN_LEFT,
     }
 }
