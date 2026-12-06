@@ -109,6 +109,23 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor as LayerAnchor, KeyboardInteractivity as ClientKeyboardInteractivity,
     ZwlrLayerSurfaceV1,
 };
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configuration_v1::{
+    self, ZwlrOutputConfigurationV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_head_v1::{
+    self, ZwlrOutputHeadV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::{
+    self, ZwlrOutputManagerV1,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_mode_v1::{
+    self, ZwlrOutputModeV1,
+};
+use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
+use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{
+    self, Mode as ClientPowerMode, ZwlrOutputPowerV1,
+};
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -3128,4 +3145,506 @@ fn ext_workspace_v1_advertises_workspaces_and_handles_activate() {
     assert_eq!(live_ws_after.get("1"), Some(&ExtWorkspaceState::Active));
     // Workspace 2 was empty and is no longer viewed, so it is pruned from the bar.
     assert!(!live_ws_after.contains_key("2"));
+}
+
+#[derive(Debug, Clone, Default)]
+struct TrackedWlrMode {
+    width: i32,
+    height: i32,
+    refresh: i32,
+    preferred: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TrackedWlrHead {
+    name: String,
+    description: String,
+    make: Option<String>,
+    model: Option<String>,
+    enabled: bool,
+    current_mode: Option<wayland_client::backend::ObjectId>,
+    position: Option<(i32, i32)>,
+    scale: Option<f64>,
+    transform: Option<wayland_client::protocol::wl_output::Transform>,
+    modes: Vec<(ZwlrOutputModeV1, TrackedWlrMode)>,
+    finished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TrackedXdgOutput {
+    name: String,
+    logical_pos: (i32, i32),
+    logical_size: (i32, i32),
+}
+
+#[derive(Default)]
+struct OutputMgmtClientData {
+    wlr_output_manager: Option<ZwlrOutputManagerV1>,
+    wlr_power_manager: Option<ZwlrOutputPowerManagerV1>,
+    xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    wl_outputs: Vec<WlOutput>,
+    xdg_outputs: HashMap<wayland_client::backend::ObjectId, TrackedXdgOutput>,
+    heads: HashMap<wayland_client::backend::ObjectId, (ZwlrOutputHeadV1, TrackedWlrHead)>,
+    mode_to_head: HashMap<wayland_client::backend::ObjectId, wayland_client::backend::ObjectId>,
+    last_serial: Option<u32>,
+    done_count: usize,
+    config_outcomes: Vec<ConfigOutcome>,
+    power_modes: Vec<ClientPowerMode>,
+    power_failed_count: usize,
+}
+
+impl Dispatch<WlRegistry, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "zwlr_output_manager_v1" => {
+                    state.wlr_output_manager = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "zwlr_output_power_manager_v1" => {
+                    state.wlr_power_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "wl_output" => {
+                    let out: WlOutput = registry.bind(name, version.min(4), qh, ());
+                    state.wl_outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+delegate_noop!(OutputMgmtClientData: ignore WlOutput);
+delegate_noop!(OutputMgmtClientData: ignore ZxdgOutputManagerV1);
+delegate_noop!(OutputMgmtClientData: ignore ZwlrOutputConfigurationHeadV1);
+delegate_noop!(OutputMgmtClientData: ignore ZwlrOutputPowerManagerV1);
+
+impl Dispatch<ZxdgOutputV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let entry = state.xdg_outputs.entry(proxy.id()).or_default();
+        match event {
+            zxdg_output_v1::Event::Name { name } => entry.name = name,
+            zxdg_output_v1::Event::LogicalPosition { x, y } => entry.logical_pos = (x, y),
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                entry.logical_size = (width, height);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrOutputManagerV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrOutputManagerV1,
+        event: zwlr_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_manager_v1::Event::Head { head } => {
+                state
+                    .heads
+                    .insert(head.id(), (head, TrackedWlrHead::default()));
+            }
+            zwlr_output_manager_v1::Event::Done { serial } => {
+                state.last_serial = Some(serial);
+                state.done_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(OutputMgmtClientData, ZwlrOutputManagerV1, [
+        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputHeadV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrOutputHeadV1,
+        event: zwlr_output_head_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, head)) = state.heads.get_mut(&proxy.id()) else {
+            return;
+        };
+        match event {
+            zwlr_output_head_v1::Event::Name { name } => head.name = name,
+            zwlr_output_head_v1::Event::Description { description } => {
+                head.description = description;
+            }
+            zwlr_output_head_v1::Event::Make { make } => head.make = Some(make),
+            zwlr_output_head_v1::Event::Model { model } => head.model = Some(model),
+            zwlr_output_head_v1::Event::Enabled { enabled } => head.enabled = enabled != 0,
+            zwlr_output_head_v1::Event::CurrentMode { mode } => head.current_mode = Some(mode.id()),
+            zwlr_output_head_v1::Event::Position { x, y } => head.position = Some((x, y)),
+            zwlr_output_head_v1::Event::Scale { scale } => head.scale = Some(scale),
+            zwlr_output_head_v1::Event::Transform {
+                transform: WEnum::Value(t),
+            } => {
+                head.transform = Some(t);
+            }
+            zwlr_output_head_v1::Event::Mode { mode } => {
+                let mode_id = mode.id();
+                head.modes.push((mode, TrackedWlrMode::default()));
+                state.mode_to_head.insert(mode_id, proxy.id());
+            }
+            zwlr_output_head_v1::Event::Finished => head.finished = true,
+            _ => {}
+        }
+    }
+
+    event_created_child!(OutputMgmtClientData, ZwlrOutputHeadV1, [
+        zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputModeV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrOutputModeV1,
+        event: zwlr_output_mode_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(head_id) = state.mode_to_head.get(&proxy.id()).cloned() else {
+            return;
+        };
+        let Some((_, head)) = state.heads.get_mut(&head_id) else {
+            return;
+        };
+        let Some((_, mode)) = head.modes.iter_mut().find(|(m, _)| m.id() == proxy.id()) else {
+            return;
+        };
+        match event {
+            zwlr_output_mode_v1::Event::Size { width, height } => {
+                mode.width = width;
+                mode.height = height;
+            }
+            zwlr_output_mode_v1::Event::Refresh { refresh } => mode.refresh = refresh,
+            zwlr_output_mode_v1::Event::Preferred => mode.preferred = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrOutputConfigurationV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrOutputConfigurationV1,
+        event: zwlr_output_configuration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_configuration_v1::Event::Succeeded => {
+                state.config_outcomes.push(ConfigOutcome::Succeeded);
+            }
+            zwlr_output_configuration_v1::Event::Failed => {
+                state.config_outcomes.push(ConfigOutcome::Failed);
+            }
+            zwlr_output_configuration_v1::Event::Cancelled => {
+                state.config_outcomes.push(ConfigOutcome::Cancelled);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrOutputPowerV1, ()> for OutputMgmtClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrOutputPowerV1,
+        event: zwlr_output_power_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_power_v1::Event::Mode {
+                mode: WEnum::Value(m),
+            } => {
+                state.power_modes.push(m);
+            }
+            zwlr_output_power_v1::Event::Failed => state.power_failed_count += 1,
+            _ => {}
+        }
+    }
+}
+
+fn pump_output_mgmt(
+    comp: &mut HeadlessCompositor,
+    conn: &Connection,
+    queue: &mut EventQueue<OutputMgmtClientData>,
+    data: &mut OutputMgmtClientData,
+) {
+    for _ in 0..8 {
+        let _ = conn.flush();
+        comp.dispatch();
+        let _ = queue.dispatch_pending(data);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(data);
+    }
+}
+
+#[test]
+fn wlr_output_manager_advertises_heads_rejects_invalid_and_applies_live_config() {
+    use leaf::backend::output_config::ConnectorMode;
+    use leaf::handlers::output_management;
+    use wayland_client::protocol::wl_output::Transform as ClientTransform;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (3840, 2160), 2.0, (0, 0));
+    let _edp1 = comp.add_output("eDP-1", (2256, 1504), 1.5, (1920, 0));
+
+    // Advertise a second mode on DP-1 so we can switch modes via `zwlr_output_manager_v1`.
+    output_management::set_head_modes(
+        comp.state_mut(),
+        "DP-1",
+        vec![
+            ConnectorMode {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 60_000,
+                preferred: true,
+            },
+            ConnectorMode {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                preferred: false,
+            },
+        ],
+    );
+
+    let stream = comp.connect_client().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue = conn.new_event_queue::<OutputMgmtClientData>();
+    let qh = queue.handle();
+    let mut data = OutputMgmtClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    let manager = data
+        .wlr_output_manager
+        .clone()
+        .expect("zwlr_output_manager_v1 must be advertised");
+    let xdg_mgr = data
+        .xdg_output_manager
+        .clone()
+        .expect("zxdg_output_manager_v1 must be advertised");
+    let mut xdg_handles = Vec::new();
+    for out in &data.wl_outputs {
+        xdg_handles.push(xdg_mgr.get_xdg_output(out, &qh, ()));
+    }
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    let serial1 = data.last_serial.expect("done serial must be received");
+    assert_eq!(data.heads.len(), 2);
+
+    let (dp1_head_proxy, dp1_head) = data
+        .heads
+        .values()
+        .find(|(_, h)| h.name == "DP-1")
+        .cloned()
+        .expect("DP-1 head must be advertised");
+    let (edp1_head_proxy, edp1_head) = data
+        .heads
+        .values()
+        .find(|(_, h)| h.name == "eDP-1")
+        .cloned()
+        .expect("eDP-1 head must be advertised");
+
+    assert!(dp1_head.enabled);
+    assert_eq!(dp1_head.position, Some((0, 0)));
+    assert_eq!(dp1_head.scale, Some(2.0));
+    assert_eq!(dp1_head.modes.len(), 2);
+    assert!(edp1_head.enabled);
+    assert_eq!(edp1_head.position, Some((1920, 0)));
+
+    // 1. `test` with an unsupported custom mode must return `failed` and leave live state untouched.
+    let bad_cfg = manager.create_configuration(serial1, &qh, ());
+    let bad_dp1 = bad_cfg.enable_head(&dp1_head_proxy, &qh, ());
+    bad_dp1.set_custom_mode(9999, 9999, 60_000);
+    bad_cfg.disable_head(&edp1_head_proxy);
+    bad_cfg.test();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(data.config_outcomes, vec![ConfigOutcome::Failed]);
+    assert_eq!(comp.state().core.monitors.len(), 2);
+    assert_eq!(comp.state().core.monitors[dp1].geometry.width, 1920);
+    assert_eq!(comp.state().core.monitors[dp1].geometry.height, 1080);
+
+    // 2. `test` with a stale serial must return `cancelled`.
+    let stale_cfg = manager.create_configuration(serial1.wrapping_sub(1), &qh, ());
+    let _ = stale_cfg.enable_head(&dp1_head_proxy, &qh, ());
+    stale_cfg.disable_head(&edp1_head_proxy);
+    stale_cfg.test();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(
+        data.config_outcomes,
+        vec![ConfigOutcome::Failed, ConfigOutcome::Cancelled]
+    );
+
+    // 3. `apply` switching DP-1 to 2560x1440@144Hz, scale=1.0, Rot90, pos=(100, 50) and disabling eDP-1.
+    let mode_1440p = dp1_head
+        .modes
+        .iter()
+        .find(|(_, m)| m.width == 2560 && m.height == 1440 && m.refresh == 144_000)
+        .map(|(proxy, _)| proxy.clone())
+        .expect("1440p mode must be advertised on DP-1");
+
+    let apply_cfg = manager.create_configuration(serial1, &qh, ());
+    let cfg_dp1 = apply_cfg.enable_head(&dp1_head_proxy, &qh, ());
+    cfg_dp1.set_mode(&mode_1440p);
+    cfg_dp1.set_scale(1.0);
+    cfg_dp1.set_transform(ClientTransform::_90);
+    cfg_dp1.set_position(100, 50);
+    apply_cfg.disable_head(&edp1_head_proxy);
+    apply_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    assert_eq!(
+        data.config_outcomes,
+        vec![
+            ConfigOutcome::Failed,
+            ConfigOutcome::Cancelled,
+            ConfigOutcome::Succeeded
+        ]
+    );
+    let serial2 = data.last_serial.unwrap();
+    assert!(serial2 > serial1);
+
+    // Live `leaf-core` state updated: only DP-1 enabled, rotated 90° => 1440x2560 at (100, 50).
+    assert_eq!(comp.state().core.monitors.len(), 1);
+    let dp1_geo = comp.state().core.monitors[dp1].geometry;
+    assert_eq!(
+        (dp1_geo.x, dp1_geo.y, dp1_geo.width, dp1_geo.height),
+        (100, 50, 1440, 2560)
+    );
+
+    // `zxdg_output_v1` reflects the updated logical position and rotated logical size.
+    let xdg_dp1 = data
+        .xdg_outputs
+        .values()
+        .find(|o| o.name == "DP-1")
+        .expect("zxdg_output_v1 for DP-1 must exist");
+    assert_eq!(xdg_dp1.logical_pos, (100, 50));
+    assert_eq!(xdg_dp1.logical_size, (1440, 2560));
+
+    // `zwlr_output_head_v1` reflects eDP-1 disabled while keeping the head alive for re-enabling.
+    let edp1_after = &data.heads[&edp1_head_proxy.id()].1;
+    assert!(!edp1_after.enabled);
+    assert!(!edp1_after.finished);
+
+    // 4. `apply` re-enabling eDP-1 at (1540, 0) with scale 1.5.
+    let reenable_cfg = manager.create_configuration(serial2, &qh, ());
+    let _ = reenable_cfg.enable_head(&dp1_head_proxy, &qh, ());
+    let cfg_edp1 = reenable_cfg.enable_head(&edp1_head_proxy, &qh, ());
+    cfg_edp1.set_position(1540, 0);
+    cfg_edp1.set_scale(1.5);
+    reenable_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    assert_eq!(data.config_outcomes.last(), Some(&ConfigOutcome::Succeeded));
+    assert_eq!(comp.state().core.monitors.len(), 2);
+    assert!(data.heads[&edp1_head_proxy.id()].1.enabled);
+    assert_eq!(
+        data.heads[&edp1_head_proxy.id()].1.position,
+        Some((1540, 0))
+    );
+    drop(xdg_handles);
+}
+
+#[test]
+fn wlr_output_power_management_toggles_dpms_and_fails_on_output_removal() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let stream = comp.connect_client().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue = conn.new_event_queue::<OutputMgmtClientData>();
+    let qh = queue.handle();
+    let mut data = OutputMgmtClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    let power_mgr = data
+        .wlr_power_manager
+        .clone()
+        .expect("zwlr_output_power_manager_v1 must be advertised");
+    let wl_out = data
+        .wl_outputs
+        .first()
+        .expect("wl_output must exist")
+        .clone();
+
+    let power = power_mgr.get_output_power(&wl_out, &qh, ());
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(data.power_modes, vec![ClientPowerMode::On]);
+    assert!(comp.state().is_output_powered_on("DP-1"));
+
+    // Turn DPMS Off.
+    power.set_mode(ClientPowerMode::Off);
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(
+        data.power_modes,
+        vec![ClientPowerMode::On, ClientPowerMode::Off]
+    );
+    assert!(!comp.state().is_output_powered_on("DP-1"));
+    assert!(comp.state().output_power_dirty);
+
+    // Turn DPMS back On.
+    power.set_mode(ClientPowerMode::On);
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(
+        data.power_modes,
+        vec![
+            ClientPowerMode::On,
+            ClientPowerMode::Off,
+            ClientPowerMode::On
+        ]
+    );
+    assert!(comp.state().is_output_powered_on("DP-1"));
+
+    // Unplugging the output notifies the power control with `failed`.
+    comp.remove_output(dp1);
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(data.power_failed_count, 1);
 }

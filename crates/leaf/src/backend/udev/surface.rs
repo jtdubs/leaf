@@ -91,6 +91,8 @@ pub struct DrmOutputSurface {
     /// Attempt DRM hardware cursor plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`); automatically
     /// falls back to composited software cursor rendering if cursor plane presentation fails.
     pub use_hardware_cursor: bool,
+    /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
+    pub dpms_on: bool,
 }
 
 impl DrmOutputSurface {

@@ -58,6 +58,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
 
     let mut state = LeafState::new(display_handle.clone(), event_loop.handle(), config);
     state.config_path = config_path;
+    state.udev_backend_active = true;
 
     // 1. Open `libseat` session and register crash-safe TTY teardown callback.
     let (mut session, session_notifier) = LibSeatSession::new()?;
@@ -341,6 +342,17 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         if session_active && state.output_config_dirty {
             state.output_config_dirty = false;
             drm_manager.reconcile_outputs(&mut state);
+        }
+
+        // Validate and apply queued `zwlr_output_manager_v1` `test` / `apply` configurations.
+        if session_active && !state.pending_output_configs.is_empty() {
+            drm_manager.process_pending_output_configs(&mut state);
+        }
+
+        // Apply `zwlr_output_power_management_v1` DPMS On/Off transitions.
+        if session_active && state.output_power_dirty {
+            state.output_power_dirty = false;
+            drm_manager.reconcile_output_power(&mut state);
         }
 
         state.flush_ipc_events();

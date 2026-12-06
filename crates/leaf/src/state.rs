@@ -57,8 +57,11 @@ use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
 
-use crate::backend::output_config;
+use crate::backend::output_config::{self, RuntimeOutputOverride};
 use crate::handlers::ext_workspace::{self, ExtWorkspaceManagerState};
+use crate::handlers::output_management::{
+    self, OutputManagementState, OutputPowerManagerState, PendingOutputConfig,
+};
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::xwayland;
@@ -294,6 +297,8 @@ pub struct LeafState {
     pub idle_notifier_state: IdleNotifierState<Self>,
     pub screencopy_manager_state: ScreencopyManagerState,
     pub ext_workspace_state: ExtWorkspaceManagerState,
+    pub output_management_state: OutputManagementState,
+    pub output_power_manager_state: OutputPowerManagerState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -331,6 +336,11 @@ pub struct LeafState {
     pub outputs: HashMap<MonitorId, Output>,
     pub output_globals: HashMap<MonitorId, GlobalId>,
     pub output_enabled_overrides: HashMap<String, bool>,
+    pub wlr_output_overrides: HashMap<String, RuntimeOutputOverride>,
+    /// Per-output DPMS power mode (`true` = On, `false` = Off; absent defaults to `true`).
+    pub output_power_modes: HashMap<String, bool>,
+    /// Queued `zwlr_output_configuration_v1` requests handled by the `udev` DRM backend.
+    pub pending_output_configs: Vec<PendingOutputConfig>,
 
     // Input, keybinding modes & pointer tracking
     pub keybinds: KeybindEngine,
@@ -361,8 +371,13 @@ pub struct LeafState {
     /// Set whenever output config or runtime `output_enabled_overrides` change and need backend
     /// reconciliation.
     pub output_config_dirty: bool,
+    /// Set whenever `zwlr_output_power_management_v1` changes an output's DPMS mode.
+    pub output_power_dirty: bool,
     /// Set whenever input config changes on reload and needs backend device reconciliation.
     pub input_config_dirty: bool,
+    /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
+    /// `test`/`apply` through `DrmManager` instead of mutating virtual outputs directly.
+    pub udev_backend_active: bool,
     pub running: bool,
 }
 
@@ -420,6 +435,8 @@ impl LeafState {
         let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle.clone());
         let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
         let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
+        let output_management_state = OutputManagementState::new(&display_handle);
+        let output_power_manager_state = OutputPowerManagerState::new(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -460,6 +477,8 @@ impl LeafState {
             idle_notifier_state,
             screencopy_manager_state,
             ext_workspace_state,
+            output_management_state,
+            output_power_manager_state,
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,
@@ -487,6 +506,9 @@ impl LeafState {
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
+            wlr_output_overrides: HashMap::new(),
+            output_power_modes: HashMap::new(),
+            pending_output_configs: Vec::new(),
             keybinds: KeybindEngine::default(),
             pointer: PointerState::default(),
             interactive_resize_active: false,
@@ -506,7 +528,9 @@ impl LeafState {
             pending_dmabuf_imports: Vec::new(),
             pending_vt_switch: None,
             output_config_dirty: false,
+            output_power_dirty: false,
             input_config_dirty: false,
+            udev_backend_active: false,
             running: true,
         }
     }
@@ -715,9 +739,81 @@ impl LeafState {
         geometry::logical_output_size(physical_size, scale)
     }
 
+    /// Returns `true` if `output_name` is currently powered on (DPMS On; defaults to `true`).
+    #[must_use]
+    pub fn is_output_powered_on(&self, output_name: &str) -> bool {
+        self.output_power_modes
+            .get(output_name)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Set the DPMS power mode (`On` / `Off`) for an active output by name, broadcasting the
+    /// updated mode to all bound `zwlr_output_power_v1` clients and flagging backend DPMS
+    /// reconciliation.
+    ///
+    /// Returns `false` if no active output with `output_name` exists.
+    pub fn set_output_power(&mut self, output_name: &str, powered_on: bool) -> bool {
+        let monitor_id = self
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name() == output_name)
+            .map(|(&mid, _)| mid);
+        let Some(monitor_id) = monitor_id else {
+            return false;
+        };
+
+        let prev = self.is_output_powered_on(output_name);
+        self.output_power_modes
+            .insert(output_name.to_string(), powered_on);
+        if prev != powered_on {
+            self.output_power_dirty = true;
+            if powered_on {
+                self.redraw_requested.insert(monitor_id);
+            }
+        }
+        output_management::broadcast_output_power_mode(self, output_name, powered_on);
+        true
+    }
+
     /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_output(
+        &mut self,
+        name: String,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+        physical_properties: PhysicalProperties,
+    ) -> MonitorId {
+        let monitor_id = self.add_output_without_head_sync(
+            name.clone(),
+            physical_size,
+            refresh_mhz,
+            scale,
+            position,
+            transform,
+            physical_properties.clone(),
+        );
+        if !self.udev_backend_active {
+            output_management::on_non_udev_output_added(
+                self,
+                name,
+                physical_size,
+                refresh_mhz,
+                scale,
+                position,
+                transform,
+                physical_properties,
+            );
+        }
+        monitor_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_output_without_head_sync(
         &mut self,
         name: String,
         physical_size: (i32, i32),
@@ -745,6 +841,7 @@ impl LeafState {
         let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
 
+        self.output_power_modes.insert(name.clone(), true);
         let (monitor_id, effects) = self.core.on_monitor_added(name, geometry, geometry);
         self.outputs.insert(monitor_id, output);
         self.output_globals.insert(monitor_id, global_id);
@@ -759,6 +856,20 @@ impl LeafState {
 
     /// Disconnect a Wayland output (removing its `wl_output` global) and detach it from `leaf-core`.
     pub fn remove_output(&mut self, monitor_id: MonitorId) -> bool {
+        let output_name = self.outputs.get(&monitor_id).map(Output::name);
+        let removed = self.remove_output_keep_head(monitor_id);
+        if removed
+            && !self.udev_backend_active
+            && let Some(name) = output_name
+        {
+            output_management::on_non_udev_output_removed(self, &name);
+        }
+        removed
+    }
+
+    /// Remove a Wayland output and `leaf-core` monitor while leaving its `zwlr_output_head_v1`
+    /// tracked (used when a head is disabled rather than physically unplugged).
+    pub(crate) fn remove_output_keep_head(&mut self, monitor_id: MonitorId) -> bool {
         let removed_output = self.outputs.remove(&monitor_id);
         if let Some(global_id) = self.output_globals.remove(&monitor_id) {
             self.display_handle.remove_global::<Self>(global_id);
@@ -766,6 +877,9 @@ impl LeafState {
         let Some(output) = removed_output else {
             return false;
         };
+        let output_name = output.name();
+        self.output_power_modes.remove(&output_name);
+        output_management::notify_output_power_removed(self, &output_name);
         if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
             surfaces.remove(&output);
         }
@@ -779,6 +893,7 @@ impl LeafState {
             .core
             .apply_event(CoreEvent::MonitorRemoved { monitor_id });
         self.execute_effects(effects);
+        self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
         self.reevaluate_focus();
         true
     }
@@ -787,6 +902,40 @@ impl LeafState {
     /// re-configure its workspace, mapped layer-shell surfaces, and active lock surface.
     #[allow(clippy::too_many_arguments)]
     pub fn update_output_geometry(
+        &mut self,
+        monitor_id: MonitorId,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+    ) {
+        let output_name = self.outputs.get(&monitor_id).map(Output::name);
+        self.update_output_geometry_without_head_sync(
+            monitor_id,
+            physical_size,
+            refresh_mhz,
+            scale,
+            position,
+            transform,
+        );
+        if !self.udev_backend_active
+            && let Some(name) = output_name
+        {
+            output_management::on_non_udev_output_updated(
+                self,
+                &name,
+                physical_size,
+                refresh_mhz,
+                scale,
+                position,
+                transform,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_output_geometry_without_head_sync(
         &mut self,
         monitor_id: MonitorId,
         physical_size: (i32, i32),
@@ -843,6 +992,7 @@ impl LeafState {
             workarea,
         });
         self.execute_effects(effects);
+        self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
         self.reevaluate_focus();
     }
 

@@ -59,6 +59,18 @@ pub struct ActiveOutputSnapshot {
     pub position: (i32, i32),
 }
 
+/// Runtime output override applied dynamically via `zwlr_output_manager_v1` (e.g. `kanshi` /
+/// `wdisplays`), taking precedence over static `config.kdl` `output` blocks without fighting
+/// live config reloads or hotplug.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeOutputOverride {
+    pub enabled: bool,
+    pub mode: Option<ConnectorMode>,
+    pub scale: Option<f64>,
+    pub transform: Option<Transform>,
+    pub position: Option<(i32, i32)>,
+}
+
 /// Concrete change required to reconcile live outputs against the target configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputChange {
@@ -150,11 +162,17 @@ pub fn select_mode(
         .or_else(|| modes.first().copied())
 }
 
-/// Reconcile discovered connector outputs against declarative [`OutputConfig`] entries and
-/// runtime `output_enabled_overrides` (`OutputEnable`/`OutputDisable`).
+/// Reconcile discovered connector outputs against declarative [`OutputConfig`] entries,
+/// runtime `zwlr_output_manager_v1` overrides (`wlr_overrides`), and runtime
+/// `output_enabled_overrides` (`OutputEnable`/`OutputDisable`).
+///
+/// Precedence (highest first):
+/// - `enabled`: `enabled_overrides` > `wlr_overrides` > `config.kdl` > `true`
+/// - `mode`/`scale`/`transform`/`position`: `wlr_overrides` > `config.kdl` > preferred/default
 ///
 /// Positioning rules:
-/// - Enabled outputs with an explicit `position` in config keep their configured coordinates.
+/// - Enabled outputs with an explicit `position` (from override or config) keep their configured
+///   coordinates.
 /// - Enabled outputs without an explicit `position` are stacked left-to-right starting at the
 ///   rightmost edge of all explicitly positioned enabled outputs (or `x = 0` if none exist),
 ///   advancing by each output's logical width (`ceil(transformed_phys / scale)`).
@@ -164,6 +182,7 @@ pub fn reconcile_outputs(
     discovered: &[DiscoveredOutput],
     config_outputs: &[OutputConfig],
     enabled_overrides: &HashMap<String, bool>,
+    wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
 ) -> Vec<ResolvedOutput> {
     let config_by_name: HashMap<&str, &OutputConfig> = config_outputs
         .iter()
@@ -185,19 +204,50 @@ pub fn reconcile_outputs(
 
     for output in discovered {
         let cfg = config_by_name.get(output.name.as_str()).copied();
-        let Some(mode) = select_mode(&output.modes, cfg.and_then(|c| c.mode)) else {
+        let wlr = wlr_overrides.get(&output.name);
+
+        let override_mode = wlr.and_then(|o| o.mode).and_then(|target| {
+            output
+                .modes
+                .iter()
+                .copied()
+                .find(|m| {
+                    m.width == target.width
+                        && m.height == target.height
+                        && m.refresh_mhz == target.refresh_mhz
+                })
+                .or_else(|| {
+                    output
+                        .modes
+                        .iter()
+                        .copied()
+                        .find(|m| m.width == target.width && m.height == target.height)
+                })
+        });
+        let Some(mode) =
+            override_mode.or_else(|| select_mode(&output.modes, cfg.and_then(|c| c.mode)))
+        else {
             continue;
         };
 
         let enabled = enabled_overrides
             .get(&output.name)
             .copied()
+            .or_else(|| wlr.map(|o| o.enabled))
             .unwrap_or_else(|| cfg.is_none_or(|c| c.enabled));
-        let scale = geometry::sanitize_scale(cfg.and_then(|c| c.scale).unwrap_or(1.0));
-        let transform = cfg.map_or(Transform::Normal, |c| to_smithay_transform(c.transform));
+        let scale = geometry::sanitize_scale(
+            wlr.and_then(|o| o.scale)
+                .or_else(|| cfg.and_then(|c| c.scale))
+                .unwrap_or(1.0),
+        );
+        let transform = wlr.and_then(|o| o.transform).unwrap_or_else(|| {
+            cfg.map_or(Transform::Normal, |c| to_smithay_transform(c.transform))
+        });
         let transformed_phys = transformed_physical_size((mode.width, mode.height), transform);
         let logical_size = geometry::logical_output_size(transformed_phys, scale);
-        let explicit_position = cfg.and_then(|c| c.position).map(|p| (p.x, p.y));
+        let explicit_position = wlr
+            .and_then(|o| o.position)
+            .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)));
 
         if enabled && let Some((px, _)) = explicit_position {
             let right = px + logical_size.0;
@@ -250,16 +300,17 @@ pub fn reconcile_outputs(
 ///
 /// When an `output` block is removed from `Config.outputs`, `reconcile_outputs` automatically
 /// reverts that connector to its preferred mode, `scale = 1.0`, `Transform::Normal`, auto-position,
-/// and `enabled = true` (unless overridden in `enabled_overrides`), and this function emits the
-/// corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
+/// and `enabled = true` (unless overridden in `enabled_overrides` or `wlr_overrides`), and this
+/// function emits the corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
 #[must_use]
 pub fn diff_outputs(
     discovered: &[DiscoveredOutput],
     active: &HashMap<String, ActiveOutputSnapshot>,
     config_outputs: &[OutputConfig],
     enabled_overrides: &HashMap<String, bool>,
+    wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
 ) -> Vec<OutputChange> {
-    let target = reconcile_outputs(discovered, config_outputs, enabled_overrides);
+    let target = reconcile_outputs(discovered, config_outputs, enabled_overrides, wlr_overrides);
     let target_names: HashSet<&str> = target.iter().map(|o| o.name.as_str()).collect();
     let mut changes = Vec::new();
 
@@ -432,7 +483,12 @@ mod tests {
         dp2.scale = Some(2.0);
         dp2.transform = OutputTransform::Rot90; // 2160x3840 @ 2.0 -> 1080x1920
 
-        let resolved = reconcile_outputs(&discovered, &[dp1, edp1, dp2], &HashMap::new());
+        let resolved = reconcile_outputs(
+            &discovered,
+            &[dp1, edp1, dp2],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(resolved.len(), 3);
 
         // DP-1 explicit at (0, 0), logical 1920x1080
@@ -474,11 +530,59 @@ mod tests {
         overrides.insert("eDP-1".to_string(), false);
         overrides.insert("DP-1".to_string(), true);
 
-        let resolved = reconcile_outputs(&discovered, &[edp1, dp1], &overrides);
+        let resolved = reconcile_outputs(&discovered, &[edp1, dp1], &overrides, &HashMap::new());
         assert!(!resolved[0].enabled);
         assert!(resolved[1].enabled);
         // Because eDP-1 is disabled, DP-1 gets auto-positioned at (0, 0).
         assert_eq!(resolved[1].position, (0, 0));
+    }
+
+    #[test]
+    fn wlr_output_overrides_precedence_and_reload_stability() {
+        let discovered = vec![
+            DiscoveredOutput {
+                name: "DP-1".into(),
+                modes: vec![
+                    mode(3840, 2160, 60_000, true),
+                    mode(2560, 1440, 144_000, false),
+                ],
+            },
+            DiscoveredOutput {
+                name: "eDP-1".into(),
+                modes: vec![mode(2256, 1504, 60_000, true)],
+            },
+        ];
+
+        let mut dp1_cfg = OutputConfig::new("DP-1".into());
+        dp1_cfg.scale = Some(2.0);
+        dp1_cfg.position = Some(Point::new(0, 0));
+
+        let mut edp1_cfg = OutputConfig::new("eDP-1".into());
+        edp1_cfg.scale = Some(1.5);
+
+        let mut wlr = HashMap::new();
+        wlr.insert(
+            "DP-1".to_string(),
+            RuntimeOutputOverride {
+                enabled: true,
+                mode: Some(mode(2560, 1440, 144_000, false)),
+                scale: Some(1.25),
+                transform: Some(Transform::_90),
+                position: Some((100, 200)),
+            },
+        );
+
+        let resolved = reconcile_outputs(&discovered, &[dp1_cfg, edp1_cfg], &HashMap::new(), &wlr);
+        // DP-1 uses wlr override over config.kdl
+        assert!(resolved[0].enabled);
+        assert_eq!(resolved[0].mode, mode(2560, 1440, 144_000, false));
+        assert!((resolved[0].scale - 1.25).abs() < 1e-6);
+        assert_eq!(resolved[0].transform, Transform::_90);
+        assert_eq!(resolved[0].position, (100, 200));
+
+        // eDP-1 has no wlr override -> falls back cleanly to config.kdl
+        assert!(resolved[1].enabled);
+        assert!((resolved[1].scale - 1.5).abs() < 1e-6);
     }
 
     #[test]
@@ -504,7 +608,7 @@ mod tests {
         );
 
         // Reload removes the `output "DP-1"` block entirely (`config_outputs = &[]`).
-        let changes = diff_outputs(&discovered, &active, &[], &HashMap::new());
+        let changes = diff_outputs(&discovered, &active, &[], &HashMap::new(), &HashMap::new());
         assert_eq!(changes.len(), 1);
         match &changes[0] {
             OutputChange::Update(resolved) => {
@@ -529,12 +633,14 @@ mod tests {
                 position: (0, 0),
             },
         );
-        assert!(diff_outputs(&discovered, &active, &[], &HashMap::new()).is_empty());
+        assert!(
+            diff_outputs(&discovered, &active, &[], &HashMap::new(), &HashMap::new()).is_empty()
+        );
 
         // Disabling via runtime override emits OutputChange::Disable.
         let mut overrides = HashMap::new();
         overrides.insert("DP-1".to_string(), false);
-        let disable_changes = diff_outputs(&discovered, &active, &[], &overrides);
+        let disable_changes = diff_outputs(&discovered, &active, &[], &overrides, &HashMap::new());
         assert_eq!(
             disable_changes,
             vec![OutputChange::Disable {
@@ -543,7 +649,7 @@ mod tests {
         );
 
         // Physically disconnected active output (absent from `discovered`) emits Disable.
-        let unplugged_changes = diff_outputs(&[], &active, &[], &HashMap::new());
+        let unplugged_changes = diff_outputs(&[], &active, &[], &HashMap::new(), &HashMap::new());
         assert_eq!(
             unplugged_changes,
             vec![OutputChange::Disable {

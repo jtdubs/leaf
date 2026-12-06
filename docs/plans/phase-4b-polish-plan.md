@@ -7,7 +7,7 @@ Operational work plan for the high-ROI display, gaming, and desktop-polish items
 
 ---
 
-- [ ] **Batch 1: `zwlr_output_manager_v1`, `zwlr_output_power_management_v1` & Multi-Monitor Pointer Seam Polish**
+- [x] **Batch 1: `zwlr_output_manager_v1`, `zwlr_output_power_management_v1` & Multi-Monitor Pointer Seam Polish**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/output_management.rs` & `crates/leaf/src/handlers/mod.rs`:
       - Implement `zwlr_output_manager_v1` (advertise all connected output heads with modes, current mode, position, logical scale, transform, enabled state, make/model/serial; handle `test` and `apply` configuration requests atomically, returning `succeeded`/`failed`/`cancelled` and broadcasting updated serial/head state).

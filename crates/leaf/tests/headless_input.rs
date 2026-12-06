@@ -13,7 +13,7 @@ use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_button_raw, handle_pointer_motion_at,
-    handle_pointer_motion_relative, handle_pointer_scroll,
+    handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier};
@@ -2216,4 +2216,61 @@ fn confined_pointer_clamps_coordinates_to_region_and_releases_on_focus_change() 
     ));
     handle_pointer_motion_at(comp.state_mut(), center_b, ts(50));
     assert_eq!(comp.state().pointer.location, center_b);
+}
+
+#[test]
+fn cross_monitor_pointer_seam_clamping_across_mismatched_outputs() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    // DP-1: 4K @ 2.0x -> logical 1920x1080 at (0, 0)
+    // eDP-1: 2256x1504 @ 1.5x -> logical 1504x1003 at (1920, 0)
+    let dp1 = comp.add_output("DP-1", (3840, 2160), 2.0, (0, 0));
+    let edp1 = comp.add_output("eDP-1", (2256, 1504), 1.5, (1920, 0));
+
+    // Place pointer in the lower-right corner of DP-1 (below eDP-1's bottom edge y=1003).
+    handle_pointer_motion_at(comp.state_mut(), Point::from((1915.0, 1050.0)), ts(10));
+    assert_eq!(comp.state().pointer.location, Point::from((1915.0, 1050.0)));
+    assert_eq!(
+        monitor_at(comp.state(), comp.state().pointer.location),
+        Some(dp1)
+    );
+
+    // Move right across the mismatched seam: pointer should smoothly project onto eDP-1's
+    // bottom edge (1935, 1002) instead of catching on DP-1's corner or escaping into unmapped void.
+    handle_pointer_motion_relative(
+        comp.state_mut(),
+        Point::from((20.0, 0.0)),
+        Point::from((20.0, 0.0)),
+        ts(20),
+    );
+    assert_eq!(comp.state().pointer.location, Point::from((1935.0, 1002.0)));
+    assert_eq!(
+        monitor_at(comp.state(), comp.state().pointer.location),
+        Some(edp1)
+    );
+
+    // Moving straight down on eDP-1 clamps to eDP-1's bottom edge without teleporting to DP-1.
+    handle_pointer_motion_relative(
+        comp.state_mut(),
+        Point::from((0.0, 50.0)),
+        Point::from((0.0, 50.0)),
+        ts(30),
+    );
+    assert_eq!(comp.state().pointer.location, Point::from((1935.0, 1002.0)));
+    assert_eq!(
+        monitor_at(comp.state(), comp.state().pointer.location),
+        Some(edp1)
+    );
+
+    // Moving left crosses cleanly back onto DP-1.
+    handle_pointer_motion_relative(
+        comp.state_mut(),
+        Point::from((-30.0, 0.0)),
+        Point::from((-30.0, 0.0)),
+        ts(40),
+    );
+    assert_eq!(comp.state().pointer.location, Point::from((1905.0, 1002.0)));
+    assert_eq!(
+        monitor_at(comp.state(), comp.state().pointer.location),
+        Some(dp1)
+    );
 }
