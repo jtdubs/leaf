@@ -317,9 +317,34 @@ fn format_focused(focused: &FocusedSnapshot) -> String {
         .window_id
         .map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
 
-    format!(
+    let mut out = format!(
         "monitor:   {monitor}\nworkspace: {workspace}\ntarget:    {target}\nwindow:    {window}"
-    )
+    );
+    if let Some(mark) = focused.mark {
+        let mark_str = match mark.target {
+            PreselectTarget::Node(id) => {
+                format!("node {} (ws={})", id.to_ffi(), mark.workspace_id.to_ffi())
+            }
+            PreselectTarget::Slice { parent, start, end } => {
+                format!(
+                    "slice {}[{start}..{end}] (ws={})",
+                    parent.to_ffi(),
+                    mark.workspace_id.to_ffi()
+                )
+            }
+        };
+        let _ = write!(out, "\nmark:      {mark_str}");
+    }
+    if let Some(depth) = focused.navigation_depth {
+        let _ = write!(out, "\ndepth:     {depth}");
+    }
+    if let Some(edge) = focused.resize_edge {
+        let _ = write!(out, "\nresize:    {}", format_direction(edge));
+    }
+    if focused.visual_active {
+        out.push_str("\nvisual:    active");
+    }
+    out
 }
 
 fn format_rules(rules: &RulesSnapshot) -> String {

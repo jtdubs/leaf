@@ -156,6 +156,12 @@ mod tests {
             ShellAction::EnterMode {
                 name: "preselect".to_string(),
             },
+            ShellAction::LatchNormal,
+            ShellAction::StepBackMode,
+            ShellAction::Core(CoreAction::ToggleMark),
+            ShellAction::Core(CoreAction::OpenReceptacle {
+                direction: Direction::North,
+            }),
             ShellAction::OutputEnable {
                 name: "eDP-1".to_string(),
             },
@@ -283,6 +289,33 @@ mod tests {
         );
         assert!(!bad_ws.is_ok());
         assert!(bad_ws.error.unwrap().contains("nonexistent"));
+
+        // Verify interaction-model fields populate and roundtrip in FocusedSnapshot & WorkspaceSnapshot.
+        let mut interactive = state.clone();
+        interactive.apply(CoreAction::ToggleMark).unwrap();
+        interactive.apply(CoreAction::VisualStart).unwrap();
+        interactive.apply(CoreAction::ResizeAutoEdge).unwrap();
+        let focused_resp = execute_query(&interactive, &Query::Focused);
+        let line = encode_line(&focused_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&line).unwrap(), focused_resp);
+        let Some(ResponseData::Focused(focused)) = focused_resp.data else {
+            panic!("expected focused response");
+        };
+        assert!(focused.mark.is_some());
+        assert!(focused.visual_active);
+        assert!(focused.resize_edge.is_some());
+        assert_eq!(focused.navigation_depth, None);
+
+        interactive
+            .apply(CoreAction::Focus {
+                direction: FocusDirection::Parent,
+            })
+            .unwrap();
+        let ws_resp = execute_query(&interactive, &Query::Workspaces);
+        let Some(ResponseData::Workspaces(workspaces)) = ws_resp.data else {
+            panic!("expected workspaces response");
+        };
+        assert_eq!(workspaces[0].navigation_depth, Some(0));
     }
 
     #[test]

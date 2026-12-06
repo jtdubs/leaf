@@ -19,8 +19,12 @@ pub enum ShellAction {
     ReloadConfig,
     /// Gracefully exit the compositor session.
     Exit,
-    /// Switch the keybinding engine to a named mode (e.g. `"default"`, `"preselect"`).
+    /// Switch the keybinding engine to a named mode (e.g. `"default"`, `"normal"`, `"visual"`, `"resize"`).
     EnterMode { name: String },
+    /// Latch Quasi-Normal into hands-free Latched Normal mode, preserving selection, depth, submode, and mark.
+    LatchNormal,
+    /// Step back one level in the mode stack (`visual`/`resize` -> `normal` -> `default`).
+    StepBackMode,
     /// Enable a named output (e.g. `"eDP-1"` on lid open).
     OutputEnable { name: String },
     /// Disable a named output (e.g. `"eDP-1"` on lid close).

@@ -24,7 +24,9 @@ pub use validate::{
 mod tests {
     use std::path::PathBuf;
 
-    use leaf_core::{AutomaticScheme, CoreAction, Direction, FocusDirection, Point, WindowType};
+    use leaf_core::{
+        AutomaticScheme, CoreAction, Direction, FocusDirection, LayoutSelection, Point, WindowType,
+    };
     use leaf_ipc::ShellAction;
     use miette::Report;
 
@@ -119,6 +121,10 @@ mod tests {
         assert_eq!(rules[0].action.floating, Some(true));
         assert_eq!(rules[1].matcher.window_type, Some(WindowType::Dialog));
 
+        // Quasi-mode config
+        assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
+        assert_eq!(cfg.general.quasi_mode, "normal");
+
         // Modes & binds
         let default_mode = cfg.default_mode().unwrap();
         assert!(!default_mode.one_shot);
@@ -127,29 +133,58 @@ mod tests {
                 && b.allow_when_locked
                 && matches!(&b.action, ShellAction::Spawn { argv } if argv.len() == 3)
         }));
-        assert!(default_mode.binds.iter().any(|b| {
-            b.chord.raw == "Mod4+h"
+
+        let normal_mode = cfg.modes.get("normal").unwrap();
+        assert!(!normal_mode.one_shot);
+        assert!(normal_mode.binds.iter().any(|b| {
+            b.chord.key == "h"
                 && b.action
                     == ShellAction::Core(CoreAction::Focus {
                         direction: FocusDirection::West,
                     })
         }));
-
-        let preselect_mode = cfg.modes.get("preselect").unwrap();
-        assert!(!preselect_mode.one_shot);
-        assert!(preselect_mode.binds.iter().any(|b| {
-            b.chord.key == "h"
+        assert!(normal_mode.binds.iter().any(|b| {
+            b.chord.key == "m" && b.action == ShellAction::Core(CoreAction::MoveMarkToFocused)
+        }));
+        assert!(normal_mode.binds.iter().any(|b| {
+            b.chord.key == "z"
                 && b.action
-                    == ShellAction::Core(CoreAction::Preselect {
-                        direction: Direction::West,
-                        ratio: Some(0.4),
-                        target: None,
+                    == ShellAction::Core(CoreAction::SetLayout {
+                        selection: LayoutSelection::Toggle,
+                    })
+        }));
+        assert!(normal_mode.binds.iter().any(|b| {
+            b.chord.key == "F11"
+                && b.action == ShellAction::Core(CoreAction::ToggleFullscreen { target: None })
+        }));
+
+        let visual_mode = cfg.modes.get("visual").unwrap();
+        assert!(visual_mode.binds.iter().any(|b| {
+            b.chord.key == "l"
+                && b.action
+                    == ShellAction::Core(CoreAction::VisualMove {
+                        direction: Direction::East,
                     })
         }));
 
-        let leader_mode = cfg.modes.get("leader").unwrap();
-        assert!(leader_mode.one_shot);
-        assert_eq!(leader_mode.binds.len(), 4);
+        let resize_mode = cfg.modes.get("resize").unwrap();
+        assert!(resize_mode.binds.iter().any(|b| {
+            b.chord.key == "l"
+                && b.chord.modifiers.is_empty()
+                && b.action
+                    == ShellAction::Core(CoreAction::ResizeSelectEdge {
+                        direction: Direction::East,
+                    })
+        }));
+        assert!(resize_mode.binds.iter().any(|b| {
+            b.chord.key == "l"
+                && b.chord.modifiers == vec![Modifier::Shift]
+                && b.action
+                    == ShellAction::Core(CoreAction::ResizePushEdge {
+                        direction: Direction::East,
+                        delta_px: 40,
+                    })
+        }));
     }
 
     #[test]
@@ -236,5 +271,24 @@ mod tests {
         assert_eq!(chord.key, "Return");
         assert!(KeyChord::parse("Bogus+a").is_err());
         assert!(KeyChord::parse("Mod4+").is_err());
+    }
+
+    #[test]
+    fn quasi_mode_validation_rejects_unknown_mode() {
+        let bad_cfg = r#"
+            general {
+                quasi-modifier "Mod4"
+                quasi-mode "does-not-exist"
+            }
+        "#;
+        let err = parse_and_validate("quasi.kdl", bad_cfg).unwrap_err();
+        let ConfigError::Validation { errors, .. } = err else {
+            panic!("expected validation error, got {err:?}");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains("quasi-mode references unknown mode"))
+        );
     }
 }

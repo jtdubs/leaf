@@ -1,8 +1,11 @@
-// Realistic daily-driver configuration for `leaf` (desktop 4K + HiDPI laptop).
+// Realistic daily-driver configuration for `leaf` (desktop 4K + HiDPI laptop)
+// showcasing the `Mod4` quasi-mode + latched Normal/Visual/Resize interaction model.
 
 general {
     focus-follows-mouse #false
     floating-modifier "Mod4"
+    quasi-modifier "Mod4"
+    quasi-mode "normal"
     automatic-scheme "longest-side"
     smart-borders #true
     smart-gaps #true
@@ -17,6 +20,11 @@ theme {
     focused-inactive-border "#161920"
     unfocused-border "#161920"
     preselect-color "#4C566A80"
+    mark-border "#EBCB8B"
+    resize-edge-color "#88C0D0"
+    mode-normal-border "#81A1C1"
+    mode-visual-border "#B48EAD"
+    mode-resize-border "#D08770"
 }
 
 input {
@@ -69,61 +77,103 @@ window-rule {
     floating #true
 }
 
+// Passthrough ("default") bindings: locked-screen media keys & explicit chords.
 binds {
-    Mod4+Return  { spawn "alacritty" }
-    Mod4+w       { close-window }
-    Mod4+f       { toggle-fullscreen }
-    Mod4+m       { toggle-monocle }
-    Mod4+Shift+t { toggle-floating }
-    Mod4+t       { focus-layer-toggle }
-    Mod4+Shift+c { reload-config }
-
-    // Spatial & tree navigation
-    Mod4+h { focus-direction "west" }
-    Mod4+j { focus-direction "south" }
-    Mod4+k { focus-direction "north" }
-    Mod4+l { focus-direction "east" }
-    Mod4+a { focus-parent }
-    Mod4+Shift+a { focus-child }
-    Mod4+Alt+h { select-extend "west" }
-    Mod4+Alt+j { select-extend "south" }
-    Mod4+Alt+k { select-extend "north" }
-    Mod4+Alt+l { select-extend "east" }
-    Mod4+Alt+Space { select-shrink }
-
-    // Preselection
-    Mod4+Ctrl+h { preselect "west" }
-    Mod4+Ctrl+j { preselect "south" }
-    Mod4+Ctrl+k { preselect "north" }
-    Mod4+Ctrl+l { preselect "east" }
-    Mod4+Ctrl+Space { preselect-cancel }
-
-    // Workspaces
-    Mod4+1 { workspace "1" }
-    Mod4+Shift+1 { move-to-workspace "1" }
-    Mod4+2 { workspace "2" }
-    Mod4+Shift+2 { move-to-workspace "2" }
-
-    // Modal & one-shot leader entry
-    Mod4+p { enter-mode "preselect" }
-    Mod4+Space { enter-mode "leader" }
-
-    // Locked-screen media / brightness / screenshot keys
     XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
     XF86AudioLowerVolume allow-when-locked=#true { spawn "sh" "-c" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
 }
 
-mode "preselect" {
-    h { preselect "west" ratio=0.4 }
-    j { preselect "south" }
-    k { preselect "north" }
-    l { preselect "east" }
-    Escape { enter-mode "default" }
+// Normal mode (active while holding `Mod4` in Quasi-Normal, or hands-free after `Mod4+Escape`).
+mode "normal" {
+    // Navigate
+    h { focus-direction "west" }
+    j { focus-direction "south" }
+    k { focus-direction "north" }
+    l { focus-direction "east" }
+    u { focus-parent }
+    d { focus-child }
+    Tab { focus-mru }
+
+    // Select & Mark
+    v { enter-mode "visual" }
+    Space { toggle-mark }
+
+    // Open Splits (Receptacles)
+    i { open-receptacle "west" }
+    a { open-receptacle "east" }
+    Shift+o { open-receptacle "north" }
+    o { open-receptacle "south" }
+
+    // Structure
+    s { swap-mark }
+    m { move-mark }
+    r { rotate 90 }
+    equal { equalize }
+
+    // Resize submode
+    Shift+r { enter-mode "resize" }
+
+    // Window & Layer controls
+    x { close-window }
+    F11 { toggle-fullscreen }
+    z { toggle-monocle }
+    t { focus-layer-toggle }
+    Shift+t { toggle-floating }
+
+    // Workspaces
+    "1" { workspace "1" }
+    Shift+1 { move-to-workspace "1" }
+    "2" { workspace "2" }
+    Shift+2 { move-to-workspace "2" }
+    "3" { workspace "3" }
+    Shift+3 { move-to-workspace "3" }
+    "4" { workspace "4" }
+    Shift+4 { move-to-workspace "4" }
+    "5" { workspace "5" }
+    Shift+5 { move-to-workspace "5" }
+    "6" { workspace "6" }
+    Shift+6 { move-to-workspace "6" }
+    "7" { workspace "7" }
+    Shift+7 { move-to-workspace "7" }
+    "8" { workspace "8" }
+    Shift+8 { move-to-workspace "8" }
+    "9" { workspace "9" }
+    Shift+9 { move-to-workspace "9" }
+
+    // Launch & Session
+    Return { spawn "alacritty" }
+    Shift+c { reload-config }
+
+    // Mode escape hatch (latches from Quasi-Normal; exits from Latched Normal)
+    Escape { step-back-mode }
 }
 
-mode "leader" one-shot=#true {
-    r { insert-receptacle }
-    b { balance }
-    e { equalize }
-    Escape { enter-mode "default" }
+// Visual slice selection mode (strictly constrained to `parent.axis`).
+mode "visual" {
+    h { visual-move "west" }
+    j { visual-move "south" }
+    k { visual-move "north" }
+    l { visual-move "east" }
+    Space { toggle-mark }
+    i { open-receptacle "west" }
+    a { open-receptacle "east" }
+    Shift+o { open-receptacle "north" }
+    o { open-receptacle "south" }
+    s { swap-mark }
+    r { rotate 90 }
+    equal { equalize }
+    Escape { step-back-mode }
+}
+
+// Resize edge mode (`h/j/k/l` select edge; `H/J/K/L` push edge in literal direction).
+mode "resize" {
+    h { resize-select-edge "west" }
+    j { resize-select-edge "south" }
+    k { resize-select-edge "north" }
+    l { resize-select-edge "east" }
+    Shift+h { resize-push-edge "west" 40 }
+    Shift+j { resize-push-edge "south" 40 }
+    Shift+k { resize-push-edge "north" 40 }
+    Shift+l { resize-push-edge "east" 40 }
+    Escape { step-back-mode }
 }

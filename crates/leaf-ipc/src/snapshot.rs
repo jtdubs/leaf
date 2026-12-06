@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use leaf_core::{
-    FocusTarget, LayoutMode, LeafContent, MonitorId, NodeId, NodeKind, Preselect, PreselectTarget,
-    Rect, SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule, WorkspaceId, layout,
-    tree,
+    Direction, FocusTarget, LayoutMode, LeafContent, Mark, MonitorId, NodeId, NodeKind, Preselect,
+    PreselectTarget, Rect, SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule,
+    WorkspaceId, layout, tree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,9 @@ pub struct WorkspaceSnapshot {
     pub tiled_count: usize,
     pub floating_count: usize,
     pub fullscreen: Option<WindowId>,
+    pub navigation_depth: Option<usize>,
+    pub resize_edge: Option<Direction>,
+    pub visual_active: bool,
 }
 
 /// Snapshot of a managed window.
@@ -115,6 +118,10 @@ pub struct FocusedSnapshot {
     pub workspace_name: Option<String>,
     pub target: Option<FocusTarget>,
     pub window_id: Option<WindowId>,
+    pub mark: Option<Mark>,
+    pub navigation_depth: Option<usize>,
+    pub resize_edge: Option<Direction>,
+    pub visual_active: bool,
 }
 
 /// Snapshot of configured static rules and active ephemeral one-shot rules.
@@ -185,6 +192,9 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
                 tiled_count,
                 floating_count,
                 fullscreen: ws.fullscreen,
+                navigation_depth: ws.navigation_depth,
+                resize_edge: ws.resize_edge,
+                visual_active: ws.visual_anchor.is_some(),
             })
         })
         .collect()
@@ -348,6 +358,9 @@ pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
     let workspace_name = workspace.map(|ws| ws.name.clone());
     let target = workspace.and_then(|ws| ws.focused_target);
     let window_id = state.derived_focused_window();
+    let navigation_depth = workspace.and_then(|ws| ws.navigation_depth);
+    let resize_edge = workspace.and_then(|ws| ws.resize_edge);
+    let visual_active = workspace.is_some_and(|ws| ws.visual_anchor.is_some());
 
     FocusedSnapshot {
         monitor_id,
@@ -356,6 +369,10 @@ pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
         workspace_name,
         target,
         window_id,
+        mark: state.mark,
+        navigation_depth,
+        resize_edge,
+        visual_active,
     }
 }
 

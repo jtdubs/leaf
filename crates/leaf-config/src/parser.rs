@@ -187,6 +187,29 @@ fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &mut ParseCtx
                     }
                 }
             }
+            "quasi-modifier" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    if s.eq_ignore_ascii_case("none") {
+                        general.quasi_modifier = None;
+                    } else {
+                        match Modifier::parse(s) {
+                            Some(m) => general.quasi_modifier = Some(m),
+                            None => ctx.error_with_help(
+                                format!("unknown quasi-modifier '{s}'"),
+                                "unknown modifier",
+                                span,
+                                "expected one of: Mod4, Super, Logo, Mod1, Alt, Ctrl, Control, Shift, or none",
+                            ),
+                        }
+                    }
+                }
+            }
+            "quasi-mode" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    general.quasi_mode = s.to_string();
+                    ctx.spans.quasi_mode = Some(span);
+                }
+            }
             "automatic-scheme" => {
                 if let Some((s, span)) = expect_single_str(child, ctx) {
                     match s {
@@ -275,6 +298,31 @@ fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
             "preselect-color" => {
                 if let Some(c) = expect_single_color(child, ctx) {
                     theme.preselect_color = c;
+                }
+            }
+            "mark-border" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.mark_border = c;
+                }
+            }
+            "resize-edge-color" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.resize_edge_color = c;
+                }
+            }
+            "mode-normal-border" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.mode_normal_border = c;
+                }
+            }
+            "mode-visual-border" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.mode_visual_border = c;
+                }
+            }
+            "mode-resize-border" => {
+                if let Some(c) = expect_single_color(child, ctx) {
+                    theme.mode_resize_border = c;
                 }
             }
             other => {
@@ -1229,6 +1277,121 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                     None
                 }
             }
+        }
+        "toggle-mark" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::ToggleMark))
+        }
+        "clear-mark" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::ClearMark))
+        }
+        "swap-mark" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::SwapWithMark))
+        }
+        "move-mark" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::MoveMarkToFocused))
+        }
+        "open-receptacle" => {
+            let (s, span) = expect_single_str(node, ctx)?;
+            let Some(direction) = parse_direction(s) else {
+                ctx.error_with_help(
+                    format!("unknown open-receptacle direction '{s}'"),
+                    "invalid direction",
+                    span,
+                    "expected \"west\", \"south\", \"north\", or \"east\"",
+                );
+                return None;
+            };
+            Some(ShellAction::Core(CoreAction::OpenReceptacle { direction }))
+        }
+        "collapse-to-leaf" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::CollapseToLeaf))
+        }
+        "focus-mru" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::FocusMru))
+        }
+        "visual-start" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::VisualStart))
+        }
+        "visual-move" => {
+            let (s, span) = expect_single_str(node, ctx)?;
+            let Some(direction) = parse_direction(s) else {
+                ctx.error_with_help(
+                    format!("unknown visual-move direction '{s}'"),
+                    "invalid direction",
+                    span,
+                    "expected \"west\", \"south\", \"north\", or \"east\"",
+                );
+                return None;
+            };
+            Some(ShellAction::Core(CoreAction::VisualMove { direction }))
+        }
+        "visual-exit" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::VisualExit))
+        }
+        "resize-auto-edge" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::ResizeAutoEdge))
+        }
+        "resize-select-edge" => {
+            let (s, span) = expect_single_str(node, ctx)?;
+            let Some(direction) = parse_direction(s) else {
+                ctx.error_with_help(
+                    format!("unknown resize-select-edge direction '{s}'"),
+                    "invalid direction",
+                    span,
+                    "expected \"west\", \"south\", \"north\", or \"east\"",
+                );
+                return None;
+            };
+            Some(ShellAction::Core(CoreAction::ResizeSelectEdge {
+                direction,
+            }))
+        }
+        "resize-push-edge" => {
+            let entries = positional_entries(node, ctx);
+            if entries.len() != 2 {
+                ctx.error(
+                    "`resize-push-edge` expects 2 arguments: <direction> <delta_px>",
+                    "expected direction and pixel delta",
+                    node.span(),
+                );
+                return None;
+            }
+            let dir_str = entry_as_str(entries[0], ctx)?;
+            let Some(direction) = parse_direction(dir_str) else {
+                ctx.error_with_help(
+                    format!("unknown resize-push-edge direction '{dir_str}'"),
+                    "invalid direction",
+                    entries[0].span(),
+                    "expected \"west\", \"south\", \"north\", or \"east\"",
+                );
+                return None;
+            };
+            let delta_px = entry_as_i32(entries[1], ctx)?;
+            Some(ShellAction::Core(CoreAction::ResizePushEdge {
+                direction,
+                delta_px,
+            }))
+        }
+        "resize-exit" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::Core(CoreAction::ResizeExit))
+        }
+        "latch-normal" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::LatchNormal)
+        }
+        "step-back-mode" => {
+            expect_no_args(node, ctx);
+            Some(ShellAction::StepBackMode)
         }
         other => {
             ctx.error(

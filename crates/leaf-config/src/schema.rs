@@ -183,6 +183,10 @@ pub struct ModeConfig {
 pub struct GeneralConfig {
     pub focus_follows_mouse: bool,
     pub floating_modifier: Modifier,
+    /// Optional modifier that activates [`quasi_mode`](Self::quasi_mode) while held (`None` disables quasi-mode).
+    pub quasi_modifier: Option<Modifier>,
+    /// Named mode entered while [`quasi_modifier`](Self::quasi_modifier) is held (defaults to `"normal"`).
+    pub quasi_mode: String,
     pub automatic_scheme: AutomaticScheme,
     pub smart_borders: bool,
     pub smart_gaps: bool,
@@ -197,6 +201,8 @@ impl Default for GeneralConfig {
         Self {
             focus_follows_mouse: false,
             floating_modifier: Modifier::Super,
+            quasi_modifier: None,
+            quasi_mode: "normal".to_string(),
             automatic_scheme: AutomaticScheme::LongestSide,
             smart_borders: true,
             smart_gaps: true,
@@ -208,7 +214,7 @@ impl Default for GeneralConfig {
     }
 }
 
-/// Minimalist border & preselection overlay styling.
+/// Minimalist border, preselection, and interaction-model overlay styling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeConfig {
     pub border_width: i32,
@@ -216,6 +222,16 @@ pub struct ThemeConfig {
     pub focused_inactive_border: Color,
     pub unfocused_border: Color,
     pub preselect_color: Color,
+    /// High-contrast border color for the persistent `Mark` (visible even in Passthrough).
+    pub mark_border: Color,
+    /// Bright highlight color for the grabbed edge in Resize mode.
+    pub resize_edge_color: Color,
+    /// Accent border color when Normal / Quasi-Normal mode is active.
+    pub mode_normal_border: Color,
+    /// Accent border color when Visual slice mode is active.
+    pub mode_visual_border: Color,
+    /// Accent border color when Resize edge mode is active.
+    pub mode_resize_border: Color,
 }
 
 impl Default for ThemeConfig {
@@ -226,6 +242,11 @@ impl Default for ThemeConfig {
             focused_inactive_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
             unfocused_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
             preselect_color: Color::from_rgba(0x4C, 0x56, 0x6A, 0x80),
+            mark_border: Color::from_rgba(0xEB, 0xCB, 0x8B, 0xFF),
+            resize_edge_color: Color::from_rgba(0x88, 0xC0, 0xD0, 0xFF),
+            mode_normal_border: Color::from_rgba(0x81, 0xA1, 0xC1, 0xFF),
+            mode_visual_border: Color::from_rgba(0xB4, 0x8E, 0xAD, 0xFF),
+            mode_resize_border: Color::from_rgba(0xD0, 0x87, 0x70, 0xFF),
         }
     }
 }

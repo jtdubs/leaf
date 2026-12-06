@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [interaction-model-plan.md](interaction-model-plan.md) | Modal + `Mod4` quasi-mode interaction model, sticky-depth tree nav, unified mouse & visual overlays | Active (1/3 batches) |
+| [interaction-model-plan.md](interaction-model-plan.md) | Modal + `Mod4` quasi-mode interaction model, sticky-depth tree nav, unified mouse & visual overlays | Active (2/3 batches) |

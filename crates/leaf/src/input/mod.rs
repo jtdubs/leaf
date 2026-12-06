@@ -7,7 +7,7 @@ pub mod pointer;
 use std::path::Path;
 use std::process::Command;
 
-use leaf_core::MonitorId;
+use leaf_core::{CoreAction, MonitorId};
 use leaf_ipc::ShellAction;
 use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, SwitchToggleEvent};
 use tracing::{info, warn};
@@ -27,6 +27,18 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
                 return Err(format!("unknown keybinding mode '{name}'"));
             }
             state.set_keybind_mode(name);
+            Ok(())
+        }
+        ShellAction::LatchNormal => {
+            let normal = state.config.general.quasi_mode.clone();
+            if normal == keybinds::DEFAULT_MODE || state.config.modes.contains_key(&normal) {
+                state.set_keybind_mode(normal);
+            }
+            Ok(())
+        }
+        ShellAction::StepBackMode => {
+            state.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
+            let _ = state.apply_core_action(CoreAction::CollapseToLeaf);
             Ok(())
         }
         ShellAction::Exit => {

@@ -89,6 +89,7 @@ impl ValidationIssue {
 pub struct SpanTable {
     pub inner_gap: Option<SourceSpan>,
     pub outer_gap: Option<SourceSpan>,
+    pub quasi_mode: Option<SourceSpan>,
     pub default_floating_size: Option<SourceSpan>,
     pub border_width: Option<SourceSpan>,
     pub repeat_delay: Option<SourceSpan>,
@@ -380,6 +381,24 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 None,
             ));
         }
+    }
+
+    if config.general.quasi_modifier.is_some()
+        && config.general.quasi_mode != "default"
+        && !config.modes.contains_key(&config.general.quasi_mode)
+    {
+        issues.push(ValidationIssue::new(
+            format!(
+                "quasi-mode references unknown mode '{}'",
+                config.general.quasi_mode
+            ),
+            "unknown quasi-mode",
+            spans.quasi_mode.unwrap_or(fallback_span),
+            Some(
+                "define a matching `mode \"...\" { ... }` block or set `quasi-modifier \"none\"`"
+                    .to_string(),
+            ),
+        ));
     }
 
     // Fallback action scan for any category not populated in `SpanTable` (e.g. programmatic configs).

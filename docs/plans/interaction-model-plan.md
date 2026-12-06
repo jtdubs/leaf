@@ -23,7 +23,7 @@ Batches are ordered topologically along crate boundaries (`leaf-core` → `leaf-
   - **Verification Tier**: `Tier 1: Host` (`just presubmit`, including `proptest` invariants covering mark repair, sticky-depth symmetry, visual slice canonicalization, and marquee LCA).
   - **Suggested Worktree Name**: `.worktrees/core-interaction-model`
 
-- [ ] **Batch 2: IPC Protocol, KDL Config Schema & `leafctl` CLI Wiring**
+- [x] **Batch 2: IPC Protocol, KDL Config Schema & `leafctl` CLI Wiring**
   - **Scope & Primary Files**:
     - `crates/leaf-ipc/src/action.rs`, `protocol.rs`, `snapshot.rs`
     - `crates/leaf-config/src/schema.rs`, `parser.rs`, `validate.rs`, `tests/fixtures/daily-driver.kdl`

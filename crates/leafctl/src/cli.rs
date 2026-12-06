@@ -133,12 +133,38 @@ pub enum NodeCommand {
     },
     /// Insert an empty receptacle at the focused target / preselection.
     InsertReceptacle,
+    /// Open a new focused empty receptacle on the given side of the current selection.
+    OpenReceptacle { direction: DirectionArg },
     /// Remove all empty receptacles on the active workspace.
     KillReceptacles,
-    /// Swap the target node with another node.
-    Swap { target: SwapTargetArg },
-    /// Move the target node in a cardinal direction.
-    Move { direction: DirectionArg },
+    /// Toggle persistent mark on the focused selection (or clear any mark with `--clear`).
+    Mark {
+        /// Clear any active mark unconditionally.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Swap the target node with another node (or with the persistent mark via `--mark`).
+    Swap {
+        /// Swap target (`west|south|north|east|biggest|last`). Required unless `--mark` is passed.
+        #[arg(conflicts_with = "mark", required_unless_present = "mark")]
+        target: Option<SwapTargetArg>,
+        /// Swap the focused selection with the persistent mark (consuming the mark).
+        #[arg(long)]
+        mark: bool,
+    },
+    /// Move the target node in a cardinal direction (or move the persistent mark into the focused receptacle via `--mark`).
+    Move {
+        /// Direction to move (`west|south|north|east`). Required unless `--mark` is passed.
+        #[arg(conflicts_with = "mark", required_unless_present = "mark")]
+        direction: Option<DirectionArg>,
+        /// Move the persistent mark into the focused receptacle (consuming the mark).
+        #[arg(long)]
+        mark: bool,
+    },
+    /// Jump to the most recently focused other window in focus history.
+    FocusMru,
+    /// Collapse an elevated split/slice selection back to its MRU leaf (preserving mark).
+    Collapse,
     /// Rotate the target subtree clockwise by 90, 180, or 270 degrees.
     Rotate { angle: RotationAngleArg },
     /// Mirror the target subtree horizontally or vertically.
@@ -611,18 +637,58 @@ pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
             reject_selector("insert-receptacle")?;
             CoreAction::InsertReceptacle
         }
+        NodeCommand::OpenReceptacle { direction } => {
+            reject_selector("open-receptacle")?;
+            CoreAction::OpenReceptacle {
+                direction: direction.into(),
+            }
+        }
         NodeCommand::KillReceptacles => {
             reject_selector("kill-receptacles")?;
             CoreAction::KillReceptacles
         }
-        NodeCommand::Swap { target } => CoreAction::Swap {
-            target: target.into(),
-            source: selector,
-        },
-        NodeCommand::Move { direction } => CoreAction::Move {
-            direction: direction.into(),
-            target: selector,
-        },
+        NodeCommand::Mark { clear } => {
+            reject_selector("mark")?;
+            if clear {
+                CoreAction::ClearMark
+            } else {
+                CoreAction::ToggleMark
+            }
+        }
+        NodeCommand::Swap { target, mark } => {
+            if mark {
+                reject_selector("swap --mark")?;
+                CoreAction::SwapWithMark
+            } else {
+                let target = target
+                    .ok_or_else(|| "swap requires a target direction or --mark".to_string())?;
+                CoreAction::Swap {
+                    target: target.into(),
+                    source: selector,
+                }
+            }
+        }
+        NodeCommand::Move { direction, mark } => {
+            if mark {
+                reject_selector("move --mark")?;
+                CoreAction::MoveMarkToFocused
+            } else {
+                let direction =
+                    direction.ok_or_else(|| "move requires a direction or --mark".to_string())?;
+                CoreAction::Move {
+                    direction: direction.into(),
+                    target: selector,
+                }
+            }
+        }
+        NodeCommand::FocusMru => {
+            reject_selector("focus-mru")?;
+            CoreAction::FocusMru
+        }
+        NodeCommand::Collapse => {
+            reject_selector("collapse")?;
+            CoreAction::CollapseToLeaf
+        }
         NodeCommand::Rotate { angle } => CoreAction::Rotate {
             angle: angle.into(),
             target: selector,
@@ -912,5 +978,49 @@ mod tests {
                 }
             }) if w == "3" && p == Path::new("/tmp/layout.json")
         ));
+    }
+
+    #[test]
+    fn parse_interaction_model_node_commands() {
+        let cases: &[(&[&str], CoreAction)] = &[
+            (&["leafctl", "node", "mark"], CoreAction::ToggleMark),
+            (
+                &["leafctl", "node", "mark", "--clear"],
+                CoreAction::ClearMark,
+            ),
+            (
+                &["leafctl", "node", "open-receptacle", "north"],
+                CoreAction::OpenReceptacle {
+                    direction: Direction::North,
+                },
+            ),
+            (
+                &["leafctl", "node", "swap", "--mark"],
+                CoreAction::SwapWithMark,
+            ),
+            (
+                &["leafctl", "node", "move", "--mark"],
+                CoreAction::MoveMarkToFocused,
+            ),
+            (&["leafctl", "node", "focus-mru"], CoreAction::FocusMru),
+            (&["leafctl", "node", "collapse"], CoreAction::CollapseToLeaf),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).expect("parse interaction command");
+            let Command::Node(args) = cli.command else {
+                panic!("expected node command for {argv:?}");
+            };
+            assert_eq!(
+                request_from_node(args).unwrap(),
+                Request::Action(ShellAction::Core(expected.clone()))
+            );
+        }
+
+        // Passing both direction and --mark, or neither, should be rejected by clap.
+        assert!(Cli::try_parse_from(["leafctl", "node", "swap", "west", "--mark"]).is_err());
+        assert!(Cli::try_parse_from(["leafctl", "node", "move", "east", "--mark"]).is_err());
+        assert!(Cli::try_parse_from(["leafctl", "node", "swap"]).is_err());
+        assert!(Cli::try_parse_from(["leafctl", "node", "move"]).is_err());
     }
 }
