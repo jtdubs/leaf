@@ -1,13 +1,13 @@
 //! `xdg-shell` (`xdg_toplevel`, `xdg_popup`) and `zxdg_decoration_manager_v1` handlers.
 
-use leaf_core::{CoreAction, CoreEvent, NodeSelector, WindowMeta, WindowType};
+use leaf_core::{CoreAction, CoreEvent, Effect, NodeSelector, WindowMeta, WindowType};
 use smithay::desktop::{self, PopupKind};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -19,6 +19,17 @@ use tracing::warn;
 use crate::handlers::pointer_constraints;
 use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingToplevel};
+
+/// Buffer state committed on a `wl_surface.commit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferCommit {
+    /// No buffer attachment change in this commit.
+    None,
+    /// A new non-null buffer was attached and committed.
+    NewBuffer,
+    /// A null buffer (`BufferAssignment::Removed`) was attached and committed.
+    Removed,
+}
 
 impl XdgShellHandler for LeafState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -32,6 +43,7 @@ impl XdgShellHandler for LeafState {
             PendingToplevel {
                 surface,
                 core_window_id: None,
+                initial_fullscreen: false,
             },
         );
     }
@@ -90,9 +102,11 @@ impl XdgShellHandler for LeafState {
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        // TODO(phase1): Record fullscreen requests that arrive before the initial commit so
-        // they take effect once `on_window_pending` registers the window.
-        let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+        let surface_id = surface.wl_surface().id();
+        let Some(&win_id) = self.surface_to_window.get(&surface_id) else {
+            if let Some(pending) = self.pending_toplevels.get_mut(&surface_id) {
+                pending.initial_fullscreen = true;
+            }
             return;
         };
         let already_fs = self
@@ -109,7 +123,11 @@ impl XdgShellHandler for LeafState {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+        let surface_id = surface.wl_surface().id();
+        let Some(&win_id) = self.surface_to_window.get(&surface_id) else {
+            if let Some(pending) = self.pending_toplevels.get_mut(&surface_id) {
+                pending.initial_fullscreen = false;
+            }
             return;
         };
         let is_fs = self
@@ -173,50 +191,101 @@ impl XdgDecorationHandler for LeafState {
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
-/// Handle `wl_surface.commit` for pending `xdg_toplevel`s (two-stage lifecycle) and `xdg_popup`s.
+/// Handle `wl_surface.commit` for pending/mapped `xdg_toplevel`s (two-stage lifecycle +
+/// null-buffer unmap) and `xdg_popup`s.
 pub fn handle_surface_commit(
     state: &mut LeafState,
     surface: &WlSurface,
-    committed_new_buffer: bool,
+    buffer_commit: BufferCommit,
 ) {
     let surface_id = surface.id();
 
-    if let Some((toplevel, existing_win_id)) = state
+    if let Some((toplevel, existing_win_id, want_initial_fs)) = state
         .pending_toplevels
         .get(&surface_id)
-        .map(|p| (p.surface.clone(), p.core_window_id))
+        .map(|p| (p.surface.clone(), p.core_window_id, p.initial_fullscreen))
     {
-        // Stage 1: Initial empty commit -> register Pending window and send initial configure.
+        // Stage 1: Initial empty commit (or re-map commit) -> register Pending window and send
+        // initial configure.
         let win_id = if let Some(win_id) = existing_win_id {
             win_id
         } else {
+            let is_remap = toplevel.is_initial_configure_sent();
             let meta = extract_window_meta(state, &toplevel);
-            let (win_id, effects) = state.core.on_window_pending(meta);
+            let (win_id, mut effects) = state.core.on_window_pending(meta);
             if let Some(pending) = state.pending_toplevels.get_mut(&surface_id) {
                 pending.core_window_id = Some(win_id);
+                pending.initial_fullscreen = false;
             }
             state
                 .mapped_windows
                 .insert(win_id, ManagedWindow::Wayland(toplevel.clone()));
             state.surface_to_window.insert(surface_id.clone(), win_id);
+
+            if want_initial_fs {
+                let already_fs = state
+                    .core
+                    .windows
+                    .get(win_id)
+                    .and_then(|w| state.core.workspaces.get(w.workspace))
+                    .is_some_and(|ws| ws.fullscreen == Some(win_id));
+                if !already_fs
+                    && let Ok(fs_effects) = state.core.apply(CoreAction::ToggleFullscreen {
+                        target: Some(NodeSelector::Window(win_id)),
+                    })
+                {
+                    effects.retain(|e| !matches!(e, Effect::ConfigureWindow { .. }));
+                    effects.extend(fs_effects);
+                }
+            }
+
+            let configured_in_effects = effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
             state.execute_effects(effects);
-            if !toplevel.is_initial_configure_sent() {
+            if !toplevel.is_initial_configure_sent() || (is_remap && !configured_in_effects) {
                 toplevel.send_configure();
             }
             win_id
         };
 
         // Stage 2: First non-null buffer commit -> promote window to Active.
-        if committed_new_buffer {
+        if buffer_commit == BufferCommit::NewBuffer {
             state.pending_toplevels.remove(&surface_id);
             state.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
         }
         return;
     }
 
-    // TODO(phase1): Handle null-buffer unmap (`BufferAssignment::Removed`) for already-mapped
-    // toplevels so clients that unmap and re-map a surface without destroying it transition back
-    // to the pending lifecycle cleanly.
+    // Null-buffer unmap (`BufferAssignment::Removed`) for an already-mapped `xdg_toplevel`:
+    // detach from `leaf-core` without destroying the `ToplevelSurface` and return it to
+    // `pending_toplevels` so a subsequent re-map re-enters the two-stage lifecycle cleanly.
+    if buffer_commit == BufferCommit::Removed
+        && let Some(&win_id) = state.surface_to_window.get(&surface_id)
+        && matches!(
+            state.mapped_windows.get(&win_id),
+            Some(ManagedWindow::Wayland(_))
+        )
+    {
+        state.surface_to_window.remove(&surface_id);
+        let Some(ManagedWindow::Wayland(toplevel)) = state.mapped_windows.remove(&win_id) else {
+            return;
+        };
+        pointer_constraints::deactivate_constraint_for_surface(state, surface);
+        state.in_flight_configures.remove(&win_id);
+        state.coalesced_configures.remove(&win_id);
+        state.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
+        pointer::cancel_grab_if_invalidated(state);
+        state.pending_toplevels.insert(
+            surface_id,
+            PendingToplevel {
+                surface: toplevel,
+                core_window_id: None,
+                initial_fullscreen: false,
+            },
+        );
+        return;
+    }
 
     // Initial configure for `xdg_popup` on its first commit.
     if let Some(PopupKind::Xdg(popup)) = state.popups.find_popup(surface)
@@ -290,8 +359,26 @@ pub(crate) fn constrain_popup_geometry(
     });
 }
 
+/// Accumulate the toplevel-relative logical offset of `popup`'s immediate parent by walking
+/// any enclosing `xdg_popup` chain up to the root toplevel or layer surface.
+fn parent_popup_offset(state: &LeafState, popup: &PopupSurface) -> Point<i32, Logical> {
+    let mut offset = Point::from((0, 0));
+    let mut current_parent = popup.get_parent_surface();
+    for _ in 0..32 {
+        let Some(parent_surface) = current_parent else {
+            break;
+        };
+        let Some(PopupKind::Xdg(parent_popup)) = state.popups.find_popup(&parent_surface) else {
+            break;
+        };
+        offset += parent_popup.with_pending_state(|s| s.geometry.loc);
+        current_parent = parent_popup.get_parent_surface();
+    }
+    offset
+}
+
 /// Constrain an `xdg_popup` positioner against the hosting monitor's **full `geometry`**
-/// (never the parent window's narrower tiled slot).
+/// (never the parent window's narrower tiled slot), in immediate-parent coordinates.
 fn compute_popup_geometry(
     state: &LeafState,
     popup: &PopupSurface,
@@ -304,11 +391,13 @@ fn compute_popup_geometry(
     if let Some(root) = root_surface
         && let Some((mon_geom, win_rect)) = state.monitor_and_window_rect_for_surface(&root)
     {
-        // TODO(phase1-batch2): For nested popups whose immediate parent is another popup,
-        // subtract the parent popup's toplevel-relative offset so `target` is in immediate-parent
-        // coordinates.
+        let parent_offset = parent_popup_offset(state, popup);
         let target: Rectangle<i32, Logical> = Rectangle::new(
-            (mon_geom.x - win_rect.x, mon_geom.y - win_rect.y).into(),
+            (
+                mon_geom.x - win_rect.x - parent_offset.x,
+                mon_geom.y - win_rect.y - parent_offset.y,
+            )
+                .into(),
             (mon_geom.width, mon_geom.height).into(),
         );
         return positioner.get_unconstrained_geometry(target);

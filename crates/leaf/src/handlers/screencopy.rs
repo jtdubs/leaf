@@ -405,7 +405,7 @@ pub fn process_pending_screencopies(
 
 #[allow(clippy::too_many_arguments)]
 fn render_and_fulfill_group(
-    state: &LeafState,
+    state: &mut LeafState,
     renderer: &mut GlesRenderer,
     cursor_cache: &mut CursorThemeCache,
     monitor_id: MonitorId,

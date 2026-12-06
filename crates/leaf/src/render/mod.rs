@@ -4,13 +4,13 @@
 pub mod cursor;
 pub mod geometry;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
 use leaf_core::{
-    Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
-    WorkspaceId, compute_layout,
+    Direction, FocusTarget, LeafContent, MonitorId, Node, NodeId, PreselectTarget, Rect, State,
+    WindowId, WorkspaceId, compute_layout,
 };
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
@@ -44,6 +44,121 @@ smithay::backend::renderer::element::render_elements! {
     CroppedSurface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Solid = SolidColorRenderElement,
     Memory = MemoryRenderBufferRenderElement<R>,
+}
+
+/// Edge index for a 4-strip rectangular border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BorderEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+const BORDER_EDGES: [BorderEdge; 4] = [
+    BorderEdge::Top,
+    BorderEdge::Bottom,
+    BorderEdge::Left,
+    BorderEdge::Right,
+];
+
+/// Overlay category on a monitor for stable solid-element damage caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayKind {
+    SessionLock,
+    FloatingResizeEdge,
+    TiledResizeEdge,
+    MarkBorder(BorderEdge),
+    DropPreview,
+    MarqueePreview,
+    Preselect,
+    SelectedSplit,
+    FocusedReceptacle,
+}
+
+/// Stable cache key for a solid-color render element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SolidElementKey {
+    WindowBorder(WindowId, BorderEdge),
+    ReceptacleBorder(NodeId, BorderEdge),
+    Overlay(MonitorId, OverlayKind),
+}
+
+#[derive(Debug, Clone)]
+struct CachedSolidEntry {
+    id: Id,
+    commit: CommitCounter,
+    rect: Rectangle<i32, Physical>,
+    color_bits: [u32; 4],
+}
+
+/// Cache of stable [`Id`] + [`CommitCounter`] entries for solid-color render elements
+/// (window borders, receptacle borders, and monitor overlays).
+///
+/// Only increments an entry's [`CommitCounter`] when its physical rect or premultiplied
+/// color actually changes so Smithay's `OutputDamageTracker` sees zero damage on unchanged
+/// idle frames.
+#[derive(Debug, Default)]
+pub struct SolidElementCache {
+    entries: HashMap<SolidElementKey, CachedSolidEntry>,
+}
+
+impl SolidElementCache {
+    /// Fetch or update a cached [`SolidColorRenderElement`] for `key`.
+    pub fn element(
+        &mut self,
+        key: SolidElementKey,
+        rect: Rectangle<i32, Physical>,
+        color: Color32F,
+    ) -> SolidColorRenderElement {
+        let color_bits = [
+            color.r().to_bits(),
+            color.g().to_bits(),
+            color.b().to_bits(),
+            color.a().to_bits(),
+        ];
+        let entry = self.entries.entry(key).or_insert_with(|| CachedSolidEntry {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            rect,
+            color_bits,
+        });
+        if entry.rect != rect || entry.color_bits != color_bits {
+            entry.rect = rect;
+            entry.color_bits = color_bits;
+            entry.commit.increment();
+        }
+        SolidColorRenderElement::new(
+            entry.id.clone(),
+            rect,
+            entry.commit,
+            color,
+            Kind::Unspecified,
+        )
+    }
+
+    /// Remove all cached border entries for an unmapped window.
+    pub fn prune_window(&mut self, window_id: WindowId) {
+        self.entries.retain(
+            |key, _| !matches!(key, SolidElementKey::WindowBorder(wid, _) if *wid == window_id),
+        );
+    }
+
+    /// Remove all cached overlay entries for a removed monitor.
+    pub fn prune_monitor(&mut self, monitor_id: MonitorId) {
+        self.entries.retain(
+            |key, _| !matches!(key, SolidElementKey::Overlay(mid, _) if *mid == monitor_id),
+        );
+    }
+
+    /// Prune any entries referencing windows, nodes, or monitors no longer present in `core`.
+    pub fn prune_stale(&mut self, core: &State) {
+        self.entries.retain(|key, _| match key {
+            SolidElementKey::WindowBorder(wid, _) => core.windows.contains_key(*wid),
+            SolidElementKey::ReceptacleBorder(nid, _) => core.nodes.contains_key(*nid),
+            SolidElementKey::Overlay(mid, _) => core.monitors.contains_key(*mid),
+        });
+    }
 }
 
 /// Convert a straight-alpha [`Color`] (`#RRGGBBAA`) to Smithay's premultiplied [`Color32F`].
@@ -88,7 +203,7 @@ pub fn window_geometry_loc(surface: &WlSurface) -> Point<i32, Logical> {
 /// cursor elements (`Kind::Cursor`, topmost at index 0) when the pointer is on `monitor_id`.
 pub fn assemble_output_elements_with_cursor<R>(
     renderer: &mut R,
-    state: &LeafState,
+    state: &mut LeafState,
     monitor_id: MonitorId,
     cursor_cache: &mut CursorThemeCache,
 ) -> Vec<LeafRenderElement<R>>
@@ -105,16 +220,18 @@ where
 /// (index 0 is topmost, as required by Smithay's `OutputDamageTracker::render_output`).
 pub fn assemble_output_elements<R>(
     renderer: &mut R,
-    state: &LeafState,
+    state: &mut LeafState,
     monitor_id: MonitorId,
 ) -> Vec<LeafRenderElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
-    let Some(output) = state.outputs.get(&monitor_id) else {
+    let Some(output) = state.outputs.get(&monitor_id).cloned() else {
         return Vec::new();
     };
+
+    state.solid_elements.prune_stale(&state.core);
 
     let scale = sanitize_scale(output.current_scale().fractional_scale());
     let phys_size: Size<i32, Physical> = output.current_mode().map_or(Size::from((1, 1)), |mode| {
@@ -126,7 +243,7 @@ where
     // workspace, floating, fullscreen, and layer-shell rendering completely.
     if state.is_session_locked() {
         let mut elements: Vec<LeafRenderElement<R>> = Vec::new();
-        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+        if let Some(lock_surface) = state.lock_surface_for_output(&output) {
             let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
                 render_elements_from_surface_tree(
                     renderer,
@@ -142,12 +259,10 @@ where
         }
         // Always back the output with solid opaque black so desktop surfaces or non-black
         // clear colors can never leak through translucent or missing lock surfaces.
-        elements.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
-            Id::new(),
+        elements.push(LeafRenderElement::Solid(state.solid_elements.element(
+            SolidElementKey::Overlay(monitor_id, OverlayKind::SessionLock),
             output_phys_bounds,
-            CommitCounter::default(),
             Color32F::new(0.0, 0.0, 0.0, 1.0),
-            Kind::Unspecified,
         )));
         return elements;
     }
@@ -160,7 +275,7 @@ where
     };
 
     let output_origin = (monitor.geometry.x, monitor.geometry.y);
-
+    let monitor_workarea = monitor.workarea;
     let ws_id = monitor.active_workspace;
     let is_focused_monitor = state.core.focused_monitor == Some(monitor_id);
     let ws_focused_window = state.core.derived_focused_window_in_workspace(ws_id);
@@ -181,7 +296,7 @@ where
             .collect();
 
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
-        push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+        push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, &mut elements);
 
         // 1.5 X11 override-redirect popups/menus above fullscreen & floating windows.
         push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
@@ -221,7 +336,8 @@ where
             );
             push_window_elements(
                 renderer,
-                state,
+                &state.mapped_windows,
+                &mut state.solid_elements,
                 fl.window_id,
                 &frame,
                 output_phys_bounds,
@@ -245,7 +361,8 @@ where
         // 5. Fullscreen window surface (borderless, clipped to output bounds).
         push_window_elements(
             renderer,
-            state,
+            &state.mapped_windows,
+            &mut state.solid_elements,
             fs_wid,
             &fs_frame,
             output_phys_bounds,
@@ -255,9 +372,15 @@ where
         );
 
         // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
-        push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
-        push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
-        push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
+        push_layer_elements(renderer, &output, WlrLayer::Top, scale, &mut elements);
+        push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, &mut elements);
+        push_layer_elements(
+            renderer,
+            &output,
+            WlrLayer::Background,
+            scale,
+            &mut elements,
+        );
 
         return elements;
     }
@@ -265,9 +388,9 @@ where
     // Case B: Normal (non-fullscreen) composition.
 
     // 1. `Overlay` layer, X11 override-redirect popups/menus, and `Top` layer above workspace windows.
-    push_layer_elements(renderer, output, WlrLayer::Overlay, scale, &mut elements);
+    push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, &mut elements);
     push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
-    push_layer_elements(renderer, output, WlrLayer::Top, scale, &mut elements);
+    push_layer_elements(renderer, &output, WlrLayer::Top, scale, &mut elements);
 
     // 2. Unclipped popups for floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
@@ -284,7 +407,7 @@ where
     }
 
     // 1.5 Active Resize edge highlight bar for a focused FLOATING window (rendered above floating windows).
-    if let Some(ws) = state.core.workspaces.get(monitor.active_workspace)
+    if let Some(ws) = state.core.workspaces.get(ws_id)
         && let Some(edge) = ws.resize_edge
         && let Some(FocusTarget::Floating(wid)) = ws.focused_target
         && let Some(fl) = layout.floating.iter().find(|f| f.window_id == wid)
@@ -292,6 +415,8 @@ where
         let thickness = (state.config.theme.border_width * 2).max(4);
         let bar = resize_edge_bar_rect(fl.frame_rect, edge, thickness);
         push_solid_overlay(
+            &mut state.solid_elements,
+            SolidElementKey::Overlay(monitor_id, OverlayKind::FloatingResizeEdge),
             bar,
             output_origin,
             output_phys_bounds,
@@ -326,11 +451,19 @@ where
                 mode_overlay_bw,
                 scale,
             );
-            push_border_strips(&overlay_frame, output_phys_bounds, color, &mut elements);
+            push_border_strips(
+                &mut state.solid_elements,
+                |edge| SolidElementKey::WindowBorder(fl.window_id, edge),
+                &overlay_frame,
+                output_phys_bounds,
+                color,
+                &mut elements,
+            );
         }
         push_window_elements(
             renderer,
-            state,
+            &state.mapped_windows,
+            &mut state.solid_elements,
             fl.window_id,
             &frame,
             output_phys_bounds,
@@ -342,24 +475,25 @@ where
 
     // 2.5 Active Resize edge highlight bar for TILED targets (hidden when monocle occludes tiled splits).
     if layout.monocle_window.is_none()
-        && let Some(ws) = state.core.workspaces.get(monitor.active_workspace)
+        && let Some(ws) = state.core.workspaces.get(ws_id)
         && let Some(edge) = ws.resize_edge
         && let Some(ft) = ws.focused_target
     {
         let target_rect = match ft {
             FocusTarget::TiledNode(nid) => state
                 .core
-                .target_raw_rect(monitor.active_workspace, PreselectTarget::Node(nid)),
-            FocusTarget::TiledSlice { parent, start, end } => state.core.target_raw_rect(
-                monitor.active_workspace,
-                PreselectTarget::Slice { parent, start, end },
-            ),
+                .target_raw_rect(ws_id, PreselectTarget::Node(nid)),
+            FocusTarget::TiledSlice { parent, start, end } => state
+                .core
+                .target_raw_rect(ws_id, PreselectTarget::Slice { parent, start, end }),
             FocusTarget::Floating(_) => None,
         };
         if let Some(r) = target_rect {
             let thickness = (state.config.theme.border_width * 2).max(4);
             let bar = resize_edge_bar_rect(r, edge, thickness);
             push_solid_overlay(
+                &mut state.solid_elements,
+                SolidElementKey::Overlay(monitor_id, OverlayKind::TiledResizeEdge),
                 bar,
                 output_origin,
                 output_phys_bounds,
@@ -374,27 +508,27 @@ where
     // In Monocle mode, only frame `monitor.workarea` if the active monocle window itself is marked
     // (never draw occluded tiled-tree sub-rects over the monocle window).
     if let Some(mark) = state.core.mark
-        && mark.workspace_id == monitor.active_workspace
+        && mark.workspace_id == ws_id
     {
         let mark_rect = if let Some((monocle_wid, _)) = layout.monocle_window {
             match mark.target {
                 PreselectTarget::Node(nid)
                     if state.core.nodes.get(nid).and_then(Node::window_id) == Some(monocle_wid) =>
                 {
-                    Some(monitor.workarea)
+                    Some(monitor_workarea)
                 }
                 _ => None,
             }
         } else {
-            state
-                .core
-                .target_raw_rect(monitor.active_workspace, mark.target)
+            state.core.target_raw_rect(ws_id, mark.target)
         };
         if let Some(mark_rect) = mark_rect {
             let mark_bw = state.config.theme.border_width.max(3);
             let mark_frame =
                 PhysicalWindowFrame::from_logical(mark_rect, output_origin, mark_bw, scale);
             push_border_strips(
+                &mut state.solid_elements,
+                |edge| SolidElementKey::Overlay(monitor_id, OverlayKind::MarkBorder(edge)),
                 &mark_frame,
                 output_phys_bounds,
                 color_to_premultiplied_f32(state.config.theme.mark_border),
@@ -406,6 +540,8 @@ where
     // 3. Translucent drag-and-drop reposition & marquee selection preview overlays (above tiled/monocle windows).
     if let Some(drop_rect) = state.pointer.drop_preview_rect_for_monitor(monitor_id) {
         push_solid_overlay(
+            &mut state.solid_elements,
+            SolidElementKey::Overlay(monitor_id, OverlayKind::DropPreview),
             drop_rect,
             output_origin,
             output_phys_bounds,
@@ -416,6 +552,8 @@ where
     }
     if let Some(marquee_rect) = state.pointer.marquee_preview_rect_for_monitor(monitor_id) {
         push_solid_overlay(
+            &mut state.solid_elements,
+            SolidElementKey::Overlay(monitor_id, OverlayKind::MarqueePreview),
             marquee_rect,
             output_origin,
             output_phys_bounds,
@@ -428,6 +566,8 @@ where
     // 4. Translucent preselection preview overlay (above tiled/monocle windows).
     if let Some(presel_rect) = layout.preselect_rect {
         push_solid_overlay(
+            &mut state.solid_elements,
+            SolidElementKey::Overlay(monitor_id, OverlayKind::Preselect),
             presel_rect,
             output_origin,
             output_phys_bounds,
@@ -440,6 +580,8 @@ where
     // 5. Translucent internal-Split / TiledSlice selection bounding-box highlight.
     if let Some(split_rect) = layout.selected_split_rect {
         push_solid_overlay(
+            &mut state.solid_elements,
+            SolidElementKey::Overlay(monitor_id, OverlayKind::SelectedSplit),
             split_rect,
             output_origin,
             output_phys_bounds,
@@ -457,7 +599,7 @@ where
             state.core.config.border_width.max(0)
         };
         let frame = PhysicalWindowFrame::from_logical(
-            monitor.workarea,
+            monitor_workarea,
             output_origin,
             monocle_border,
             scale,
@@ -484,16 +626,24 @@ where
             && let Some(color) = border_color
         {
             let overlay_frame = PhysicalWindowFrame::from_logical(
-                monitor.workarea,
+                monitor_workarea,
                 output_origin,
                 mode_overlay_bw,
                 scale,
             );
-            push_border_strips(&overlay_frame, output_phys_bounds, color, &mut elements);
+            push_border_strips(
+                &mut state.solid_elements,
+                |edge| SolidElementKey::WindowBorder(monocle_wid, edge),
+                &overlay_frame,
+                output_phys_bounds,
+                color,
+                &mut elements,
+            );
         }
         push_window_elements(
             renderer,
-            state,
+            &state.mapped_windows,
+            &mut state.solid_elements,
             monocle_wid,
             &frame,
             output_phys_bounds,
@@ -550,6 +700,8 @@ where
                             scale,
                         );
                         push_border_strips(
+                            &mut state.solid_elements,
+                            |edge| SolidElementKey::WindowBorder(wid, edge),
                             &overlay_frame,
                             output_phys_bounds,
                             color,
@@ -558,7 +710,8 @@ where
                     }
                     push_window_elements(
                         renderer,
-                        state,
+                        &state.mapped_windows,
+                        &mut state.solid_elements,
                         wid,
                         &frame,
                         output_phys_bounds,
@@ -586,9 +739,18 @@ where
                     } else {
                         frame
                     };
-                    push_border_strips(&receptacle_frame, output_phys_bounds, color, &mut elements);
+                    push_border_strips(
+                        &mut state.solid_elements,
+                        |edge| SolidElementKey::ReceptacleBorder(leaf.node_id, edge),
+                        &receptacle_frame,
+                        output_phys_bounds,
+                        color,
+                        &mut elements,
+                    );
                     if is_ws_focused {
                         push_solid_overlay(
+                            &mut state.solid_elements,
+                            SolidElementKey::Overlay(monitor_id, OverlayKind::FocusedReceptacle),
                             leaf.content_rect,
                             output_origin,
                             output_phys_bounds,
@@ -603,8 +765,14 @@ where
     }
 
     // 6. `Bottom` and `Background` layers behind tiled/monocle windows.
-    push_layer_elements(renderer, output, WlrLayer::Bottom, scale, &mut elements);
-    push_layer_elements(renderer, output, WlrLayer::Background, scale, &mut elements);
+    push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, &mut elements);
+    push_layer_elements(
+        renderer,
+        &output,
+        WlrLayer::Background,
+        scale,
+        &mut elements,
+    );
 
     elements
 }
@@ -855,7 +1023,8 @@ fn resize_edge_bar_rect(rect: Rect, edge: Direction, thickness: i32) -> Rect {
 #[allow(clippy::too_many_arguments)]
 fn push_window_elements<R>(
     renderer: &mut R,
-    state: &LeafState,
+    mapped_windows: &HashMap<WindowId, ManagedWindow>,
+    solid_cache: &mut SolidElementCache,
     window_id: WindowId,
     frame: &PhysicalWindowFrame,
     output_phys_bounds: Rectangle<i32, Physical>,
@@ -867,10 +1036,17 @@ fn push_window_elements<R>(
     R::TextureId: Clone + 'static,
 {
     if let Some(color) = border_color {
-        push_border_strips(frame, output_phys_bounds, color, out);
+        push_border_strips(
+            solid_cache,
+            |edge| SolidElementKey::WindowBorder(window_id, edge),
+            frame,
+            output_phys_bounds,
+            color,
+            out,
+        );
     }
 
-    let Some(window) = state.mapped_windows.get(&window_id) else {
+    let Some(window) = mapped_windows.get(&window_id) else {
         return;
     };
     let Some(surface) = window.wl_surface() else {
@@ -1057,6 +1233,8 @@ fn push_surface_popups<R>(
 }
 
 fn push_border_strips<R>(
+    solid_cache: &mut SolidElementCache,
+    key_for_edge: impl Fn(BorderEdge) -> SolidElementKey,
     frame: &PhysicalWindowFrame,
     output_phys_bounds: Rectangle<i32, Physical>,
     color: Color32F,
@@ -1064,24 +1242,23 @@ fn push_border_strips<R>(
 ) where
     R: Renderer + ImportAll + ImportMem,
 {
-    for strip in frame.border_strips() {
+    for (edge, strip) in BORDER_EDGES.into_iter().zip(frame.border_strips()) {
         if let Some(clipped) = strip.intersection(output_phys_bounds)
             && !clipped.is_empty()
         {
-            // TODO: Cache stable element `Id`s + `CommitCounter`s per window edge so
-            // `OutputDamageTracker` skips unchanged border repaints on idle frames.
-            out.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
-                Id::new(),
+            out.push(LeafRenderElement::Solid(solid_cache.element(
+                key_for_edge(edge),
                 clipped,
-                CommitCounter::default(),
                 color,
-                Kind::Unspecified,
             )));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_solid_overlay<R>(
+    solid_cache: &mut SolidElementCache,
+    key: SolidElementKey,
     rect: Rect,
     output_origin: (i32, i32),
     output_phys_bounds: Rectangle<i32, Physical>,
@@ -1095,15 +1272,9 @@ fn push_solid_overlay<R>(
     if let Some(clipped) = phys.intersection(output_phys_bounds)
         && !clipped.is_empty()
     {
-        // TODO: Cache stable overlay `Id`s + `CommitCounter`s per monitor/overlay kind
-        // so `OutputDamageTracker` does not treat static overlays as damaged every frame.
-        out.push(LeafRenderElement::Solid(SolidColorRenderElement::new(
-            Id::new(),
-            clipped,
-            CommitCounter::default(),
-            color,
-            Kind::Unspecified,
-        )));
+        out.push(LeafRenderElement::Solid(
+            solid_cache.element(key, clipped, color),
+        ));
     }
 }
 

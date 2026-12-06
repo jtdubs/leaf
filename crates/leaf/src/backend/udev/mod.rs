@@ -302,7 +302,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                 }
                 UdevLoopEvent::Drm { node, event } => {
                     if session_active {
-                        drm_manager.handle_drm_event(node, event, &state, start_time.elapsed());
+                        drm_manager.handle_drm_event(node, event, &mut state, start_time.elapsed());
                     }
                 }
                 UdevLoopEvent::InputDeviceAdded(device) => {

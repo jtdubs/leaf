@@ -69,7 +69,7 @@ use crate::input;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
-use crate::render::geometry;
+use crate::render::{SolidElementCache, geometry};
 
 /// Per-client Wayland state attached to every connected `wayland_server::Client`.
 #[derive(Debug, Default)]
@@ -206,6 +206,10 @@ pub struct PendingToplevel {
     /// `None` until the client performs its initial empty commit; `Some(id)` once
     /// registered as `WindowLifecycle::Pending` in `leaf-core` and sent its initial configure.
     pub core_window_id: Option<WindowId>,
+    /// Set if the client sent `xdg_toplevel.set_fullscreen` before its initial empty commit
+    /// (and cleared on `unset_fullscreen`) so the window enters fullscreen on its initial
+    /// configure.
+    pub initial_fullscreen: bool,
 }
 
 /// Unified keyboard focus target bridging native Wayland surfaces and XWayland windows.
@@ -355,6 +359,7 @@ pub struct LeafState {
     pub focus_arbiter: ShellFocusArbiter,
     pub cursor_status: CursorImageStatus,
     pub client_cursor_status: CursorImageStatus,
+    pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
     pub ipc_events: Vec<IpcEvent>,
     pub ipc_server: Option<IpcServer>,
@@ -519,6 +524,7 @@ impl LeafState {
             focus_arbiter: ShellFocusArbiter::default(),
             cursor_status: CursorImageStatus::default_named(),
             client_cursor_status: CursorImageStatus::default_named(),
+            solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),
             ipc_server: None,
@@ -1048,6 +1054,15 @@ impl LeafState {
 
     /// Apply a pure `CoreEvent` and execute all resulting shell effects.
     pub fn apply_core_event(&mut self, event: CoreEvent) {
+        match &event {
+            CoreEvent::WindowUnmapped { window_id } => {
+                self.solid_elements.prune_window(*window_id);
+            }
+            CoreEvent::MonitorRemoved { monitor_id } => {
+                self.solid_elements.prune_monitor(*monitor_id);
+            }
+            _ => {}
+        }
         let effects = self.core.apply_event(event);
         self.execute_effects(effects);
     }
@@ -1160,10 +1175,14 @@ impl LeafState {
                     }
                 });
 
-                let sent_serial = if toplevel.is_initial_configure_sent() {
-                    toplevel.send_pending_configure()
-                } else {
+                let force_configure = !toplevel.is_initial_configure_sent()
+                    || self
+                        .pending_toplevels
+                        .contains_key(&toplevel.wl_surface().id());
+                let sent_serial = if force_configure {
                     Some(toplevel.send_configure())
+                } else {
+                    toplevel.send_pending_configure()
                 };
 
                 if self.interactive_resize_active

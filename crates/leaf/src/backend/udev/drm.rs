@@ -876,7 +876,7 @@ impl DrmManager {
         &mut self,
         node: DrmNode,
         event: DrmEvent,
-        state: &LeafState,
+        state: &mut LeafState,
         elapsed: Duration,
     ) {
         match event {
@@ -936,7 +936,7 @@ impl DrmManager {
         node: DrmNode,
         crtc: crtc::Handle,
         render_node: DrmNode,
-        state: &LeafState,
+        state: &mut LeafState,
         elapsed: Duration,
     ) {
         let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {

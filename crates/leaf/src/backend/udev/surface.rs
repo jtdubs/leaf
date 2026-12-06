@@ -242,7 +242,7 @@ impl DrmOutputSurface {
             GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
             GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
         >,
-        state: &LeafState,
+        state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
     ) {

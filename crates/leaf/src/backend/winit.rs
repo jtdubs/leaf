@@ -196,7 +196,7 @@ pub fn run_winit(
             let age = backend.buffer_age().unwrap_or(0);
             let render_damage = {
                 let (renderer, mut fb) = backend.bind()?;
-                let elements = render::assemble_output_elements(renderer, &state, monitor_id);
+                let elements = render::assemble_output_elements(renderer, &mut state, monitor_id);
                 let clear_color = render::background_clear_color(&state.config.general);
                 let res =
                     damage_tracker.render_output(renderer, &mut fb, age, &elements, clear_color)?;

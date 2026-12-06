@@ -96,12 +96,16 @@ impl CompositorHandler for LeafState {
     fn commit(&mut self, surface: &WlSurface) {
         // Detect whether a new non-null buffer, a buffer removal, or a `wl_surface.frame`
         // callback is being committed before `on_commit_buffer_handler` consumes `SurfaceAttributes`.
-        let (committed_new_buffer, needs_redraw) = compositor::with_states(surface, |states| {
+        let (buffer_commit, needs_redraw) = compositor::with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let current = attrs.current();
-            let new_buf = matches!(current.buffer, Some(BufferAssignment::NewBuffer(_)));
+            let commit = match current.buffer {
+                Some(BufferAssignment::NewBuffer(_)) => xdg_shell::BufferCommit::NewBuffer,
+                Some(BufferAssignment::Removed) => xdg_shell::BufferCommit::Removed,
+                None => xdg_shell::BufferCommit::None,
+            };
             let redraw = current.buffer.is_some() || !current.frame_callbacks.is_empty();
-            (new_buf, redraw)
+            (commit, redraw)
         });
 
         utils::on_commit_buffer_handler::<Self>(surface);
@@ -115,7 +119,7 @@ impl CompositorHandler for LeafState {
             return;
         }
 
-        xdg_shell::handle_surface_commit(self, surface, committed_new_buffer);
+        xdg_shell::handle_surface_commit(self, surface, buffer_commit);
 
         if needs_redraw && !self.pending_toplevels.contains_key(&surface.id()) {
             if let Some(&wid) = self.surface_to_window.get(&surface.id())

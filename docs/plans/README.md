@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [phase-4c-todo-cleanup-plan.md](phase-4c-todo-cleanup-plan.md) | Phase 4c: Stable Solid-Element Damage Caching & `xdg-shell` Edge-Case TODO Cleanup | Pending (0/1) |
+| *(No active work plans)* | — | — |

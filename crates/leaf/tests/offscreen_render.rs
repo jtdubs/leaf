@@ -567,10 +567,10 @@ impl FramebufferImage {
 
 fn render_output_to_rgba(
     renderer: &mut GlesRenderer,
-    compositor: &HeadlessCompositor,
+    compositor: &mut HeadlessCompositor,
     monitor_id: leaf_core::MonitorId,
 ) -> FramebufferImage {
-    let state = compositor.state();
+    let state = compositor.state_mut();
     let output = state
         .outputs
         .get(&monitor_id)
@@ -661,7 +661,7 @@ fn fractional_scale_adjacent_tiled_windows_have_zero_seams_or_overlaps() {
     c2.reattach_solid(&mut comp, &mut w2, w2_cfg.width, w2_cfg.height, green);
     c3.reattach_solid(&mut comp, &mut w3, w3_cfg.width, w3_cfg.height, blue);
 
-    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
 
     // 1. Zero magenta background pixels anywhere in the 300x200 output (no 1-px seams!).
     for y in 0..img.height as i32 {
@@ -742,7 +742,7 @@ fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
             [255, 255, 0, 255],
         );
 
-        let img = render_output_to_rgba(&mut renderer, &comp, mid);
+        let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
         let layout = compute_layout(&comp.state().core, mid).unwrap();
         let focused_wid = comp.state().core.derived_focused_window();
 
@@ -872,7 +872,7 @@ fn csd_window_geometry_offset_aligns_flush_with_server_border() {
     surface.commit();
     client.roundtrip(&mut comp);
 
-    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
 
     // Every border pixel is green, every interior pixel is cyan, and zero yellow shadow pixels appear.
     for y in 0..160 {
@@ -925,7 +925,7 @@ fn oversized_client_buffer_clipped_to_content_rect() {
         [255, 255, 255, 255],
     );
 
-    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
 
     // Left window occupies [0..120), border=2 -> content [2..118, 2..158).
     // Right window occupies [120..240), border=2 -> content [122..238, 2..158).
@@ -1023,7 +1023,7 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
     let layout_presel = compute_layout(&comp.state().core, mid).unwrap();
     assert!(layout_presel.preselect_rect.is_some());
 
-    let img_presel = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_presel = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // Top half of right window: unblended pure green.
     assert_rgb_near(
         img_presel.pixel(150, 25),
@@ -1051,7 +1051,7 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
     let layout_split = compute_layout(&comp.state().core, mid).unwrap();
     assert!(layout_split.selected_split_rect.is_some());
 
-    let img_split = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_split = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // Selected split overlay is red (#FF0000) with alpha 0x66 (102/255 = 0.4) over white:
     // R = 255, G = 255 * 0.6 = 153, B = 255 * 0.6 = 153.
     assert_rgb_near(
@@ -1139,7 +1139,7 @@ fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
         })
         .unwrap();
 
-    let img_slice = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_slice = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // Slice highlight (red alpha 0x66 = 0.4) covers A (white) and B (green), NOT C (yellow)!
     assert_rgb_near(
         img_slice.pixel(50, 50),
@@ -1168,7 +1168,7 @@ fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
             target: None,
         })
         .unwrap();
-    let img_presel = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_presel = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // Top half of slice (y=25) has only slice highlight; bottom half (y=75) has blue 50% preselect over it.
     let top_b = img_presel.pixel(150, 25);
     let bot_b = img_presel.pixel(150, 75);
@@ -1247,7 +1247,7 @@ fn xdg_popup_renders_unclipped_above_sibling_tiled_window() {
     popup_surface.commit();
     c1.roundtrip(&mut comp);
 
-    let img = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // Inside Window 1's slot: popup yellow at (90, 40).
     assert_rgb_near(
         img.pixel(90, 40),
@@ -1297,11 +1297,11 @@ fn frame_callback_commit_schedules_redraw_and_delivers_done() {
 
 fn render_output_with_cursor_to_rgba(
     renderer: &mut GlesRenderer,
-    compositor: &HeadlessCompositor,
+    compositor: &mut HeadlessCompositor,
     monitor_id: leaf_core::MonitorId,
     cursor_cache: &mut CursorThemeCache,
 ) -> FramebufferImage {
-    let state = compositor.state();
+    let state = compositor.state_mut();
     let output = state
         .outputs
         .get(&monitor_id)
@@ -1362,7 +1362,8 @@ fn software_cursor_named_surface_and_hidden_at_1x() {
     );
     comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
 
-    let img_named = render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+    let img_named =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
     // Tip pixel (0, 0) in fallback arrow is opaque black outline; (2, 4) is white fill.
     assert_rgb_near(
         img_named.pixel(40, 30),
@@ -1414,7 +1415,7 @@ fn software_cursor_named_surface_and_hidden_at_1x() {
     client.roundtrip(&mut comp);
 
     let img_surface =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
     // With hotspot (4, 6) at pointer (40, 30), cursor rect spans x=36..46, y=24..34.
     assert_rgb_near(
         img_surface.pixel(36, 24),
@@ -1461,7 +1462,7 @@ fn software_cursor_named_surface_and_hidden_at_1x() {
     ));
 
     let img_hidden =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, mid, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
     assert_rgb_near(
         img_hidden.pixel(40, 30),
         [0, 200, 0],
@@ -1494,7 +1495,7 @@ fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
     comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
 
     let img_named =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, edp1, &mut cursor_cache);
     assert_rgb_near(
         img_named.pixel(60, 45),
         [0, 0, 0],
@@ -1545,7 +1546,7 @@ fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
     client.roundtrip(&mut comp);
 
     let img_surface =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, edp1, &mut cursor_cache);
     // Logical top-left (36, 24) @ 1.5x -> physical (54, 36), physical size 15x15 -> 54..69, 36..51.
     assert_rgb_near(
         img_surface.pixel(55, 37),
@@ -1588,7 +1589,7 @@ fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
     comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
 
     let img_edp1_after =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, edp1, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, edp1, &mut cursor_cache);
     assert_rgb_near(
         img_edp1_after.pixel(60, 45),
         [0, 180, 0],
@@ -1597,7 +1598,7 @@ fn software_cursor_fractional_scale_1_5x_and_multi_monitor_no_ghost() {
     );
 
     let img_dp1_after =
-        render_output_with_cursor_to_rgba(&mut renderer, &comp, dp1, &mut cursor_cache);
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, dp1, &mut cursor_cache);
     assert_rgb_near(
         img_dp1_after.pixel(40, 30),
         [0, 0, 0],
@@ -1695,7 +1696,7 @@ fn offscreen_layer_shell_z_order_and_fullscreen_occlusion() {
     let mut renderer = create_offscreen_renderer();
 
     // 1. Normal composition: Background < Bottom < Tiled < Top < Overlay.
-    let img_normal = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_normal = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     assert_rgb_near(
         img_normal.pixel(395, 295),
         [20, 40, 120],
@@ -1735,7 +1736,7 @@ fn offscreen_layer_shell_z_order_and_fullscreen_occlusion() {
     app_client.roundtrip(&mut comp);
     app_client.reattach_solid(&mut comp, &mut app_win, 400, 300, [220, 30, 30, 255]);
 
-    let img_fs = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_fs = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     assert_rgb_near(
         img_fs.pixel(150, 50),
         [220, 30, 30],
@@ -1801,7 +1802,7 @@ fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
     let mut renderer = create_offscreen_renderer();
 
     // Sanity check unlocked desktop shows red tiled window + yellow overlay.
-    let img_unlocked = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_unlocked = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     assert_rgb_near(
         img_unlocked.pixel(250, 150),
         [220, 30, 30],
@@ -1826,7 +1827,7 @@ fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
     lock_client.roundtrip(&mut comp);
     assert!(lock_client.data.lock_locked);
 
-    let img_locked_empty = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_locked_empty = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     for (x, y) in [(40, 40), (250, 150), (0, 0), (399, 299)] {
         assert_eq!(
             img_locked_empty.pixel(x, y),
@@ -1853,7 +1854,7 @@ fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
     lock_wl.commit();
     lock_client.roundtrip(&mut comp);
 
-    let img_translucent = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_translucent = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     for (x, y) in [(40, 40), (250, 150)] {
         let px = img_translucent.pixel(x, y);
         assert_eq!(
@@ -1872,7 +1873,7 @@ fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
 
     // 3. Hotplug a new output while locked -> must render 100% opaque black.
     let hdmi = comp.add_output("HDMI-A-1", (200, 200), 1.0, (400, 0));
-    let img_hotplug = render_output_to_rgba(&mut renderer, &comp, hdmi);
+    let img_hotplug = render_output_to_rgba(&mut renderer, &mut comp, hdmi);
     for y in 0..200 {
         for x in 0..200 {
             assert_eq!(
@@ -1894,7 +1895,7 @@ fn offscreen_session_lock_opacity_translucent_and_crash_safety() {
         SessionLockState::LockedClientDied
     ));
 
-    let img_crashed = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_crashed = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     for y in 0..300 {
         for x in 0..400 {
             assert_eq!(
@@ -1947,7 +1948,7 @@ fn offscreen_session_lock_unlock_restores_desktop() {
     lock_client.roundtrip(&mut comp);
 
     let mut renderer = create_offscreen_renderer();
-    let img_locked = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_locked = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     assert_rgb_near(
         img_locked.pixel(100, 100),
         [20, 60, 220],
@@ -1960,7 +1961,7 @@ fn offscreen_session_lock_unlock_restores_desktop() {
     lock_client.roundtrip(&mut comp);
     assert!(!comp.state().is_session_locked());
 
-    let img_restored = render_output_to_rgba(&mut renderer, &comp, dp1);
+    let img_restored = render_output_to_rgba(&mut renderer, &mut comp, dp1);
     assert_rgb_near(
         img_restored.pixel(100, 100),
         [220, 30, 30],
@@ -2267,7 +2268,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
     // 1. Mode accent & unfocused borders: entering "layout" switches focused border on A to pure
     //    blue (mode_layout_border) and unfocused border on B to magenta (mode_unfocused_border).
     comp.state_mut().set_keybind_mode("layout".to_string());
-    let img_layout = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_layout = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_layout.pixel(1, 50),
         [0, 0, 255],
@@ -2292,7 +2293,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         })
         .unwrap();
     comp.state_mut().set_keybind_mode("default".to_string());
-    let img_mark = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_mark = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_mark.pixel(1, 50),
         [255, 255, 0],
@@ -2314,7 +2315,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
     comp.state_mut()
         .apply_core_action(CoreAction::ResizeAutoEdge)
         .unwrap();
-    let img_resize = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_resize = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_resize.pixel(98, 50),
         [0, 255, 255],
@@ -2346,7 +2347,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         w2_mono_cfg.height,
         [120, 120, 120, 255],
     );
-    let img_monocle = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_monocle = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_monocle.pixel(98, 50),
         [120, 120, 120],
@@ -2373,7 +2374,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
     comp.state_mut()
         .apply_core_action(CoreAction::ResizeAutoEdge)
         .unwrap();
-    let img_float_resize = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_float_resize = render_output_to_rgba(&mut renderer, &mut comp, mid);
     // East edge of floating rect [40..140, 20..80) -> x=138, y=50 must be bright cyan!
     assert_rgb_near(
         img_float_resize.pixel(138, 50),
@@ -2404,7 +2405,7 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         [120, 120, 120, 255],
     );
     comp.state_mut().set_keybind_mode("layout".to_string());
-    let img_smart_layout = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_smart_layout = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_smart_layout.pixel(1, 50),
         [0, 0, 255],
@@ -2412,11 +2413,172 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
         "layout mode must draw mode_layout_border overlay even when smart_borders sets border=0",
     );
     comp.state_mut().set_keybind_mode("default".to_string());
-    let img_smart_default = render_output_to_rgba(&mut renderer, &comp, mid);
+    let img_smart_default = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_smart_default.pixel(1, 50),
         [120, 120, 120],
         2,
         "Passthrough must restore borderless smart_borders appearance",
+    );
+}
+
+#[test]
+fn idle_frame_zero_damage_with_borders_and_overlays() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 2;
+    cfg.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+    cfg.theme.unfocused_border = Color::from_rgba(0, 0, 255, 255);
+    cfg.theme.preselect_color = Color::from_rgba(255, 0, 0, 128);
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut w1 = c1.map_solid_window(&mut comp, [120, 120, 120, 255]);
+    let mut c2 = TestClient::connect(&mut comp);
+    let mut w2 = c2.map_solid_window(&mut comp, [80, 80, 80, 255]);
+
+    // Sync both windows to their tiled split sizes.
+    c1.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [120, 120, 120, 255],
+    );
+    c2.roundtrip(&mut comp);
+    let w2_cfg = c2.data.last_configure.clone();
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [80, 80, 80, 255],
+    );
+
+    // Also activate a static preselect overlay so both window borders and monitor overlays are
+    // exercised simultaneously.
+    comp.state_mut()
+        .apply_core_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+
+    let mut renderer = create_offscreen_renderer();
+    let phys_size = Size::from((200, 100));
+    let buf_size: Size<i32, Buffer> = (200, 100).into();
+    let mut renderbuffer: GlesRenderbuffer =
+        Offscreen::<GlesRenderbuffer>::create_buffer(&mut renderer, Fourcc::Abgr8888, buf_size)
+            .expect("failed to create offscreen GlesRenderbuffer");
+    let mut damage_tracker =
+        OutputDamageTracker::new(phys_size, Scale::from(1.0), Transform::Normal);
+
+    let render_frame = |renderer: &mut GlesRenderer,
+                        comp: &mut HeadlessCompositor,
+                        renderbuffer: &mut GlesRenderbuffer,
+                        tracker: &mut OutputDamageTracker,
+                        age: usize|
+     -> bool {
+        let state = comp.state_mut();
+        let elements = render::assemble_output_elements(renderer, state, mid);
+        let clear_color = render::background_clear_color(&state.config.general);
+        let mut fb = renderer
+            .bind(renderbuffer)
+            .expect("failed to bind offscreen renderbuffer");
+        let res = tracker
+            .render_output(renderer, &mut fb, age, &elements, clear_color)
+            .expect("OutputDamageTracker::render_output failed");
+        res.damage.is_some_and(|d| !d.is_empty())
+    };
+
+    // Frame 1 (initial full frame, age=0): must report damage.
+    assert!(
+        render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            0
+        ),
+        "initial frame must produce damage"
+    );
+
+    // Frame 2 (unchanged idle frame, age=1): cached borders + static preselect overlay -> ZERO damage!
+    assert!(
+        !render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            1
+        ),
+        "unchanged idle frame with bordered windows and static preselect overlay must produce zero damage"
+    );
+
+    // Changing focus flips border colors on both windows -> must immediately produce damage.
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert!(
+        render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            1
+        ),
+        "focus change updating border colors must produce damage"
+    );
+
+    // Next idle frame after focus change -> ZERO damage again.
+    assert!(
+        !render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            1
+        ),
+        "idle frame after focus change must return to zero damage"
+    );
+
+    // Changing the preselect overlay rect -> must immediately produce damage.
+    comp.state_mut()
+        .apply_core_action(CoreAction::Preselect {
+            direction: Direction::North,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    assert!(
+        render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            1
+        ),
+        "changing preselect overlay rect must produce damage"
+    );
+
+    // Next idle frame -> ZERO damage again.
+    assert!(
+        !render_frame(
+            &mut renderer,
+            &mut comp,
+            &mut renderbuffer,
+            &mut damage_tracker,
+            1
+        ),
+        "idle frame after overlay update must return to zero damage"
     );
 }

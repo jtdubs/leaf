@@ -3706,3 +3706,267 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     assert_eq!(comp.state().config.cursor.theme.as_deref(), Some("Adwaita"));
     assert_eq!(comp.state().config.cursor.size, Some(32));
 }
+
+#[test]
+fn pre_commit_fullscreen_request_maps_fullscreen_on_initial_configure() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1) Client calls `set_fullscreen(None)` BEFORE its initial empty commit.
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+    let wl_surface = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let xdg_surface =
+        client
+            .data
+            .wm_base
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&wl_surface, &qh, false);
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id("game.fullscreen".to_string());
+    toplevel.set_fullscreen(None);
+
+    // Initial empty commit: the very first configure must carry `Fullscreen` and full monitor size.
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    let initial_cfg = client
+        .data
+        .toplevel_configures
+        .first()
+        .expect("initial configure not received");
+    assert!(
+        initial_cfg
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen),
+        "initial configure must include Fullscreen state; got {:?}",
+        initial_cfg.states
+    );
+    assert_eq!(initial_cfg.width, 1920);
+    assert_eq!(initial_cfg.height, 1080);
+
+    // Attach buffer and commit -> window activates and stays fullscreen on the workspace.
+    let (_pool, buf) = client.create_shm_buffer(1920, 1080);
+    wl_surface.attach(Some(&buf), 0, 0);
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    let ws_id = comp.state().core.monitors[mon].active_workspace;
+    let (win_id, _) = comp.state().core.windows.iter().next().unwrap();
+    assert_eq!(
+        comp.state().core.windows[win_id].lifecycle,
+        WindowLifecycle::Active
+    );
+    assert_eq!(comp.state().core.workspaces[ws_id].fullscreen, Some(win_id));
+
+    // 2) Client calls `set_fullscreen` then `unset_fullscreen` before initial commit -> NOT fullscreen.
+    let mut client2 = TestClient::connect(&mut comp);
+    let qh2 = client2.qh();
+    let s2 = client2
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh2, ());
+    let x2 = client2
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&s2, &qh2, false);
+    let t2 = x2.get_toplevel(&qh2, ());
+    t2.set_fullscreen(None);
+    t2.unset_fullscreen();
+    s2.commit();
+    client2.roundtrip(&mut comp);
+
+    let c2_initial = client2
+        .data
+        .toplevel_configures
+        .first()
+        .expect("second client initial configure not received");
+    assert!(
+        !c2_initial.states.contains(&xdg_toplevel::State::Fullscreen),
+        "unset_fullscreen before initial commit must clear initial_fullscreen"
+    );
+}
+
+#[test]
+fn null_buffer_unmap_transitions_to_pending_and_remaps_cleanly() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let _mon = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (wl_surface, _xdg_surface, _toplevel, _deco, _fs, _pool1, _buf1) =
+        client.create_mapped_toplevel(&mut comp, "app.hideable", "Hideable");
+
+    assert_eq!(comp.state().core.windows.len(), 1);
+    let (first_wid, _) = comp.state().core.windows.iter().next().unwrap();
+    assert_eq!(
+        comp.state().core.windows[first_wid].lifecycle,
+        WindowLifecycle::Active
+    );
+    assert!(comp.state().pending_toplevels.is_empty());
+
+    // Commit a null buffer -> unmaps cleanly from `leaf-core` without destroying `ToplevelSurface`.
+    wl_surface.attach(None, 0, 0);
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().core.windows.is_empty(),
+        "null-buffer commit must remove window from leaf-core"
+    );
+    assert!(comp.state().mapped_windows.is_empty());
+    assert!(comp.state().surface_to_window.is_empty());
+    assert_eq!(
+        comp.state().pending_toplevels.len(),
+        1,
+        "unmapped toplevel must transition back to pending_toplevels"
+    );
+    assert!(
+        comp.state()
+            .pending_toplevels
+            .values()
+            .next()
+            .unwrap()
+            .core_window_id
+            .is_none()
+    );
+
+    // Re-map Stage 1: empty commit triggers a fresh configure and registers a Pending window.
+    let configures_before = client.data.toplevel_configures.len();
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        client.data.toplevel_configures.len(),
+        configures_before + 1,
+        "re-map empty commit must deliver exactly one fresh configure"
+    );
+    assert_eq!(comp.state().core.windows.len(), 1);
+    let (second_wid, _) = comp.state().core.windows.iter().next().unwrap();
+    assert_eq!(
+        comp.state().core.windows[second_wid].lifecycle,
+        WindowLifecycle::Pending
+    );
+
+    // Re-map Stage 2: attach fresh non-null buffer and commit -> promotes back to Active.
+    let (_pool2, buf2) = client.create_shm_buffer(400, 300);
+    wl_surface.attach(Some(&buf2), 0, 0);
+    wl_surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().core.windows.len(), 1);
+    assert_eq!(
+        comp.state().core.windows[second_wid].lifecycle,
+        WindowLifecycle::Active
+    );
+    assert!(comp.state().pending_toplevels.is_empty());
+}
+
+#[test]
+fn nested_popup_constrained_in_immediate_parent_coordinates() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let _mon = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+    let (_s_win, x_win, _t_win, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.menu", "Menu Host");
+
+    // Parent popup positioned at (700, 100) with size 200x200 (global x in [700..900]).
+    let p1_pos = client
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh, ());
+    p1_pos.set_size(200, 200);
+    p1_pos.set_anchor_rect(700, 100, 1, 1);
+    p1_pos.set_anchor(Anchor::TopLeft);
+    p1_pos.set_gravity(Gravity::BottomRight);
+    p1_pos.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+
+    let s_p1 = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let x_p1 = client
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&s_p1, &qh, true);
+    let _p1 = x_p1.get_popup(Some(&x_win), &p1_pos, &qh, ());
+    s_p1.commit();
+    client.roundtrip(&mut comp);
+
+    let p1_cfg = client
+        .data
+        .popup_configures
+        .last()
+        .expect("parent popup configure missing")
+        .clone();
+    assert_eq!(p1_cfg.x, 700);
+    assert_eq!(p1_cfg.y, 100);
+
+    // Child popup parented to `x_p1`, anchored at (200, 0) in parent-popup coords with width 200.
+    // Unconstrained global right edge would be 700 + 200 + 200 = 1100 > 1000!
+    // With immediate-parent coordinate subtraction, target right edge is 1000 - 700 = 300,
+    // so `SlideX` must slide the child popup to x = 100 (global [800..1000]).
+    let p2_pos = client
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh, ());
+    p2_pos.set_size(200, 100);
+    p2_pos.set_anchor_rect(200, 0, 1, 1);
+    p2_pos.set_anchor(Anchor::TopLeft);
+    p2_pos.set_gravity(Gravity::BottomRight);
+    p2_pos.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+
+    let s_p2 = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let x_p2 = client
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&s_p2, &qh, true);
+    let _p2 = x_p2.get_popup(Some(&x_p1), &p2_pos, &qh, ());
+    s_p2.commit();
+    client.roundtrip(&mut comp);
+
+    let p2_cfg = client
+        .data
+        .popup_configures
+        .last()
+        .expect("nested child popup configure missing");
+    assert_eq!(
+        p2_cfg.x, 100,
+        "nested popup must be constrained in immediate-parent coords so global right edge <= 1000"
+    );
+    assert!(
+        p1_cfg.x + p2_cfg.x + p2_cfg.width <= 1000,
+        "nested popup global right edge {} exceeds monitor width 1000",
+        p1_cfg.x + p2_cfg.x + p2_cfg.width
+    );
+}
