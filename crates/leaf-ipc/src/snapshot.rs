@@ -196,9 +196,9 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
             let monitor_name = monitor_id
                 .and_then(|mid| state.monitors.get(mid))
                 .map(|m| m.output_name.clone());
-            let tiled_count = ws.root.map_or(0, |root| {
-                tree::collect_window_leaves(&state.nodes, root).len()
-            });
+            let tiled_count = ws
+                .root
+                .map_or(0, |root| tree::count_window_leaves(&state.nodes, root));
             let floating_count = ws.floating.len();
             Some(WorkspaceSnapshot {
                 id: ws_id,

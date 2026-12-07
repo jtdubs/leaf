@@ -95,45 +95,53 @@ pub struct CompiledKeymap {
 }
 
 impl CompiledKeymap {
-    /// Compile all modes and bindings from `modes`.
-    #[must_use]
-    pub fn compile(modes: &BTreeMap<String, ModeConfig>) -> Self {
-        let compiled_modes = modes
-            .iter()
-            .map(|(name, mode_cfg)| {
-                let binds = mode_cfg
-                    .binds
-                    .iter()
-                    .filter_map(|bind| {
-                        let keysym = parse_keysym(&bind.chord.key)?;
-                        let mut mod_mask = 0u8;
-                        for &m in &bind.chord.modifiers {
-                            mod_mask |= modifier_bit(m);
-                        }
-                        let lower_ascii = char::from_u32(xkb::keysym_to_utf32(keysym))
-                            .filter(|&c| c != '\0')
-                            .map(|c| c.to_ascii_lowercase());
-                        Some(CompiledBind {
-                            mod_mask,
-                            keysym,
-                            lower_ascii,
-                            allow_when_locked: bind.allow_when_locked,
-                            action: bind.action.clone(),
-                        })
-                    })
-                    .collect();
-                (
-                    name.clone(),
-                    CompiledMode {
-                        one_shot: mode_cfg.one_shot,
-                        binds,
-                    },
-                )
-            })
-            .collect();
-        Self {
-            modes: compiled_modes,
+    /// Compile all modes and bindings from `modes`, returning an error if any binding
+    /// references an unknown XKB keysym.
+    pub fn try_compile(modes: &BTreeMap<String, ModeConfig>) -> Result<Self, String> {
+        let mut compiled_modes = HashMap::with_capacity(modes.len());
+        let mut unknown_keysyms = Vec::new();
+
+        for (name, mode_cfg) in modes {
+            let mut binds = Vec::with_capacity(mode_cfg.binds.len());
+            for bind in &mode_cfg.binds {
+                let Some(keysym) = parse_keysym(&bind.chord.key) else {
+                    unknown_keysyms.push(format!(
+                        "unknown keysym '{}' in keybinding '{}' (mode '{name}')",
+                        bind.chord.key, bind.chord.raw
+                    ));
+                    continue;
+                };
+                let mut mod_mask = 0u8;
+                for &m in &bind.chord.modifiers {
+                    mod_mask |= modifier_bit(m);
+                }
+                let lower_ascii = char::from_u32(xkb::keysym_to_utf32(keysym))
+                    .filter(|&c| c != '\0')
+                    .map(|c| c.to_ascii_lowercase());
+                binds.push(CompiledBind {
+                    mod_mask,
+                    keysym,
+                    lower_ascii,
+                    allow_when_locked: bind.allow_when_locked,
+                    action: bind.action.clone(),
+                });
+            }
+            compiled_modes.insert(
+                name.clone(),
+                CompiledMode {
+                    one_shot: mode_cfg.one_shot,
+                    binds,
+                },
+            );
         }
+
+        if !unknown_keysyms.is_empty() {
+            return Err(unknown_keysyms.join("; "));
+        }
+
+        Ok(Self {
+            modes: compiled_modes,
+        })
     }
 }
 
@@ -166,17 +174,16 @@ impl Default for KeybindEngine {
 
 impl KeybindEngine {
     /// Construct a [`KeybindEngine`] with pre-compiled bindings from `modes`.
-    #[must_use]
-    pub fn new(modes: &BTreeMap<String, ModeConfig>) -> Self {
-        Self {
-            keymap: CompiledKeymap::compile(modes),
+    pub fn new(modes: &BTreeMap<String, ModeConfig>) -> Result<Self, String> {
+        Ok(Self {
+            keymap: CompiledKeymap::try_compile(modes)?,
             ..Self::default()
-        }
+        })
     }
 
-    /// Rebuild the pre-compiled keymap from `modes` (called on config reload).
-    pub fn recompile(&mut self, modes: &BTreeMap<String, ModeConfig>) {
-        self.keymap = CompiledKeymap::compile(modes);
+    /// Replace the pre-compiled keymap (called on atomic config reload after validation).
+    pub fn set_keymap(&mut self, keymap: CompiledKeymap) {
+        self.keymap = keymap;
     }
 
     /// Current active keybinding mode name.

@@ -115,6 +115,13 @@ pub struct KeyChord {
     pub raw: String,
 }
 
+/// Returns `true` if `key` is a syntactically valid XKB keysym identifier
+/// (non-empty ASCII `[A-Za-z0-9_]`, no whitespace).
+#[must_use]
+pub fn is_valid_keysym_syntax(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum KeyChordParseError {
     #[error("empty keybinding chord")]
@@ -123,6 +130,10 @@ pub enum KeyChordParseError {
     UnknownModifier { modifier: String, raw: String },
     #[error("missing key name in keybinding '{raw}'")]
     MissingKey { raw: String },
+    #[error(
+        "invalid key name '{key}' in keybinding '{raw}': expected non-empty ASCII identifier ([A-Za-z0-9_])"
+    )]
+    InvalidKey { key: String, raw: String },
 }
 
 impl KeyChord {
@@ -133,9 +144,15 @@ impl KeyChord {
         }
         let parts: Vec<&str> = raw.split('+').collect();
         let (mod_parts, key_part) = parts.split_at(parts.len() - 1);
-        let key = key_part[0].trim();
-        if key.is_empty() {
+        let raw_key = key_part[0];
+        if raw_key.trim().is_empty() {
             return Err(KeyChordParseError::MissingKey {
+                raw: raw.to_string(),
+            });
+        }
+        if !is_valid_keysym_syntax(raw_key) {
+            return Err(KeyChordParseError::InvalidKey {
+                key: raw_key.to_string(),
                 raw: raw.to_string(),
             });
         }
@@ -157,7 +174,7 @@ impl KeyChord {
 
         Ok(Self {
             modifiers,
-            key: key.to_string(),
+            key: raw_key.to_string(),
             raw: raw.to_string(),
         })
     }

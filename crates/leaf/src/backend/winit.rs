@@ -40,7 +40,7 @@ pub fn run_winit(
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
-    let mut state = LeafState::new(display_handle, event_loop.handle(), config);
+    let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;
     state.config_source = config_source;
     state.nested_mod = nested_mod;
 

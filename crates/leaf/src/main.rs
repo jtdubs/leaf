@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use clap_mangen::Man;
 use leaf::backend::{udev, winit};
 use leaf::config_reload::{self, ConfigSource};
+use leaf::input::keybinds::CompiledKeymap;
 use leaf::logging;
 use leaf_config::{Config, Modifier};
 use miette::Report;
@@ -140,6 +141,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(err) = CompiledKeymap::try_compile(&config.modes) {
+        eprintln!("error: invalid keybinding configuration: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let wayland_display = env::var("WAYLAND_DISPLAY").ok();
     let x11_display = env::var("DISPLAY").ok();

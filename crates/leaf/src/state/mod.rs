@@ -496,12 +496,12 @@ pub struct LeafState {
 
 impl LeafState {
     /// Create a new `LeafState` with all Phase 1 Wayland protocol globals registered.
-    #[must_use]
     pub fn new(
         display_handle: DisplayHandle,
         loop_handle: LoopHandle<'static, Self>,
         config: Config,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let keybinds = KeybindEngine::new(&config.modes)?;
         let mut core = State::new(config.to_core_config());
         core.set_static_rules(config.static_window_rules());
         for ws in &config.workspaces {
@@ -652,9 +652,7 @@ impl LeafState {
             }
         }
 
-        let keybinds = KeybindEngine::new(&config.modes);
-
-        Self {
+        Ok(Self {
             core,
             config,
             display_handle,
@@ -781,7 +779,7 @@ impl LeafState {
             udev_backend_active: false,
             pending_children: Vec::new(),
             running: true,
-        }
+        })
     }
 
     /// Record an input event serial delivered to `client` for validating subsequent

@@ -43,7 +43,7 @@ pub(crate) fn bind_wayland_and_ipc(
             }
         })?;
 
-    let ipc_socket_path = ipc::default_socket_path(&socket_name);
+    let ipc_socket_path = ipc::default_socket_path(&socket_name)?;
     state.start_ipc(ipc_socket_path)?;
 
     let display_poll_fd = display.backend().poll_fd().try_clone_to_owned()?;

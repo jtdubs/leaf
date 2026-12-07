@@ -9,7 +9,7 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
 use thiserror::Error;
 
-use crate::schema::{Config, Modifier, XWaylandScale};
+use crate::schema::{Config, Modifier, XWaylandScale, is_valid_keysym_syntax};
 
 /// Identifier for a source file in a multi-file configuration (root + `include`d files).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -566,7 +566,7 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Workspaces: non-empty unique names.
+    // Workspaces: non-empty unique names and non-empty optional output names.
     let mut seen_workspaces: HashSet<&str> = HashSet::new();
     for (idx, ws) in config.workspaces.iter().enumerate() {
         let span = spans.workspaces.get(idx).copied().unwrap_or(fallback_span);
@@ -583,6 +583,19 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 "duplicate workspace declaration",
                 span,
                 Some("merge settings into a single `workspace` block per name".to_string()),
+            ));
+        }
+        if let Some(ref output) = ws.output
+            && output.trim().is_empty()
+        {
+            issues.push(ValidationIssue::new(
+                format!("workspace '{}' output name cannot be empty", ws.name),
+                "empty output name",
+                span,
+                Some(
+                    "specify an output connector name such as \"DP-1\" or omit `output`"
+                        .to_string(),
+                ),
             ));
         }
     }
@@ -672,17 +685,32 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Modes: unique key chords per mode.
+    // Modes: valid keysym syntax and case-insensitive unique key chords per mode.
     for (mode_name, mode) in &config.modes {
-        let mut seen_chords: HashSet<(&[Modifier], &str)> = HashSet::new();
+        let mut seen_chords: HashSet<(&[Modifier], String)> = HashSet::new();
         let bind_spans = spans.mode_bind_spans.get(mode_name);
         for (idx, bind) in mode.binds.iter().enumerate() {
-            let key = (bind.chord.modifiers.as_slice(), bind.chord.key.as_str());
+            let span = bind_spans
+                .and_then(|v| v.get(idx))
+                .copied()
+                .unwrap_or(fallback_span);
+            if !is_valid_keysym_syntax(&bind.chord.key) {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "invalid keysym '{}' in keybinding '{}' in mode '{mode_name}'",
+                        bind.chord.key, bind.chord.raw
+                    ),
+                    "invalid keysym syntax",
+                    span,
+                    Some("expected a non-empty ASCII keysym identifier ([A-Za-z0-9_])".to_string()),
+                ));
+                continue;
+            }
+            let key = (
+                bind.chord.modifiers.as_slice(),
+                bind.chord.key.to_ascii_lowercase(),
+            );
             if !seen_chords.insert(key) {
-                let span = bind_spans
-                    .and_then(|v| v.get(idx))
-                    .copied()
-                    .unwrap_or(fallback_span);
                 issues.push(ValidationIssue::new(
                     format!(
                         "duplicate keybinding '{}' in mode '{mode_name}'",

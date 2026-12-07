@@ -20,6 +20,7 @@ use calloop::{
     TokenFactory,
 };
 use leaf_ipc::{EventKind, IpcEvent, Query, Request, Response, ResponseData};
+use smithay::reexports::rustix::event::{self as rustix_event, PollFd, PollFlags, Timespec};
 use smithay::reexports::rustix::net::sockopt;
 use smithay::reexports::rustix::process as rustix_process;
 use tracing::{debug, info, warn};
@@ -397,7 +398,7 @@ fn register_client(state: &mut LeafState, stream: UnixStream) {
     let token = match state
         .loop_handle
         .insert_source(source, move |readiness, _, state| {
-            handle_client_event(state, client_id, readiness.readable, readiness.writable)
+            handle_client_event(state, client_id, readiness)
         }) {
         Ok(token) => token,
         Err(err) => {
@@ -472,20 +473,67 @@ fn client_callback_post_action(state: &mut LeafState, client_id: IpcClientId) ->
     }
 }
 
+/// Check whether the peer has fully closed (`POLLHUP`) or errored (`POLLERR`/`POLLNVAL`).
+///
+/// `calloop` 0.14 hardcodes `Readiness::error = false`, so an `EPOLLHUP` on a subscriber fd
+/// registered with `Interest::EMPTY` wakes up the callback without setting `readiness.error`.
+/// A zero-timeout `poll(fd, 0)` reports `POLLHUP` on full peer close while remaining clear on a
+/// half-closed (`SHUT_WR`) subscriber whose read end is still open.
+fn client_has_hangup(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::empty())];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match rustix_event::poll(&mut fds, Some(&zero)) {
+        Ok(n) if n > 0 => fds[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+        _ => false,
+    }
+}
+
 fn handle_client_event(
     state: &mut LeafState,
     client_id: IpcClientId,
-    readable: bool,
-    writable: bool,
+    readiness: Readiness,
 ) -> PostAction {
-    if readable && !read_and_process_client(state, client_id) {
+    if readiness.error {
+        debug!("IPC client {client_id:?} error readiness; disconnecting");
         if let Some(server) = state.ipc_server.as_mut() {
             server.clients.remove(&client_id);
         }
         return PostAction::Remove;
     }
 
-    if writable && !flush_single_client_in_callback(state, client_id) {
+    if readiness.readable && !read_and_process_client(state, client_id) {
+        if let Some(server) = state.ipc_server.as_mut() {
+            server.clients.remove(&client_id);
+        }
+        return PostAction::Remove;
+    }
+
+    if readiness.writable && !flush_single_client_in_callback(state, client_id) {
+        if let Some(server) = state.ipc_server.as_mut() {
+            server.clients.remove(&client_id);
+        }
+        return PostAction::Remove;
+    }
+
+    let should_check_hangup = (!readiness.readable && !readiness.writable)
+        || state
+            .ipc_server
+            .as_ref()
+            .and_then(|s| s.clients.get(&client_id))
+            .is_some_and(|c| c.peer_closed);
+    if should_check_hangup
+        && state
+            .ipc_server
+            .as_ref()
+            .and_then(|s| s.clients.get(&client_id))
+            .is_some_and(|c| client_has_hangup(&c.stream))
+    {
+        debug!("IPC client {client_id:?} hangup/error; disconnecting");
         if let Some(server) = state.ipc_server.as_mut() {
             server.clients.remove(&client_id);
         }

@@ -9,7 +9,10 @@ pub mod validate;
 pub use leaf_core;
 pub use leaf_ipc;
 pub use miette;
-pub use parser::{MAX_INCLUDE_DEPTH, load_from_path, parse_and_validate};
+pub use parser::{
+    MAX_CONFIG_FILE_BYTES, MAX_INCLUDE_DEPTH, MAX_TOTAL_INCLUDES, load_from_path,
+    parse_and_validate,
+};
 pub use schema::{
     AccelProfile, ClickMethod, Color, ColorParseError, Config, CursorConfig,
     DEFAULT_SWIPE_THRESHOLD, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule,
@@ -17,7 +20,7 @@ pub use schema::{
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
     OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
     SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
-    WorkspaceConfig, XWaylandConfig, XWaylandScale,
+    WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,

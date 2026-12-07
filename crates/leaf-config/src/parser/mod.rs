@@ -25,6 +25,35 @@ use self::blocks::{
 /// Maximum allowed nesting depth for `include` directives (root file is depth 0).
 pub const MAX_INCLUDE_DEPTH: usize = 16;
 
+/// Maximum total number of `include` expansions allowed across a single config load
+/// (prevents exponential diamond-DAG amplification).
+pub const MAX_TOTAL_INCLUDES: usize = 256;
+
+/// Maximum size in bytes of any single configuration file (root or `include`d) (4 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_config_file(path: &Path) -> io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("config path '{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "config file '{}' exceeds maximum size of {} bytes (got {} bytes)",
+                path.display(),
+                MAX_CONFIG_FILE_BYTES,
+                meta.len()
+            ),
+        ));
+    }
+    fs::read_to_string(path)
+}
+
 /// Parse and semantically validate a KDL configuration string.
 pub fn parse_and_validate(source_name: &str, input: &str) -> Result<Config, ConfigError> {
     parse_and_validate_inner(source_name, input, None)
@@ -33,7 +62,7 @@ pub fn parse_and_validate(source_name: &str, input: &str) -> Result<Config, Conf
 /// Read, parse, and semantically validate a KDL configuration file from disk, resolving any
 /// top-level `include` directives relative to the including file's parent directory.
 pub fn load_from_path(path: &Path) -> Result<Config, ConfigError> {
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    let contents = read_bounded_config_file(path).map_err(|source| ConfigError::Io {
         path: path.display().to_string(),
         source,
     })?;
@@ -76,6 +105,7 @@ pub(super) struct ParseCtx {
     pub(super) issues: Vec<ValidationIssue>,
     pub(super) include_stack: Vec<PathBuf>,
     pub(super) include_depth: usize,
+    pub(super) total_includes: usize,
 }
 
 impl ParseCtx {
@@ -93,6 +123,7 @@ impl ParseCtx {
             issues: Vec::new(),
             include_stack,
             include_depth: 0,
+            total_includes: 0,
         }
     }
 
@@ -165,6 +196,7 @@ fn parse_document_into(
                 ctx.spans.window_rules.push(rule_spans);
             }
             "binds" => {
+                expect_no_args(node, ctx);
                 let (binds, bind_spans) = parse_binds_block(node, ctx);
                 let default_mode = config
                     .modes
@@ -300,6 +332,18 @@ fn parse_include(
         return Ok(());
     }
 
+    if ctx.total_includes >= MAX_TOTAL_INCLUDES {
+        ctx.error(
+            format!(
+                "maximum total includes ({MAX_TOTAL_INCLUDES}) exceeded while including '{}'",
+                resolved.display()
+            ),
+            "too many includes",
+            path_span,
+        );
+        return Ok(());
+    }
+
     let canonical = match fs::canonicalize(&resolved) {
         Ok(c) => c,
         Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
@@ -332,7 +376,7 @@ fn parse_include(
         return Ok(());
     }
 
-    let contents = match fs::read_to_string(&canonical) {
+    let contents = match read_bounded_config_file(&canonical) {
         Ok(c) => c,
         Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
             return Ok(());
@@ -360,6 +404,7 @@ fn parse_include(
     ctx.current_source = child_source_id;
     ctx.include_stack.push(canonical);
     ctx.include_depth += 1;
+    ctx.total_includes += 1;
 
     let res = parse_document_into(&child_doc, resolved.parent(), config, ctx);
 
@@ -399,7 +444,14 @@ fn resolve_include_path(
     } else if let Some(dir) = base_dir {
         Some(dir.join(path))
     } else {
-        Some(path)
+        ctx.error(
+            format!(
+                "relative `include` path '{raw}' is not allowed when parsing configuration without a file path"
+            ),
+            "relative include requires a file path",
+            path_span,
+        );
+        None
     }
 }
 

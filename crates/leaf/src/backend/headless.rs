@@ -32,7 +32,8 @@ impl HeadlessCompositor {
     pub fn new(config: Config) -> Self {
         let event_loop = EventLoop::try_new().expect("failed to create calloop event loop");
         let display = Display::new().expect("failed to create Wayland display");
-        let state = LeafState::new(display.handle(), event_loop.handle(), config);
+        let state = LeafState::new(display.handle(), event_loop.handle(), config)
+            .expect("failed to initialize LeafState");
         Self {
             event_loop,
             display,

@@ -1630,3 +1630,237 @@ fn rejects_non_boolean_output_allow_tearing() {
         "expected boolean type error, got {errs:?}"
     );
 }
+
+#[test]
+fn keysym_syntax_validation_and_case_insensitive_duplicate_detection() {
+    // Valid XKB-style keysyms (ASCII [A-Za-z0-9_]) parse cleanly.
+    for valid in [
+        "Mod4+Return",
+        "Mod4+XF86AudioRaiseVolume",
+        "Mod4+KP_Enter",
+        "Mod4+1",
+        "Escape",
+    ] {
+        assert!(
+            KeyChord::parse(valid).is_ok(),
+            "expected '{valid}' to be accepted"
+        );
+    }
+
+    // Invalid keysym syntax (whitespace, punctuation, non-ASCII) is rejected.
+    for invalid in [
+        "Mod4+a b",
+        "Mod4+!",
+        "Mod4+Return!",
+        "Mod4+é",
+        "Mod4+ Return",
+        "Mod4+Return ",
+    ] {
+        assert!(
+            KeyChord::parse(invalid).is_err(),
+            "expected '{invalid}' to be rejected"
+        );
+    }
+
+    // Programmatic invalid keysym is also caught by validate_config_standalone.
+    let mut prog_cfg = Config::default();
+    prog_cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![Keybind {
+                chord: KeyChord {
+                    modifiers: vec![Modifier::Super],
+                    key: "bad key!".to_string(),
+                    raw: "Mod4+bad key!".to_string(),
+                },
+                action: ShellAction::Exit,
+                allow_when_locked: false,
+            }],
+        },
+    );
+    let prog_errs = validate_config_standalone(&prog_cfg).unwrap_err();
+    assert!(
+        prog_errs.iter().any(|m| m.contains("invalid keysym")),
+        "expected invalid keysym error, got {prog_errs:?}"
+    );
+
+    // Case-insensitive duplicate chords in the same mode are rejected.
+    let dup_errs = expect_validation_errors(
+        r#"
+        binds {
+            Mod4+Space { exit }
+            Mod4+space { reload-config }
+            Mod4+Return { exit }
+            Mod4+return { reload-config }
+        }
+        "#,
+    );
+    assert!(
+        dup_errs
+            .iter()
+            .any(|m| m.contains("duplicate keybinding 'Mod4+space'")),
+        "expected case-insensitive duplicate for Mod4+space, got {dup_errs:?}"
+    );
+    assert!(
+        dup_errs
+            .iter()
+            .any(|m| m.contains("duplicate keybinding 'Mod4+return'")),
+        "expected case-insensitive duplicate for Mod4+return, got {dup_errs:?}"
+    );
+
+    // Distinct modifier sets on the same key (e.g. `v` vs `Shift+v`) remain valid.
+    parse_and_validate(
+        "distinct-mods.kdl",
+        r#"
+        mode "layout" {
+            v { enter-mode "default" }
+            Shift+v { enter-mode "default" }
+        }
+        "#,
+    )
+    .expect("distinct modifier sets on same key must remain valid");
+}
+
+#[test]
+fn include_enforces_total_cap_file_size_regular_file_and_rejects_relative_in_memory() {
+    let dir = temp_config_dir("include-hardening");
+
+    // 1. Diamond DAG: 9 levels each including the next level twice = 2^9 = 512 expansions
+    //    (depth 9 < MAX_INCLUDE_DEPTH=16, but total > MAX_TOTAL_INCLUDES=256).
+    for level in 0..9 {
+        let content = format!(
+            "include \"dag-{next}.kdl\"\ninclude \"dag-{next}.kdl\"\n",
+            next = level + 1
+        );
+        std::fs::write(dir.join(format!("dag-{level}.kdl")), content).unwrap();
+    }
+    std::fs::write(dir.join("dag-9.kdl"), "general { inner-gap 4 }\n").unwrap();
+
+    let err = load_from_path(&dir.join("dag-0.kdl")).unwrap_err();
+    match err {
+        ConfigError::Validation { errors, .. } => {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.message.contains("maximum total includes")),
+                "expected maximum total includes error, got: {:?}",
+                errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            );
+        }
+        other => panic!("expected Validation error for diamond DAG, got {other:?}"),
+    }
+
+    // 2. Oversized root file (> MAX_CONFIG_FILE_BYTES) is rejected before reading.
+    let big_root = dir.join("oversized.kdl");
+    let big_file = std::fs::File::create(&big_root).unwrap();
+    big_file
+        .set_len(leaf_config::MAX_CONFIG_FILE_BYTES + 1)
+        .unwrap();
+    drop(big_file);
+    let big_err = load_from_path(&big_root).unwrap_err();
+    assert!(
+        big_err.to_string().contains("exceeds maximum size"),
+        "expected oversized root file error, got: {big_err}"
+    );
+
+    // 3. Oversized included file is rejected before reading.
+    let inc_big_root = dir.join("inc-oversized.kdl");
+    std::fs::write(&inc_big_root, r#"include "oversized.kdl""#).unwrap();
+    let inc_big_err = load_from_path(&inc_big_root).unwrap_err();
+    match inc_big_err {
+        ConfigError::Validation { errors, .. } => {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.message.contains("exceeds maximum size")),
+                "expected oversized include error, got: {:?}",
+                errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            );
+        }
+        other => panic!("expected Validation error for oversized include, got {other:?}"),
+    }
+
+    // 4. Directory (non-regular file) is rejected for both root and include.
+    let sub_dir = dir.join("not-a-file");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let dir_root_err = load_from_path(&sub_dir).unwrap_err();
+    assert!(
+        dir_root_err.to_string().contains("not a regular file"),
+        "expected non-regular file error for root dir, got: {dir_root_err}"
+    );
+    let inc_dir_root = dir.join("inc-dir.kdl");
+    std::fs::write(&inc_dir_root, r#"include "not-a-file""#).unwrap();
+    let inc_dir_err = load_from_path(&inc_dir_root).unwrap_err();
+    match inc_dir_err {
+        ConfigError::Validation { errors, .. } => {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.message.contains("not a regular file")),
+                "expected non-regular file error for include dir, got: {:?}",
+                errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            );
+        }
+        other => panic!("expected Validation error for directory include, got {other:?}"),
+    }
+
+    // 5. Relative `include` in in-memory `parse_and_validate` (base_dir == None) is rejected.
+    let rel_errs = expect_validation_errors(r#"include "relative.kdl""#);
+    assert!(
+        rel_errs
+            .iter()
+            .any(|m| m.contains("relative `include` path")),
+        "expected relative include rejection in parse_and_validate, got {rel_errs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_whitespace_only_workspace_output_and_parameterless_block_args() {
+    // Whitespace-only workspace output.
+    let ws_errs = expect_validation_errors(
+        r#"
+        workspace "1" output="   "
+        workspace "2" output=""
+        "#,
+    );
+    assert_eq!(
+        ws_errs
+            .iter()
+            .filter(|m| m.contains("output name cannot be empty"))
+            .count(),
+        2,
+        "expected 2 empty workspace output errors, got {ws_errs:?}"
+    );
+
+    // Unexpected arguments on parameterless block headers.
+    let block_cases = [
+        r#"general "unexpected" { inner-gap 4 }"#,
+        r#"theme extra=#true { border-width 2 }"#,
+        r#"cursor "unexpected" { size 24 }"#,
+        r#"input "unexpected" { keyboard { numlock #true } }"#,
+        r#"input { keyboard "unexpected" { numlock #true } }"#,
+        r#"input { touchpad "unexpected" { tap #true } }"#,
+        r#"input { pointer "unexpected" { left-handed #false } }"#,
+        r#"input { trackpoint "unexpected" { left-handed #false } }"#,
+        r#"input { tablet "unexpected" { output "DP-1" } }"#,
+        r#"input { device "unexpected" { match name="mouse"; left-handed #true } }"#,
+        r#"switches "unexpected" { lid-close { exit } }"#,
+        r#"switches { lid-close "unexpected" { exit } }"#,
+        r#"switches { lid-open "unexpected" { exit } }"#,
+        r#"gestures "unexpected" { swipe-threshold 100 }"#,
+        r#"window-rule "unexpected" { match app-id="foot"; floating #true }"#,
+        r#"xwayland "unexpected" { scale "auto" }"#,
+        r#"binds "unexpected" { Mod4+q { exit } }"#,
+    ];
+    for kdl in block_cases {
+        let errs = expect_validation_errors(kdl);
+        assert!(
+            errs.iter().any(|m| m.contains("does not accept arguments")),
+            "expected 'does not accept arguments' for `{kdl}`, got {errs:?}"
+        );
+    }
+}

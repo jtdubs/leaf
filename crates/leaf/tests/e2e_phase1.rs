@@ -1360,3 +1360,242 @@ fn ipc_output_mirror_action_validation_and_monitor_snapshot_mirrors() {
     };
     assert!(monitors_after[0].mirrors.is_empty());
 }
+
+#[test]
+fn e2e_ipc_closed_subscriber_cleaned_up_without_spinning_while_half_close_stays_alive() {
+    let socket_path = unique_temp_path("sub-epollhup", "sock");
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let sub_line = leaf_ipc::encode_line(&Request::Subscribe(vec![EventKind::Mode])).unwrap();
+
+    // Subscriber A: half-closes write half (`SHUT_WR`) and stays connected to read events.
+    let mut sub_a = UnixStream::connect(&socket_path).expect("connect sub A");
+    sub_a
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout A");
+    sub_a.write_all(sub_line.as_bytes()).expect("write sub A");
+    sub_a.flush().expect("flush sub A");
+    sub_a
+        .shutdown(std::net::Shutdown::Write)
+        .expect("SHUT_WR sub A");
+
+    // Subscriber B: half-closes write half (`SHUT_WR`), reads ack, then closes completely.
+    let mut sub_b = UnixStream::connect(&socket_path).expect("connect sub B");
+    sub_b
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout B");
+    sub_b.write_all(sub_line.as_bytes()).expect("write sub B");
+    sub_b.flush().expect("flush sub B");
+    sub_b
+        .shutdown(std::net::Shutdown::Write)
+        .expect("SHUT_WR sub B");
+
+    for _ in 0..10 {
+        comp.dispatch();
+    }
+
+    let mut reader_a = BufReader::new(sub_a);
+    let mut ack_a = String::new();
+    assert!(reader_a.read_line(&mut ack_a).expect("read ack A") > 0);
+    assert!(leaf_ipc::decode_line::<Response>(&ack_a).unwrap().is_ok());
+
+    let mut reader_b = BufReader::new(sub_b);
+    let mut ack_b = String::new();
+    assert!(reader_b.read_line(&mut ack_b).expect("read ack B") > 0);
+    assert!(leaf_ipc::decode_line::<Response>(&ack_b).unwrap().is_ok());
+
+    assert_eq!(
+        comp.state().ipc_server.as_ref().unwrap().subscriber_count(),
+        2
+    );
+    assert_eq!(comp.state().ipc_server.as_ref().unwrap().client_count(), 2);
+
+    // Fully close Subscriber B (triggers EPOLLHUP on the server's Interest::EMPTY fd).
+    drop(reader_b);
+
+    // A few dispatches must immediately clean up Subscriber B without leaking its slot.
+    for _ in 0..10 {
+        comp.dispatch();
+    }
+    assert_eq!(
+        comp.state().ipc_server.as_ref().unwrap().subscriber_count(),
+        1,
+        "fully closed subscriber must be removed on EPOLLHUP"
+    );
+    assert_eq!(
+        comp.state().ipc_server.as_ref().unwrap().client_count(),
+        1,
+        "fully closed subscriber slot must be reclaimed"
+    );
+
+    // Half-closed Subscriber A must still receive broadcast events.
+    comp.state_mut()
+        .set_keybind_mode("after-hup-cleanup".to_string());
+    comp.state_mut().flush_ipc_events();
+    comp.dispatch();
+
+    let mut event_line = String::new();
+    let n = reader_a
+        .read_line(&mut event_line)
+        .expect("read mode event on sub A");
+    assert!(n > 0);
+    let event: IpcEvent = leaf_ipc::decode_line(&event_line).expect("decode mode event");
+    assert_eq!(
+        event,
+        IpcEvent::ModeChanged {
+            mode: "after-hup-cleanup".to_string()
+        }
+    );
+}
+
+#[test]
+fn e2e_ipc_fire_and_forget_command_processed_before_immediate_close() {
+    let socket_path = unique_temp_path("fire-and-forget", "sock");
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Write a mutating command and immediately close the socket completely (`POLLIN | POLLHUP`)
+    // before the server dispatches the connection.
+    {
+        let mut stream = UnixStream::connect(&socket_path).expect("connect fire-and-forget client");
+        let cmd_line = leaf_ipc::encode_line(&Request::Action(ShellAction::Core(
+            CoreAction::FocusWorkspace {
+                name: "fire-and-forget-ws".to_string(),
+            },
+        )))
+        .unwrap();
+        stream
+            .write_all(cmd_line.as_bytes())
+            .expect("write fire-and-forget command");
+        stream.flush().expect("flush fire-and-forget command");
+        // Drop `stream` immediately to trigger full close (`EPOLLHUP`) alongside buffered data.
+    }
+
+    for _ in 0..10 {
+        comp.dispatch();
+    }
+
+    assert!(
+        comp.state()
+            .core
+            .workspace_by_name("fire-and-forget-ws")
+            .is_some(),
+        "fire-and-forget IPC command must be processed even when client closes immediately"
+    );
+    assert_eq!(
+        comp.state().ipc_server.as_ref().unwrap().client_count(),
+        0,
+        "fire-and-forget client must be cleaned up after processing"
+    );
+}
+
+#[test]
+fn e2e_config_reload_atomic_invalid_keysym_mirror_overrides_and_non_xkb_keyboard() {
+    let mut initial = Config::default();
+    initial.input.keyboard.xkb_layout = Some("us,de".to_string());
+    initial.input.keyboard.repeat_rate = 35;
+    initial.input.keyboard.repeat_delay = 250;
+    initial.input.keyboard.numlock = false;
+
+    let mut comp = HeadlessCompositor::new(initial);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Switch active XKB layout to index 1 (`de`).
+    leaf::input::keybinds::switch_xkb_layout(comp.state_mut(), leaf_ipc::XkbLayoutTarget::Index(1))
+        .expect("switch to second XKB layout");
+    assert_eq!(
+        leaf::input::keybinds::snapshot_inputs(comp.state_mut())
+            .keyboard
+            .active_layout_index,
+        1
+    );
+
+    // 1. Invalid keysym in reload must fail BEFORE step 0 (`set_xkb_config`), leaving live
+    //    XKB layout and config completely untouched.
+    let mut bad_keysym_cfg = comp.state().config.clone();
+    bad_keysym_cfg.input.keyboard.xkb_layout = Some("us".to_string());
+    bad_keysym_cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![Keybind {
+                chord: KeyChord::parse("Mod4+DefinitelyNotAnXkbKeysym123").unwrap(),
+                action: ShellAction::Exit,
+                allow_when_locked: false,
+            }],
+        },
+    );
+    let err = config_reload::apply_config(comp.state_mut(), bad_keysym_cfg)
+        .expect_err("invalid keysym must fail apply_config atomically");
+    assert!(
+        err.contains("unknown keysym"),
+        "expected unknown keysym error, got: {err}"
+    );
+    assert_eq!(
+        comp.state().config.input.keyboard.xkb_layout.as_deref(),
+        Some("us,de"),
+        "failed keysym reload must not mutate state.config"
+    );
+    let snap_after_fail = leaf::input::keybinds::snapshot_inputs(comp.state_mut());
+    assert_eq!(
+        snap_after_fail.keyboard.layouts.len(),
+        2,
+        "failed keysym reload must not have mutated live XKB keymap"
+    );
+    assert_eq!(
+        snap_after_fail.keyboard.active_layout_index, 1,
+        "failed keysym reload must preserve active XKB layout index"
+    );
+
+    // 2. Non-XKB keyboard edit (repeat_rate/repeat_delay only) must NOT call
+    //    `set_xkb_config` (preserving active XKB layout index 1) and must clear
+    //    `output_mirror_overrides` + set `output_config_dirty`.
+    comp.state_mut()
+        .output_mirror_overrides
+        .insert("HDMI-A-1".to_string(), Some("DP-1".to_string()));
+    comp.state_mut().output_config_dirty = false;
+
+    let mut repeat_only_cfg = comp.state().config.clone();
+    repeat_only_cfg.input.keyboard.repeat_rate = 50;
+    repeat_only_cfg.input.keyboard.repeat_delay = 200;
+
+    config_reload::apply_config(comp.state_mut(), repeat_only_cfg)
+        .expect("repeat-only keyboard reload should succeed");
+
+    assert!(
+        comp.state().output_mirror_overrides.is_empty(),
+        "reload must clear runtime output_mirror_overrides"
+    );
+    assert!(
+        comp.state().output_config_dirty,
+        "reload must mark output_config_dirty"
+    );
+    assert_eq!(
+        leaf::input::keybinds::snapshot_inputs(comp.state_mut())
+            .keyboard
+            .active_layout_index,
+        1,
+        "repeat-only reload must not reset live XKB layout group"
+    );
+
+    // 3. Numlock-only reload applies numlock without calling `set_xkb_config`.
+    let mut numlock_cfg = comp.state().config.clone();
+    numlock_cfg.input.keyboard.numlock = true;
+    config_reload::apply_config(comp.state_mut(), numlock_cfg)
+        .expect("numlock-only keyboard reload should succeed");
+    assert!(
+        comp.state()
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .modifier_state()
+            .num_lock,
+        "numlock change must be applied on reload"
+    );
+}

@@ -17,9 +17,9 @@ use crate::validate::{
 
 use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
-    ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_single_bool,
-    expect_single_color, expect_single_f64, expect_single_i32, expect_single_str, parse_size_node,
-    parse_window_type,
+    ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_no_args,
+    expect_single_bool, expect_single_color, expect_single_f64, expect_single_i32,
+    expect_single_str, parse_size_node, parse_window_type,
 };
 
 pub(super) struct ParsedMode {
@@ -30,6 +30,7 @@ pub(super) struct ParsedMode {
 }
 
 pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "general", ctx) else {
         return;
     };
@@ -135,6 +136,7 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
 }
 
 pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "theme", ctx) else {
         return;
     };
@@ -174,6 +176,7 @@ pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut Par
 }
 
 pub(super) fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "cursor", ctx) else {
         return;
     };
@@ -212,6 +215,7 @@ pub(super) fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut 
 }
 
 pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "input", ctx) else {
         return;
     };
@@ -239,6 +243,7 @@ pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut Par
 }
 
 fn parse_tablet(node: &KdlNode, tablet: &mut TabletConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "tablet", ctx) else {
         return;
     };
@@ -262,6 +267,7 @@ fn parse_tablet(node: &KdlNode, tablet: &mut TabletConfig, ctx: &mut ParseCtx) {
 }
 
 fn parse_keyboard(node: &KdlNode, kb: &mut KeyboardConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "keyboard", ctx) else {
         return;
     };
@@ -396,6 +402,7 @@ fn parse_scroll_button(node: &KdlNode, ctx: &mut ParseCtx) -> Option<u32> {
 }
 
 fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "touchpad", ctx) else {
         return;
     };
@@ -496,6 +503,7 @@ fn parse_pointer(
     is_trackpoint: bool,
     ctx: &mut ParseCtx,
 ) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, section, ctx) else {
         return;
     };
@@ -565,6 +573,7 @@ fn parse_pointer(
 }
 
 fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, DeviceInputSpans) {
+    expect_no_args(node, ctx);
     let mut matcher = DeviceInputMatcher::default();
     let mut overrides = DeviceInputOverrides::default();
     let mut spans = DeviceInputSpans::new(ctx.loc(node.span()));
@@ -869,15 +878,18 @@ pub(super) fn parse_workspace(node: &KdlNode, ctx: &mut ParseCtx) -> Option<Work
 }
 
 pub(super) fn parse_switches(node: &KdlNode, switches: &mut SwitchConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "switches", ctx) else {
         return;
     };
     for child in children.nodes() {
         match child.name().value() {
             "lid-close" => {
+                expect_no_args(child, ctx);
                 switches.lid_close = parse_single_action_block(child, "lid-close", ctx);
             }
             "lid-open" => {
+                expect_no_args(child, ctx);
                 switches.lid_open = parse_single_action_block(child, "lid-open", ctx);
             }
             other => {
@@ -892,6 +904,7 @@ pub(super) fn parse_switches(node: &KdlNode, switches: &mut SwitchConfig, ctx: &
 }
 
 pub(super) fn parse_gestures(node: &KdlNode, gestures: &mut GesturesConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "gestures", ctx) else {
         return;
     };
@@ -1037,6 +1050,7 @@ pub(super) fn parse_window_rule(
     node: &KdlNode,
     ctx: &mut ParseCtx,
 ) -> (WindowRule, WindowRuleSpans) {
+    expect_no_args(node, ctx);
     let mut matcher = RuleMatcher::default();
     let mut action = RuleAction::default();
     let mut spans = WindowRuleSpans::new(ctx.loc(node.span()));
@@ -1226,6 +1240,7 @@ pub(super) fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ParsedMod
 }
 
 pub(super) fn parse_xwayland(node: &KdlNode, xwayland: &mut XWaylandConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "xwayland", ctx) else {
         return;
     };

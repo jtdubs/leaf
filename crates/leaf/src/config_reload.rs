@@ -163,21 +163,42 @@ pub fn reload_config(state: &mut LeafState) -> Result<(), String> {
 ///   so removing/renaming a mode can never trap the user.
 /// - `spawn-at-startup` is **never** re-run on reload.
 pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), String> {
-    // 0. Validate and apply live keyboard XKB keymap before mutating any state so an invalid
-    //    XKB config fails atomically without desyncing `wl_keyboard` and `state.config`.
-    let kb_changed = state.config.input.keyboard != new_config.input.keyboard;
+    // 0a. Compile keybindings before mutating any live state (including XKB keymap) so an
+    //     invalid keysym fails reload atomically.
+    let compiled_keymap = keybinds::CompiledKeymap::try_compile(&new_config.modes)?;
+
+    // 0b. Validate and apply live keyboard XKB keymap before mutating any state so an invalid
+    //     XKB config fails atomically without desyncing `wl_keyboard` and `state.config`.
+    //     Only reload the XKB keymap when XKB layout/variant/model/options actually changed.
+    let old_kb = &state.config.input.keyboard;
+    let new_kb = &new_config.input.keyboard;
+    let xkb_changed = old_kb.xkb_layout != new_kb.xkb_layout
+        || old_kb.xkb_variant != new_kb.xkb_variant
+        || old_kb.xkb_model != new_kb.xkb_model
+        || old_kb.xkb_options != new_kb.xkb_options;
+    let repeat_changed =
+        old_kb.repeat_rate != new_kb.repeat_rate || old_kb.repeat_delay != new_kb.repeat_delay;
+    let numlock_changed = old_kb.numlock != new_kb.numlock;
     let cursor_changed = state.config.cursor != new_config.cursor;
-    if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
-        let new_kb = &new_config.input.keyboard;
-        let xkb_cfg = keybinds::xkb_config_from_keyboard(new_kb);
-        if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
-            let msg = format!("failed to apply reloaded XKB keymap: {err}");
-            warn!("{msg}");
-            return Err(msg);
+
+    if (xkb_changed || repeat_changed || numlock_changed)
+        && let Some(keyboard) = state.seat.get_keyboard()
+    {
+        if xkb_changed {
+            let xkb_cfg = keybinds::xkb_config_from_keyboard(new_kb);
+            if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
+                let msg = format!("failed to apply reloaded XKB keymap: {err}");
+                warn!("{msg}");
+                return Err(msg);
+            }
+            state.virtual_keyboard.on_seat_keymap_reloaded();
         }
-        state.virtual_keyboard.on_seat_keymap_reloaded();
-        keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
-        keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
+        if repeat_changed || xkb_changed {
+            keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
+        }
+        if numlock_changed || xkb_changed {
+            keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
+        }
     }
 
     // 1. Reconcile `CoreConfig` and `static_rules` in pure `leaf-core`.
@@ -215,11 +236,13 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
 
     // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `xwayland`, `switches`, `modes`).
     state.config = new_config;
-    state.keybinds.recompile(&state.config.modes);
+    state.keybinds.set_keymap(compiled_keymap);
     xwayland::sync_xwayland_scale_and_dpi(state, false);
 
-    // 4. Mark backend output, input, and cursor reconciliation dirty so DRM/libinput/winit
-    //    backends apply updated connector, touchpad, and cursor theme settings on the next tick.
+    // 4. Reconcile output mirror overrides and mark backend output, input, and cursor
+    //    reconciliation dirty so DRM/libinput/winit backends apply updated connector,
+    //    touchpad, and cursor theme settings on the next tick.
+    state.output_mirror_overrides.clear();
     state.output_config_dirty = true;
     state.input_config_dirty = true;
     if cursor_changed {

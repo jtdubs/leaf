@@ -62,7 +62,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
-    let mut state = LeafState::new(display_handle, event_loop.handle(), config);
+    let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;
     state.config_source = config_source;
     state.udev_backend_active = true;
 

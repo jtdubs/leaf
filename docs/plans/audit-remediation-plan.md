@@ -30,7 +30,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
   - **Verification Tier**: `Tier 1: Host`
   - **Suggested Worktree Name**: `.worktrees/audit-b1-core`
 
-- [ ] **Batch 2: IPC, Config Validation & Reload Hardening**
+- [x] **Batch 2: IPC, Config Validation & Reload Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/ipc/server.rs`, `crates/leaf/src/ipc/mod.rs`
     - `crates/leaf-ipc/src/snapshot.rs`
