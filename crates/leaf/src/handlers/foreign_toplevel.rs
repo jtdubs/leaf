@@ -47,6 +47,7 @@ struct ToplevelSnapshot {
     activated: bool,
     fullscreen: bool,
     maximized: bool,
+    minimized: bool,
     output: Option<MonitorId>,
 }
 
@@ -104,9 +105,12 @@ pub struct WlrForeignToplevelHandleData {
 }
 
 fn encode_wlr_state(snap: &ToplevelSnapshot, version: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(3 * size_of::<u32>());
+    let mut bytes = Vec::with_capacity(4 * size_of::<u32>());
     if snap.maximized {
         bytes.extend_from_slice(&(WlrToplevelState::Maximized as u32).to_ne_bytes());
+    }
+    if snap.minimized {
+        bytes.extend_from_slice(&(WlrToplevelState::Minimized as u32).to_ne_bytes());
     }
     if snap.activated {
         bytes.extend_from_slice(&(WlrToplevelState::Activated as u32).to_ne_bytes());
@@ -136,6 +140,7 @@ fn collect_toplevel_snapshots(state: &LeafState) -> HashMap<WindowId, ToplevelSn
         let fullscreen = ws.is_some_and(|w| w.fullscreen == Some(win_id));
         let maximized =
             !fullscreen && !win.floating && ws.is_some_and(|w| w.layout == LayoutMode::Monocle);
+        let minimized = win.workspace.is_none();
         let output = win
             .workspace
             .and_then(|ws_id| state.core.monitor_for_workspace(ws_id));
@@ -147,6 +152,7 @@ fn collect_toplevel_snapshots(state: &LeafState) -> HashMap<WindowId, ToplevelSn
                 activated: focused_window == Some(win_id),
                 fullscreen,
                 maximized,
+                minimized,
                 output,
             },
         );
@@ -324,7 +330,8 @@ pub fn sync_foreign_toplevels(state: &mut LeafState) {
 
                     let state_changed = entry.last_snapshot.activated != snap.activated
                         || entry.last_snapshot.fullscreen != snap.fullscreen
-                        || entry.last_snapshot.maximized != snap.maximized;
+                        || entry.last_snapshot.maximized != snap.maximized
+                        || entry.last_snapshot.minimized != snap.minimized;
                     if state_changed {
                         entry
                             .handle
@@ -450,27 +457,32 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                     debug!("ignoring zwlr_foreign_toplevel activate with mismatched seat");
                     return;
                 }
-                let Some(ws_id) = state
-                    .core
-                    .windows
-                    .get(win_id)
-                    .filter(|w| w.is_active())
-                    .and_then(|w| w.workspace)
-                else {
+                let Some(win) = state.core.windows.get(win_id).filter(|w| w.is_active()) else {
                     return;
                 };
                 if !state.mapped_windows.contains_key(&win_id) {
                     return;
                 }
+                let ws_opt = win.workspace;
 
                 state.dismiss_popup_grabs_without_reevaluate();
-                if state.core.monitor_for_workspace(ws_id).is_none()
-                    && let Some(ws_name) = state.core.workspaces.get(ws_id).map(|w| w.name.clone())
-                {
-                    let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
-                }
                 state.focus_arbiter.on_demand_layer_surface = None;
-                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
+                if let Some(ws_id) = ws_opt {
+                    if state.core.monitor_for_workspace(ws_id).is_none()
+                        && let Some(ws_name) =
+                            state.core.workspaces.get(ws_id).map(|w| w.name.clone())
+                    {
+                        let _ =
+                            state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+                    }
+                    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
+                } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == win_id)
+                {
+                    let _ =
+                        state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+                } else {
+                    return;
+                }
                 state.reevaluate_focus();
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close => {

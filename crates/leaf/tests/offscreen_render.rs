@@ -21,7 +21,8 @@ use leaf::render::geometry::{PhysicalWindowFrame, round_rect_edges};
 use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Color, Config};
 use leaf_core::{
-    CoreAction, Direction, FocusDirection, LayoutSelection, LeafContent, Rect, compute_layout,
+    CoreAction, CoreEvent, Direction, FocusDirection, LayoutSelection, LeafContent, Rect,
+    compute_layout,
 };
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
@@ -3522,4 +3523,195 @@ fn offscreen_dnd_icon_renders_at_pointer_moves_and_clears_on_drop_and_lock() {
 
     lock.unlock_and_destroy();
     lock_client.roundtrip(&mut comp);
+}
+
+#[test]
+fn urgent_border_color_renders_on_unfocused_window_and_clears_on_focus() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 4;
+    config.theme.focused_border = Color::from_rgba(0, 220, 0, 255);
+    config.theme.unfocused_border = Color::from_rgba(80, 80, 80, 255);
+    config.theme.urgent_border = Color::from_rgba(255, 20, 20, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 255, 255, 255]);
+    c1.roundtrip(&mut comp);
+    let wid1 = comp.state().core.derived_focused_window().unwrap();
+
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 0, 255, 255]);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let wid2 = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid1, wid2);
+
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [255, 255, 255, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [0, 0, 255, 255],
+    );
+
+    // Initially: w1 (left [0..100)) has gray unfocused border; w2 (right [100..200)) has green focused border.
+    let img_before = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_before.pixel(2, 50),
+        [80, 80, 80],
+        2,
+        "unfocused non-urgent window must render unfocused_border",
+    );
+    assert_rgb_near(
+        img_before.pixel(102, 50),
+        [0, 220, 0],
+        2,
+        "focused window must render focused_border",
+    );
+
+    // Mark unfocused w1 urgent -> left border must switch to urgent_border ([255, 20, 20]).
+    comp.state_mut()
+        .apply_core_event(CoreEvent::WindowUrgencyChanged {
+            window_id: wid1,
+            urgent: true,
+        });
+    let img_urgent = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_urgent.pixel(2, 50),
+        [255, 20, 20],
+        2,
+        "unfocused urgent window must render theme.urgent_border",
+    );
+    assert_rgb_near(
+        img_urgent.pixel(102, 50),
+        [0, 220, 0],
+        2,
+        "focused window border remains focused_border while sibling is urgent",
+    );
+
+    // Focus w1 -> urgency auto-clears and w1 renders focused_border.
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    let img_cleared = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_cleared.pixel(2, 50),
+        [0, 220, 0],
+        2,
+        "focusing urgent window must clear urgency and render focused_border",
+    );
+    assert_rgb_near(
+        img_cleared.pixel(102, 50),
+        [80, 80, 80],
+        2,
+        "previously focused window must render unfocused_border",
+    );
+}
+
+#[test]
+fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [0, 0, 255, 255]); // pure blue
+    let mut w2 = c2.map_solid_window(&mut comp, [255, 255, 0, 255]); // pure yellow (focused)
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+
+    // Move focused w2 into scratchpad: w1 expands to full 200x100, w2 disappears completely.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [0, 0, 255, 255],
+    );
+
+    let img_hidden = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_hidden.pixel(100, 50),
+        [0, 0, 255],
+        2,
+        "center pixel must show underlying window while scratchpad window is hidden",
+    );
+    assert_rgb_near(
+        img_hidden.pixel(180, 50),
+        [0, 0, 255],
+        2,
+        "right pixel must show underlying window while scratchpad window is hidden",
+    );
+
+    // Toggle scratchpad back onto the active workspace: yellow floating window appears centered.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadToggle)
+        .unwrap();
+    c2.roundtrip(&mut comp);
+    let w2_cfg = c2.data.last_configure.clone();
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [255, 255, 0, 255],
+    );
+
+    let img_shown = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_shown.pixel(100, 50),
+        [255, 255, 0],
+        2,
+        "center pixel must show yellow scratchpad window after toggle",
+    );
+
+    // Toggle scratchpad again: yellow window hides and blue window covers the output again.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadToggle)
+        .unwrap();
+    let img_rehidden = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_rehidden.pixel(100, 50),
+        [0, 0, 255],
+        2,
+        "center pixel must return to blue window after hiding scratchpad again",
+    );
 }

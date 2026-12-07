@@ -433,6 +433,12 @@ impl XwmHandler for LeafState {
         }
         self.execute_effects(pending_effects);
         self.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
+        if window.hints().is_some_and(|h| h.urgent) {
+            self.apply_core_event(CoreEvent::WindowUrgencyChanged {
+                window_id: win_id,
+                urgent: true,
+            });
+        }
 
         // Honor initial `_NET_WM_STATE_FULLSCREEN` if requested before map.
         if window.is_fullscreen() {
@@ -635,11 +641,24 @@ impl XwmHandler for LeafState {
             return;
         }
         match property {
+            WmWindowProperty::Hints => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
+                    let meta = extract_x11_window_meta(self, &window);
+                    self.apply_core_event(CoreEvent::WindowMetaUpdated {
+                        window_id: win_id,
+                        meta,
+                    });
+                    let urgent = window.hints().is_some_and(|h| h.urgent);
+                    self.apply_core_event(CoreEvent::WindowUrgencyChanged {
+                        window_id: win_id,
+                        urgent,
+                    });
+                }
+            }
             WmWindowProperty::Title
             | WmWindowProperty::Class
             | WmWindowProperty::WindowType
             | WmWindowProperty::TransientFor
-            | WmWindowProperty::Hints
             | WmWindowProperty::NormalHints => {
                 if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
                     let meta = extract_x11_window_meta(self, &window);
@@ -905,21 +924,27 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
         return false;
     };
 
-    let Some(ws_id) = state.core.windows.get(win_id).and_then(|w| w.workspace) else {
-        return false;
-    };
+    if let Some(ws_id) = state.core.windows.get(win_id).and_then(|w| w.workspace) {
+        if state.core.monitor_for_workspace(ws_id).is_none()
+            && let Some(ws_name) = state.core.workspaces.get(ws_id).map(|w| w.name.clone())
+        {
+            let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+        }
 
-    if state.core.monitor_for_workspace(ws_id).is_none()
-        && let Some(ws_name) = state.core.workspaces.get(ws_id).map(|w| w.name.clone())
-    {
-        let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+        state.focus_arbiter.on_demand_layer_surface = None;
+        state.dismiss_popup_grabs_without_reevaluate();
+        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
+        state.reevaluate_focus();
+        true
+    } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == win_id) {
+        state.focus_arbiter.on_demand_layer_surface = None;
+        state.dismiss_popup_grabs_without_reevaluate();
+        let _ = state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+        state.reevaluate_focus();
+        true
+    } else {
+        false
     }
-
-    state.focus_arbiter.on_demand_layer_surface = None;
-    state.dismiss_popup_grabs_without_reevaluate();
-    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
-    state.reevaluate_focus();
-    true
 }
 
 /// Resolve the Linux evdev button code for an X11 `_NET_WM_MOVERESIZE` request, validating
@@ -1093,5 +1118,21 @@ mod tests {
             comp.state().core.monitor_for_workspace(ws1).is_some(),
             "activating X11 window on unviewed workspace must switch to its workspace"
         );
+
+        // Hide `w1` in scratchpad, switch to workspace "2", then activate `xid` -> pops onto "2".
+        comp.state_mut()
+            .apply_core_action(CoreAction::ScratchpadMove { target: None })
+            .unwrap();
+        assert!(comp.state().core.scratchpad.contains(&w1));
+        comp.state_mut()
+            .apply_core_action(CoreAction::FocusWorkspace {
+                name: "2".to_string(),
+            })
+            .unwrap();
+        assert!(activate_x11_window_by_xid(comp.state_mut(), xid));
+        assert!(comp.state().core.scratchpad.is_empty());
+        assert_eq!(comp.state().core.derived_focused_window(), Some(w1));
+        let ws_now = comp.state().core.windows[w1].workspace.unwrap();
+        assert_eq!(comp.state().core.workspaces[ws_now].name, "2");
     }
 }

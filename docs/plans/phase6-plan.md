@@ -43,7 +43,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 2: Scratchpad & Urgency Shell Wiring**
+- [x] **Batch 2: Scratchpad & Urgency Shell Wiring**
   - **Scope & Primary Files**:
     - `crates/leaf/src/state/effects.rs`, `crates/leaf/src/state/focus.rs`, `crates/leaf/src/state/mod.rs`
     - `crates/leaf/src/handlers/desktop_protocols.rs`, `crates/leaf/src/handlers/xwayland.rs`, `crates/leaf/src/handlers/ext_workspace.rs`, `crates/leaf/src/handlers/foreign_toplevel.rs`

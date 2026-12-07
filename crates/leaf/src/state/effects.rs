@@ -11,6 +11,7 @@ use smithay::wayland::shell::xdg::Configure;
 use tracing::warn;
 
 use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
+use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 
 impl LeafState {
@@ -25,9 +26,16 @@ impl LeafState {
                 | CoreAction::ToggleFloating { .. }
                 | CoreAction::MoveToWorkspace { .. }
         );
+        let may_hide_window = matches!(
+            action,
+            CoreAction::ScratchpadMove { .. } | CoreAction::ScratchpadToggle
+        );
         let effects = self.core.apply(action)?;
         if may_remove_receptacle {
             self.solid_elements.prune_stale_receptacles(&self.core);
+        }
+        if may_hide_window && self.pointer.grab.is_some() {
+            pointer::cancel_grab_if_invalidated(self);
         }
         self.execute_effects(effects);
         Ok(())

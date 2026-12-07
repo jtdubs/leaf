@@ -90,7 +90,7 @@ pub struct ExtWorkspaceHandleData {
 /// Collect the ordered list of workspaces to advertise (all viewed or non-empty workspaces,
 /// sorted numerically first then lexicographically).
 fn collect_workspace_snapshots(state: &LeafState) -> Vec<WorkspaceSnapshot> {
-    let mut entries: Vec<(WorkspaceId, String, bool)> = state
+    let mut entries: Vec<(WorkspaceId, String, bool, bool)> = state
         .core
         .workspaces
         .iter()
@@ -100,7 +100,10 @@ fn collect_workspace_snapshots(state: &LeafState) -> Vec<WorkspaceSnapshot> {
                 || ws.root.is_some()
                 || !ws.floating.is_empty()
                 || ws.fullscreen.is_some();
-            visible_or_occupied.then(|| (ws_id, ws.name.clone(), is_active))
+            visible_or_occupied.then(|| {
+                let is_urgent = state.core.workspace_has_urgent(ws_id);
+                (ws_id, ws.name.clone(), is_active, is_urgent)
+            })
         })
         .collect();
 
@@ -109,12 +112,14 @@ fn collect_workspace_snapshots(state: &LeafState) -> Vec<WorkspaceSnapshot> {
     entries
         .into_iter()
         .enumerate()
-        .map(|(idx, (id, name, is_active))| {
-            let ws_state = if is_active {
-                WorkspaceState::Active
-            } else {
-                WorkspaceState::empty()
-            };
+        .map(|(idx, (id, name, is_active, is_urgent))| {
+            let mut ws_state = WorkspaceState::empty();
+            if is_active {
+                ws_state |= WorkspaceState::Active;
+            }
+            if is_urgent {
+                ws_state |= WorkspaceState::Urgent;
+            }
             WorkspaceSnapshot {
                 id,
                 name,

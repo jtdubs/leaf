@@ -262,9 +262,15 @@ fn push_output_elements<R>(
                 scale,
                 false,
             );
+            let is_urgent = state
+                .core
+                .windows
+                .get(fl.window_id)
+                .is_some_and(|w| w.urgent);
             let border_color = window_border_color(
                 &state.config.theme,
                 fl.window_id,
+                is_urgent,
                 ws_focused_window,
                 is_focused_monitor,
                 state.keybinds.current_mode(),
@@ -394,9 +400,15 @@ fn push_output_elements<R>(
             scale,
             false,
         );
+        let is_urgent = state
+            .core
+            .windows
+            .get(fl.window_id)
+            .is_some_and(|w| w.urgent);
         let border_color = window_border_color(
             &state.config.theme,
             fl.window_id,
+            is_urgent,
             ws_focused_window,
             is_focused_monitor,
             active_mode,
@@ -577,9 +589,15 @@ fn push_output_elements<R>(
             elements,
         );
 
+        let is_urgent = state
+            .core
+            .windows
+            .get(monocle_wid)
+            .is_some_and(|w| w.urgent);
         let border_color = window_border_color(
             &state.config.theme,
             monocle_wid,
+            is_urgent,
             ws_focused_window,
             is_focused_monitor,
             active_mode,
@@ -644,9 +662,11 @@ fn push_output_elements<R>(
             );
             match leaf.content {
                 LeafContent::Window(wid) => {
+                    let is_urgent = state.core.windows.get(wid).is_some_and(|w| w.urgent);
                     let border_color = window_border_color(
                         &state.config.theme,
                         wid,
+                        is_urgent,
                         ws_focused_window,
                         is_focused_monitor,
                         active_mode,
@@ -684,6 +704,7 @@ fn push_output_elements<R>(
                         &state.config.theme,
                         is_ws_focused,
                         is_focused_monitor,
+                        false,
                         active_mode,
                     );
                     let receptacle_frame = if in_interaction_mode && leaf.border_width == 0 {
@@ -781,6 +802,7 @@ fn push_interaction_mode_overlay_border<R>(
 fn window_border_color(
     theme: &ThemeConfig,
     wid: WindowId,
+    is_urgent: bool,
     ws_focused_window: Option<WindowId>,
     is_focused_monitor: bool,
     active_mode: &str,
@@ -790,6 +812,7 @@ fn window_border_color(
         theme,
         is_ws_focused,
         is_focused_monitor,
+        is_urgent,
         active_mode,
     ))
 }
@@ -807,10 +830,13 @@ fn border_color_for_focus(
     theme: &ThemeConfig,
     is_ws_focused: bool,
     is_focused_monitor: bool,
+    is_urgent: bool,
     active_mode: &str,
 ) -> Color32F {
     let color = if is_ws_focused && is_focused_monitor {
         mode_accent_color(theme, active_mode)
+    } else if is_urgent {
+        theme.urgent_border
     } else if active_mode != "default" {
         theme.mode_unfocused_border
     } else if is_ws_focused {

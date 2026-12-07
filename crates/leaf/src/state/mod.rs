@@ -69,7 +69,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
-use smithay::wayland::xdg_activation::XdgActivationState;
+use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
@@ -291,6 +291,9 @@ pub struct LeafState {
     pub primary_selection_state: PrimarySelectionState,
     pub data_control_state: DataControlState,
     pub xdg_activation_state: XdgActivationState,
+    /// `xdg_activation_v1` tokens that passed serial or focused-client verification (eligible to
+    /// steal focus); unverified tokens trigger urgency instead.
+    pub verified_activation_tokens: HashSet<XdgActivationToken>,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notifier_state: IdleNotifierState<Self>,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
@@ -532,6 +535,7 @@ impl LeafState {
             primary_selection_state,
             data_control_state,
             xdg_activation_state,
+            verified_activation_tokens: HashSet::new(),
             idle_inhibit_manager_state,
             idle_notifier_state,
             keyboard_shortcuts_inhibit_state,

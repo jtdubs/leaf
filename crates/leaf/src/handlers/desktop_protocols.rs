@@ -25,57 +25,68 @@ impl XdgActivationHandler for LeafState {
         &mut self.xdg_activation_state
     }
 
-    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+    fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
         if self.is_session_locked() {
             debug!("rejecting xdg_activation_v1 token creation while session is locked");
             return false;
         }
 
-        if let Some((serial, seat)) = data.serial {
+        let verified = if let Some((serial, seat)) = data.serial {
             if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
-                debug!("rejecting xdg_activation_v1 token with mismatched seat");
-                return false;
-            }
-            let serial_valid = if let Some(ref surface) = data.surface {
-                surface.client().map(|c| c.id()).is_some_and(|cid| {
+                debug!("marking xdg_activation_v1 token unverified (mismatched seat)");
+                false
+            } else {
+                let serial_valid = if let Some(ref surface) = data.surface {
+                    surface.client().map(|c| c.id()).is_some_and(|cid| {
+                        self.recent_input_serials
+                            .iter()
+                            .any(|(recorded_cid, recorded_serial)| {
+                                *recorded_cid == cid && *recorded_serial == serial
+                            })
+                    })
+                } else {
                     self.recent_input_serials
                         .iter()
-                        .any(|(recorded_cid, recorded_serial)| {
-                            *recorded_cid == cid && *recorded_serial == serial
-                        })
-                })
-            } else {
-                self.recent_input_serials
-                    .iter()
-                    .any(|(_, recorded_serial)| *recorded_serial == serial)
-            };
-            if !serial_valid {
-                debug!("rejecting xdg_activation_v1 token with unverified input serial");
+                        .any(|(_, recorded_serial)| *recorded_serial == serial)
+                };
+                if !serial_valid {
+                    debug!("marking xdg_activation_v1 token unverified (unknown input serial)");
+                }
+                serial_valid
             }
-            return serial_valid;
-        }
-
-        let Some(ref surface) = data.surface else {
-            debug!("rejecting xdg_activation_v1 token without serial or surface");
-            return false;
+        } else if let Some(ref surface) = data.surface {
+            let req_client = surface.client();
+            let kb_matches = self
+                .seat
+                .get_keyboard()
+                .and_then(|kb| kb.current_focus())
+                .and_then(|f| f.wl_surface())
+                .is_some_and(|s| {
+                    s == *surface || (req_client.is_some() && s.client() == req_client)
+                });
+            let ptr_matches = self
+                .seat
+                .get_pointer()
+                .and_then(|p| p.current_focus())
+                .and_then(|f| f.wl_surface())
+                .is_some_and(|s| {
+                    s == *surface || (req_client.is_some() && s.client() == req_client)
+                });
+            if !kb_matches && !ptr_matches {
+                debug!(
+                    "marking xdg_activation_v1 token unverified (unfocused client without serial)"
+                );
+            }
+            kb_matches || ptr_matches
+        } else {
+            debug!("marking xdg_activation_v1 token unverified (missing serial and surface)");
+            false
         };
-        let req_client = surface.client();
-        let kb_matches = self
-            .seat
-            .get_keyboard()
-            .and_then(|kb| kb.current_focus())
-            .and_then(|f| f.wl_surface())
-            .is_some_and(|s| s == *surface || (req_client.is_some() && s.client() == req_client));
-        let ptr_matches = self
-            .seat
-            .get_pointer()
-            .and_then(|p| p.current_focus())
-            .and_then(|f| f.wl_surface())
-            .is_some_and(|s| s == *surface || (req_client.is_some() && s.client() == req_client));
-        if !kb_matches && !ptr_matches {
-            debug!("rejecting xdg_activation_v1 token from unfocused client without serial");
+
+        if verified {
+            self.verified_activation_tokens.insert(token);
         }
-        kb_matches || ptr_matches
+        true
     }
 
     fn request_activation(
@@ -85,16 +96,26 @@ impl XdgActivationHandler for LeafState {
         surface: WlSurface,
     ) {
         // Consume token so activation tokens are single-use, and prune expired tokens.
+        let was_verified = self.verified_activation_tokens.remove(&token);
         self.xdg_activation_state.remove_token(&token);
-        self.xdg_activation_state
-            .retain_tokens(|_, data| data.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE);
+        let mut expired_tokens = Vec::new();
+        self.xdg_activation_state.retain_tokens(|tok, data| {
+            let keep = data.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE;
+            if !keep {
+                expired_tokens.push(tok.clone());
+            }
+            keep
+        });
+        for expired in expired_tokens {
+            self.verified_activation_tokens.remove(&expired);
+        }
 
         if token_data.timestamp.elapsed() > MAX_ACTIVATION_TOKEN_AGE {
             debug!("ignoring expired xdg_activation_v1 token");
             return;
         }
 
-        // Never activate or focus desktop windows while the session is locked.
+        // Never activate, focus, or mark desktop windows urgent while the session is locked.
         if self.is_session_locked() {
             debug!("ignoring xdg_activation_v1 request while session is locked");
             return;
@@ -105,23 +126,38 @@ impl XdgActivationHandler for LeafState {
             return;
         };
 
-        let Some(ws_id) = self.core.windows.get(window_id).and_then(|w| w.workspace) else {
+        if !was_verified {
+            debug!(
+                ?window_id,
+                "unverified xdg_activation_v1 request; marking window urgent instead of stealing focus"
+            );
+            self.apply_core_event(CoreEvent::WindowUrgencyChanged {
+                window_id,
+                urgent: true,
+            });
             return;
-        };
-
-        self.dismiss_popup_grabs_without_reevaluate();
-
-        // If the target window lives on an unviewed workspace, switch to that workspace first.
-        if self.core.monitor_for_workspace(ws_id).is_none()
-            && let Some(ws_name) = self.core.workspaces.get(ws_id).map(|w| w.name.clone())
-        {
-            let _ = self.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
         }
 
-        // Release any OnDemand layer-shell focus so the activated window takes keyboard focus.
-        self.focus_arbiter.on_demand_layer_surface = None;
-        self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
-        self.reevaluate_focus();
+        if let Some(ws_id) = self.core.windows.get(window_id).and_then(|w| w.workspace) {
+            self.dismiss_popup_grabs_without_reevaluate();
+
+            // If the target window lives on an unviewed workspace, switch to that workspace first.
+            if self.core.monitor_for_workspace(ws_id).is_none()
+                && let Some(ws_name) = self.core.workspaces.get(ws_id).map(|w| w.name.clone())
+            {
+                let _ = self.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+            }
+
+            // Release any OnDemand layer-shell focus so the activated window takes keyboard focus.
+            self.focus_arbiter.on_demand_layer_surface = None;
+            self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
+            self.reevaluate_focus();
+        } else if let Some(idx) = self.core.scratchpad.iter().position(|&id| id == window_id) {
+            self.dismiss_popup_grabs_without_reevaluate();
+            self.focus_arbiter.on_demand_layer_surface = None;
+            let _ = self.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+            self.reevaluate_focus();
+        }
     }
 }
 

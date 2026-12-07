@@ -809,7 +809,7 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
             .core
             .windows
             .get(*window_id)
-            .is_some_and(|w| w.floating),
+            .is_some_and(|w| w.floating && w.workspace.is_some()),
         Some(PointerGrab::RepositionTiled { source_node_id, .. }) => {
             !state.core.nodes.contains_key(*source_node_id)
         }

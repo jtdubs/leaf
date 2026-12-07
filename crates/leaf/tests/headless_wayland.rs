@@ -8144,3 +8144,369 @@ fn dnd_session_lock_cancels_active_grab_clears_icon_and_blocks_new_drag() {
     lock_client.roundtrip(&mut comp);
     assert!(!comp.state().is_session_locked());
 }
+
+#[test]
+fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let (surf_a, _xa, _tla, _da, _fsa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "AppA");
+    client_a.roundtrip(&mut comp);
+    let wid_a = comp.state().core.derived_focused_window().unwrap();
+
+    let mut client_b = TestClient::connect(&mut comp);
+    let (surf_b, xdg_b, tl_b, dec_b, _fsb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "AppB");
+    client_b.roundtrip(&mut comp);
+    let wid_b = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_a, wid_b);
+
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+
+    // Deliver a click to Client B and open a grabbed xdg_popup rooted on B.
+    let (b_cx, b_cy) = {
+        let (_, rect) = comp.state().window_content_rect(wid_b).unwrap();
+        (
+            f64::from(rect.x + rect.width / 2),
+            f64::from(rect.y + rect.height / 2),
+        )
+    };
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((b_cx, b_cy)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    client_b.roundtrip(&mut comp);
+    let grab_serial = client_b
+        .data
+        .last_pointer_button_serial
+        .expect("Client B must receive button serial");
+
+    let qh_b = client_b.qh();
+    let wm_base_b = client_b.data.wm_base.clone().unwrap();
+    let wl_comp_b = client_b.data.compositor.clone().unwrap();
+    let seat_b = client_b.data.seat.clone().unwrap();
+    let positioner = wm_base_b.create_positioner(&qh_b, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(10, 10, 20, 20);
+    let popup_surf = wl_comp_b.create_surface(&qh_b, ());
+    let popup_xdg = wm_base_b.get_xdg_surface(&popup_surf, &qh_b, true);
+    let popup = popup_xdg.get_popup(Some(&xdg_b), &positioner, &qh_b, ());
+    popup.grab(&seat_b, grab_serial);
+    popup_surf.commit();
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !comp.state().focus_arbiter.popup_grab_stack.is_empty(),
+        "popup grab must be active before moving window to scratchpad"
+    );
+
+    // 1. Move B into scratchpad: dismisses popup grab, unsets Activated, excludes from hit-test & focus,
+    //    and reports output_leave + Minimized in zwlr_foreign_toplevel_management_v1.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert!(
+        client_b.data.popup_done_count >= 1,
+        "moving window to scratchpad must dismiss active popup grab with popup_done"
+    );
+    assert!(comp.state().core.windows[wid_b].workspace.is_none());
+    assert!(comp.state().core.scratchpad.contains(&wid_b));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
+    assert_eq!(client_a.data.keyboard_focus.as_ref(), Some(&surf_a));
+    assert!(
+        !client_b
+            .data
+            .last_toplevel_configure
+            .states
+            .contains(&xdg_toplevel::State::Activated),
+        "scratchpad-hidden window must not retain xdg_toplevel Activated state"
+    );
+
+    // Hit-test across the output must never hit the hidden scratchpad window.
+    let hit = pointer::hit_test(comp.state(), Point::from((b_cx, b_cy))).unwrap();
+    assert_eq!(
+        hit.window_id,
+        Some(wid_a),
+        "hidden scratchpad window must be excluded from pointer hit-testing"
+    );
+
+    let b_foreign = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .expect("bar must track app.b");
+    assert!(
+        b_foreign.outputs.is_empty() && b_foreign.output_leave_count >= 1,
+        "scratchpad-hidden window must leave outputs in foreign-toplevel"
+    );
+    assert!(
+        b_foreign.states.contains(&WlrForeignState::Minimized),
+        "scratchpad-hidden window must advertise Minimized state"
+    );
+    assert!(
+        !b_foreign.states.contains(&WlrForeignState::Activated),
+        "scratchpad-hidden window must not advertise Activated state"
+    );
+
+    // 2. Switch to workspace "2" and activate B via zwlr_foreign_toplevel_handle_v1.activate:
+    //    pops B out of scratchpad onto workspace "2" and focuses it.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+
+    let b_handle = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .unwrap()
+        .handle
+        .clone();
+    let bar_seat = bar.data.seat.clone().unwrap();
+    b_handle.activate(&bar_seat);
+    bar.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert!(comp.state().core.scratchpad.is_empty());
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_b));
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+    let b_ws = comp.state().core.windows[wid_b].workspace.unwrap();
+    assert_eq!(comp.state().core.workspaces[b_ws].name, "2");
+
+    let b_foreign_shown = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .unwrap();
+    assert!(
+        !b_foreign_shown.outputs.is_empty(),
+        "shown scratchpad window must re-enter output in foreign-toplevel"
+    );
+    assert!(
+        !b_foreign_shown.states.contains(&WlrForeignState::Minimized),
+        "shown scratchpad window must clear Minimized state"
+    );
+    assert!(
+        b_foreign_shown.states.contains(&WlrForeignState::Activated),
+        "shown scratchpad window must advertise Activated state"
+    );
+
+    // 3. Hide B back into scratchpad, then pop it back via verified xdg_activation_v1 from workspace "1".
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadToggle)
+        .unwrap();
+    assert!(comp.state().core.scratchpad.contains(&wid_b));
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    assert_eq!(client_a.data.keyboard_focus.as_ref(), Some(&surf_a));
+
+    let act_a = client_a.data.xdg_activation.clone().unwrap();
+    let tok = act_a.get_activation_token(&client_a.qh(), ());
+    tok.set_surface(&surf_a);
+    tok.commit();
+    client_a.roundtrip(&mut comp);
+    let token_str = client_a.data.activation_tokens.pop().unwrap();
+    let act_b = client_b.data.xdg_activation.clone().unwrap();
+    act_b.activate(token_str, &surf_b);
+    client_b.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+
+    assert!(comp.state().core.scratchpad.is_empty());
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_b));
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+
+    // 4. Hide B back into scratchpad and close/destroy it while hidden -> cleanly removed everywhere.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadToggle)
+        .unwrap();
+    assert!(comp.state().core.scratchpad.contains(&wid_b));
+
+    dec_b.destroy();
+    tl_b.destroy();
+    xdg_b.destroy();
+    surf_b.destroy();
+    client_b.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert!(comp.state().core.scratchpad.is_empty());
+    assert!(!comp.state().core.windows.contains_key(wid_b));
+    assert!(!comp.state().mapped_windows.contains_key(&wid_b));
+    assert!(!comp.state().surface_to_window.values().any(|&w| w == wid_b));
+    let b_foreign_closed = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .unwrap();
+    assert!(
+        b_foreign_closed.closed,
+        "destroying a hidden scratchpad window must emit foreign-toplevel closed"
+    );
+}
+
+#[test]
+fn xdg_activation_unverified_urgency_and_ext_workspace_urgent_state() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Client A on workspace "1", Client B on workspace "2" (focused).
+    let mut client_a = TestClient::connect(&mut comp);
+    let (surf_a, _xa, _tla, _da, _fsa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "AppA");
+    client_a.roundtrip(&mut comp);
+    let wid_a = comp.state().core.derived_focused_window().unwrap();
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+
+    let mut client_b = TestClient::connect(&mut comp);
+    let (surf_b, _xb, _tlb, _db, _fsb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "AppB");
+    client_b.roundtrip(&mut comp);
+    let wid_b = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_a, wid_b);
+
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    let ws_state_by_name = |bar: &TestClient, name: &str| -> ExtWorkspaceState {
+        bar.data
+            .ext_workspaces
+            .values()
+            .find(|(_, n, _, removed)| n == name && !removed)
+            .map(|(_, _, st, _)| *st)
+            .expect("workspace must be advertised")
+    };
+    assert!(!ws_state_by_name(&bar, "1").contains(ExtWorkspaceState::Urgent));
+    assert!(!ws_state_by_name(&bar, "2").contains(ExtWorkspaceState::Urgent));
+
+    // 1. Unfocused Client A creates an unverified token (no serial, unfocused) and activates itself:
+    //    must NOT steal focus, MUST mark A urgent and advertise Urgent on workspace "1".
+    let act_a = client_a.data.xdg_activation.clone().unwrap();
+    let tok_unverified = act_a.get_activation_token(&client_a.qh(), ());
+    tok_unverified.set_surface(&surf_a);
+    tok_unverified.commit();
+    client_a.roundtrip(&mut comp);
+    let token_str = client_a.data.activation_tokens.pop().unwrap();
+    act_a.activate(token_str, &surf_a);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(wid_b),
+        "unverified xdg_activation must not steal focus"
+    );
+    assert!(
+        comp.state().core.windows[wid_a].urgent,
+        "unverified xdg_activation must mark target window urgent"
+    );
+    assert!(
+        ws_state_by_name(&bar, "1").contains(ExtWorkspaceState::Urgent),
+        "ext_workspace_manager_v1 must advertise Urgent for workspace with urgent window"
+    );
+    assert!(
+        !ws_state_by_name(&bar, "2").contains(ExtWorkspaceState::Urgent),
+        "focused workspace without urgent windows must not advertise Urgent"
+    );
+
+    // 2. Switching to workspace "1" focuses A -> auto-clears urgency on A and workspace "1".
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
+    assert!(
+        !comp.state().core.windows[wid_a].urgent,
+        "focusing an urgent window must auto-clear urgency"
+    );
+    assert!(
+        !ws_state_by_name(&bar, "1").contains(ExtWorkspaceState::Urgent),
+        "ext_workspace_manager_v1 must clear Urgent when urgency clears"
+    );
+
+    // 3. Switch back to workspace "2" and lock session: unverified activation while locked is suppressed.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    let tok_before_lock = act_a.get_activation_token(&client_a.qh(), ());
+    tok_before_lock.set_surface(&surf_a);
+    tok_before_lock.commit();
+    client_a.roundtrip(&mut comp);
+    let token_before_lock_str = client_a.data.activation_tokens.pop().unwrap();
+
+    let mut lock_client = TestClient::connect(&mut comp);
+    lock_client.roundtrip(&mut comp);
+    let lock_mgr = lock_client.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&lock_client.qh(), ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    act_a.activate(token_before_lock_str, &surf_a);
+    client_a.roundtrip(&mut comp);
+    assert!(
+        !comp.state().core.windows[wid_a].urgent,
+        "unverified xdg_activation must be suppressed while session is locked"
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    assert!(!comp.state().is_session_locked());
+
+    // 4. Verified token from focused Client B targeting A focuses A directly without setting urgency.
+    let act_b = client_b.data.xdg_activation.clone().unwrap();
+    let tok_verified = act_b.get_activation_token(&client_b.qh(), ());
+    tok_verified.set_surface(&surf_b);
+    tok_verified.commit();
+    client_b.roundtrip(&mut comp);
+    let verified_str = client_b.data.activation_tokens.pop().unwrap();
+    act_a.activate(verified_str, &surf_a);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(wid_a),
+        "verified xdg_activation must switch workspace and focus target window"
+    );
+    assert!(!comp.state().core.windows[wid_a].urgent);
+}
