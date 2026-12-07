@@ -8,7 +8,7 @@
 //! - `cursor_position_hint` warping on pointer unlock (only while unlocked and surface visible).
 //! - Region clamping for `zwp_confined_pointer_v1`.
 
-use leaf_core::{LeafContent, Rect, compute_layout};
+use leaf_core::Rect;
 use smithay::backend::input::InputTime;
 use smithay::input::pointer::{MotionEvent, PointerHandle};
 use smithay::reexports::wayland_server::Resource;
@@ -21,7 +21,6 @@ use smithay::wayland::pointer_constraints::{
 use tracing::debug;
 
 use crate::input::pointer;
-use crate::render;
 use crate::state::{LeafState, root_surface_of};
 
 /// One `wl_fixed_t` quantum (`1 / 256` logical px) used to keep clamped coordinates strictly
@@ -386,38 +385,14 @@ fn surface_geometry_in_global(
     let root = cur;
 
     let &win_id = state.surface_to_window.get(&root.id())?;
-    let win = state.core.windows.get(win_id)?;
-    let mid = state.core.monitor_for_workspace(win.workspace)?;
-    let layout = compute_layout(&state.core, mid)?;
-
-    let content_rect = if let Some((fs_wid, fs_rect)) = layout.fullscreen
-        && fs_wid == win_id
-    {
-        fs_rect
-    } else if let Some(fl) = layout.floating.iter().find(|f| f.window_id == win_id) {
-        fl.content_rect
-    } else if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
-        && monocle_wid == win_id
-    {
-        monocle_rect
-    } else {
-        layout
-            .leaves
-            .iter()
-            .find(|leaf| leaf.content == LeafContent::Window(win_id))?
-            .content_rect
-    };
+    let (_mid, content_rect) = state.window_content_rect(win_id)?;
 
     let window = state.mapped_windows.get(&win_id)?;
-    let geo_loc = if window.is_x11() {
-        Point::from((0, 0))
-    } else {
-        render::window_geometry_loc(&root)
-    };
+    let (root_origin, geo_loc) = pointer::window_surface_origin(window, &root, content_rect);
 
     let origin = Point::from((
-        f64::from(content_rect.x - geo_loc.x + sub_offset.x),
-        f64::from(content_rect.y - geo_loc.y + sub_offset.y),
+        root_origin.x + f64::from(sub_offset.x),
+        root_origin.y + f64::from(sub_offset.y),
     ));
     let bounds = Rect::new(
         geo_loc.x - sub_offset.x,

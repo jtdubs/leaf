@@ -2,31 +2,29 @@
 //! preselection/split overlays, and unclipped `xdg_popup` passes.
 
 pub mod cursor;
+mod frame_callbacks;
 pub mod geometry;
+mod solid_cache;
 
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::HashMap;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
 use leaf_core::{
-    Direction, FocusTarget, LayoutMode, LeafContent, MonitorId, Node, NodeId, PreselectTarget,
-    Rect, State, WindowId, WorkspaceId, WorkspaceLayout, compute_layout,
+    Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
+    WorkspaceId, WorkspaceLayout,
 };
+use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::utils::CropRenderElement;
-use smithay::backend::renderer::element::{Id, Kind};
-use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer};
-use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{self, PopupManager};
-use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
@@ -38,6 +36,13 @@ use crate::render::geometry::{
 };
 use crate::state::{LeafState, ManagedWindow};
 
+pub use self::frame_callbacks::{
+    has_occluded_or_unviewed_windows, send_fallback_frame_callbacks, send_output_frame_callbacks,
+};
+pub use self::solid_cache::{BorderEdge, OverlayKind, SolidElementCache, SolidElementKey};
+
+use self::solid_cache::BORDER_EDGES;
+
 smithay::backend::renderer::element::render_elements! {
     /// Unified render element enum for `leaf` compositor outputs.
     pub LeafRenderElement<R> where R: ImportAll + ImportMem;
@@ -45,140 +50,6 @@ smithay::backend::renderer::element::render_elements! {
     CroppedSurface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Solid = SolidColorRenderElement,
     Memory = MemoryRenderBufferRenderElement<R>,
-}
-
-/// Edge index for a 4-strip rectangular border.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BorderEdge {
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
-const BORDER_EDGES: [BorderEdge; 4] = [
-    BorderEdge::Top,
-    BorderEdge::Bottom,
-    BorderEdge::Left,
-    BorderEdge::Right,
-];
-
-/// Overlay category on a monitor for stable solid-element damage caching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OverlayKind {
-    SessionLock,
-    FloatingResizeEdge,
-    TiledResizeEdge,
-    MarkBorder(BorderEdge),
-    DropPreview,
-    MarqueePreview,
-    Preselect,
-    SelectedSplit,
-    FocusedReceptacle,
-}
-
-/// Stable cache key for a solid-color render element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SolidElementKey {
-    WindowBorder(WindowId, BorderEdge),
-    ReceptacleBorder(NodeId, BorderEdge),
-    Overlay(MonitorId, OverlayKind),
-}
-
-#[derive(Debug, Clone)]
-struct CachedSolidEntry {
-    id: Id,
-    commit: CommitCounter,
-    rect: Rectangle<i32, Physical>,
-    color_bits: [u32; 4],
-}
-
-/// Cache of stable [`Id`] + [`CommitCounter`] entries for solid-color render elements
-/// (window borders, receptacle borders, and monitor overlays).
-///
-/// Only increments an entry's [`CommitCounter`] when its physical rect or premultiplied
-/// color actually changes so Smithay's `OutputDamageTracker` sees zero damage on unchanged
-/// idle frames.
-#[derive(Debug, Default)]
-pub struct SolidElementCache {
-    entries: HashMap<SolidElementKey, CachedSolidEntry>,
-    receptacle_entries: usize,
-}
-
-impl SolidElementCache {
-    /// Fetch or update a cached [`SolidColorRenderElement`] for `key`.
-    pub fn element(
-        &mut self,
-        key: SolidElementKey,
-        rect: Rectangle<i32, Physical>,
-        color: Color32F,
-    ) -> SolidColorRenderElement {
-        let color_bits = [
-            color.r().to_bits(),
-            color.g().to_bits(),
-            color.b().to_bits(),
-            color.a().to_bits(),
-        ];
-        let is_receptacle = matches!(key, SolidElementKey::ReceptacleBorder(_, _));
-        let entry = self.entries.entry(key).or_insert_with(|| {
-            if is_receptacle {
-                self.receptacle_entries += 1;
-            }
-            CachedSolidEntry {
-                id: Id::new(),
-                commit: CommitCounter::default(),
-                rect,
-                color_bits,
-            }
-        });
-        if entry.rect != rect || entry.color_bits != color_bits {
-            entry.rect = rect;
-            entry.color_bits = color_bits;
-            entry.commit.increment();
-        }
-        SolidColorRenderElement::new(
-            entry.id.clone(),
-            rect,
-            entry.commit,
-            color,
-            Kind::Unspecified,
-        )
-    }
-
-    /// Remove all cached border entries for an unmapped window.
-    pub fn prune_window(&mut self, window_id: WindowId) {
-        self.entries.retain(
-            |key, _| !matches!(key, SolidElementKey::WindowBorder(wid, _) if *wid == window_id),
-        );
-    }
-
-    /// Remove all cached overlay entries for a removed monitor.
-    pub fn prune_monitor(&mut self, monitor_id: MonitorId) {
-        self.entries.retain(
-            |key, _| !matches!(key, SolidElementKey::Overlay(mid, _) if *mid == monitor_id),
-        );
-    }
-
-    /// Prune cached receptacle border entries whose `NodeId` is no longer present in `core`.
-    ///
-    /// Fast O(1) no-op when no receptacle border entries are cached.
-    pub fn prune_stale_receptacles(&mut self, core: &State) {
-        if self.receptacle_entries == 0 {
-            return;
-        }
-        let mut remaining = 0usize;
-        self.entries.retain(|key, _| match key {
-            SolidElementKey::ReceptacleBorder(nid, _) => {
-                let keep = core.nodes.contains_key(*nid);
-                if keep {
-                    remaining += 1;
-                }
-                keep
-            }
-            _ => true,
-        });
-        self.receptacle_entries = remaining;
-    }
 }
 
 /// Convert a straight-alpha [`Color`] (`#RRGGBBAA`) to Smithay's premultiplied [`Color32F`].
@@ -482,23 +353,16 @@ fn push_output_elements<R>(
             is_focused_monitor,
             active_mode,
         );
-        if in_interaction_mode
-            && fl.border_width == 0
-            && let Some(color) = border_color
-        {
-            let overlay_frame = PhysicalWindowFrame::from_logical(
+        if in_interaction_mode && fl.border_width == 0 {
+            push_interaction_mode_overlay_border(
+                &mut state.solid_elements,
+                fl.window_id,
                 fl.frame_rect,
                 output_origin,
                 output_phys_bounds,
                 mode_overlay_bw,
                 scale,
-            );
-            push_border_strips(
-                &mut state.solid_elements,
-                |edge| SolidElementKey::WindowBorder(fl.window_id, edge),
-                &overlay_frame,
-                output_phys_bounds,
-                color,
+                border_color,
                 elements,
             );
         }
@@ -669,23 +533,16 @@ fn push_output_elements<R>(
             is_focused_monitor,
             active_mode,
         );
-        if in_interaction_mode
-            && monocle_border == 0
-            && let Some(color) = border_color
-        {
-            let overlay_frame = PhysicalWindowFrame::from_logical(
+        if in_interaction_mode && monocle_border == 0 {
+            push_interaction_mode_overlay_border(
+                &mut state.solid_elements,
+                monocle_wid,
                 monitor_workarea,
                 output_origin,
                 output_phys_bounds,
                 mode_overlay_bw,
                 scale,
-            );
-            push_border_strips(
-                &mut state.solid_elements,
-                |edge| SolidElementKey::WindowBorder(monocle_wid, edge),
-                &overlay_frame,
-                output_phys_bounds,
-                color,
+                border_color,
                 elements,
             );
         }
@@ -740,23 +597,16 @@ fn push_output_elements<R>(
                         is_focused_monitor,
                         active_mode,
                     );
-                    if in_interaction_mode
-                        && leaf.border_width == 0
-                        && let Some(color) = border_color
-                    {
-                        let overlay_frame = PhysicalWindowFrame::from_logical(
+                    if in_interaction_mode && leaf.border_width == 0 {
+                        push_interaction_mode_overlay_border(
+                            &mut state.solid_elements,
+                            wid,
                             leaf.frame_rect,
                             output_origin,
                             output_phys_bounds,
                             mode_overlay_bw,
                             scale,
-                        );
-                        push_border_strips(
-                            &mut state.solid_elements,
-                            |edge| SolidElementKey::WindowBorder(wid, edge),
-                            &overlay_frame,
-                            output_phys_bounds,
-                            color,
+                            border_color,
                             elements,
                         );
                     }
@@ -822,244 +672,38 @@ fn push_output_elements<R>(
     push_layer_elements(renderer, &output, WlrLayer::Background, scale, elements);
 }
 
-/// Invoke `f` for every window ID currently visible in `layout` (excluding windows occluded
-/// by fullscreen or monocle mode).
-fn for_each_visible_window(layout: &WorkspaceLayout, mut f: impl FnMut(WindowId)) {
-    if let Some((fs_wid, _)) = layout.fullscreen {
-        f(fs_wid);
-        for fl in &layout.floating {
-            if fl.above_fullscreen {
-                f(fl.window_id);
-            }
-        }
-    } else {
-        for fl in &layout.floating {
-            f(fl.window_id);
-        }
-        if let Some((monocle_wid, _)) = layout.monocle_window {
-            f(monocle_wid);
-        } else {
-            for leaf in &layout.leaves {
-                if let LeafContent::Window(wid) = leaf.content {
-                    f(wid);
-                }
-            }
-        }
-    }
-}
-
-/// Returns `true` if any mapped window is currently occluded (by fullscreen or monocle),
-/// on an unviewed workspace, or on a monitor that is not actively scanning out (e.g. DPMS-off).
-///
-/// Zero-allocation check used to gate the ~60 Hz fallback frame callback timer so idle
-/// sessions with all windows visible sleep completely without 60 Hz wakeups.
-#[must_use]
-pub fn has_occluded_or_unviewed_windows(
-    state: &LeafState,
-    is_monitor_active: impl Fn(MonitorId) -> bool,
-) -> bool {
-    if state.mapped_windows.is_empty() {
-        return false;
-    }
-
-    for &wid in state.mapped_windows.keys() {
-        let Some(win) = state.core.windows.get(wid) else {
-            continue;
-        };
-        let ws_id = win.workspace;
-        let active_mon = state
-            .core
-            .monitors
-            .iter()
-            .find(|&(mid, m)| m.active_workspace == ws_id && is_monitor_active(mid));
-        if active_mon.is_none() {
-            return true;
-        }
-        let Some(ws) = state.core.workspaces.get(ws_id) else {
-            continue;
-        };
-        if let Some(fs_wid) = ws.fullscreen {
-            let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
-            if wid != fs_wid && !above_fs {
-                return true;
-            }
-        } else if !win.floating
-            && ws.layout == LayoutMode::Monocle
-            && state.core.derived_monocle_window(ws_id) != Some(wid)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Send `wl_surface.frame` callbacks to all visible windows, mapped layer-shell surfaces
-/// (and their popups), and any active client cursor surface on `monitor_id`.
-///
-/// When session-locked, only the output's active `lock_surface` and cursor surface receive
-/// frame callbacks.
-pub fn send_output_frame_callbacks(
-    state: &LeafState,
-    monitor_id: MonitorId,
-    layout: Option<&WorkspaceLayout>,
-    elapsed: Duration,
-) {
-    let Some(output) = state.outputs.get(&monitor_id) else {
+#[allow(clippy::too_many_arguments)]
+fn push_interaction_mode_overlay_border<R>(
+    solid_cache: &mut SolidElementCache,
+    window_id: WindowId,
+    frame_rect: Rect,
+    output_origin: (i32, i32),
+    output_phys_bounds: Rectangle<i32, Physical>,
+    mode_overlay_bw: i32,
+    scale: f64,
+    border_color: Option<Color32F>,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+{
+    let Some(color) = border_color else {
         return;
     };
-
-    if state.is_session_locked() {
-        if let Some(lock_surface) = state.lock_surface_for_output(output) {
-            send_frames_surface_tree(
-                lock_surface.wl_surface(),
-                output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(output.clone()),
-            );
-        }
-        if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
-            && cursor_surface.alive()
-            && let Some(monitor) = state.core.monitors.get(monitor_id)
-            && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
-        {
-            send_frames_surface_tree(
-                cursor_surface,
-                output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(output.clone()),
-            );
-        }
-        return;
-    }
-
-    if let Some(layout) = layout {
-        for_each_visible_window(layout, |wid| {
-            if let Some(window) = state.mapped_windows.get(&wid) {
-                send_window_frames(window, output, elapsed);
-            }
-        });
-    }
-
-    if let Some(monitor) = state.core.monitors.get(monitor_id) {
-        let monitor_geometry = monitor.geometry;
-        for x11 in &state.override_redirect_windows {
-            if !x11.alive() || !x11.is_mapped() {
-                continue;
-            }
-            let geo = x11.geometry();
-            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
-            if !rects_intersect(x11_rect, monitor_geometry) {
-                continue;
-            }
-            if let Some(surface) = x11.wl_surface() {
-                send_frames_surface_tree(
-                    &surface,
-                    output,
-                    elapsed,
-                    Some(Duration::ZERO),
-                    |_, _| Some(output.clone()),
-                );
-            }
-        }
-    }
-
-    {
-        let map = desktop::layer_map_for_output(output);
-        for layer in map.layers() {
-            layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
-                Some(output.clone())
-            });
-        }
-    }
-
-    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
-        && cursor_surface.alive()
-        && let Some(monitor) = state.core.monitors.get(monitor_id)
-        && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
-    {
-        send_frames_surface_tree(
-            cursor_surface,
-            output,
-            elapsed,
-            Some(Duration::ZERO),
-            |_, _| Some(output.clone()),
-        );
-    }
-}
-
-/// Fallback frame callback delivery (~60Hz) for occluded windows, unviewed workspaces, or
-/// DPMS-off/disabled outputs so Wayland clients never stall waiting for `wl_surface.frame`.
-///
-/// Windows currently visible on an active scanout monitor (`active_monitors`) are driven by
-/// that monitor's vblank loop and are only given a fallback callback if overdue by >= 100ms.
-pub fn send_fallback_frame_callbacks(
-    state: &LeafState,
-    active_monitors: &HashSet<MonitorId>,
-    fallback_output: &Output,
-    elapsed: Duration,
-) {
-    let mut visible_on_active: HashSet<WindowId> = HashSet::new();
-    for &mid in active_monitors {
-        if let Some(layout) = compute_layout(&state.core, mid) {
-            for_each_visible_window(&layout, |wid| {
-                visible_on_active.insert(wid);
-            });
-        }
-    }
-
-    for (&wid, window) in &state.mapped_windows {
-        let throttle = if visible_on_active.contains(&wid) {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(16)
-        };
-        send_window_frames_throttled(window, fallback_output, elapsed, throttle);
-    }
-}
-
-fn send_window_frames(window: &ManagedWindow, output: &Output, elapsed: Duration) {
-    let Some(surface) = window.wl_surface() else {
-        return;
-    };
-    send_frames_surface_tree(&surface, output, elapsed, Some(Duration::ZERO), |_, _| {
-        Some(output.clone())
-    });
-    if window.toplevel().is_some() {
-        for (popup, _) in PopupManager::popups_for_surface(&surface) {
-            send_frames_surface_tree(
-                popup.wl_surface(),
-                output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(output.clone()),
-            );
-        }
-    }
-}
-
-fn send_window_frames_throttled(
-    window: &ManagedWindow,
-    output: &Output,
-    elapsed: Duration,
-    throttle: Duration,
-) {
-    let Some(surface) = window.wl_surface() else {
-        return;
-    };
-    send_frames_surface_tree(&surface, output, elapsed, Some(throttle), |_, _| None);
-    if window.toplevel().is_some() {
-        for (popup, _) in PopupManager::popups_for_surface(&surface) {
-            send_frames_surface_tree(
-                popup.wl_surface(),
-                output,
-                elapsed,
-                Some(throttle),
-                |_, _| None,
-            );
-        }
-    }
+    let overlay_frame = PhysicalWindowFrame::from_logical(
+        frame_rect,
+        output_origin,
+        output_phys_bounds,
+        mode_overlay_bw,
+        scale,
+    );
+    push_border_strips(
+        solid_cache,
+        |edge| SolidElementKey::WindowBorder(window_id, edge),
+        &overlay_frame,
+        output_phys_bounds,
+        color,
+        out,
+    );
 }
 
 fn window_border_color(

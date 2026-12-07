@@ -8,6 +8,7 @@ pub mod effect;
 pub mod focus;
 pub mod geometry;
 pub mod id;
+mod invariants;
 pub mod layers;
 pub mod layout;
 pub mod layout_template;

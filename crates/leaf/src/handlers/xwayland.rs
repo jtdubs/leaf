@@ -7,10 +7,7 @@ use std::time::Duration;
 use std::{io, iter};
 
 use calloop::timer::{TimeoutAction, Timer};
-use leaf_core::{
-    CoreAction, CoreEvent, LeafContent, NodeSelector, Rect, WindowId, WindowMeta, WindowType,
-    compute_layout,
-};
+use leaf_core::{CoreAction, CoreEvent, NodeSelector, Rect, WindowId, WindowMeta, WindowType};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
@@ -280,17 +277,8 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
     for (_xid, win_id) in x11_windows {
-        if let Some(window) = state.mapped_windows.remove(&win_id)
-            && let Some(surface) = window.wl_surface()
-        {
-            pointer_constraints::deactivate_constraint_for_surface(state, &surface);
-        }
-        state.surface_to_window.retain(|_, &mut w| w != win_id);
-        state.in_flight_configures.remove(&win_id);
-        state.coalesced_configures.remove(&win_id);
-        state.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
+        state.cleanup_unmapped_window(win_id);
     }
-    pointer::cancel_grab_if_invalidated(state);
     request_redraw_all(state);
 }
 
@@ -346,45 +334,12 @@ fn request_redraw_all(state: &mut LeafState) {
 
 fn unmap_managed_x11_window(state: &mut LeafState, x11_window_id: u32) {
     if let Some(win_id) = state.x11_window_to_window.remove(&x11_window_id) {
-        if let Some(window) = state.mapped_windows.remove(&win_id)
-            && let Some(surface) = window.wl_surface()
-        {
-            pointer_constraints::deactivate_constraint_for_surface(state, &surface);
-        }
-        state.surface_to_window.retain(|_, &mut w| w != win_id);
-        state.in_flight_configures.remove(&win_id);
-        state.coalesced_configures.remove(&win_id);
-        state.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
-        pointer::cancel_grab_if_invalidated(state);
+        state.cleanup_unmapped_window(win_id);
     }
 }
 
 fn current_window_slot_rect(state: &LeafState, win_id: WindowId) -> Option<Rect> {
-    let win = state.core.windows.get(win_id)?;
-    let mid = state.core.monitor_for_workspace(win.workspace)?;
-    let layout = compute_layout(&state.core, mid)?;
-
-    if let Some((fs_wid, fs_rect)) = layout.fullscreen
-        && fs_wid == win_id
-    {
-        return Some(fs_rect);
-    }
-    if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
-        && monocle_wid == win_id
-    {
-        return Some(monocle_rect);
-    }
-    for fl in &layout.floating {
-        if fl.window_id == win_id {
-            return Some(fl.content_rect);
-        }
-    }
-    for leaf in &layout.leaves {
-        if leaf.content == LeafContent::Window(win_id) {
-            return Some(leaf.content_rect);
-        }
-    }
-    None
+    state.window_content_rect(win_id).map(|(_, rect)| rect)
 }
 
 impl XWaylandShellHandler for LeafState {

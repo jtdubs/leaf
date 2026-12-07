@@ -18,8 +18,6 @@ use smithay::wayland::shell::xdg::{
 };
 use tracing::warn;
 
-use crate::handlers::pointer_constraints;
-use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingToplevel};
 
 /// Buffer state committed on a `wl_surface.commit`.
@@ -54,13 +52,8 @@ impl XdgShellHandler for LeafState {
         let id = surface.wl_surface().id();
         self.pending_toplevels.remove(&id);
         clear_popup_grab_for_root(self, surface.wl_surface());
-        if let Some(win_id) = self.surface_to_window.remove(&id) {
-            pointer_constraints::deactivate_constraint_for_surface(self, surface.wl_surface());
-            self.mapped_windows.remove(&win_id);
-            self.in_flight_configures.remove(&win_id);
-            self.coalesced_configures.remove(&win_id);
-            self.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
-            pointer::cancel_grab_if_invalidated(self);
+        if let Some(&win_id) = self.surface_to_window.get(&id) {
+            self.cleanup_unmapped_window(win_id);
         }
     }
 
@@ -304,23 +297,16 @@ pub fn handle_surface_commit(
         )
     {
         clear_popup_grab_for_root(state, surface);
-        state.surface_to_window.remove(&surface_id);
-        let Some(ManagedWindow::Wayland(toplevel)) = state.mapped_windows.remove(&win_id) else {
-            return;
-        };
-        pointer_constraints::deactivate_constraint_for_surface(state, surface);
-        state.in_flight_configures.remove(&win_id);
-        state.coalesced_configures.remove(&win_id);
-        state.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
-        pointer::cancel_grab_if_invalidated(state);
-        state.pending_toplevels.insert(
-            surface_id,
-            PendingToplevel {
-                surface: toplevel,
-                core_window_id: None,
-                initial_fullscreen: false,
-            },
-        );
+        if let Some(ManagedWindow::Wayland(toplevel)) = state.cleanup_unmapped_window(win_id) {
+            state.pending_toplevels.insert(
+                surface_id,
+                PendingToplevel {
+                    surface: toplevel,
+                    core_window_id: None,
+                    initial_fullscreen: false,
+                },
+            );
+        }
         return;
     }
 

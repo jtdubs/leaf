@@ -11,12 +11,10 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken};
+use calloop::{EventLoop, RegistrationToken};
 use leaf_config::Config;
 use smithay::backend::drm::{DrmEvent, DrmNode, NodeType};
 use smithay::backend::input::InputEvent;
@@ -27,18 +25,16 @@ use smithay::backend::udev::{UdevBackend, UdevEvent, primary_gpu};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::input as libinput;
 use smithay::reexports::wayland_server::Display;
-use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, error, info, warn};
 
+use crate::backend;
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
-use crate::config_reload;
 use crate::handlers::pointer_constraints;
 use crate::input as leaf_input;
-use crate::ipc;
 use crate::logging;
 use crate::render;
-use crate::state::{ClientState, LeafState};
+use crate::state::LeafState;
 
 /// Events queued by `calloop` sources and drained sequentially in the main loop with full
 /// mutable access to both [`LeafState`] and [`DrmManager`].
@@ -57,7 +53,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
-    let mut state = LeafState::new(display_handle.clone(), event_loop.handle(), config);
+    let mut state = LeafState::new(display_handle, event_loop.handle(), config);
     state.config_path = config_path;
     state.udev_backend_active = true;
 
@@ -74,30 +70,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
     });
 
     // 2. Bind Wayland listening socket (`WAYLAND_DISPLAY`) and IPC socket (`LEAF_SOCKET`).
-    let socket_source = ListeningSocketSource::new_auto()?;
-    let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
-    state.wayland_display = Some(socket_name.clone());
-    info!("listening on WAYLAND_DISPLAY={socket_name}");
-
-    let mut accept_dh = display_handle.clone();
-    event_loop
-        .handle()
-        .insert_source(socket_source, move |client_stream, _, _| {
-            if let Err(err) =
-                accept_dh.insert_client(client_stream, Arc::new(ClientState::default()))
-            {
-                warn!("failed to accept Wayland client: {err}");
-            }
-        })?;
-
-    let ipc_socket_path = ipc::default_socket_path(&socket_name);
-    state.start_ipc(ipc_socket_path)?;
-
-    let display_poll_fd = display.backend().poll_fd().try_clone_to_owned()?;
-    event_loop.handle().insert_source(
-        Generic::new(display_poll_fd, Interest::READ, Mode::Level),
-        |_, _, _| Ok(PostAction::Continue),
-    )?;
+    backend::bind_wayland_and_ipc(&event_loop, &mut display, &mut state)?;
 
     // Shared event queue populated by calloop callbacks and drained each loop iteration.
     let event_queue: Rc<RefCell<VecDeque<UdevLoopEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
@@ -218,11 +191,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
 
     // 6. Eagerly spawn rootless XWayland, export session environment (`WAYLAND_DISPLAY`,
     //    `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`), and launch `spawn-at-startup` commands.
-    if let Err(err) = state.start_xwayland() {
-        warn!("failed to start XWayland (continuing without X11 support): {err}");
-    }
-    config_reload::export_session_environment(&state);
-    config_reload::run_startup_commands(&mut state);
+    backend::start_session_services(&mut state);
 
     let start_time = Instant::now();
     let mut session_active = session.is_active();

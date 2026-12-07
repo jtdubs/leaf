@@ -4,11 +4,9 @@
 use std::error::Error;
 use std::mem;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::EventLoop;
 use leaf_config::{Config, Modifier};
 use leaf_core::compute_layout;
 use smithay::backend::renderer::ImportDma;
@@ -21,16 +19,14 @@ use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
 use smithay::utils::Transform;
-use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
-use crate::config_reload;
+use crate::backend;
 use crate::handlers::{pointer_constraints, screencopy};
 use crate::input;
-use crate::ipc;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
-use crate::state::{ClientState, LeafState};
+use crate::state::LeafState;
 
 /// Run `leaf` nested inside an existing Wayland/X11 session using the `winit` backend.
 pub fn run_winit(
@@ -42,37 +38,11 @@ pub fn run_winit(
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
-    let mut state = LeafState::new(display_handle.clone(), event_loop.handle(), config);
+    let mut state = LeafState::new(display_handle, event_loop.handle(), config);
     state.config_path = config_path;
     state.nested_mod = nested_mod;
 
-    // Bind Wayland listening socket (`WAYLAND_DISPLAY`).
-    let socket_source = ListeningSocketSource::new_auto()?;
-    let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
-    state.wayland_display = Some(socket_name.clone());
-    info!("listening on WAYLAND_DISPLAY={socket_name}");
-
-    let mut accept_dh = display_handle.clone();
-    event_loop
-        .handle()
-        .insert_source(socket_source, move |client_stream, _, _| {
-            if let Err(err) =
-                accept_dh.insert_client(client_stream, Arc::new(ClientState::default()))
-            {
-                warn!("failed to accept Wayland client: {err}");
-            }
-        })?;
-
-    // Bind Unix domain socket IPC server (`LEAF_SOCKET`).
-    let ipc_socket_path = ipc::default_socket_path(&socket_name);
-    state.start_ipc(ipc_socket_path)?;
-
-    // Wake calloop whenever Wayland clients send requests on the display socket.
-    let display_poll_fd = display.backend().poll_fd().try_clone_to_owned()?;
-    event_loop.handle().insert_source(
-        Generic::new(display_poll_fd, Interest::READ, Mode::Level),
-        |_, _, _| Ok(PostAction::Continue),
-    )?;
+    let socket_name = backend::bind_wayland_and_ipc(&event_loop, &mut display, &mut state)?;
 
     // Initialize winit window + GlesRenderer.
     let attrs = WindowAttributes::default()
@@ -106,16 +76,7 @@ pub fn run_winit(
     );
     state.redraw_requested.insert(monitor_id);
 
-    // Eagerly spawn rootless XWayland so `DISPLAY=:<n>` is available to D-Bus/systemd and
-    // `spawn-at-startup` commands.
-    if let Err(err) = state.start_xwayland() {
-        warn!("failed to start XWayland (continuing without X11 support): {err}");
-    }
-
-    // Export session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`) and
-    // launch `spawn-at-startup` commands once Wayland, IPC, and XWayland sockets are bound.
-    config_reload::export_session_environment(&state);
-    config_reload::run_startup_commands(&mut state);
+    backend::start_session_services(&mut state);
 
     let winit_output = state
         .outputs

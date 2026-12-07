@@ -1,0 +1,339 @@
+//! Output registration, removal, geometry reconciliation, DPMS power, and layer workarea sync.
+
+use leaf_core::{CoreEvent, MonitorId, Rect};
+use smithay::desktop::{self, LayerMap, WindowSurfaceType};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Transform;
+use smithay::wayland::compositor;
+use smithay::wayland::fractional_scale;
+
+use crate::backend::output_config;
+use crate::handlers::output_management;
+use crate::handlers::output_power;
+use crate::handlers::screencopy;
+use crate::input::pointer;
+use crate::state::{LeafState, SessionLockState};
+
+impl LeafState {
+    /// Set the DPMS power mode (`On` / `Off`) for an active output by name, broadcasting the
+    /// updated mode to all bound `zwlr_output_power_v1` clients and flagging backend DPMS
+    /// reconciliation.
+    ///
+    /// Returns `false` if no active output with `output_name` exists.
+    pub fn set_output_power(&mut self, output_name: &str, powered_on: bool) -> bool {
+        let monitor_id = self
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name() == output_name)
+            .map(|(&mid, _)| mid);
+        let Some(monitor_id) = monitor_id else {
+            return false;
+        };
+
+        let prev = self.is_output_powered_on(output_name);
+        self.output_power_modes
+            .insert(output_name.to_string(), powered_on);
+        if prev != powered_on {
+            self.output_power_dirty = true;
+            if powered_on {
+                self.redraw_requested.insert(monitor_id);
+            }
+        }
+        output_power::broadcast_output_power_mode(self, output_name, powered_on);
+        true
+    }
+
+    /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_output(
+        &mut self,
+        name: String,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+        physical_properties: PhysicalProperties,
+    ) -> MonitorId {
+        let monitor_id = self.add_output_without_head_sync(
+            name.clone(),
+            physical_size,
+            refresh_mhz,
+            scale,
+            position,
+            transform,
+            physical_properties.clone(),
+        );
+        if !self.udev_backend_active {
+            output_management::on_non_udev_output_added(
+                self,
+                name,
+                physical_size,
+                refresh_mhz,
+                scale,
+                position,
+                transform,
+                physical_properties,
+            );
+        }
+        monitor_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_output_without_head_sync(
+        &mut self,
+        name: String,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+        physical_properties: PhysicalProperties,
+    ) -> MonitorId {
+        let output = Output::new(name.clone(), physical_properties);
+        let mode = Mode {
+            size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
+            refresh: refresh_mhz.max(1),
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(transform),
+            Some(Scale::Fractional(scale)),
+            Some(position.into()),
+        );
+        output.set_preferred(mode);
+        let global_id = output.create_global::<Self>(&self.display_handle);
+
+        let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
+        let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
+        let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
+
+        self.output_power_modes.insert(name.clone(), true);
+        let (monitor_id, effects) = self.core.on_monitor_added(name, geometry, geometry);
+        self.outputs.insert(monitor_id, output);
+        self.output_globals.insert(monitor_id, global_id);
+        self.execute_effects(effects);
+        if self.is_session_locked() {
+            // New output has no lock surface yet; ensure it renders opaque black immediately.
+            self.redraw_requested.insert(monitor_id);
+            self.reevaluate_focus();
+        }
+        monitor_id
+    }
+
+    /// Disconnect a Wayland output (removing its `wl_output` global) and detach it from `leaf-core`.
+    pub fn remove_output(&mut self, monitor_id: MonitorId) -> bool {
+        let output_name = self.outputs.get(&monitor_id).map(Output::name);
+        let removed = self.remove_output_keep_head(monitor_id);
+        if removed
+            && !self.udev_backend_active
+            && let Some(name) = output_name
+        {
+            output_management::on_non_udev_output_removed(self, &name);
+        }
+        removed
+    }
+
+    /// Remove a Wayland output and `leaf-core` monitor while leaving its `zwlr_output_head_v1`
+    /// tracked (used when a head is disabled rather than physically unplugged).
+    pub(crate) fn remove_output_keep_head(&mut self, monitor_id: MonitorId) -> bool {
+        let removed_output = self.outputs.remove(&monitor_id);
+        if let Some(global_id) = self.output_globals.remove(&monitor_id) {
+            self.display_handle.remove_global::<Self>(global_id);
+        }
+        let Some(output) = removed_output else {
+            return false;
+        };
+        let output_name = output.name();
+        self.output_power_modes.remove(&output_name);
+        output_power::notify_output_power_removed(self, &output_name);
+        screencopy::fail_pending_screencopies(self, monitor_id);
+        if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
+            surfaces.remove(&output);
+        }
+        {
+            let map = desktop::layer_map_for_output(&output);
+            for layer in map.layers() {
+                layer.layer_surface().send_close();
+            }
+        }
+        pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
+        self.apply_core_event(CoreEvent::MonitorRemoved { monitor_id });
+        pointer::cancel_grab_if_invalidated(self);
+        self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
+        self.reevaluate_focus();
+        true
+    }
+
+    /// Update an existing output's mode, refresh rate, scale, position, or transform and
+    /// re-configure its workspace, mapped layer-shell surfaces, and active lock surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_output_geometry(
+        &mut self,
+        monitor_id: MonitorId,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+    ) {
+        let output_name = self.outputs.get(&monitor_id).map(Output::name);
+        self.update_output_geometry_without_head_sync(
+            monitor_id,
+            physical_size,
+            refresh_mhz,
+            scale,
+            position,
+            transform,
+        );
+        if !self.udev_backend_active
+            && let Some(name) = output_name
+        {
+            output_management::on_non_udev_output_updated(
+                self,
+                &name,
+                physical_size,
+                refresh_mhz,
+                scale,
+                position,
+                transform,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_output_geometry_without_head_sync(
+        &mut self,
+        monitor_id: MonitorId,
+        physical_size: (i32, i32),
+        refresh_mhz: i32,
+        scale: f64,
+        position: (i32, i32),
+        transform: Transform,
+    ) {
+        if let Some(output) = self.outputs.get(&monitor_id) {
+            let mode = Mode {
+                size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
+                refresh: refresh_mhz.max(1),
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(transform),
+                Some(Scale::Fractional(scale)),
+                Some(position.into()),
+            );
+            output.set_preferred(mode);
+        }
+        let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
+        let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);
+        let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
+        let (workarea, layer_surfaces) = self
+            .outputs
+            .get(&monitor_id)
+            .map(|output| {
+                let mut map = desktop::layer_map_for_output(output);
+                map.arrange();
+                let surfaces: Vec<WlSurface> =
+                    map.layers().map(|l| l.wl_surface().clone()).collect();
+                (compute_workarea_from_layer_map(&map, geometry), surfaces)
+            })
+            .unwrap_or((geometry, Vec::new()));
+        for surface in &layer_surfaces {
+            self.sync_surface_output(surface, Some(monitor_id));
+        }
+        let lock_surface = self
+            .outputs
+            .get(&monitor_id)
+            .and_then(|out| self.lock_surface_for_output(out))
+            .cloned();
+        if let Some(lock_surface) = lock_surface {
+            lock_surface.with_pending_state(|state| {
+                state.size = Some((logical_w.max(1) as u32, logical_h.max(1) as u32).into());
+            });
+            lock_surface.send_configure();
+            self.sync_surface_output(lock_surface.wl_surface(), Some(monitor_id));
+        }
+        let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
+            monitor_id,
+            geometry,
+            workarea,
+        });
+        self.execute_effects(effects);
+        pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
+        self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
+        self.reevaluate_focus();
+    }
+
+    /// Push the current non-exclusive `workarea` from `layer_map_for_output` into `leaf-core`
+    /// if it changed since the last arrangement.
+    pub fn sync_workarea_for_monitor(&mut self, monitor_id: MonitorId) {
+        let Some(monitor) = self.core.monitors.get(monitor_id) else {
+            return;
+        };
+        let geometry = monitor.geometry;
+        let current_workarea = monitor.workarea;
+        let Some(output) = self.outputs.get(&monitor_id) else {
+            return;
+        };
+        let new_workarea = {
+            let map = desktop::layer_map_for_output(output);
+            compute_workarea_from_layer_map(&map, geometry)
+        };
+        if new_workarea != current_workarea {
+            let effects = self.core.apply_event(CoreEvent::MonitorGeometryChanged {
+                monitor_id,
+                geometry,
+                workarea: new_workarea,
+            });
+            self.execute_effects(effects);
+        }
+    }
+
+    /// Look up the [`MonitorId`] hosting a `wlr-layer-shell` surface (or its popup/subsurface).
+    #[must_use]
+    pub fn monitor_for_layer_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
+        for (&mid, output) in &self.outputs {
+            let map = desktop::layer_map_for_output(output);
+            if map
+                .layer_for_surface(surface, WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return Some(mid);
+            }
+        }
+        None
+    }
+
+    /// Update `wl_surface.enter`/`leave` and `wp_fractional_scale_v1` for a surface on `monitor_id`.
+    pub fn sync_surface_output(&self, surface: &WlSurface, monitor_id: Option<MonitorId>) {
+        for (&mid, output) in &self.outputs {
+            if Some(mid) == monitor_id {
+                output.enter(surface);
+                let scale = output.current_scale().fractional_scale();
+                compositor::with_states(surface, |states| {
+                    fractional_scale::with_fractional_scale(states, |fs| {
+                        fs.set_preferred_scale(scale);
+                    });
+                });
+            } else {
+                output.leave(surface);
+            }
+        }
+    }
+}
+
+/// Convert a Smithay `LayerMap`'s output-local `non_exclusive_zone()` into global logical
+/// `workarea` coordinates clamped inside `monitor_geometry`.
+fn compute_workarea_from_layer_map(map: &LayerMap, monitor_geometry: Rect) -> Rect {
+    if map.layers().next().is_none() {
+        return monitor_geometry;
+    }
+    let zone = map.non_exclusive_zone();
+    let x = (monitor_geometry.x + zone.loc.x).clamp(monitor_geometry.x, monitor_geometry.right());
+    let y = (monitor_geometry.y + zone.loc.y).clamp(monitor_geometry.y, monitor_geometry.bottom());
+    let right = (monitor_geometry.x + zone.loc.x + zone.size.w).clamp(x, monitor_geometry.right());
+    let bottom =
+        (monitor_geometry.y + zone.loc.y + zone.size.h).clamp(y, monitor_geometry.bottom());
+    Rect::new(x, y, (right - x).max(1), (bottom - y).max(1))
+}

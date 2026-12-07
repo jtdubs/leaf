@@ -1,0 +1,690 @@
+//! Top-level KDL configuration block parsers (`general`, `theme`, `cursor`, `input`,
+//! `output`, `workspace`, `switches`, `window-rule`, and `mode`).
+
+use kdl::KdlNode;
+use leaf_core::{AutomaticScheme, Point, RuleAction, RuleMatcher, WindowRule};
+use miette::SourceSpan;
+
+use crate::schema::{
+    CursorConfig, GeneralConfig, InputConfig, KeyboardConfig, ModeConfig, Modifier, OutputConfig,
+    OutputMode, OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, VrrMode,
+    WorkspaceConfig,
+};
+use crate::validate::{OutputSpans, WindowRuleSpans};
+
+use super::actions::{parse_binds_block, parse_single_action_block};
+use super::{
+    ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_single_bool,
+    expect_single_color, expect_single_f64, expect_single_i32, expect_single_str, parse_size_node,
+    parse_window_type,
+};
+
+pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "general", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "focus-follows-mouse" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.focus_follows_mouse = v;
+                }
+            }
+            "floating-modifier" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    match Modifier::parse(s) {
+                        Some(m) => general.floating_modifier = m,
+                        None => ctx.error_with_help(
+                            format!("unknown floating-modifier '{s}'"),
+                            "unknown modifier",
+                            span,
+                            "expected one of: Mod4, Super, Logo, Mod1, Alt, Ctrl, Control, Shift",
+                        ),
+                    }
+                }
+            }
+            "quasi-modifier" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    if s.eq_ignore_ascii_case("none") {
+                        general.quasi_modifier = None;
+                    } else {
+                        match Modifier::parse(s) {
+                            Some(m) => general.quasi_modifier = Some(m),
+                            None => ctx.error_with_help(
+                                format!("unknown quasi-modifier '{s}'"),
+                                "unknown modifier",
+                                span,
+                                "expected one of: Mod4, Super, Logo, Mod1, Alt, Ctrl, Control, Shift, or none",
+                            ),
+                        }
+                    }
+                }
+            }
+            "quasi-mode" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    general.quasi_mode = s.to_string();
+                    ctx.spans.quasi_mode = Some(span);
+                }
+            }
+            "automatic-scheme" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    match s {
+                        "longest-side" => general.automatic_scheme = AutomaticScheme::LongestSide,
+                        "spiral" => general.automatic_scheme = AutomaticScheme::Spiral,
+                        _ => ctx.error_with_help(
+                            format!("unknown automatic-scheme '{s}'"),
+                            "invalid automatic-scheme",
+                            span,
+                            "expected \"longest-side\" or \"spiral\"",
+                        ),
+                    }
+                }
+            }
+            "smart-borders" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.smart_borders = v;
+                }
+            }
+            "smart-gaps" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.smart_gaps = v;
+                }
+            }
+            "inner-gap" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    general.inner_gap = v;
+                    ctx.spans.inner_gap = Some(span);
+                }
+            }
+            "outer-gap" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    general.outer_gap = v;
+                    ctx.spans.outer_gap = Some(span);
+                }
+            }
+            "background" => {
+                if let Some(color) = expect_single_color(child, ctx) {
+                    general.background = color;
+                }
+            }
+            "default-floating-size" => {
+                if let Some(size) = parse_size_node(child, ctx) {
+                    general.default_floating_size = size;
+                    ctx.spans.default_floating_size = Some(child.span());
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `general` block"),
+                    "unknown general option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "theme", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        let color_slot = match child.name().value() {
+            "border-width" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    theme.border_width = v;
+                    ctx.spans.border_width = Some(span);
+                }
+                continue;
+            }
+            "focused-border" => &mut theme.focused_border,
+            "focused-inactive-border" => &mut theme.focused_inactive_border,
+            "unfocused-border" => &mut theme.unfocused_border,
+            "preselect-color" => &mut theme.preselect_color,
+            "mark-border" => &mut theme.mark_border,
+            "resize-edge-color" => &mut theme.resize_edge_color,
+            "mode-layout-border" => &mut theme.mode_layout_border,
+            "mode-visual-border" => &mut theme.mode_visual_border,
+            "mode-resize-border" => &mut theme.mode_resize_border,
+            "mode-unfocused-border" => &mut theme.mode_unfocused_border,
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `theme` block"),
+                    "unknown theme option",
+                    child.span(),
+                );
+                continue;
+            }
+        };
+        if let Some(c) = expect_single_color(child, ctx) {
+            *color_slot = c;
+        }
+    }
+}
+
+pub(super) fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "cursor", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "theme" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    cursor.theme = Some(s.to_string());
+                    ctx.spans.cursor_theme = Some(span);
+                }
+            }
+            "size" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    if let Ok(sz) = u32::try_from(v) {
+                        cursor.size = Some(sz);
+                        ctx.spans.cursor_size = Some(span);
+                    } else {
+                        ctx.error_with_help(
+                            format!("cursor size must be within 8..=128 (got {v})"),
+                            "expected positive integer between 8 and 128",
+                            span,
+                            "set a positive cursor size such as 24 or 32",
+                        );
+                    }
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `cursor` block"),
+                    "unknown cursor option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "input", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "keyboard" => parse_keyboard(child, &mut input.keyboard, ctx),
+            "touchpad" => parse_touchpad(child, &mut input.touchpad, ctx),
+            other => {
+                ctx.error(
+                    format!("unknown section '{other}' in `input` block"),
+                    "unknown input section",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_keyboard(node: &KdlNode, kb: &mut KeyboardConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "keyboard", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "xkb-layout" => {
+                if let Some((s, _)) = expect_single_str(child, ctx) {
+                    kb.xkb_layout = Some(s.to_string());
+                }
+            }
+            "xkb-variant" => {
+                if let Some((s, _)) = expect_single_str(child, ctx) {
+                    kb.xkb_variant = Some(s.to_string());
+                }
+            }
+            "xkb-model" => {
+                if let Some((s, _)) = expect_single_str(child, ctx) {
+                    kb.xkb_model = Some(s.to_string());
+                }
+            }
+            "xkb-options" => {
+                if let Some((s, _)) = expect_single_str(child, ctx) {
+                    kb.xkb_options = Some(s.to_string());
+                }
+            }
+            "numlock" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    kb.numlock = v;
+                }
+            }
+            "repeat-delay" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    kb.repeat_delay = v;
+                    ctx.spans.repeat_delay = Some(span);
+                }
+            }
+            "repeat-rate" => {
+                if let Some((v, span)) = expect_single_i32(child, ctx) {
+                    kb.repeat_rate = v;
+                    ctx.spans.repeat_rate = Some(span);
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `input.keyboard` block"),
+                    "unknown keyboard option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "touchpad", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "tap" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.tap = v;
+                }
+            }
+            "dwt" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.dwt = v;
+                }
+            }
+            "natural-scroll" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.natural_scroll = v;
+                }
+            }
+            "accel-speed" => {
+                if let Some((v, span)) = expect_single_f64(child, ctx) {
+                    tp.accel_speed = Some(v);
+                    ctx.spans.accel_speed = Some(span);
+                }
+            }
+            "middle-emulation" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.middle_emulation = v;
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `input.touchpad` block"),
+                    "unknown touchpad option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parse_output(
+    node: &KdlNode,
+    ctx: &mut ParseCtx,
+) -> Option<(OutputConfig, OutputSpans)> {
+    let (name, _) = expect_single_str(node, ctx)?;
+    let mut cfg = OutputConfig::new(name.to_string());
+    let mut spans = OutputSpans {
+        node: node.span(),
+        scale: None,
+    };
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "mode" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        match OutputMode::parse(s) {
+                            Ok(mode) => cfg.mode = Some(mode),
+                            Err(err) => ctx.error(err.to_string(), "invalid output mode", span),
+                        }
+                    }
+                }
+                "position" => {
+                    let mut x = None;
+                    let mut y = None;
+                    for entry in child.entries() {
+                        match entry.name().map(|n| n.value()) {
+                            Some("x") => x = entry_as_i32(entry, ctx),
+                            Some("y") => y = entry_as_i32(entry, ctx),
+                            Some(other) => ctx.error(
+                                format!("unknown property '{other}' on `position`"),
+                                "expected `x` or `y`",
+                                entry.span(),
+                            ),
+                            None => ctx.error(
+                                "`position` expects named properties `x=<int> y=<int>`",
+                                "unexpected positional argument",
+                                entry.span(),
+                            ),
+                        }
+                    }
+                    match (x, y) {
+                        (Some(px), Some(py)) => cfg.position = Some(Point::new(px, py)),
+                        _ => ctx.error(
+                            "`position` requires both `x` and `y` integer properties",
+                            "missing x or y",
+                            child.span(),
+                        ),
+                    }
+                }
+                "scale" => {
+                    if let Some((s, span)) = expect_single_f64(child, ctx) {
+                        cfg.scale = Some(s);
+                        spans.scale = Some(span);
+                    }
+                }
+                "enabled" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        cfg.enabled = v;
+                    }
+                }
+                "transform" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        match OutputTransform::parse(s) {
+                            Some(t) => cfg.transform = t,
+                            None => ctx.error_with_help(
+                                format!("unknown output transform '{s}'"),
+                                "invalid transform",
+                                span,
+                                "expected one of: normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270",
+                            ),
+                        }
+                    }
+                }
+                "vrr" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        match VrrMode::parse(s) {
+                            Some(vrr) => cfg.vrr = vrr,
+                            None => ctx.error_with_help(
+                                format!("unknown output vrr mode '{s}'"),
+                                "invalid vrr mode",
+                                span,
+                                "expected one of: off, on, on-demand",
+                            ),
+                        }
+                    }
+                }
+                other => {
+                    ctx.error(
+                        format!("unknown option '{other}' in `output` block"),
+                        "unknown output option",
+                        child.span(),
+                    );
+                }
+            }
+        }
+    }
+
+    Some((cfg, spans))
+}
+
+pub(super) fn parse_workspace(node: &KdlNode, ctx: &mut ParseCtx) -> Option<WorkspaceConfig> {
+    let mut name: Option<String> = None;
+    let mut output: Option<String> = None;
+
+    for entry in node.entries() {
+        match entry.name().map(|n| n.value()) {
+            None => {
+                if name.is_some() {
+                    ctx.error(
+                        "`workspace` accepts only one positional workspace name",
+                        "extra positional argument",
+                        entry.span(),
+                    );
+                } else if let Some(s) = entry.value().as_string() {
+                    name = Some(s.to_string());
+                } else {
+                    ctx.error(
+                        "`workspace` name must be a string",
+                        "expected string",
+                        entry.span(),
+                    );
+                }
+            }
+            Some("output") => {
+                if let Some(s) = entry.value().as_string() {
+                    output = Some(s.to_string());
+                } else {
+                    ctx.error(
+                        "`workspace` `output` property must be a string",
+                        "expected string",
+                        entry.span(),
+                    );
+                }
+            }
+            Some(other) => {
+                ctx.error(
+                    format!("unknown property '{other}' on `workspace`"),
+                    "unknown property",
+                    entry.span(),
+                );
+            }
+        }
+    }
+
+    match name {
+        Some(name) => Some(WorkspaceConfig { name, output }),
+        None => {
+            ctx.error(
+                "`workspace` requires a workspace name argument",
+                "missing workspace name",
+                node.span(),
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn parse_switches(node: &KdlNode, switches: &mut SwitchConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "switches", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "lid-close" => {
+                switches.lid_close = parse_single_action_block(child, "lid-close", ctx);
+            }
+            "lid-open" => {
+                switches.lid_open = parse_single_action_block(child, "lid-open", ctx);
+            }
+            other => {
+                ctx.error(
+                    format!("unknown switch '{other}' in `switches` block"),
+                    "unknown switch",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parse_window_rule(
+    node: &KdlNode,
+    ctx: &mut ParseCtx,
+) -> (WindowRule, WindowRuleSpans) {
+    let mut matcher = RuleMatcher::default();
+    let mut action = RuleAction::default();
+    let mut spans = WindowRuleSpans::new(node.span());
+
+    if let Some(children) = expect_children(node, "window-rule", ctx) {
+        for child in children.nodes() {
+            match child.name().value() {
+                "match" => {
+                    for entry in child.entries() {
+                        match entry.name().map(|n| n.value()) {
+                            Some("app-id") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.app_id = Some(s.to_string());
+                                    spans.app_id = Some(entry.span());
+                                }
+                            }
+                            Some("title") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.title = Some(s.to_string());
+                                    spans.title = Some(entry.span());
+                                }
+                            }
+                            Some("class") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.class = Some(s.to_string());
+                                    spans.class = Some(entry.span());
+                                }
+                            }
+                            Some("instance") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.instance = Some(s.to_string());
+                                    spans.instance = Some(entry.span());
+                                }
+                            }
+                            Some("role") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.role = Some(s.to_string());
+                                    spans.role = Some(entry.span());
+                                }
+                            }
+                            Some("window-type") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    match parse_window_type(s) {
+                                        Some(wt) => matcher.window_type = Some(wt),
+                                        None => ctx.error_with_help(
+                                            format!("unknown window-type '{s}'"),
+                                            "invalid window-type",
+                                            entry.span(),
+                                            "expected one of: normal, dialog, utility, popup, splash, toolbar",
+                                        ),
+                                    }
+                                }
+                            }
+                            Some("is-xwayland") => {
+                                if let Some(b) = entry_as_bool(entry, ctx) {
+                                    matcher.is_xwayland = Some(b);
+                                }
+                            }
+                            Some(other) => ctx.error(
+                                format!("unknown match criterion '{other}'"),
+                                "unknown match property",
+                                entry.span(),
+                            ),
+                            None => ctx.error(
+                                "`match` expects named properties (e.g. `app-id=\"...\"`)",
+                                "unexpected positional argument",
+                                entry.span(),
+                            ),
+                        }
+                    }
+                }
+                "floating" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        action.floating = Some(v);
+                    }
+                }
+                "fullscreen" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        action.fullscreen = Some(v);
+                    }
+                }
+                "focus" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        action.focus = Some(v);
+                    }
+                }
+                "workspace" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        action.workspace = Some(s.to_string());
+                        spans.workspace = Some(span);
+                    }
+                }
+                "size" => {
+                    if let Some(size) = parse_size_node(child, ctx) {
+                        action.size = Some(size);
+                        spans.size = Some(child.span());
+                    }
+                }
+                other => {
+                    ctx.error(
+                        format!("unknown directive '{other}' in `window-rule` block"),
+                        "unknown window-rule directive",
+                        child.span(),
+                    );
+                }
+            }
+        }
+    }
+
+    (
+        WindowRule {
+            matcher,
+            action,
+            one_shot: false,
+        },
+        spans,
+    )
+}
+
+pub(super) fn parse_mode(
+    node: &KdlNode,
+    ctx: &mut ParseCtx,
+) -> Option<(ModeConfig, Vec<SourceSpan>)> {
+    let mut name: Option<String> = None;
+    let mut one_shot = false;
+
+    for entry in node.entries() {
+        match entry.name().map(|n| n.value()) {
+            None => {
+                if name.is_some() {
+                    ctx.error(
+                        "`mode` accepts only one positional mode name",
+                        "extra positional argument",
+                        entry.span(),
+                    );
+                } else if let Some(s) = entry.value().as_string() {
+                    name = Some(s.to_string());
+                } else {
+                    ctx.error(
+                        "`mode` name must be a string",
+                        "expected string",
+                        entry.span(),
+                    );
+                }
+            }
+            Some("one-shot") => {
+                if let Some(b) = entry_as_bool(entry, ctx) {
+                    one_shot = b;
+                }
+            }
+            Some(other) => {
+                ctx.error(
+                    format!("unknown property '{other}' on `mode`"),
+                    "unknown property",
+                    entry.span(),
+                );
+            }
+        }
+    }
+
+    let Some(name) = name else {
+        ctx.error(
+            "`mode` requires a mode name",
+            "missing mode name",
+            node.span(),
+        );
+        return None;
+    };
+    if name.trim().is_empty() {
+        ctx.error(
+            "`mode` name cannot be empty",
+            "empty mode name",
+            node.span(),
+        );
+        return None;
+    }
+
+    let (binds, bind_spans) = parse_binds_block(node, ctx);
+    Some((
+        ModeConfig {
+            name,
+            one_shot,
+            binds,
+        },
+        bind_spans,
+    ))
+}

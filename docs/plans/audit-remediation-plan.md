@@ -97,7 +97,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
   - **Verification Tier**: Tier 3: Bare-Metal TTY Hardware Gate *(user waived manual gate for this audit loop; verify thoroughly via Tier 1/2 + `drm.rs` unit tests + `offscreen_render` pixel tests)*.
   - **Suggested Worktree Name**: `.worktrees/audit-batch5-render-drm`
 
-- [ ] **Batch 6: Structural Refactoring & Module Decomposition**
+- [x] **Batch 6: Structural Refactoring & Module Decomposition**
   - **Scope & Primary Files**:
     - `crates/leaf/src/input/pointer.rs` → `crates/leaf/src/input/pointer/{mod.rs, hit_test.rs, grab.rs, clamp.rs}`
     - `crates/leaf-config/src/parser.rs` → `crates/leaf-config/src/parser/{mod.rs, blocks.rs, actions.rs}`

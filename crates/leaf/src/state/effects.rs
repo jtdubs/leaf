@@ -1,0 +1,277 @@
+//! `leaf-core` action/event dispatch, `Effect` execution, and interactive-resize configure coalescing.
+
+use leaf_core::{CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, Rect, WindowId};
+use leaf_ipc::IpcEvent;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Rectangle;
+use smithay::wayland::shell::xdg::Configure;
+use tracing::warn;
+
+use crate::handlers::ext_workspace;
+use crate::state::{LeafState, ManagedWindow, PendingConfigure};
+
+impl LeafState {
+    /// Apply a pure `CoreAction` and execute all resulting shell effects.
+    pub fn apply_core_action(&mut self, action: CoreAction) -> Result<(), CoreError> {
+        let effects = self.core.apply(action)?;
+        self.solid_elements.prune_stale_receptacles(&self.core);
+        self.execute_effects(effects);
+        Ok(())
+    }
+
+    /// Apply a pure `CoreEvent` and execute all resulting shell effects.
+    pub fn apply_core_event(&mut self, event: CoreEvent) {
+        match &event {
+            CoreEvent::WindowUnmapped { window_id } => {
+                self.solid_elements.prune_window(*window_id);
+            }
+            CoreEvent::MonitorRemoved { monitor_id } => {
+                self.solid_elements.prune_monitor(*monitor_id);
+            }
+            _ => {}
+        }
+        let effects = self.core.apply_event(event);
+        self.solid_elements.prune_stale_receptacles(&self.core);
+        self.execute_effects(effects);
+    }
+
+    /// Translate synchronous `leaf-core` [`Effect`]s into Smithay protocol operations.
+    pub fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let mut sync_workspaces = false;
+        for effect in effects {
+            match effect {
+                Effect::ConfigureWindow {
+                    id,
+                    rect,
+                    tiled,
+                    fullscreen,
+                    activated,
+                } => {
+                    self.configure_window(id, rect, tiled, fullscreen, activated);
+                }
+                Effect::CloseWindow { id } => {
+                    if let Some(window) = self.mapped_windows.get(&id) {
+                        window.send_close();
+                    }
+                }
+                Effect::ReevaluateFocus => {
+                    self.focus_arbiter.on_demand_layer_surface = None;
+                    self.reevaluate_focus();
+                }
+                Effect::EmitIpcEvent(event) => {
+                    if matches!(
+                        event,
+                        CoreIpcEvent::WorkspaceChanged { .. }
+                            | CoreIpcEvent::MonitorChanged { .. }
+                            | CoreIpcEvent::FocusChanged { .. }
+                    ) {
+                        sync_workspaces = true;
+                    }
+                    self.ipc_events.push(IpcEvent::from(event));
+                }
+                Effect::RequestRedraw { monitor_id } => {
+                    self.redraw_requested.insert(monitor_id);
+                }
+            }
+        }
+        if sync_workspaces {
+            ext_workspace::sync_ext_workspaces(self);
+        }
+    }
+
+    /// Apply a `ConfigureWindow` effect to the corresponding managed window, coalescing
+    /// intermediate configures during interactive pointer resize so Wayland toplevels have at
+    /// most one configure in flight and X11 windows are frame-coalesced.
+    fn configure_window(
+        &mut self,
+        id: WindowId,
+        rect: Rect,
+        tiled: bool,
+        fullscreen: bool,
+        activated: bool,
+    ) {
+        let cfg = PendingConfigure {
+            rect,
+            tiled,
+            fullscreen,
+            activated,
+        };
+        if self.interactive_resize_active {
+            let is_x11 = self
+                .mapped_windows
+                .get(&id)
+                .is_some_and(ManagedWindow::is_x11);
+            if is_x11 || self.in_flight_configures.contains_key(&id) {
+                self.coalesced_configures.insert(id, cfg);
+                return;
+            }
+        }
+        self.send_window_configure(id, cfg);
+    }
+
+    /// Send a configure immediately to a Wayland `xdg_toplevel` or XWayland `X11Surface`.
+    fn send_window_configure(&mut self, id: WindowId, cfg: PendingConfigure) {
+        let Some(window) = self.mapped_windows.get(&id).cloned() else {
+            return;
+        };
+
+        let host_monitor = self
+            .core
+            .windows
+            .get(id)
+            .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+        let bounds = host_monitor
+            .and_then(|mid| self.core.monitors.get(mid))
+            .map(|m| m.workarea.clamp_min_one());
+
+        let clamped = cfg.rect.clamp_min_one();
+
+        match window {
+            ManagedWindow::Wayland(toplevel) => {
+                // Sync output membership and `wp_fractional_scale_v1` preferred scale.
+                self.sync_surface_output(toplevel.wl_surface(), host_monitor);
+
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((clamped.width, clamped.height).into());
+                    state.bounds = bounds.map(|b| (b.width, b.height).into());
+                    if state.decoration_mode.is_none() {
+                        state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                    }
+                    if cfg.tiled {
+                        state.states.set(xdg_toplevel::State::TiledLeft);
+                        state.states.set(xdg_toplevel::State::TiledRight);
+                        state.states.set(xdg_toplevel::State::TiledTop);
+                        state.states.set(xdg_toplevel::State::TiledBottom);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::TiledLeft);
+                        state.states.unset(xdg_toplevel::State::TiledRight);
+                        state.states.unset(xdg_toplevel::State::TiledTop);
+                        state.states.unset(xdg_toplevel::State::TiledBottom);
+                    }
+                    if cfg.fullscreen {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                    if cfg.activated {
+                        state.states.set(xdg_toplevel::State::Activated);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Activated);
+                    }
+                });
+
+                let force_configure = !toplevel.is_initial_configure_sent()
+                    || self
+                        .pending_toplevels
+                        .contains_key(&toplevel.wl_surface().id());
+                let sent_serial = if force_configure {
+                    Some(toplevel.send_configure())
+                } else {
+                    toplevel.send_pending_configure()
+                };
+
+                if self.interactive_resize_active
+                    && let Some(serial) = sent_serial
+                {
+                    self.in_flight_configures.insert(id, serial);
+                }
+            }
+            ManagedWindow::X11(x11) => {
+                if let Some(surface) = x11.wl_surface() {
+                    self.sync_surface_output(&surface, host_monitor);
+                }
+
+                // Pass global logical coordinates so X11 popups/menus (e.g. Steam dropdowns)
+                // anchor accurately relative to their parent window.
+                let x11_rect = Rectangle::new(
+                    (clamped.x, clamped.y).into(),
+                    (clamped.width, clamped.height).into(),
+                );
+                if let Err(err) = x11.configure(x11_rect) {
+                    warn!("failed to configure X11 window {}: {err}", x11.window_id());
+                }
+                if x11.is_fullscreen() != cfg.fullscreen
+                    && let Err(err) = x11.set_fullscreen(cfg.fullscreen)
+                {
+                    warn!(
+                        "failed to update X11 fullscreen state for {}: {err}",
+                        x11.window_id()
+                    );
+                }
+                if x11.is_activated() != cfg.activated
+                    && let Err(err) = x11.set_activated(cfg.activated)
+                {
+                    warn!(
+                        "failed to update X11 activated state for {}: {err}",
+                        x11.window_id()
+                    );
+                }
+                if cfg.activated
+                    && x11.is_mapped()
+                    && let Some(xwm) = self.xwm.as_mut()
+                {
+                    let _ = xwm.raise_window(x11.as_ref());
+                }
+            }
+        }
+    }
+
+    /// Handle client `xdg_surface.ack_configure`: clear in-flight tracking and send any
+    /// coalesced interactive-resize configure waiting for this window.
+    pub fn on_ack_configure(&mut self, surface: &WlSurface, configure: Configure) {
+        let Configure::Toplevel(toplevel_cfg) = configure else {
+            return;
+        };
+        let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
+            return;
+        };
+
+        let acked_in_flight = self
+            .in_flight_configures
+            .get(&win_id)
+            .is_some_and(|&sent| toplevel_cfg.serial >= sent);
+        if acked_in_flight {
+            self.in_flight_configures.remove(&win_id);
+            if let Some(coalesced) = self.coalesced_configures.remove(&win_id) {
+                self.send_window_configure(win_id, coalesced);
+            }
+        }
+    }
+
+    /// Flush all coalesced configures and clear in-flight tracking (called when an
+    /// interactive resize gesture finishes or is cancelled).
+    pub fn flush_coalesced_configures(&mut self) {
+        self.in_flight_configures.clear();
+        let pending: Vec<(WindowId, PendingConfigure)> =
+            self.coalesced_configures.drain().collect();
+        for (id, cfg) in pending {
+            self.send_window_configure(id, cfg);
+        }
+    }
+
+    /// Flush any frame-coalesced `ManagedWindow::X11` configures (called once per output frame
+    /// tick during interactive resize so X11 windows receive at most one configure per frame).
+    pub fn flush_x11_coalesced_configures(&mut self) {
+        if self.coalesced_configures.is_empty() {
+            return;
+        }
+        let x11_ids: Vec<WindowId> = self
+            .coalesced_configures
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.mapped_windows
+                    .get(id)
+                    .is_some_and(ManagedWindow::is_x11)
+            })
+            .collect();
+        for id in x11_ids {
+            if let Some(cfg) = self.coalesced_configures.remove(&id) {
+                self.send_window_configure(id, cfg);
+            }
+        }
+    }
+}

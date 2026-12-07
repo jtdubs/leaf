@@ -1,8 +1,11 @@
 //! DRM/GBM/EGL device management, connector discovery, CRTC allocation,
 //! `zwp_linux_dmabuf_v1` feedback tranches, and live multi-output reconciliation.
 
+mod connector;
+mod output_mgmt;
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::Path;
 use std::rc::Rc;
@@ -25,27 +28,29 @@ use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
-use smithay::output::{PhysicalProperties, Subpixel};
-use smithay::reexports::drm::control::{
-    Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, connector, crtc,
-};
+use smithay::reexports::drm::control::{connector as drm_connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::utils::DeviceFd;
 use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{
-    self, ActiveOutputSnapshot, ConnectorMode, DiscoveredOutput, OutputChange, ResolvedOutput,
-    RuntimeOutputOverride,
+    self, ActiveOutputSnapshot, DiscoveredOutput, OutputChange, ResolvedOutput,
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{DrmOutputSurface, LeafDrmCompositor, VBlankState};
-use crate::handlers::output_management::{self, OutputHeadState, PendingOutputConfig};
 use crate::handlers::screencopy;
 use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
+
+pub use self::connector::{ScannedConnector, drm_mode_to_connector_mode};
+
+use self::connector::{
+    assign_crtcs_with_reserved, disambiguate_connectors, find_matching_drm_mode, scan_connectors,
+    select_free_crtc,
+};
 
 /// Preferred scanout color formats in priority order.
 const SUPPORTED_COLOR_FORMATS: &[Fourcc] = &[
@@ -54,17 +59,6 @@ const SUPPORTED_COLOR_FORMATS: &[Fourcc] = &[
     Fourcc::Abgr8888,
     Fourcc::Xbgr8888,
 ];
-
-/// Metadata for a physically connected DRM connector discovered during a scan.
-#[derive(Debug, Clone)]
-pub struct ScannedConnector {
-    pub handle: connector::Handle,
-    pub name: String,
-    pub modes: Vec<(ConnectorMode, DrmMode)>,
-    pub physical_properties: PhysicalProperties,
-    pub current_crtc: Option<crtc::Handle>,
-    pub possible_crtcs: Vec<crtc::Handle>,
-}
 
 /// Per-GPU DRM + GBM + scanout state.
 pub struct DrmGpu {
@@ -353,7 +347,7 @@ impl DrmManager {
         self.sync_output_management_heads(state);
     }
 
-    fn reconcile_outputs_inner(&mut self, state: &mut LeafState) {
+    pub(super) fn reconcile_outputs_inner(&mut self, state: &mut LeafState) {
         let mut discovered: Vec<DiscoveredOutput> = Vec::new();
         let mut connector_owner: HashMap<String, DrmNode> = HashMap::new();
 
@@ -673,165 +667,6 @@ impl DrmManager {
         state.redraw_requested.insert(monitor_id);
     }
 
-    /// Build the complete `zwlr_output_manager_v1` head table from all connected DRM connectors
-    /// (both enabled and disabled) and broadcast incremental updates + `done` to clients.
-    pub fn sync_output_management_heads(&self, state: &mut LeafState) {
-        let mut active_by_name: HashMap<&str, ActiveOutputSnapshot> = HashMap::new();
-        for gpu in self.devices.values() {
-            for surface in gpu.surfaces.values() {
-                active_by_name.insert(surface.connector_name.as_str(), surface.snapshot);
-            }
-        }
-
-        let mut heads = BTreeMap::new();
-        for gpu in self.devices.values() {
-            for (name, conn) in &gpu.scanned_connectors {
-                if conn.modes.is_empty() {
-                    continue;
-                }
-                let modes: Vec<ConnectorMode> = conn.modes.iter().map(|(cm, _)| *cm).collect();
-                let (enabled, current_mode, position, transform, scale) =
-                    if let Some(snap) = active_by_name.get(name.as_str()) {
-                        (
-                            true,
-                            Some(snap.mode),
-                            snap.position,
-                            snap.transform,
-                            snap.scale,
-                        )
-                    } else {
-                        (false, None, (0, 0), Transform::Normal, 1.0)
-                    };
-                heads.insert(
-                    name.clone(),
-                    OutputHeadState::from_properties(
-                        name.clone(),
-                        conn.physical_properties.clone(),
-                        modes,
-                        enabled,
-                        current_mode,
-                        position,
-                        transform,
-                        scale,
-                    ),
-                );
-            }
-        }
-
-        output_management::sync_heads(state, heads);
-    }
-
-    /// Validate and execute any queued `zwlr_output_configuration_v1` `test` or `apply` requests
-    /// atomically against live DRM connectors and CRTCs.
-    pub fn process_pending_output_configs(&mut self, state: &mut LeafState) {
-        if state.pending_output_configs.is_empty() {
-            return;
-        }
-        let pending = mem::take(&mut state.pending_output_configs);
-        for req in pending {
-            self.handle_pending_output_config(state, req);
-        }
-    }
-
-    fn handle_pending_output_config(&mut self, state: &mut LeafState, req: PendingOutputConfig) {
-        if req.serial != state.output_management_state.serial() {
-            req.config.cancelled();
-            return;
-        }
-
-        // Validate every enabled head has a matching DRM mode and a feasible CRTC assignment.
-        let mut requested_per_gpu: HashMap<DrmNode, Vec<&ScannedConnector>> = HashMap::new();
-        for head in &req.heads {
-            if !head.enabled {
-                continue;
-            }
-            let Some(target_mode) = head.mode else {
-                req.config.failed();
-                return;
-            };
-            let found = self.devices.iter().find_map(|(&node, gpu)| {
-                gpu.scanned_connectors
-                    .get(&head.name)
-                    .map(|conn| (node, conn))
-            });
-            let Some((node, conn)) = found else {
-                req.config.cancelled();
-                return;
-            };
-            if find_matching_drm_mode(&conn.modes, target_mode).is_none() {
-                req.config.failed();
-                return;
-            }
-            requested_per_gpu.entry(node).or_default().push(conn);
-        }
-
-        for conns in requested_per_gpu.values() {
-            if can_assign_crtcs(conns).is_none() {
-                warn!("rejecting zwlr_output_configuration_v1: insufficient CRTCs");
-                req.config.failed();
-                return;
-            }
-        }
-
-        if !req.is_apply {
-            req.config.succeeded();
-            return;
-        }
-
-        // Snapshot previous overrides so we can roll back atomically if DRM enable fails.
-        let prev_wlr_overrides = state.wlr_output_overrides.clone();
-        let prev_enabled_overrides = state.output_enabled_overrides.clone();
-
-        for head in &req.heads {
-            state.output_enabled_overrides.remove(&head.name);
-            state.wlr_output_overrides.insert(
-                head.name.clone(),
-                RuntimeOutputOverride {
-                    enabled: head.enabled,
-                    mode: head.mode,
-                    scale: head.scale,
-                    transform: head.transform,
-                    position: head.position,
-                },
-            );
-        }
-
-        self.reconcile_outputs_inner(state);
-
-        // Verify all requested enabled heads are actually active on a CRTC with the requested mode.
-        let all_enabled_applied = req.heads.iter().filter(|h| h.enabled).all(|h| {
-            self.devices.values().any(|gpu| {
-                gpu.surfaces.values().any(|s| {
-                    s.connector_name == h.name
-                        && h.mode.is_none_or(|m| {
-                            s.snapshot.mode.width == m.width
-                                && s.snapshot.mode.height == m.height
-                                && s.snapshot.mode.refresh_mhz == m.refresh_mhz
-                        })
-                })
-            })
-        });
-
-        if all_enabled_applied {
-            info!(
-                "applied zwlr_output_configuration_v1 ({} head(s))",
-                req.heads.len()
-            );
-            self.sync_output_management_heads(state);
-            req.config.succeeded();
-        } else {
-            warn!(
-                "zwlr_output_configuration_v1 apply failed to apply all requested heads/modes; \
-                 rolling back"
-            );
-            state.wlr_output_overrides = prev_wlr_overrides;
-            state.output_enabled_overrides = prev_enabled_overrides;
-            self.reconcile_outputs_inner(state);
-            self.sync_output_management_heads(state);
-            req.config.failed();
-        }
-    }
-
     /// Reconcile DPMS power modes (`zwlr_output_power_management_v1`) for all active CRTCs.
     ///
     /// Turning an output Off calls `DrmCompositor::clear()` (setting DPMS Off and disabling
@@ -1047,7 +882,7 @@ impl DrmManager {
 
     /// Service any queued `zwlr_screencopy_frame_v1` requests using the primary GPU's renderer.
     pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
-        let damaged_monitors = std::mem::take(&mut self.damaged_monitors);
+        let damaged_monitors = mem::take(&mut self.damaged_monitors);
         state
             .pending_screencopies
             .retain(|req| req.frame.is_alive());
@@ -1129,94 +964,6 @@ impl DrmManager {
     }
 }
 
-/// Compute a valid distinct CRTC assignment for every connector in `conns` via backtracking.
-///
-/// Returns `Some(plan)` mapping connector name to its assigned `crtc::Handle`, or `None` if no
-/// valid assignment exists.
-fn can_assign_crtcs(conns: &[&ScannedConnector]) -> Option<HashMap<String, crtc::Handle>> {
-    assign_crtcs_with_reserved(conns, &HashSet::new())
-}
-
-/// Compute a valid distinct CRTC assignment for `conns` via backtracking while avoiding any CRTCs
-/// already occupied in `reserved`. Prefers each connector's `current_crtc` first.
-fn assign_crtcs_with_reserved(
-    conns: &[&ScannedConnector],
-    reserved: &HashSet<crtc::Handle>,
-) -> Option<HashMap<String, crtc::Handle>> {
-    fn search(
-        idx: usize,
-        conns: &[&ScannedConnector],
-        reserved: &HashSet<crtc::Handle>,
-        used: &mut Vec<crtc::Handle>,
-    ) -> bool {
-        if idx == conns.len() {
-            return true;
-        }
-        let conn = conns[idx];
-        // Prefer `current_crtc` first (when present and valid), then remaining `possible_crtcs`.
-        if let Some(current) = conn.current_crtc
-            && conn.possible_crtcs.contains(&current)
-            && !reserved.contains(&current)
-            && !used.contains(&current)
-        {
-            used.push(current);
-            if search(idx + 1, conns, reserved, used) {
-                return true;
-            }
-            used.pop();
-        }
-        for &crtc in &conn.possible_crtcs {
-            if Some(crtc) == conn.current_crtc {
-                continue;
-            }
-            if !reserved.contains(&crtc) && !used.contains(&crtc) {
-                used.push(crtc);
-                if search(idx + 1, conns, reserved, used) {
-                    return true;
-                }
-                used.pop();
-            }
-        }
-        false
-    }
-    let mut used = Vec::with_capacity(conns.len());
-    if search(0, conns, reserved, &mut used) {
-        let plan = conns
-            .iter()
-            .zip(used)
-            .map(|(conn, crtc)| (conn.name.clone(), crtc))
-            .collect();
-        Some(plan)
-    } else {
-        None
-    }
-}
-
-/// Disambiguate connector names that collide with connectors already exposed by another GPU,
-/// appending `-card{node_minor}` cleanly instead of silently overwriting.
-fn disambiguate_connectors(
-    node_minor: u32,
-    scanned: HashMap<String, ScannedConnector>,
-    other_gpu_names: &HashSet<String>,
-) -> HashMap<String, ScannedConnector> {
-    let mut out = HashMap::with_capacity(scanned.len());
-    for (raw_name, mut conn) in scanned {
-        let final_name = if other_gpu_names.contains(&raw_name) {
-            let disambiguated = format!("{raw_name}-card{node_minor}");
-            info!(
-                "disambiguating duplicate DRM connector '{raw_name}' on card{node_minor} -> '{disambiguated}'"
-            );
-            conn.name = disambiguated.clone();
-            conn.physical_properties.model = disambiguated.clone();
-            disambiguated
-        } else {
-            raw_name
-        };
-        out.insert(final_name, conn);
-    }
-    out
-}
-
 /// Initialize an EGL display on `gbm` and register its hardware render node in `gpus`.
 fn init_egl_render_node(
     gpus: &mut GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
@@ -1235,174 +982,10 @@ fn init_egl_render_node(
     Ok(render_node)
 }
 
-/// Scan all connectors on `drm` and return metadata for every physically connected output.
-fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnector> {
-    let mut result = HashMap::new();
-    let Ok(res) = drm.resource_handles() else {
-        warn!("failed to query DRM resource handles");
-        return result;
-    };
-
-    for &conn_handle in res.connectors() {
-        let Ok(info) = drm.get_connector(conn_handle, true) else {
-            continue;
-        };
-        if info.state() != connector::State::Connected {
-            continue;
-        }
-
-        let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
-        let modes: Vec<(ConnectorMode, DrmMode)> = info
-            .modes()
-            .iter()
-            .copied()
-            .map(|m| (drm_mode_to_connector_mode(m), m))
-            .collect();
-
-        let current_crtc = info
-            .current_encoder()
-            .and_then(|enc| drm.get_encoder(enc).ok())
-            .and_then(|enc| enc.crtc());
-
-        let mut possible_crtcs: Vec<crtc::Handle> = Vec::new();
-        for &enc_handle in info.encoders() {
-            if let Ok(enc) = drm.get_encoder(enc_handle) {
-                for crtc_handle in res.filter_crtcs(enc.possible_crtcs()) {
-                    if !possible_crtcs.contains(&crtc_handle) {
-                        possible_crtcs.push(crtc_handle);
-                    }
-                }
-            }
-        }
-
-        let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
-        let physical_properties = PhysicalProperties {
-            size: (phys_w as i32, phys_h as i32).into(),
-            subpixel: map_drm_subpixel(info.subpixel()),
-            make: "Unknown".into(),
-            model: name.clone(),
-            serial_number: "Unknown".into(),
-        };
-
-        result.insert(
-            name.clone(),
-            ScannedConnector {
-                handle: conn_handle,
-                name,
-                modes,
-                physical_properties,
-                current_crtc,
-                possible_crtcs,
-            },
-        );
-    }
-
-    result
-}
-
-/// Pick a free CRTC for `conn`, preferring the connector's current CRTC if available.
-fn select_free_crtc<V>(
-    conn: &ScannedConnector,
-    active_surfaces: &HashMap<crtc::Handle, V>,
-) -> Option<crtc::Handle> {
-    if let Some(current) = conn.current_crtc
-        && !active_surfaces.contains_key(&current)
-    {
-        return Some(current);
-    }
-    conn.possible_crtcs
-        .iter()
-        .copied()
-        .find(|crtc| !active_surfaces.contains_key(crtc))
-}
-
-/// Convert a DRM kernel [`DrmMode`] into an [`output_config::ConnectorMode`] with precise
-/// millihertz refresh rate calculation.
-#[must_use]
-pub fn drm_mode_to_connector_mode(mode: DrmMode) -> ConnectorMode {
-    let (w, h) = mode.size();
-    let refresh_mhz = compute_mode_refresh_mhz(mode);
-    let preferred = mode.mode_type().contains(ModeTypeFlags::PREFERRED);
-    ConnectorMode {
-        width: i32::from(w),
-        height: i32::from(h),
-        refresh_mhz,
-        preferred,
-    }
-}
-
-/// Calculate precise refresh rate in millihertz from a DRM mode's pixel clock and timings.
-fn compute_mode_refresh_mhz(mode: DrmMode) -> i32 {
-    compute_mode_refresh_mhz_from_timings(
-        mode.clock(),
-        mode.hsync().2,
-        mode.vsync().2,
-        mode.vrefresh(),
-        mode.flags(),
-    )
-}
-
-fn compute_mode_refresh_mhz_from_timings(
-    clock_khz: u32,
-    htotal: u16,
-    vtotal: u16,
-    vrefresh: u32,
-    flags: ModeFlags,
-) -> i32 {
-    let htotal = u64::from(htotal);
-    let vtotal = u64::from(vtotal);
-    let clock_khz = u64::from(clock_khz);
-    if htotal == 0 || vtotal == 0 || clock_khz == 0 {
-        return (vrefresh as i32).saturating_mul(1000).max(1);
-    }
-
-    // clock is in kHz; multiplying by 1_000_000 gives mHz before dividing by htotal * vtotal.
-    let mut refresh = (clock_khz * 1_000_000) / (htotal * vtotal);
-    if flags.contains(ModeFlags::INTERLACE) {
-        refresh *= 2;
-    }
-    if flags.contains(ModeFlags::DBLSCAN) {
-        refresh /= 2;
-    }
-    (refresh as i32).max(1)
-}
-
-/// Find the exact mode payload corresponding to a reconciled [`ConnectorMode`], falling back to
-/// the first mode matching width and height if no exact refresh match exists.
-fn find_matching_drm_mode<M: Copy>(
-    modes: &[(ConnectorMode, M)],
-    target: ConnectorMode,
-) -> Option<M> {
-    modes
-        .iter()
-        .find(|(cm, _)| {
-            cm.width == target.width
-                && cm.height == target.height
-                && cm.refresh_mhz == target.refresh_mhz
-        })
-        .or_else(|| {
-            modes
-                .iter()
-                .find(|(cm, _)| cm.width == target.width && cm.height == target.height)
-        })
-        .map(|(_, drm_mode)| *drm_mode)
-}
-
-fn map_drm_subpixel(subpixel: connector::SubPixel) -> Subpixel {
-    match subpixel {
-        connector::SubPixel::HorizontalRgb => Subpixel::HorizontalRgb,
-        connector::SubPixel::HorizontalBgr => Subpixel::HorizontalBgr,
-        connector::SubPixel::VerticalRgb => Subpixel::VerticalRgb,
-        connector::SubPixel::VerticalBgr => Subpixel::VerticalBgr,
-        connector::SubPixel::None => Subpixel::None,
-        _ => Subpixel::Unknown,
-    }
-}
-
 /// Query whether a DRM connector advertises VRR (`vrr_capable`) on `compositor`.
 fn query_vrr_capable(
     compositor: &LeafDrmCompositor,
-    connector: connector::Handle,
+    connector: drm_connector::Handle,
     output_name: &str,
 ) -> bool {
     match compositor.vrr_supported(connector) {
@@ -1422,212 +1005,5 @@ fn query_vrr_capable(
             );
             false
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU32;
-
-    use super::*;
-
-    fn crtc_handle(id: u32) -> crtc::Handle {
-        crtc::Handle::from(NonZeroU32::new(id).unwrap())
-    }
-
-    fn connector_handle(id: u32) -> connector::Handle {
-        connector::Handle::from(NonZeroU32::new(id).unwrap())
-    }
-
-    fn make_scanned_connector(
-        id: u32,
-        name: &str,
-        current_crtc: Option<u32>,
-        possible_crtcs: &[u32],
-    ) -> ScannedConnector {
-        ScannedConnector {
-            handle: connector_handle(id),
-            name: name.to_string(),
-            modes: Vec::new(),
-            physical_properties: PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Test".into(),
-                model: name.to_string(),
-                serial_number: "0".into(),
-            },
-            current_crtc: current_crtc.map(crtc_handle),
-            possible_crtcs: possible_crtcs.iter().copied().map(crtc_handle).collect(),
-        }
-    }
-
-    #[test]
-    fn can_assign_crtcs_backtracks_when_greedy_order_conflicts() {
-        // Connector A prefers CRTC 1 (and can use 1 or 2).
-        // Connector B can ONLY use CRTC 1.
-        // Greedy assignment gives CRTC 1 to A and fails B; backtracking gives A=2, B=1.
-        let conn_a = make_scanned_connector(1, "DP-1", Some(1), &[1, 2]);
-        let conn_b = make_scanned_connector(2, "HDMI-A-1", None, &[1]);
-
-        let plan = can_assign_crtcs(&[&conn_a, &conn_b]).expect("backtracking must succeed");
-        assert_eq!(plan.get("DP-1"), Some(&crtc_handle(2)));
-        assert_eq!(plan.get("HDMI-A-1"), Some(&crtc_handle(1)));
-
-        // Three connectors sharing only two CRTCs is unsatisfiable.
-        let conn_c = make_scanned_connector(3, "DP-2", None, &[1, 2]);
-        assert!(can_assign_crtcs(&[&conn_a, &conn_b, &conn_c]).is_none());
-    }
-
-    #[test]
-    fn assign_crtcs_with_reserved_skips_occupied_crtcs() {
-        let conn_a = make_scanned_connector(1, "DP-1", Some(1), &[1, 2]);
-        let conn_b = make_scanned_connector(2, "DP-2", None, &[2, 3]);
-        let reserved: HashSet<crtc::Handle> = [crtc_handle(1)].into_iter().collect();
-
-        let plan =
-            assign_crtcs_with_reserved(&[&conn_a, &conn_b], &reserved).expect("plan must succeed");
-        assert_eq!(plan.get("DP-1"), Some(&crtc_handle(2)));
-        assert_eq!(plan.get("DP-2"), Some(&crtc_handle(3)));
-    }
-
-    #[test]
-    fn select_free_crtc_prefers_current_then_falls_back() {
-        let conn = make_scanned_connector(1, "DP-1", Some(2), &[1, 2, 3]);
-
-        // Empty active set -> chooses current_crtc (2).
-        let mut active: HashMap<crtc::Handle, ()> = HashMap::new();
-        assert_eq!(select_free_crtc(&conn, &active), Some(crtc_handle(2)));
-
-        // When current_crtc (2) is busy -> falls back to first free possible_crtc (1).
-        active.insert(crtc_handle(2), ());
-        assert_eq!(select_free_crtc(&conn, &active), Some(crtc_handle(1)));
-
-        // When all possible_crtcs are busy -> returns None.
-        active.insert(crtc_handle(1), ());
-        active.insert(crtc_handle(3), ());
-        assert_eq!(select_free_crtc(&conn, &active), None);
-    }
-
-    #[test]
-    fn compute_mode_refresh_mhz_handles_normal_zero_total_interlace_and_dblscan() {
-        // Standard 1920x1080@60Hz: clock=148500 kHz, htotal=2200, vtotal=1125 -> 60_000 mHz.
-        assert_eq!(
-            compute_mode_refresh_mhz_from_timings(148_500, 2200, 1125, 60, ModeFlags::empty()),
-            60_000
-        );
-
-        // Zero timing totals fall back to vrefresh * 1000.
-        assert_eq!(
-            compute_mode_refresh_mhz_from_timings(148_500, 0, 1125, 75, ModeFlags::empty()),
-            75_000
-        );
-
-        // Zero clock also falls back to vrefresh * 1000 (clamped to >= 1).
-        assert_eq!(
-            compute_mode_refresh_mhz_from_timings(0, 2200, 1125, 0, ModeFlags::empty()),
-            1
-        );
-
-        // INTERLACE doubles field rate.
-        assert_eq!(
-            compute_mode_refresh_mhz_from_timings(74_250, 2200, 1125, 60, ModeFlags::INTERLACE),
-            60_000
-        );
-
-        // DBLSCAN halves refresh rate.
-        assert_eq!(
-            compute_mode_refresh_mhz_from_timings(148_500, 2200, 1125, 30, ModeFlags::DBLSCAN),
-            30_000
-        );
-    }
-
-    #[test]
-    fn find_matching_drm_mode_prefers_exact_refresh_then_resolution_fallback() {
-        let cm60 = ConnectorMode {
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 60_000,
-            preferred: true,
-        };
-        let cm120 = ConnectorMode {
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 120_000,
-            preferred: false,
-        };
-        let modes = vec![(cm60, 60u32), (cm120, 120u32)];
-
-        // Exact width+height+refresh match selects 120 Hz.
-        let exact = ConnectorMode {
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 120_000,
-            preferred: false,
-        };
-        assert_eq!(find_matching_drm_mode(&modes, exact), Some(120));
-
-        // Non-matching refresh falls back to first mode with matching resolution (60 Hz).
-        let fallback = ConnectorMode {
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 144_000,
-            preferred: false,
-        };
-        assert_eq!(find_matching_drm_mode(&modes, fallback), Some(60));
-
-        // Unmatched resolution returns None.
-        let missing = ConnectorMode {
-            width: 3840,
-            height: 2160,
-            refresh_mhz: 60_000,
-            preferred: false,
-        };
-        assert_eq!(find_matching_drm_mode(&modes, missing), None);
-    }
-
-    #[test]
-    fn map_drm_subpixel_maps_all_variants() {
-        assert_eq!(
-            map_drm_subpixel(connector::SubPixel::HorizontalRgb),
-            Subpixel::HorizontalRgb
-        );
-        assert_eq!(
-            map_drm_subpixel(connector::SubPixel::HorizontalBgr),
-            Subpixel::HorizontalBgr
-        );
-        assert_eq!(
-            map_drm_subpixel(connector::SubPixel::VerticalRgb),
-            Subpixel::VerticalRgb
-        );
-        assert_eq!(
-            map_drm_subpixel(connector::SubPixel::VerticalBgr),
-            Subpixel::VerticalBgr
-        );
-        assert_eq!(map_drm_subpixel(connector::SubPixel::None), Subpixel::None);
-        assert_eq!(
-            map_drm_subpixel(connector::SubPixel::Unknown),
-            Subpixel::Unknown
-        );
-    }
-
-    #[test]
-    fn disambiguate_connectors_suffixes_only_colliding_names() {
-        let mut scanned = HashMap::new();
-        scanned.insert(
-            "DP-1".to_string(),
-            make_scanned_connector(1, "DP-1", None, &[1]),
-        );
-        scanned.insert(
-            "HDMI-A-1".to_string(),
-            make_scanned_connector(2, "HDMI-A-1", None, &[2]),
-        );
-        let other_names: HashSet<String> = ["DP-1".to_string()].into_iter().collect();
-
-        let result = disambiguate_connectors(1, scanned, &other_names);
-        assert!(result.contains_key("DP-1-card1"));
-        assert_eq!(result["DP-1-card1"].name, "DP-1-card1");
-        assert!(result.contains_key("HDMI-A-1"));
-        assert_eq!(result["HDMI-A-1"].name, "HDMI-A-1");
-        assert!(!result.contains_key("DP-1"));
     }
 }
