@@ -5690,6 +5690,9 @@ fn layer_shell_null_buffer_unmap_remap_and_cross_monitor_exclusive_focus() {
         .create_surface(&qh, ());
     let dp1_out = layer_client.data.outputs[0].clone();
     let dp2_out = layer_client.data.outputs[1].clone();
+    // GTK3 `gtk-layer-shell` (used by `waybar`) explicitly calls `wl_surface.attach(null, 0, 0)`
+    // before the initial commit; this must NOT unmap the surface before its first configure.
+    layer_wl.attach(None, 0, 0);
     let layer_surf = layer_client
         .data
         .layer_shell
@@ -5709,6 +5712,10 @@ fn layer_shell_null_buffer_unmap_remap_and_cross_monitor_exclusive_focus() {
     layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
     layer_wl.commit();
     layer_client.roundtrip(&mut comp);
+    assert!(
+        !layer_client.data.layer_configures.is_empty(),
+        "initial commit with attach(null) must still send initial layer configure"
+    );
 
     let (_lpool, lbuf) = layer_client.create_shm_buffer(1920, 40);
     layer_wl.attach(Some(&lbuf), 0, 0);

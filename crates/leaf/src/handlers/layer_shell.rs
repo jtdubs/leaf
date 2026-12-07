@@ -132,7 +132,15 @@ pub fn handle_surface_commit(
         return;
     };
 
-    if buffer_commit == xdg_shell::BufferCommit::Removed {
+    let initial_configure_sent = compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<LayerSurfaceData>()
+            .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
+    })
+    .unwrap_or(false);
+
+    if initial_configure_sent && buffer_commit == xdg_shell::BufferCommit::Removed {
         let unmapped = {
             let mut map = desktop::layer_map_for_output(output);
             let found = map
@@ -169,7 +177,7 @@ pub fn handle_surface_commit(
         return;
     }
 
-    let (initial_configure_sent, zone_or_geo_changed, cur_interactivity, cur_layer) = {
+    let (zone_or_geo_changed, cur_interactivity, cur_layer) = {
         let mut map = desktop::layer_map_for_output(output);
         let Some(layer) = map
             .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
@@ -182,13 +190,6 @@ pub fn handle_surface_commit(
         map.arrange();
         let new_zone = map.non_exclusive_zone();
         let new_geo = map.layer_geometry(&layer);
-        let initial_configure_sent = compositor::with_states(layer.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<LayerSurfaceData>()
-                .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
-        })
-        .unwrap_or(false);
         if !initial_configure_sent
             || (force_focus_reevaluate && buffer_commit == xdg_shell::BufferCommit::None)
         {
@@ -196,7 +197,6 @@ pub fn handle_surface_commit(
         }
         let cached = layer.cached_state();
         (
-            initial_configure_sent,
             prev_zone != new_zone || prev_geo != new_geo,
             cached.keyboard_interactivity,
             cached.layer,
