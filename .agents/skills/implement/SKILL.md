@@ -19,7 +19,7 @@ Use this workflow to execute a single batch from `docs/plans/<name>-plan.md` cle
 5. **Respect Verification Tiers**:
    - **Tier 1**: Run `just presubmit` (or `cargo test`, `cargo clippy`, `cargo fmt --check`) inside the worktree.
    - **Tier 2**: Run Tier 1 + headless `wayland-client` integration tests (and nested `winit` check if applicable; never wait passively on an interactive compositor).
-   - **Tier 3**: Run Tier 1 & 2, then **stop before claiming completion** — present a concrete hardware verification plan (desktop NVIDIA or laptop TTY) and wait for the user to confirm functional pass on real hardware.
+   - **Tier 3**: Run Tier 1 & 2, then include a concrete bare-metal hardware verification checklist (desktop NVIDIA or laptop TTY) in your handoff report.
 
 ## Procedure
 

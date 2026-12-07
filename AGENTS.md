@@ -17,7 +17,7 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 - **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
 - **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.
-- **Agent Skills**: `.agents/skills/` — `/plan-work`, `/implement`, `/review`, and `/land`.
+- **Agent Skills**: `.agents/skills/` — `/audit`, `/plan-work`, `/implement`, `/review`, `/land`, and `/orchestrate`.
 
 ## Architectural Rules (Non-Negotiable)
 
@@ -66,11 +66,11 @@ This repo uses Jujutsu (`.jj`) colocated with Git (`.git`).
   - Never run direct `git` commands (`git commit`, `git checkout`, `git push`).
   - Always pass `--no-pager` to every `jj` command (`jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`).
   - Use Conventional Commits: `<type>: <summary>` (`feat`, `fix`, `docs`, `chore`, `test`, `refactor`).
-  - Never push, publish, squash across branches, or move `main` autonomously; hand off completed worktrees for review and landing via `/land`.
+  - Never push or publish to remotes autonomously. Landing onto local `main` via `/land` or `/orchestrate` is allowed once `just presubmit` and an independent `/review` (`APPROVE`) pass.
 
 ## Verification Tiers
 
-Every change must pass its designated Verification Tier before handing off to `/land`:
+Every change must pass its designated Verification Tier before landing:
 
 - **Tier 1 (Pure Host Logic)**: `leaf-core`, `leaf-config`, `leaf-ipc`.
   - *Criteria*: `just presubmit` (`cargo test` including `proptest` invariants, `clippy`, `fmt --check`).
@@ -79,4 +79,4 @@ Every change must pass its designated Verification Tier before handing off to `/
   - *Criteria*: Tier 1 checks + headless `wayland-client` integration tests (protocol, synthetic input, multi-output/hotplug, IPC) + **headless offscreen pixel-assertion render tests** (verifying fractional-scaling seams, uniform borders, CSD offsets, preselect/drop overlays, layer ordering, and session-lock opacity via offscreen `GlesRenderer` / `llvmpipe` FBO readback), plus nested `winit` smoke verification where interactive feel changed.
   - **Non-Blocking Rule**: Interactive `winit` compositor runs never exit on their own; never launch an interactive compositor and wait passively for it to terminate.
 - **Tier 3 (Bare-Metal TTY / Hardware Gate)**: DRM/GBM/udev backend, NVIDIA `linux-drm-syncobj-v1` explicit sync, hardware cursor planes, `libinput` laptop touchpad/lid-switch, VT switching.
-  - *Criteria*: Tier 1 & 2 checks **plus explicit functional validation on real hardware (desktop/laptop TTY)** confirmed by the user (or explicitly waived by the user) before landing.
+  - *Criteria*: Tier 1 & 2 checks + independent `/review` (`APPROVE`). Changes may land onto local `main` without blocking on manual TTY confirmation, but MUST include a concrete bare-metal hardware smoke-test checklist (desktop NVIDIA / laptop TTY) in the handoff summary.

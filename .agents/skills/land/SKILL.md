@@ -14,8 +14,8 @@ Use this workflow after the user has reviewed a completed worktree under `.workt
 
 - **Linear History**: Rebase cleanly onto `main`; never create merge commits.
 - **Always `--no-pager`**: Append `--no-pager` to every `jj` command. Never run raw `git` commands.
-- **Verify Before Advancing**: Never move `main` if there are conflicts or failing checks.
-- **Tier 3 Hardware Gate**: Never land Tier 3 (DRM/NVIDIA/TTY/hardware) changes unless functional verification on real hardware was confirmed or explicitly waived by the user.
+- **Verify Before Advancing**: Never move `main` if there are conflicts, failing checks, or unresolved `/review` P0/P1 blockers. Never push or publish to remotes autonomously.
+- **Tier 3 Hardware Checklist**: Tier 3 (DRM/NVIDIA/TTY/hardware) changes may land onto local `main` once Tier 1/2 checks and independent `/review` (`APPROVE`) pass, but MUST include a concrete bare-metal smoke-test checklist in the final report.
 - **Clean Root Workspace**: Leave `/home/jtdubs/dev/leaf` cleanly positioned on `main`.
 
 ## Procedure
@@ -28,7 +28,7 @@ Use this workflow after the user has reviewed a completed worktree under `.workt
    jj log --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<name> -r 'main..@'
    ```
    - If `@` is an empty untitled commit sitting on top of the actual feature commit, abandon `@` first.
-   - Verify the Tier 3 Hardware Gate if DRM/NVIDIA/TTY/libinput hardware files were touched.
+   - Note any Tier 3 hardware files touched (DRM/NVIDIA/TTY/libinput) so they are included in the final hardware smoke-test checklist.
 3. **Rebase onto `main`**:
    ```bash
    jj rebase -b <tip-change-id> -d main --no-pager -R /home/jtdubs/dev/leaf
