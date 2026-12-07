@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread};
 
 use leaf_config::{Config, ConfigError, load_from_path};
@@ -180,6 +181,8 @@ pub fn export_session_environment(state: &LeafState) {
                  XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
                  XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
             );
+            static PORTALS_RESTARTED: AtomicBool = AtomicBool::new(false);
+            let should_restart_portals = !PORTALS_RESTARTED.swap(true, Ordering::AcqRel);
             let _ = thread::Builder::new()
                 .name("leaf-env-sync".into())
                 .spawn(move || {
@@ -194,19 +197,38 @@ pub fn export_session_environment(state: &LeafState) {
                         crate::state::reset_child_signals(&mut unset_cmd);
                         let _ = unset_cmd.status();
                     }
-                    let mut restart_cmd = Command::new("systemctl");
-                    restart_cmd
-                        .args([
-                            "--user",
-                            "try-restart",
-                            "--no-block",
+                    if should_restart_portals {
+                        // Clear any `failed` state left by a rapid logout/re-login so `dbus-daemon`
+                        // does not stall for 120s waiting on a dead activation of the GTK portal.
+                        let mut reset_cmd = Command::new("systemctl");
+                        reset_cmd
+                            .args([
+                                "--user",
+                                "reset-failed",
+                                "xdg-desktop-portal.service",
+                                "xdg-desktop-portal-gtk.service",
+                                "xdg-desktop-portal-wlr.service",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        crate::state::reset_child_signals(&mut reset_cmd);
+                        let _ = reset_cmd.status();
+
+                        for unit in [
+                            "xdg-desktop-portal-gtk.service",
                             "xdg-desktop-portal.service",
-                        ])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    crate::state::reset_child_signals(&mut restart_cmd);
-                    let _ = restart_cmd.status();
+                        ] {
+                            let mut restart_cmd = Command::new("systemctl");
+                            restart_cmd
+                                .args(["--user", "restart", "--no-block", unit])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null());
+                            crate::state::reset_child_signals(&mut restart_cmd);
+                            let _ = restart_cmd.status();
+                        }
+                    }
                 });
         }
         Err(err) => {
