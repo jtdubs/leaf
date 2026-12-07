@@ -707,6 +707,7 @@ pub(super) fn parse_output(
     let mut spans = OutputSpans {
         node: ctx.loc(node.span()),
         scale: None,
+        mirror: None,
     };
 
     if let Some(children) = node.children() {
@@ -783,6 +784,12 @@ pub(super) fn parse_output(
                                 "expected one of: off, on, on-demand",
                             ),
                         }
+                    }
+                }
+                "mirror" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        cfg.mirror = Some(s.to_string());
+                        spans.mirror = Some(ctx.loc(span));
                     }
                 }
                 other => {

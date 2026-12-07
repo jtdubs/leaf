@@ -149,6 +149,19 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
   - `zwlr_gamma_control_manager_v1`: Single-controller-per-output DRM CRTC gamma LUT control (`wlsunset`, `gammastep`) with safe non-`mmap` fd reads, automatic identity-ramp restore on disconnect, and VT-switch re-application.
   - **Drag-and-drop (DnD) drag-icon rendering & Wayland ↔ XWayland DnD**: Unified `PointerFocusTarget` (`Wayland(WlSurface)` | `X11(Box<X11Surface>)`) implementing `PointerTarget` and `DndFocus`, rendering active drag-icon surfaces above windows/popups and below the cursor (strictly cancelled and suppressed while session-locked).
   - **Session integration**: `contrib/leaf-portals.conf` (`xdg-desktop-portal` routing) and best-effort, non-blocking `systemd --user` `leaf-session.target` start/stop lifecycle.
+  - **Modern Wayland & Flatpak sandbox protocols**:
+    - `wp_single_pixel_buffer_v1` and `wp_alpha_modifier_v1` (composed natively via `render_elements_from_surface_tree`).
+    - `xdg_foreign_v2` and `xdg_dialog_v1` for cross-process portal/Flatpak transient dialog parenting (`transient_for` + `WindowType::Dialog`) and modal dialog hints.
+    - `ext_data_control_v1` coexisting with `zwlr_data_control_manager_v1` through Smithay's unified `SelectionHandler`.
+    - `wp_security_context_v1` (`handlers/security_context.rs`): accepts sandboxed clients on dedicated `calloop` listener sockets, tags `ClientState.security_context`, and filters privileged globals (`wp_security_context_manager_v1`, `zwlr_layer_shell_v1`, `ext_session_lock_manager_v1`, `zwlr_screencopy_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_data_control_manager_v1`, `ext_data_control_v1`, `zwlr_foreign_toplevel_management_v1`, `ext_foreign_toplevel_list_v1`, `ext_workspace_manager_v1`, `zwp_input_method_manager_v2`) out of sandboxed registries.
+  - **IME, touch, gestures & graphics tablets**:
+    - `zwp_text_input_v3` + `zwp_input_method_v2` (`handlers/input_method.rs`): coordinates `InputMethodKeyboardGrab` below compositor keybind/VT-switch filters, renders IME candidate popups in the top overlay pass clamped to monitor bounds, and strictly suppresses `text_input` focus and unsets IME keyboard grabs while session-locked.
+    - `wl_touch` (`input/touch.rs`) and `zwp_pointer_gestures_v1` (`input/gestures.rs`): absolute touch coordinate mapping onto outputs with session-lock isolation, client pinch/hold/swipe forwarding, and configurable multi-finger swipe bindings (`gestures { swipe ... }`).
+    - `zwp_tablet_v2` / `zwp_tablet_tool_v2` (`input/tablet.rs`, `TabletSeatHandler`): `libinput` `DeviceCapability::TabletTool` registration, configurable output mapping (`input { tablet { output } }`), stylus proximity/axis/pressure/tilt/tip/button forwarding, and session-lock suppression (`zwp_tablet_pad_v2` deferred pending upstream Smithay support).
+  - **Output mirroring / cloning**:
+    - Mirrored outputs are tracked as explicit `OutputSurfaceRole::Mirror { source_name }` CRTCs in `DrmManager` (never added to `leaf-core`'s `Monitor` table, preserving the monitor-to-workspace bijection and avoiding phantom pointer space).
+    - Source monitor damage propagates redraws to all mirror CRTCs; each mirror CRTC renders the source monitor's scene into an offscreen `GlesTexture` and composites a single `LeafRenderElement::Texture` (`TextureRenderElement`) scaled with aspect-ratio-preserving letterboxing/pillarboxing (opaque black bars) and full session-lock parity.
+    - If a mirror's source output disconnects or is disabled, `output_config::reconcile_outputs` automatically promotes the mirror back to an independent monitor and cleanly re-attaches it if the source reconnects.
 
 ---
 

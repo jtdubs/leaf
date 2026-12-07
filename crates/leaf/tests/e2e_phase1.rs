@@ -1264,3 +1264,99 @@ fn startup_fallback_and_reload_default_lookup_chain_with_includes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ipc_output_mirror_action_validation_and_monitor_snapshot_mirrors() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+    let socket_path = unique_temp_path("mirror-ipc", "sock");
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+
+    // 1. Mirror HDMI-A-1 from eDP-1 -> ok, MonitorSnapshot.mirrors includes HDMI-A-1,
+    //    and leaf-core's Monitor table still has exactly 1 monitor (bijection preserved).
+    let resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "HDMI-A-1".to_string(),
+            source: Some("eDP-1".to_string()),
+        }),
+    );
+    assert!(resp.is_ok(), "mirror action should succeed: {resp:?}");
+    assert_eq!(comp.state().core.monitors.len(), 1);
+
+    let q_resp = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Monitors));
+    assert!(q_resp.is_ok());
+    let Some(ResponseData::Monitors(monitors)) = q_resp.data else {
+        panic!("expected ResponseData::Monitors");
+    };
+    assert_eq!(monitors.len(), 1);
+    assert_eq!(monitors[0].output_name, "eDP-1");
+    assert_eq!(monitors[0].mirrors, vec!["HDMI-A-1".to_string()]);
+
+    // 2. Self-mirror, cycle, and chain are rejected over IPC.
+    let self_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "eDP-1".to_string(),
+            source: Some("eDP-1".to_string()),
+        }),
+    );
+    assert!(!self_resp.is_ok());
+    assert!(
+        self_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("cannot mirror itself"))
+    );
+
+    let cycle_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "eDP-1".to_string(),
+            source: Some("HDMI-A-1".to_string()),
+        }),
+    );
+    assert!(!cycle_resp.is_ok());
+    assert!(
+        cycle_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("mirror cycle"))
+    );
+
+    let chain_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "DP-2".to_string(),
+            source: Some("HDMI-A-1".to_string()),
+        }),
+    );
+    assert!(!chain_resp.is_ok());
+    assert!(
+        chain_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("chained mirror"))
+    );
+
+    // 3. Disable mirroring (`source: None`) -> MonitorSnapshot.mirrors is empty again.
+    let off_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "HDMI-A-1".to_string(),
+            source: None,
+        }),
+    );
+    assert!(off_resp.is_ok());
+    let q_after = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Monitors));
+    let Some(ResponseData::Monitors(monitors_after)) = q_after.data else {
+        panic!("expected ResponseData::Monitors");
+    };
+    assert!(monitors_after[0].mirrors.is_empty());
+}

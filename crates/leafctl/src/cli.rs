@@ -36,6 +36,8 @@ pub enum Command {
     Scratchpad(ScratchpadArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
+    /// Manage physical outputs (mirroring/cloning).
+    Output(OutputArgs),
     /// Manage input devices and XKB keyboard layouts.
     Input(InputArgs),
     /// Manage ephemeral runtime window rules.
@@ -256,6 +258,27 @@ pub struct MonitorArgs {
 pub enum MonitorCommand {
     /// Focus a monitor by direction (`west|south|north|east`), cycle (`next|prev`), or output name.
     Focus { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct OutputArgs {
+    #[command(subcommand)]
+    pub command: OutputCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutputCommand {
+    /// Mirror `output` from `source`, or stop mirroring with `off` / `--off`.
+    Mirror {
+        /// Output connector name to configure as a mirror (e.g. `HDMI-A-1`).
+        output: String,
+        /// Source output connector name to mirror (e.g. `eDP-1`), or `off` to stop mirroring.
+        #[arg(conflicts_with = "off", required_unless_present = "off")]
+        source: Option<String>,
+        /// Stop mirroring and restore `output` as an independent monitor.
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -856,6 +879,25 @@ pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
     Request::Action(ShellAction::Core(core))
 }
 
+/// Convert an [`OutputCommand`] into a wire [`Request`].
+#[must_use]
+pub fn request_from_output(cmd: OutputCommand) -> Request {
+    match cmd {
+        OutputCommand::Mirror {
+            output,
+            source,
+            off,
+        } => {
+            let source = if off || source.as_deref() == Some("off") {
+                None
+            } else {
+                source
+            };
+            Request::Action(ShellAction::OutputMirror { output, source })
+        }
+    }
+}
+
 /// Parse an `input switch-layout` target string (`next`, `prev`, or 0-based index).
 pub fn parse_xkb_layout_target(raw: &str) -> Result<XkbLayoutTarget, String> {
     match raw {
@@ -1268,5 +1310,47 @@ mod tests {
         };
         assert!(args.json);
         assert_eq!(query_from_command(args.target), Query::Inputs);
+    }
+
+    #[test]
+    fn parse_output_mirror_commands() {
+        let on = Cli::try_parse_from(["leafctl", "output", "mirror", "HDMI-A-1", "eDP-1"])
+            .expect("parse output mirror source");
+        let Command::Output(args) = on.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: Some("eDP-1".to_string()),
+            })
+        );
+
+        let off_pos = Cli::try_parse_from(["leafctl", "output", "mirror", "HDMI-A-1", "off"])
+            .expect("parse output mirror off");
+        let Command::Output(args) = off_pos.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: None,
+            })
+        );
+
+        let off_flag = Cli::try_parse_from(["leafctl", "output", "mirror", "HDMI-A-1", "--off"])
+            .expect("parse output mirror --off");
+        let Command::Output(args) = off_flag.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: None,
+            })
+        );
     }
 }

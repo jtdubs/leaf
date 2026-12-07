@@ -13,21 +13,26 @@ use leaf_core::{
     Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
     WorkspaceId, WorkspaceLayout,
 };
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::utils::CropRenderElement;
-use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::{Bind, Color32F, ImportAll, ImportMem, Offscreen, Renderer};
 use smithay::desktop::{self, PopupManager};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
+use tracing::warn;
 
 use crate::handlers::input_method;
 use crate::render::cursor::CursorThemeCache;
@@ -52,6 +57,7 @@ smithay::backend::renderer::element::render_elements! {
     CroppedSurface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Solid = SolidColorRenderElement,
     Memory = MemoryRenderBufferRenderElement<R>,
+    Texture = TextureRenderElement<R::TextureId>,
 }
 
 /// Convert a straight-alpha [`Color`] (`#RRGGBBAA`) to Smithay's premultiplied [`Color32F`].
@@ -139,6 +145,129 @@ where
     let mut elements = Vec::with_capacity(32);
     push_output_elements(renderer, state, monitor_id, layout, &mut elements);
     elements
+}
+
+/// Compute the centered, aspect-ratio-preserving destination rectangle inside `mirror_phys`
+/// for scaling a source output of `source_phys` physical pixels (letterboxing or pillarboxing
+/// symmetrically when aspect ratios differ).
+#[must_use]
+pub fn compute_mirror_dest_rect(
+    source_phys: Size<i32, Physical>,
+    mirror_phys: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    let src_w = source_phys.w.max(1);
+    let src_h = source_phys.h.max(1);
+    let dst_max_w = mirror_phys.w.max(1);
+    let dst_max_h = mirror_phys.h.max(1);
+
+    let scale_x = f64::from(dst_max_w) / f64::from(src_w);
+    let scale_y = f64::from(dst_max_h) / f64::from(src_h);
+    let scale = scale_x.min(scale_y);
+
+    let dst_w = (f64::from(src_w) * scale)
+        .round()
+        .clamp(1.0, f64::from(dst_max_w)) as i32;
+    let dst_h = (f64::from(src_h) * scale)
+        .round()
+        .clamp(1.0, f64::from(dst_max_h)) as i32;
+    let dst_x = (dst_max_w - dst_w) / 2;
+    let dst_y = (dst_max_h - dst_h) / 2;
+
+    Rectangle::new(Point::from((dst_x, dst_y)), Size::from((dst_w, dst_h)))
+}
+
+/// Render `source_monitor_id`'s scene into an offscreen `GlesTexture` and return a single
+/// aspect-ratio-preserving [`LeafRenderElement::Texture`] sized to fit `mirror_phys_size`
+/// (with symmetric black letterbox/pillarbox bars provided by the mirror output's opaque black
+/// clear color).
+///
+/// **Session-Lock Security**: When `state.is_session_locked()` is `true`, only the source
+/// output's lock surface (or solid opaque black when absent / `LockedClientDied`) is rendered —
+/// unlocked desktop frames are never exposed on mirrored outputs.
+pub fn assemble_mirror_output_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut LeafState,
+    source_monitor_id: MonitorId,
+    mirror_phys_size: Size<i32, Physical>,
+    cursor_cache: &mut CursorThemeCache,
+) -> Vec<LeafRenderElement<GlesRenderer>> {
+    let Some(source_output) = state.outputs.get(&source_monitor_id).cloned() else {
+        return Vec::new();
+    };
+
+    // Security invariant: when session-locked without a lock surface (including LockedClientDied),
+    // return no elements so the mirror output clears to 100% solid opaque black immediately.
+    if state.is_session_locked() && state.lock_surface_for_output(&source_output).is_none() {
+        return Vec::new();
+    }
+
+    let source_scale = sanitize_scale(source_output.current_scale().fractional_scale());
+    let source_transform = source_output.current_transform();
+    let source_phys: Size<i32, Physical> =
+        source_output
+            .current_mode()
+            .map_or(Size::from((1, 1)), |mode| {
+                let s = source_transform.transform_size(mode.size);
+                Size::from((s.w.max(1), s.h.max(1)))
+            });
+
+    let layout = (!state.is_session_locked())
+        .then(|| state.cached_layout(source_monitor_id))
+        .flatten();
+    let source_elements = assemble_output_elements_with_cursor(
+        renderer,
+        state,
+        source_monitor_id,
+        layout.as_deref(),
+        cursor_cache,
+    );
+    let source_clear = if state.is_session_locked() {
+        Color32F::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        let fullscreen_black = layout.as_deref().is_some_and(|l| l.fullscreen.is_some());
+        output_clear_color(&state.config.general, fullscreen_black)
+    };
+
+    let buf_size: Size<i32, Buffer> = Size::from((source_phys.w, source_phys.h));
+    let mut texture: GlesTexture = match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
+        Ok(tex) => tex,
+        Err(err) => {
+            warn!("mirror offscreen texture allocation failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    {
+        let mut fb = match renderer.bind(&mut texture) {
+            Ok(fb) => fb,
+            Err(err) => {
+                warn!("mirror offscreen texture bind failed: {err}");
+                return Vec::new();
+            }
+        };
+        let mut tracker =
+            OutputDamageTracker::new(source_phys, Scale::from(source_scale), Transform::Normal);
+        if let Err(err) =
+            tracker.render_output(renderer, &mut fb, 0, &source_elements, source_clear)
+        {
+            warn!("mirror offscreen render_output failed: {err}");
+            return Vec::new();
+        }
+    }
+
+    let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
+    // `OutputDamageTracker` renders into the `GlesTexture` FBO in OpenGL bottom-up coordinates,
+    // so `Transform::Flipped180` samples the mirrored texture upright.
+    let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
+    let elem = TextureRenderElement::from_texture_buffer(
+        Point::from((f64::from(dest.loc.x), f64::from(dest.loc.y))),
+        &tex_buf,
+        Some(1.0),
+        None,
+        Some(Size::from((dest.size.w, dest.size.h))),
+        Kind::Unspecified,
+    );
+    vec![LeafRenderElement::Texture(elem)]
 }
 
 fn push_output_elements<R>(

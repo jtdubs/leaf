@@ -19,6 +19,9 @@ pub struct MonitorSnapshot {
     pub active_workspace: WorkspaceId,
     pub active_workspace_name: String,
     pub focused: bool,
+    /// Output connector names currently mirroring this monitor (populated by the compositor shell).
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 /// Snapshot of a workspace in the global pool.
@@ -168,6 +171,7 @@ pub fn snapshot_monitors(state: &State) -> Vec<MonitorSnapshot> {
                 active_workspace: mon.active_workspace,
                 active_workspace_name,
                 focused: state.focused_monitor == Some(id),
+                mirrors: Vec::new(),
             }
         })
         .collect();

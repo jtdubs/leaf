@@ -87,6 +87,9 @@ fn format_monitors(monitors: &[MonitorSnapshot]) -> String {
             format_rect(mon.workarea),
             mon.active_workspace_name,
         );
+        if !mon.mirrors.is_empty() {
+            let _ = write!(out, " mirrors={}", mon.mirrors.join(","));
+        }
     }
     out
 }
@@ -570,5 +573,16 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["keyboard"]["active_layout_index"], 1);
         assert_eq!(parsed["keyboard"]["active_layout_name"], "German");
+
+        // Verify MonitorSnapshot.mirrors renders in both human and JSON output.
+        let mut mon_snaps = leaf_ipc::snapshot_monitors(&state);
+        mon_snaps[0].mirrors = vec!["HDMI-A-1".to_string(), "DP-2".to_string()];
+        let mon_data = ResponseData::Monitors(mon_snaps);
+        let mon_human = format_response_data(&mon_data, false).unwrap();
+        assert!(mon_human.contains("mirrors=HDMI-A-1,DP-2"));
+        let mon_json = format_response_data(&mon_data, true).unwrap();
+        let mon_parsed: serde_json::Value = serde_json::from_str(&mon_json).unwrap();
+        assert_eq!(mon_parsed[0]["mirrors"][0], "HDMI-A-1");
+        assert_eq!(mon_parsed[0]["mirrors"][1], "DP-2");
     }
 }

@@ -42,6 +42,7 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#434C5E"
+    urgent-border "#BF616A"
 }
 
 // Cursor theme & size (exported via XCURSOR_THEME / XCURSOR_SIZE)
@@ -93,12 +94,22 @@ input {
         scroll-method "on-button-down"
         scroll-button 274                // Linux evdev button code (274 = BTN_MIDDLE)
     }
+    tablet {
+        output "DP-1"                    // Optional output connector to map stylus coordinates onto
+    }
     // Per-device rules override type-level settings (matched by regex `name` and/or `type`)
     device {
         match name="Logitech.*MX.*" type="pointer"
         accel-profile "flat"
         scroll-factor 1.5
     }
+}
+
+// Multi-finger touchpad swipe bindings (`zwp_pointer_gestures_v1`)
+gestures {
+    swipe-threshold 120
+    swipe fingers=3 direction="left"  { workspace-next }
+    swipe fingers=3 direction="right" { workspace-prev }
 }
 
 // Output layouts
@@ -116,9 +127,8 @@ output "DP-1" {
 }
 
 output "HDMI-A-1" {
-    mode "3840x2160@60"
-    position x=0 y=0
-    scale 1.0
+    mode "1920x1080@60"
+    mirror "eDP-1"  // Mirror/clone eDP-1 (letterboxed/pillarboxed; falls back if eDP-1 disconnects)
 }
 
 // Workspace monitor affinity (optional hints, not hard ownership)
@@ -146,6 +156,11 @@ window-rule {
     floating #true
 }
 
+window-rule {
+    match app-id="^dropdown-term$"
+    scratchpad #true
+}
+
 // Keybindings (see Section 3 for mode/leader support)
 binds {
     Mod4+Return  { spawn "alacritty" }
@@ -156,6 +171,12 @@ binds {
     Mod4+t       { focus-layer-toggle }
     Mod4+Shift+c { reload-config }
     Mod4+Space   { switch-xkb-layout "next" } // "next", "prev", or 0-based index
+
+    // Scratchpad & output mirroring
+    Mod4+Shift+minus { scratchpad-move }
+    Mod4+minus       { scratchpad-toggle }
+    Mod4+Ctrl+minus  { scratchpad-show }
+    Mod4+Shift+m     { output-mirror "HDMI-A-1" "eDP-1" } // or "off"
 
     // Spatial & tree navigation
     Mod4+h { focus-direction "west" }
@@ -180,6 +201,8 @@ binds {
     // Workspaces (always bring into view on focused monitor)
     Mod4+1 { workspace "1" }
     Mod4+Shift+1 { move-to-workspace "1" }
+    Mod4+BracketRight { workspace-next }
+    Mod4+BracketLeft  { workspace-prev }
 
     // Locked-screen media / brightness / screenshot keys
     XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "..." }
@@ -233,7 +256,7 @@ Modern, readable subcommands via `clap`. Human-readable output by default; `--js
 # State interrogation
 leafctl query monitors [--json]
 leafctl query workspaces [--json]
-leafctl query windows [--workspace <name>] [--floating] [--json]
+leafctl query windows [--workspace <name>] [--floating] [--scratchpad] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
@@ -261,15 +284,21 @@ leafctl node close
 leafctl node toggle-floating
 leafctl node toggle-fullscreen
 
-# Workspaces, monitors & input
+# Workspaces, scratchpad, monitors, outputs & input
 leafctl workspace focus <name>
+leafctl workspace next
+leafctl workspace prev
 leafctl workspace send-window <name>
 leafctl workspace layout <tiled|monocle|toggle>
+leafctl scratchpad move [--node <id> | --window <id>]
+leafctl scratchpad toggle
+leafctl scratchpad show [--index <n>]
 leafctl monitor focus <west|south|north|east|next|prev|name>
+leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--scratchpad] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 

@@ -104,22 +104,22 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 6: Broader Ecosystem, Input & Desktop Parity — **Planned**
+## Phase 6: Broader Ecosystem, Input & Desktop Parity — **Complete**
 **Goal:** Close the remaining day-to-day feature gaps with mature `wlroots + sway` setups for international users, laptop workflows, Flatpak apps, and WM power users.
 
 ### Internationalization & Rich Input
-- [ ] **Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`):** Full `fcitx5` / `ibus` support for CJK input, emoji pickers, and compose workflows, including IME popup placement and keyboard-grab coordination with compositor keybinds.
-- [ ] **Touchscreen & Touchpad Gestures (`wl_touch`, `zwp_pointer_gestures_v1`):** Wire `InputEvent::Touch*` to `wl_touch` surfaces; forward pinch/hold/swipe gestures to clients (browser/PDF pinch-to-zoom) and support configurable compositor swipe bindings (e.g. 3-finger workspace switching).
-- [ ] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool and pad events through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++).
+- [x] **Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`):** Full `fcitx5` / `ibus` support for CJK input, emoji pickers, and compose workflows, including IME popup placement and keyboard-grab coordination with compositor keybinds.
+- [x] **Touchscreen & Touchpad Gestures (`wl_touch`, `zwp_pointer_gestures_v1`):** Wire `InputEvent::Touch*` to `wl_touch` surfaces; forward pinch/hold/swipe gestures to clients (browser/PDF pinch-to-zoom) and support configurable compositor swipe bindings (e.g. 3-finger workspace switching).
+- [x] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool events (`zwp_tablet_v2` / `zwp_tablet_tool_v2`) through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++). *(Note: `zwp_tablet_pad_v2` express-key pads/rings/strips are deferred until upstream Smithay adds pad support beyond pinned rev `cb93115`.)*
 
 ### Modern Wayland & Flatpak Protocols
-- [ ] **`xdg_foreign_v2` & `xdg_dialog_v1`:** Proper cross-process modal dialog parenting (Flatpak file pickers, portals) and modal dialog hints.
-- [ ] **Modern client efficiency & sandboxing:** `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1` (Flatpak sandbox isolation), and `ext_data_control_v1` (standardized successor to `zwlr_data_control_manager_v1`).
+- [x] **`xdg_foreign_v2` & `xdg_dialog_v1`:** Proper cross-process modal dialog parenting (Flatpak file pickers, portals) and modal dialog hints.
+- [x] **Modern client efficiency & sandboxing:** `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1` (Flatpak sandbox isolation), and `ext_data_control_v1` (standardized successor to `zwlr_data_control_manager_v1`).
 
 ### Window Management Quality-of-Life
-- [ ] **Scratchpad:** Persistent hidden drawer for toggling floating or tiled utility windows across workspaces.
-- [ ] **Urgency hints:** Track window urgency from `xdg_activation_v1` and X11 `WM_HINTS` and surface it on window borders and IPC/bar events.
-- [ ] **Output mirroring / cloning:** Mirror one output onto another for projectors and presentations.
+- [x] **Scratchpad:** Persistent hidden drawer for toggling floating or tiled utility windows across workspaces.
+- [x] **Urgency hints:** Track window urgency from `xdg_activation_v1` and X11 `WM_HINTS` and surface it on window borders and IPC/bar events.
+- [x] **Output mirroring / cloning:** Mirror one output onto another for projectors and presentations.
 
 **Exit criteria:** Comfortable daily-driver parity for international, laptop-gesture, Flatpak, and Sway/bspwm-migrating users.
 

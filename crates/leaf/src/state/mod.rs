@@ -405,6 +405,11 @@ pub struct LeafState {
     pub output_globals: HashMap<MonitorId, GlobalId>,
     pub output_enabled_overrides: HashMap<String, bool>,
     pub wlr_output_overrides: HashMap<String, RuntimeOutputOverride>,
+    /// Runtime `leafctl output mirror` overrides (`output_name -> Some(source)` or `None` for off).
+    pub output_mirror_overrides: HashMap<String, Option<String>>,
+    /// Currently active output mirrors (`mirror_output_name -> source_output_name`),
+    /// kept out of `leaf-core`'s `Monitor` table to preserve the monitor-to-workspace bijection.
+    pub active_mirrors: HashMap<String, String>,
     /// Per-output DPMS power mode (`true` = On, `false` = Off; absent defaults to `true`).
     pub output_power_modes: HashMap<String, bool>,
     /// Queued `zwlr_output_configuration_v1` requests handled by the `udev` DRM backend.
@@ -672,6 +677,8 @@ impl LeafState {
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
             wlr_output_overrides: HashMap::new(),
+            output_mirror_overrides: HashMap::new(),
+            active_mirrors: HashMap::new(),
             output_power_modes: HashMap::new(),
             pending_output_configs: Vec::new(),
             keybinds,

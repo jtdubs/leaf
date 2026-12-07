@@ -4023,3 +4023,236 @@ fn ime_popup_renders_at_cursor_offset_clamps_to_output_and_hides_on_dismiss_or_l
         "dismissed IME popup must disappear from rendered output",
     );
 }
+
+fn render_mirror_output_to_rgba(
+    renderer: &mut GlesRenderer,
+    comp: &mut HeadlessCompositor,
+    source_mid: leaf_core::MonitorId,
+    mirror_size: (i32, i32),
+) -> FramebufferImage {
+    let mirror_phys: Size<i32, Physical> = Size::from(mirror_size);
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
+    let elements = render::assemble_mirror_output_elements(
+        renderer,
+        comp.state_mut(),
+        source_mid,
+        mirror_phys,
+        &mut cursor_cache,
+    );
+
+    let buf_size: Size<i32, Buffer> = Size::from(mirror_size);
+    let mut rb: GlesRenderbuffer =
+        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, buf_size)
+            .expect("create mirror offscreen GlesRenderbuffer");
+    let mut fb = renderer.bind(&mut rb).expect("bind mirror renderbuffer");
+
+    let mut tracker = OutputDamageTracker::new(mirror_phys, Scale::from(1.0), Transform::Normal);
+    tracker
+        .render_output(
+            renderer,
+            &mut fb,
+            0,
+            &elements,
+            smithay::backend::renderer::Color32F::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .expect("render mirror output");
+
+    let mapping = renderer
+        .copy_framebuffer(&fb, Rectangle::from_size(buf_size), Fourcc::Abgr8888)
+        .expect("copy mirror framebuffer");
+    let rgba = renderer
+        .map_texture(&mapping)
+        .expect("map mirror framebuffer")
+        .to_vec();
+
+    FramebufferImage {
+        width: mirror_size.0 as u32,
+        height: mirror_size.1 as u32,
+        rgba,
+    }
+}
+
+#[test]
+fn offscreen_output_mirror_1to1_letterbox_pillarbox_and_session_lock_parity() {
+    // Pure geometry sanity checks first.
+    assert_eq!(
+        render::compute_mirror_dest_rect(Size::from((2256, 1504)), Size::from((1920, 1080))),
+        Rectangle::new(Point::from((150, 0)), Size::from((1620, 1080)))
+    );
+    assert_eq!(
+        render::compute_mirror_dest_rect(Size::from((1920, 1080)), Size::from((1024, 768))),
+        Rectangle::new(Point::from((0, 96)), Size::from((1024, 576)))
+    );
+
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.theme.border_width = 0;
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let source_mid = comp.add_output("eDP-1", (300, 200), 1.0, (0, 0));
+
+    // Map a 300x200 window with top half solid red (220, 20, 20) and bottom half solid blue (20, 20, 220)
+    // so we verify exact content parity AND upright Y-orientation.
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.queue.handle();
+    let compositor = client.data.compositor.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let shm = client.data.shm.clone().unwrap();
+
+    let wl_surf = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&wl_surf, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+    assert!(client.data.last_configure.serial.is_some());
+
+    let (_pool, buf) = create_shm_buffer_fn(&shm, &qh, 300, 200, |_x, y| {
+        if y < 100 {
+            [20, 20, 220, 255] // ARGB/XRGB little-endian: B=20, G=20, R=220 (Red)
+        } else {
+            [220, 20, 20, 255] // B=220, G=20, R=20 (Blue)
+        }
+    });
+    wl_surf.attach(Some(&buf), 0, 0);
+    wl_surf.damage_buffer(0, 0, 300, 200);
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    // 1. 1:1 resolution mirror (300x200 -> 300x200): verify top=red, bottom=blue (upright!).
+    let img_1to1 = render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (300, 200));
+    assert_rgb_near(
+        img_1to1.pixel(150, 40),
+        [220, 20, 20],
+        3,
+        "1:1 mirror top half must be red (verifying upright orientation)",
+    );
+    assert_rgb_near(
+        img_1to1.pixel(150, 160),
+        [20, 20, 220],
+        3,
+        "1:1 mirror bottom half must be blue (verifying upright orientation)",
+    );
+
+    // 2. Pillarboxed mirror (3:2 source 300x200 -> 16:9 mirror 320x180 => dest (25, 0, 270, 180)).
+    let img_pillar = render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (320, 180));
+    assert_rgb_near(
+        img_pillar.pixel(10, 90),
+        [0, 0, 0],
+        1,
+        "left pillarbox bar must be opaque black",
+    );
+    assert_rgb_near(
+        img_pillar.pixel(310, 90),
+        [0, 0, 0],
+        1,
+        "right pillarbox bar must be opaque black",
+    );
+    assert_rgb_near(
+        img_pillar.pixel(160, 40),
+        [220, 20, 20],
+        3,
+        "pillarboxed mirror top content must be red",
+    );
+    assert_rgb_near(
+        img_pillar.pixel(160, 140),
+        [20, 20, 220],
+        3,
+        "pillarboxed mirror bottom content must be blue",
+    );
+
+    // 3. Letterboxed mirror (3:2 source 300x200 -> 1:1 mirror 300x300 => dest (0, 50, 300, 200)).
+    let img_letter = render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (300, 300));
+    assert_rgb_near(
+        img_letter.pixel(150, 20),
+        [0, 0, 0],
+        1,
+        "top letterbox bar must be opaque black",
+    );
+    assert_rgb_near(
+        img_letter.pixel(150, 280),
+        [0, 0, 0],
+        1,
+        "bottom letterbox bar must be opaque black",
+    );
+    assert_rgb_near(
+        img_letter.pixel(150, 90),
+        [220, 20, 20],
+        3,
+        "letterboxed mirror top content must be red",
+    );
+    assert_rgb_near(
+        img_letter.pixel(150, 210),
+        [20, 20, 220],
+        3,
+        "letterboxed mirror bottom content must be blue",
+    );
+
+    // 4. Session-Lock Security Parity:
+    // 4a. Locked without lock surface -> 100% solid opaque black (zero desktop leak!).
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let locker_qh = locker.queue.handle();
+    let lock = lock_mgr.lock(&locker_qh, ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let img_locked_blank =
+        render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (320, 180));
+    assert_rgb_near(
+        img_locked_blank.pixel(160, 40),
+        [0, 0, 0],
+        1,
+        "locked mirror without lock surface must be opaque black (top)",
+    );
+    assert_rgb_near(
+        img_locked_blank.pixel(160, 140),
+        [0, 0, 0],
+        1,
+        "locked mirror without lock surface must be opaque black (bottom)",
+    );
+
+    // 4b. Commit a green (0, 200, 0) lock surface on eDP-1 -> mirror shows green lock surface
+    //     in content region and black in pillarbox bars.
+    let locker_comp = locker.data.compositor.clone().unwrap();
+    let locker_shm = locker.data.shm.clone().unwrap();
+    let lock_wl_surf = locker_comp.create_surface(&locker_qh, ());
+    let wl_out = locker.data.outputs[0].clone();
+    let lock_surf = lock.get_lock_surface(&lock_wl_surf, &wl_out, &locker_qh, ());
+    locker.roundtrip(&mut comp);
+    let _ = lock_surf;
+    let (_lpool, lbuf) =
+        create_shm_buffer_fn(&locker_shm, &locker_qh, 300, 200, |_, _| [0, 200, 0, 255]);
+    lock_wl_surf.attach(Some(&lbuf), 0, 0);
+    lock_wl_surf.damage_buffer(0, 0, 300, 200);
+    lock_wl_surf.commit();
+    locker.roundtrip(&mut comp);
+
+    let img_locked_surface =
+        render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (320, 180));
+    assert_rgb_near(
+        img_locked_surface.pixel(160, 90),
+        [0, 200, 0],
+        3,
+        "locked mirror must display the source output's green lock surface",
+    );
+    assert_rgb_near(
+        img_locked_surface.pixel(10, 90),
+        [0, 0, 0],
+        1,
+        "locked mirror pillarbox bar must remain opaque black",
+    );
+
+    // 4c. LockedClientDied -> 100% solid opaque black (never leaks desktop!).
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    let img_locked_died =
+        render_mirror_output_to_rgba(&mut renderer, &mut comp, source_mid, (320, 180));
+    assert_rgb_near(
+        img_locked_died.pixel(160, 90),
+        [0, 0, 0],
+        1,
+        "LockedClientDied mirror must be solid opaque black",
+    );
+}

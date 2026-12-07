@@ -48,15 +48,19 @@ pub struct ResolvedOutput {
     pub transform: Transform,
     pub position: (i32, i32),
     pub logical_size: (i32, i32),
+    /// When `Some(source_name)`, this output mirrors/clones `source_name` instead of creating
+    /// an independent `leaf-core` `Monitor` / viewport or consuming logical layout space.
+    pub mirror_of: Option<String>,
 }
 
 /// Snapshot of a currently active output's live state, used to diff against a reloaded config.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActiveOutputSnapshot {
     pub mode: ConnectorMode,
     pub scale: f64,
     pub transform: Transform,
     pub position: (i32, i32),
+    pub mirror_of: Option<String>,
 }
 
 /// Runtime output override applied dynamically via `zwlr_output_manager_v1` (e.g. `kanshi` /
@@ -163,26 +167,37 @@ pub fn select_mode(
 }
 
 /// Reconcile discovered connector outputs against declarative [`OutputConfig`] entries,
-/// runtime `zwlr_output_manager_v1` overrides (`wlr_overrides`), and runtime
-/// `output_enabled_overrides` (`OutputEnable`/`OutputDisable`).
+/// runtime `zwlr_output_manager_v1` overrides (`wlr_overrides`), runtime
+/// `output_enabled_overrides` (`OutputEnable`/`OutputDisable`), and runtime
+/// `mirror_overrides` (`OutputMirror`).
 ///
 /// Precedence (highest first):
 /// - `enabled`: `enabled_overrides` > `wlr_overrides` > `config.kdl` > `true`
 /// - `mode`/`scale`/`transform`/`position`: `wlr_overrides` > `config.kdl` > preferred/default
+/// - `mirror`: `mirror_overrides` > `config.kdl` > `None`
+///
+/// Mirroring rules:
+/// - Self-mirroring (`A -> A`), cycles (`A -> B -> A`), and chained mirrors (`A -> B -> C`) are
+///   rejected cleanly and fall back to independent outputs.
+/// - If a mirror's source output is disconnected or disabled, the mirrored output automatically
+///   falls back to an independent monitor (`mirror_of = None`) so the remaining display stays
+///   usable, and re-attaches as a mirror if the source reconnects.
+/// - Active mirrored outputs (`mirror_of.is_some()`) do **not** consume logical layout space.
 ///
 /// Positioning rules:
-/// - Enabled outputs with an explicit `position` (from override or config) keep their configured
-///   coordinates.
-/// - Enabled outputs without an explicit `position` are stacked left-to-right starting at the
-///   rightmost edge of all explicitly positioned enabled outputs (or `x = 0` if none exist),
-///   advancing by each output's logical width (`ceil(transformed_phys / scale)`).
-/// - Disabled outputs do not consume layout space.
+/// - Enabled independent outputs with an explicit `position` (from override or config) keep their
+///   configured coordinates.
+/// - Enabled independent outputs without an explicit `position` are stacked left-to-right starting
+///   at the rightmost edge of all explicitly positioned enabled independent outputs (or `x = 0` if
+///   none exist), advancing by each output's logical width (`ceil(transformed_phys / scale)`).
+/// - Disabled and mirrored outputs do not consume layout space.
 #[must_use]
 pub fn reconcile_outputs(
     discovered: &[DiscoveredOutput],
     config_outputs: &[OutputConfig],
     enabled_overrides: &HashMap<String, bool>,
     wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
+    mirror_overrides: &HashMap<String, Option<String>>,
 ) -> Vec<ResolvedOutput> {
     let config_by_name: HashMap<&str, &OutputConfig> = config_outputs
         .iter()
@@ -197,10 +212,11 @@ pub fn reconcile_outputs(
         transform: Transform,
         explicit_position: Option<(i32, i32)>,
         logical_size: (i32, i32),
+        raw_mirror: Option<String>,
+        mirror_of: Option<String>,
     }
 
     let mut pending = Vec::with_capacity(discovered.len());
-    let mut explicit_right_edge: Option<i32> = None;
 
     for output in discovered {
         let cfg = config_by_name.get(output.name.as_str()).copied();
@@ -248,14 +264,10 @@ pub fn reconcile_outputs(
         let explicit_position = wlr
             .and_then(|o| o.position)
             .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)));
-
-        if enabled && let Some((px, _)) = explicit_position {
-            let right = px + logical_size.0;
-            explicit_right_edge = Some(match explicit_right_edge {
-                Some(current) => current.max(right),
-                None => right,
-            });
-        }
+        let raw_mirror = match mirror_overrides.get(&output.name) {
+            Some(overridden) => overridden.clone(),
+            None => cfg.and_then(|c| c.mirror.clone()),
+        };
 
         pending.push(PendingResolved {
             name: output.name.clone(),
@@ -265,15 +277,60 @@ pub fn reconcile_outputs(
             transform,
             explicit_position,
             logical_size,
+            raw_mirror,
+            mirror_of: None,
         });
+    }
+
+    // Resolve valid mirrors: reject self-mirror, cycles, chains, and disconnected/disabled sources.
+    let enabled_names: HashSet<String> = pending
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.clone())
+        .collect();
+    let raw_mirror_targets: HashMap<String, String> = pending
+        .iter()
+        .filter(|p| p.enabled)
+        .filter_map(|p| {
+            let src = p.raw_mirror.as_deref()?.trim();
+            (!src.is_empty()).then(|| (p.name.clone(), src.to_string()))
+        })
+        .collect();
+
+    let mut explicit_right_edge: Option<i32> = None;
+    for item in &mut pending {
+        if !item.enabled {
+            continue;
+        }
+        if let Some(src) = raw_mirror_targets.get(&item.name) {
+            let is_self = src == &item.name;
+            let source_enabled = enabled_names.contains(src);
+            let source_is_also_mirror = raw_mirror_targets.contains_key(src);
+            if !is_self && source_enabled && !source_is_also_mirror {
+                item.mirror_of = Some(src.clone());
+            }
+        }
+        if item.mirror_of.is_none()
+            && let Some((px, _)) = item.explicit_position
+        {
+            let right = px + item.logical_size.0;
+            explicit_right_edge = Some(match explicit_right_edge {
+                Some(current) => current.max(right),
+                None => right,
+            });
+        }
     }
 
     let mut next_x = explicit_right_edge.unwrap_or(0);
     let mut resolved = Vec::with_capacity(pending.len());
 
     for item in pending {
-        let position = if !item.enabled {
-            item.explicit_position.unwrap_or((0, 0))
+        let position = if !item.enabled || item.mirror_of.is_some() {
+            if item.mirror_of.is_some() {
+                (0, 0)
+            } else {
+                item.explicit_position.unwrap_or((0, 0))
+            }
         } else if let Some(pos) = item.explicit_position {
             pos
         } else {
@@ -290,6 +347,7 @@ pub fn reconcile_outputs(
             transform: item.transform,
             position,
             logical_size: item.logical_size,
+            mirror_of: item.mirror_of,
         });
     }
 
@@ -300,8 +358,8 @@ pub fn reconcile_outputs(
 ///
 /// When an `output` block is removed from `Config.outputs`, `reconcile_outputs` automatically
 /// reverts that connector to its preferred mode, `scale = 1.0`, `Transform::Normal`, auto-position,
-/// and `enabled = true` (unless overridden in `enabled_overrides` or `wlr_overrides`), and this
-/// function emits the corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
+/// `mirror_of = None`, and `enabled = true` (unless overridden), and this function emits the
+/// corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
 #[must_use]
 pub fn diff_outputs(
     discovered: &[DiscoveredOutput],
@@ -309,8 +367,15 @@ pub fn diff_outputs(
     config_outputs: &[OutputConfig],
     enabled_overrides: &HashMap<String, bool>,
     wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
+    mirror_overrides: &HashMap<String, Option<String>>,
 ) -> Vec<OutputChange> {
-    let target = reconcile_outputs(discovered, config_outputs, enabled_overrides, wlr_overrides);
+    let target = reconcile_outputs(
+        discovered,
+        config_outputs,
+        enabled_overrides,
+        wlr_overrides,
+        mirror_overrides,
+    );
     let target_names: HashSet<&str> = target.iter().map(|o| o.name.as_str()).collect();
     let mut changes = Vec::new();
 
@@ -341,8 +406,14 @@ pub fn diff_outputs(
                 let scale_changed = (live.scale - resolved.scale).abs() > 1e-6;
                 let transform_changed = live.transform != resolved.transform;
                 let position_changed = live.position != resolved.position;
+                let mirror_changed = live.mirror_of != resolved.mirror_of;
 
-                if mode_changed || scale_changed || transform_changed || position_changed {
+                if mode_changed
+                    || scale_changed
+                    || transform_changed
+                    || position_changed
+                    || mirror_changed
+                {
                     changes.push(OutputChange::Update(resolved));
                 }
             }
@@ -488,6 +559,7 @@ mod tests {
             &[dp1, edp1, dp2],
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert_eq!(resolved.len(), 3);
 
@@ -530,7 +602,13 @@ mod tests {
         overrides.insert("eDP-1".to_string(), false);
         overrides.insert("DP-1".to_string(), true);
 
-        let resolved = reconcile_outputs(&discovered, &[edp1, dp1], &overrides, &HashMap::new());
+        let resolved = reconcile_outputs(
+            &discovered,
+            &[edp1, dp1],
+            &overrides,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert!(!resolved[0].enabled);
         assert!(resolved[1].enabled);
         // Because eDP-1 is disabled, DP-1 gets auto-positioned at (0, 0).
@@ -572,7 +650,13 @@ mod tests {
             },
         );
 
-        let resolved = reconcile_outputs(&discovered, &[dp1_cfg, edp1_cfg], &HashMap::new(), &wlr);
+        let resolved = reconcile_outputs(
+            &discovered,
+            &[dp1_cfg, edp1_cfg],
+            &HashMap::new(),
+            &wlr,
+            &HashMap::new(),
+        );
         // DP-1 uses wlr override over config.kdl
         assert!(resolved[0].enabled);
         assert_eq!(resolved[0].mode, mode(2560, 1440, 144_000, false));
@@ -604,11 +688,19 @@ mod tests {
                 scale: 1.5,
                 transform: Transform::_90,
                 position: (100, 50),
+                mirror_of: None,
             },
         );
 
         // Reload removes the `output "DP-1"` block entirely (`config_outputs = &[]`).
-        let changes = diff_outputs(&discovered, &active, &[], &HashMap::new(), &HashMap::new());
+        let changes = diff_outputs(
+            &discovered,
+            &active,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(changes.len(), 1);
         match &changes[0] {
             OutputChange::Update(resolved) => {
@@ -619,6 +711,7 @@ mod tests {
                 assert_eq!(resolved.transform, Transform::Normal);
                 assert_eq!(resolved.position, (0, 0));
                 assert_eq!(resolved.logical_size, (3840, 2160));
+                assert_eq!(resolved.mirror_of, None);
             }
             other => panic!("expected OutputChange::Update, got {other:?}"),
         }
@@ -631,16 +724,32 @@ mod tests {
                 scale: 1.0,
                 transform: Transform::Normal,
                 position: (0, 0),
+                mirror_of: None,
             },
         );
         assert!(
-            diff_outputs(&discovered, &active, &[], &HashMap::new(), &HashMap::new()).is_empty()
+            diff_outputs(
+                &discovered,
+                &active,
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .is_empty()
         );
 
         // Disabling via runtime override emits OutputChange::Disable.
         let mut overrides = HashMap::new();
         overrides.insert("DP-1".to_string(), false);
-        let disable_changes = diff_outputs(&discovered, &active, &[], &overrides, &HashMap::new());
+        let disable_changes = diff_outputs(
+            &discovered,
+            &active,
+            &[],
+            &overrides,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(
             disable_changes,
             vec![OutputChange::Disable {
@@ -649,12 +758,203 @@ mod tests {
         );
 
         // Physically disconnected active output (absent from `discovered`) emits Disable.
-        let unplugged_changes = diff_outputs(&[], &active, &[], &HashMap::new(), &HashMap::new());
+        let unplugged_changes = diff_outputs(
+            &[],
+            &active,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(
             unplugged_changes,
             vec![OutputChange::Disable {
                 name: "DP-1".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn mirror_reconciliation_excludes_layout_space_and_handles_disconnect_reconnect() {
+        let edp1_disc = DiscoveredOutput {
+            name: "eDP-1".into(),
+            modes: vec![mode(2256, 1504, 60_000, true)],
+        };
+        let hdmi_disc = DiscoveredOutput {
+            name: "HDMI-A-1".into(),
+            modes: vec![mode(1920, 1080, 60_000, true)],
+        };
+        let dp2_disc = DiscoveredOutput {
+            name: "DP-2".into(),
+            modes: vec![mode(1920, 1080, 60_000, true)],
+        };
+
+        let mut edp1_cfg = OutputConfig::new("eDP-1".into());
+        edp1_cfg.scale = Some(1.5);
+        let mut hdmi_cfg = OutputConfig::new("HDMI-A-1".into());
+        hdmi_cfg.mirror = Some("eDP-1".into());
+
+        // 1. All three connected: HDMI-A-1 mirrors eDP-1 and consumes NO layout space;
+        // DP-2 stacks directly at eDP-1's right edge (x = 1504), not shifted by HDMI-A-1.
+        let resolved = reconcile_outputs(
+            &[edp1_disc.clone(), hdmi_disc.clone(), dp2_disc.clone()],
+            &[edp1_cfg.clone(), hdmi_cfg.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved[0].name, "eDP-1");
+        assert_eq!(resolved[0].mirror_of, None);
+        assert_eq!(resolved[0].position, (0, 0));
+        assert_eq!(resolved[1].name, "HDMI-A-1");
+        assert_eq!(resolved[1].mirror_of.as_deref(), Some("eDP-1"));
+        assert_eq!(resolved[1].position, (0, 0));
+        assert_eq!(resolved[2].name, "DP-2");
+        assert_eq!(resolved[2].mirror_of, None);
+        assert_eq!(resolved[2].position, (1504, 0));
+
+        // 2. Source disconnect fallback: eDP-1 disconnects -> HDMI-A-1 falls back to independent.
+        let mut active = HashMap::new();
+        active.insert(
+            "eDP-1".to_string(),
+            ActiveOutputSnapshot {
+                mode: mode(2256, 1504, 60_000, true),
+                scale: 1.5,
+                transform: Transform::Normal,
+                position: (0, 0),
+                mirror_of: None,
+            },
+        );
+        active.insert(
+            "HDMI-A-1".to_string(),
+            ActiveOutputSnapshot {
+                mode: mode(1920, 1080, 60_000, true),
+                scale: 1.0,
+                transform: Transform::Normal,
+                position: (0, 0),
+                mirror_of: Some("eDP-1".into()),
+            },
+        );
+        let changes_disconnect = diff_outputs(
+            std::slice::from_ref(&hdmi_disc),
+            &active,
+            &[edp1_cfg.clone(), hdmi_cfg.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(changes_disconnect.contains(&OutputChange::Disable {
+            name: "eDP-1".into()
+        }));
+        let hdmi_update = changes_disconnect
+            .iter()
+            .find_map(|c| match c {
+                OutputChange::Update(r) if r.name == "HDMI-A-1" => Some(r),
+                _ => None,
+            })
+            .expect("HDMI-A-1 should transition to independent on source disconnect");
+        assert_eq!(hdmi_update.mirror_of, None);
+
+        // 3. Source reconnect: eDP-1 comes back -> HDMI-A-1 cleanly re-attaches as mirror.
+        let mut active_after_fallback = HashMap::new();
+        active_after_fallback.insert(
+            "HDMI-A-1".to_string(),
+            ActiveOutputSnapshot {
+                mode: mode(1920, 1080, 60_000, true),
+                scale: 1.0,
+                transform: Transform::Normal,
+                position: (0, 0),
+                mirror_of: None,
+            },
+        );
+        let changes_reconnect = diff_outputs(
+            &[edp1_disc, hdmi_disc],
+            &active_after_fallback,
+            &[edp1_cfg, hdmi_cfg],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(changes_reconnect.iter().any(
+            |c| matches!(c, OutputChange::Enable(r) if r.name == "eDP-1" && r.mirror_of.is_none())
+        ));
+        assert!(
+            changes_reconnect
+                .iter()
+                .any(|c| matches!(c, OutputChange::Update(r) if r.name == "HDMI-A-1" && r.mirror_of.as_deref() == Some("eDP-1")))
+        );
+    }
+
+    #[test]
+    fn mirror_reconciliation_rejects_self_cycles_chains_and_respects_runtime_override() {
+        let discovered = vec![
+            DiscoveredOutput {
+                name: "A".into(),
+                modes: vec![mode(1920, 1080, 60_000, true)],
+            },
+            DiscoveredOutput {
+                name: "B".into(),
+                modes: vec![mode(1920, 1080, 60_000, true)],
+            },
+            DiscoveredOutput {
+                name: "C".into(),
+                modes: vec![mode(1920, 1080, 60_000, true)],
+            },
+        ];
+
+        // Self-mirror A -> A falls back to independent.
+        let mut a_self = OutputConfig::new("A".into());
+        a_self.mirror = Some("A".into());
+        let resolved_self = reconcile_outputs(
+            &discovered[..1],
+            &[a_self],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved_self[0].mirror_of, None);
+
+        // Cycle A -> B -> A falls back to independent for both.
+        let mut a_cyc = OutputConfig::new("A".into());
+        a_cyc.mirror = Some("B".into());
+        let mut b_cyc = OutputConfig::new("B".into());
+        b_cyc.mirror = Some("A".into());
+        let resolved_cycle = reconcile_outputs(
+            &discovered[..2],
+            &[a_cyc, b_cyc],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved_cycle[0].mirror_of, None);
+        assert_eq!(resolved_cycle[1].mirror_of, None);
+
+        // Chain A -> B -> C: B mirrors C cleanly, while A -> B is rejected as a chain.
+        let mut a_chain = OutputConfig::new("A".into());
+        a_chain.mirror = Some("B".into());
+        let mut b_chain = OutputConfig::new("B".into());
+        b_chain.mirror = Some("C".into());
+        let resolved_chain = reconcile_outputs(
+            &discovered,
+            &[a_chain, b_chain.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved_chain[0].mirror_of, None);
+        assert_eq!(resolved_chain[1].mirror_of.as_deref(), Some("C"));
+        assert_eq!(resolved_chain[2].mirror_of, None);
+
+        // Runtime override disables B's config mirror (`mirror_overrides["B"] = None`).
+        let mut mirror_overrides = HashMap::new();
+        mirror_overrides.insert("B".to_string(), None);
+        let resolved_override = reconcile_outputs(
+            &discovered[1..],
+            &[b_chain],
+            &HashMap::new(),
+            &HashMap::new(),
+            &mirror_overrides,
+        );
+        assert_eq!(resolved_override[0].mirror_of, None);
     }
 }

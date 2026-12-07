@@ -7,6 +7,7 @@ pub mod pointer;
 pub mod tablet;
 pub mod touch;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -109,9 +110,86 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             state.output_config_dirty = true;
             Ok(())
         }
+        ShellAction::OutputMirror { output, source } => handle_output_mirror(state, output, source),
         ShellAction::SwitchXkbLayout { target } => keybinds::switch_xkb_layout(state, target),
         ShellAction::ReloadConfig => config_reload::reload_config(state),
     }
+}
+
+fn handle_output_mirror(
+    state: &mut LeafState,
+    output: String,
+    source: Option<String>,
+) -> Result<(), String> {
+    if output.trim().is_empty() {
+        return Err("output name cannot be empty".to_string());
+    }
+    if let Some(ref src) = source {
+        if src.trim().is_empty() {
+            return Err("mirror source output name cannot be empty".to_string());
+        }
+        if src == &output {
+            return Err(format!("output '{output}' cannot mirror itself"));
+        }
+
+        // Build effective mirror map (config + existing runtime overrides) to reject chains/cycles.
+        let mut effective: HashMap<String, String> = state
+            .config
+            .outputs
+            .iter()
+            .filter_map(|o| {
+                let target = o.mirror.as_deref()?.trim();
+                (!target.is_empty()).then(|| (o.name.clone(), target.to_string()))
+            })
+            .collect();
+        for (out_name, over) in &state.output_mirror_overrides {
+            match over {
+                Some(target) => {
+                    effective.insert(out_name.clone(), target.clone());
+                }
+                None => {
+                    effective.remove(out_name);
+                }
+            }
+        }
+        effective.remove(&output);
+
+        if let Some(src_parent) = effective.get(src) {
+            if src_parent == &output {
+                return Err(format!(
+                    "mirror cycle detected: '{src}' already mirrors '{output}'"
+                ));
+            }
+            return Err(format!(
+                "chained mirror not allowed: '{src}' is already mirroring '{src_parent}'"
+            ));
+        }
+        if let Some((dependent, _)) = effective.iter().find(|(_, target)| *target == &output) {
+            return Err(format!(
+                "chained mirror not allowed: '{dependent}' is already mirroring '{output}'"
+            ));
+        }
+
+        info!("output-mirror requested: '{output}' -> '{src}'");
+        state
+            .output_mirror_overrides
+            .insert(output.clone(), Some(src.clone()));
+        if !state.udev_backend_active {
+            // In non-udev (headless/nested) sessions where there is no DRM reconciliation pass,
+            // keep `active_mirrors` synchronized directly when the source monitor exists.
+            if state.monitor_id_by_name(src).is_some() {
+                state.active_mirrors.insert(output, src.clone());
+            }
+        }
+    } else {
+        info!("output-mirror disabled for '{output}'");
+        state.output_mirror_overrides.insert(output.clone(), None);
+        if !state.udev_backend_active {
+            state.active_mirrors.remove(&output);
+        }
+    }
+    state.output_config_dirty = true;
+    Ok(())
 }
 
 /// Spawn a child process inheriting the compositor's `WAYLAND_DISPLAY` and `LEAF_SOCKET`.

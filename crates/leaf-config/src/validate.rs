@@ -224,6 +224,7 @@ impl DeviceInputSpans {
 pub struct OutputSpans {
     pub node: LocatedSpan,
     pub scale: Option<LocatedSpan>,
+    pub mirror: Option<LocatedSpan>,
 }
 
 #[derive(Debug)]
@@ -459,6 +460,93 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 out_spans.and_then(|s| s.scale).unwrap_or(node_span),
                 None,
             ));
+        }
+    }
+
+    // Output mirrors: reject empty targets, self-mirroring, cycles, and chains.
+    let mirror_map: HashMap<&str, &str> = config
+        .outputs
+        .iter()
+        .filter_map(|o| {
+            let src = o.mirror.as_deref()?;
+            if o.name.trim().is_empty() || src.trim().is_empty() {
+                return None;
+            }
+            Some((o.name.as_str(), src))
+        })
+        .collect();
+    for (idx, out) in config.outputs.iter().enumerate() {
+        let Some(ref target) = out.mirror else {
+            continue;
+        };
+        let out_spans = spans.outputs.get(idx);
+        let node_span = out_spans.map_or(fallback_span, |s| s.node);
+        let mirror_span = out_spans.and_then(|s| s.mirror).unwrap_or(node_span);
+
+        if target.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("output '{}' mirror target cannot be empty", out.name),
+                "empty mirror target",
+                mirror_span,
+                Some("specify a source output connector name such as \"eDP-1\"".to_string()),
+            ));
+            continue;
+        }
+        if target == &out.name {
+            issues.push(ValidationIssue::new(
+                format!("output '{}' cannot mirror itself", out.name),
+                "self-mirroring output",
+                mirror_span,
+                Some(
+                    "mirror a different output connector or remove the `mirror` directive"
+                        .to_string(),
+                ),
+            ));
+            continue;
+        }
+        if let Some(&next_target) = mirror_map.get(target.as_str()) {
+            // Walk forward to distinguish a cycle (`A -> B -> ... -> A`) from a chain (`A -> B -> C`).
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(out.name.as_str());
+            let mut cur = target.as_str();
+            let mut is_cycle = false;
+            while let Some(&hop) = mirror_map.get(cur) {
+                if hop == out.name.as_str() {
+                    is_cycle = true;
+                    break;
+                }
+                if !visited.insert(cur) {
+                    break;
+                }
+                cur = hop;
+            }
+            if is_cycle {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "mirror cycle detected: output '{}' mirrors '{}' which forms a cycle",
+                        out.name, target
+                    ),
+                    "mirror cycle",
+                    mirror_span,
+                    Some(
+                        "break the cycle so at least one output is an independent source"
+                            .to_string(),
+                    ),
+                ));
+            } else {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "chained mirror not allowed: output '{}' mirrors '{}', which already mirrors '{}'",
+                        out.name, target, next_target
+                    ),
+                    "chained mirror",
+                    mirror_span,
+                    Some(format!(
+                        "mirror the root source output '{}' directly instead",
+                        next_target
+                    )),
+                ));
+            }
         }
     }
 
@@ -799,6 +887,26 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                         fallback_span,
                         None,
                     ));
+                }
+                ShellAction::OutputMirror { output, source } if check_non_empty_args_fallback => {
+                    if output.trim().is_empty() {
+                        issues.push(ValidationIssue::new(
+                            "output-mirror requires a non-empty output argument",
+                            "empty argument",
+                            fallback_span,
+                            None,
+                        ));
+                    }
+                    if let Some(src) = source
+                        && src.trim().is_empty()
+                    {
+                        issues.push(ValidationIssue::new(
+                            "output-mirror requires a non-empty source argument",
+                            "empty argument",
+                            fallback_span,
+                            None,
+                        ));
+                    }
                 }
                 _ => {}
             }

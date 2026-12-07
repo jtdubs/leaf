@@ -41,6 +41,11 @@ pub enum ShellAction {
     OutputEnable { name: String },
     /// Disable a named output (e.g. `"eDP-1"` on lid close).
     OutputDisable { name: String },
+    /// Mirror `output` from `source` (`Some(source_name)`), or stop mirroring (`None`).
+    OutputMirror {
+        output: String,
+        source: Option<String>,
+    },
     /// Switch the active XKB keyboard layout (`next`, `prev`, or explicit 0-based index).
     SwitchXkbLayout { target: XkbLayoutTarget },
 }

@@ -96,6 +96,28 @@ impl LeafState {
         true
     }
 
+    /// Return the sorted list of connector names currently mirroring `source_name`.
+    #[must_use]
+    pub fn mirrors_for_source(&self, source_name: &str) -> Vec<String> {
+        let mut mirrors: Vec<String> = self
+            .active_mirrors
+            .iter()
+            .filter(|&(_, source)| source == source_name)
+            .map(|(mirror, _)| mirror.clone())
+            .collect();
+        mirrors.sort();
+        mirrors
+    }
+
+    /// Resolve the active independent [`MonitorId`] for an output connector name, if connected.
+    #[must_use]
+    pub fn monitor_id_by_name(&self, output_name: &str) -> Option<MonitorId> {
+        self.outputs
+            .iter()
+            .find(|(_, out)| out.name() == output_name)
+            .map(|(&mid, _)| mid)
+    }
+
     /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_output(

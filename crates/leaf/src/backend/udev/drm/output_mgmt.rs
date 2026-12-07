@@ -21,7 +21,7 @@ impl DrmManager {
         let mut active_by_name: HashMap<&str, ActiveOutputSnapshot> = HashMap::new();
         for gpu in self.devices.values() {
             for surface in gpu.surfaces.values() {
-                active_by_name.insert(surface.connector_name.as_str(), surface.snapshot);
+                active_by_name.insert(surface.connector_name.as_str(), surface.snapshot.clone());
             }
         }
 

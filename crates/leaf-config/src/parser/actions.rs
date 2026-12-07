@@ -249,6 +249,38 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                 name: name.to_string(),
             })
         }
+        "output-mirror" => {
+            let pos = positional_entries(node, ctx);
+            if pos.len() != 2 {
+                ctx.error(
+                    "`output-mirror` expects `<output> <source|off>`",
+                    "expected 2 arguments",
+                    node.span(),
+                );
+                return None;
+            }
+            let output = entry_as_str(pos[0], ctx)?;
+            let source_raw = entry_as_str(pos[1], ctx)?;
+            let out_loc = ctx.loc(pos[0].span());
+            ctx.spans
+                .non_empty_action_args
+                .push(("output-mirror", output.to_string(), out_loc));
+            let source = if source_raw == "off" {
+                None
+            } else {
+                let src_loc = ctx.loc(pos[1].span());
+                ctx.spans.non_empty_action_args.push((
+                    "output-mirror",
+                    source_raw.to_string(),
+                    src_loc,
+                ));
+                Some(source_raw.to_string())
+            };
+            Some(ShellAction::OutputMirror {
+                output: output.to_string(),
+                source,
+            })
+        }
         "focus-direction" => {
             let dir = match expect_single_direction(node, "focus", ctx)? {
                 Direction::North => FocusDirection::North,

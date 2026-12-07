@@ -30,11 +30,12 @@ use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
+use smithay::output::OutputModeSource;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::DeviceFd;
+use smithay::utils::{DeviceFd, Scale};
 use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use tracing::{debug, error, info, warn};
 
@@ -43,7 +44,7 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
-    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, VBlankState, VrrPolicy,
+    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, VBlankState, VrrPolicy,
 };
 use crate::handlers::screencopy;
 use crate::render::cursor::CursorThemeCache;
@@ -88,7 +89,9 @@ pub struct DrmManager {
     pub dmabuf_initialized: bool,
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
+    pub mirror_redraw_pending: HashSet<(DrmNode, crtc::Handle)>,
     redraw_scratch: Vec<MonitorId>,
+    mirror_redraw_scratch: Vec<(DrmNode, crtc::Handle)>,
 }
 
 impl DrmManager {
@@ -104,7 +107,9 @@ impl DrmManager {
             dmabuf_initialized: false,
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
+            mirror_redraw_pending: HashSet::new(),
             redraw_scratch: Vec::new(),
+            mirror_redraw_scratch: Vec::new(),
         })
     }
 
@@ -312,10 +317,17 @@ impl DrmManager {
         info!("removing DRM device {node}");
         loop_handle.remove(gpu.notifier_token);
 
-        for (_, mut surface) in gpu.surfaces.drain() {
+        for (crtc, mut surface) in gpu.surfaces.drain() {
             let _ = surface.compositor.clear();
-            self.monitor_to_crtc.remove(&surface.monitor_id);
-            state.remove_output(surface.monitor_id);
+            match surface.role {
+                OutputSurfaceRole::Independent { monitor_id } => {
+                    self.monitor_to_crtc.remove(&monitor_id);
+                    state.remove_output(monitor_id);
+                }
+                OutputSurfaceRole::Mirror { .. } => {
+                    self.mirror_redraw_pending.remove(&(node, crtc));
+                }
+            }
         }
 
         if let Some(rn) = gpu.render_node {
@@ -349,8 +361,8 @@ impl DrmManager {
     }
 
     /// Reconcile all discovered connectors across all GPUs against `state.config.outputs`,
-    /// `state.wlr_output_overrides`, and `state.output_enabled_overrides` (invoked on startup,
-    /// hotplug, lid switch, and `leafctl reload`).
+    /// `state.wlr_output_overrides`, `state.output_enabled_overrides`, and
+    /// `state.output_mirror_overrides` (invoked on startup, hotplug, lid switch, and reload).
     pub fn reconcile_outputs(&mut self, state: &mut LeafState) {
         self.reconcile_outputs_inner(state);
         self.sync_output_management_heads(state);
@@ -377,7 +389,7 @@ impl DrmManager {
         let mut active: HashMap<String, ActiveOutputSnapshot> = HashMap::new();
         for gpu in self.devices.values() {
             for surface in gpu.surfaces.values() {
-                active.insert(surface.connector_name.clone(), surface.snapshot);
+                active.insert(surface.connector_name.clone(), surface.snapshot.clone());
             }
         }
 
@@ -387,31 +399,52 @@ impl DrmManager {
             &state.config.outputs,
             &state.output_enabled_overrides,
             &state.wlr_output_overrides,
+            &state.output_mirror_overrides,
         );
 
         if !changes.is_empty() {
+            // Partition role-changing Updates (Independent <-> Mirror) into Disable + Enable so
+            // `leaf-core`'s Monitor table and `DrmCompositor`'s OutputModeSource transition cleanly.
+            let mut disables: Vec<String> = Vec::new();
+            let mut updates: Vec<ResolvedOutput> = Vec::new();
+            let mut enables: Vec<ResolvedOutput> = Vec::new();
+
+            for change in changes {
+                match change {
+                    OutputChange::Disable { name } => disables.push(name),
+                    OutputChange::Enable(resolved) => enables.push(resolved),
+                    OutputChange::Update(resolved) => {
+                        let role_changed = active.get(&resolved.name).is_some_and(|live| {
+                            live.mirror_of.is_some() != resolved.mirror_of.is_some()
+                        });
+                        if role_changed {
+                            disables.push(resolved.name.clone());
+                            enables.push(resolved);
+                        } else {
+                            updates.push(resolved);
+                        }
+                    }
+                }
+            }
+
             // Phase 1: Disable outputs first so freed CRTCs are available for newly enabled outputs.
-            for change in &changes {
-                if let OutputChange::Disable { name } = change {
-                    self.disable_output_by_name(name, state);
-                }
+            for name in &disables {
+                self.disable_output_by_name(name, state);
             }
 
-            // Phase 2: Update existing active outputs (mode, scale, transform, position).
-            for change in &changes {
-                if let OutputChange::Update(resolved) = change {
-                    self.update_active_output(resolved, state);
-                }
+            // Phase 2: Update existing active outputs (mode, scale, transform, position, mirror source).
+            for resolved in &updates {
+                self.update_active_output(resolved, state);
             }
 
-            // Phase 3: Enable newly connected or re-enabled outputs using an explicit backtracking
-            // CRTC assignment plan per GPU so greedy ordering never rejects a valid topology.
+            // Phase 3: Enable newly connected, re-enabled, or role-changed outputs. Enable
+            // independent monitors BEFORE mirror outputs so mirror sources exist first.
+            enables.sort_by_key(|r| r.mirror_of.is_some());
+
             let mut planned_crtcs: HashMap<String, crtc::Handle> = HashMap::new();
             let mut enables_per_gpu: HashMap<DrmNode, Vec<String>> = HashMap::new();
-            for change in &changes {
-                if let OutputChange::Enable(resolved) = change
-                    && let Some(&owner_node) = connector_owner.get(&resolved.name)
-                {
+            for resolved in &enables {
+                if let Some(&owner_node) = connector_owner.get(&resolved.name) {
                     enables_per_gpu
                         .entry(owner_node)
                         .or_default()
@@ -431,10 +464,8 @@ impl DrmManager {
                 }
             }
 
-            for change in &changes {
-                if let OutputChange::Enable(resolved) = change
-                    && let Some(&owner_node) = connector_owner.get(&resolved.name)
-                {
+            for resolved in &enables {
+                if let Some(&owner_node) = connector_owner.get(&resolved.name) {
                     let planned = planned_crtcs.get(&resolved.name).copied();
                     self.enable_output(owner_node, resolved, planned, state);
                 }
@@ -443,8 +474,8 @@ impl DrmManager {
 
         // Refresh cached VRR mode unconditionally across all active surfaces (a VRR-only
         // config reload produces no mode/scale/position `OutputChange`).
-        for gpu in self.devices.values_mut() {
-            for surface in gpu.surfaces.values_mut() {
+        for (&node, gpu) in &mut self.devices {
+            for (&crtc, surface) in &mut gpu.surfaces {
                 let new_vrr = state
                     .config
                     .outputs
@@ -454,7 +485,26 @@ impl DrmManager {
                 if surface.vrr.mode != new_vrr {
                     surface.vrr.mode = new_vrr;
                     surface.vrr.reset_backoff();
-                    state.redraw_requested.insert(surface.monitor_id);
+                    match surface.role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            state.redraw_requested.insert(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.insert((node, crtc));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sync `LeafState.active_mirrors` from live mirror CRTCs for IPC `Query::Monitors`.
+        state.active_mirrors.clear();
+        for gpu in self.devices.values() {
+            for surface in gpu.surfaces.values() {
+                if let OutputSurfaceRole::Mirror { ref source_name } = surface.role {
+                    state
+                        .active_mirrors
+                        .insert(surface.connector_name.clone(), source_name.clone());
                 }
             }
         }
@@ -479,8 +529,15 @@ impl DrmManager {
             if let Err(err) = surface.compositor.clear() {
                 debug!("clear CRTC on disable '{name}' returned: {err}");
             }
-            self.monitor_to_crtc.remove(&surface.monitor_id);
-            state.remove_output(surface.monitor_id);
+            match surface.role {
+                OutputSurfaceRole::Independent { monitor_id } => {
+                    self.monitor_to_crtc.remove(&monitor_id);
+                    state.remove_output(monitor_id);
+                }
+                OutputSurfaceRole::Mirror { .. } => {
+                    self.mirror_redraw_pending.remove(&(node, crtc));
+                }
+            }
         }
     }
 
@@ -537,26 +594,44 @@ impl DrmManager {
             }
         }
 
-        let monitor_id = surface.monitor_id;
         surface.snapshot = ActiveOutputSnapshot {
             mode: applied_mode,
             scale: resolved.scale,
             transform: resolved.transform,
             position: resolved.position,
+            mirror_of: resolved.mirror_of.clone(),
         };
 
-        state.update_output_geometry(
-            monitor_id,
-            (applied_mode.width, applied_mode.height),
-            applied_mode.refresh_mhz,
-            resolved.scale,
-            resolved.position,
-            resolved.transform,
-        );
-        if mode_changed && state.output_gamma_lut(monitor_id).is_some() {
-            state.mark_gamma_dirty(monitor_id);
+        match &mut surface.role {
+            OutputSurfaceRole::Independent { monitor_id } => {
+                let monitor_id = *monitor_id;
+                state.update_output_geometry(
+                    monitor_id,
+                    (applied_mode.width, applied_mode.height),
+                    applied_mode.refresh_mhz,
+                    resolved.scale,
+                    resolved.position,
+                    resolved.transform,
+                );
+                if mode_changed && state.output_gamma_lut(monitor_id).is_some() {
+                    state.mark_gamma_dirty(monitor_id);
+                }
+                state.redraw_requested.insert(monitor_id);
+            }
+            OutputSurfaceRole::Mirror { source_name } => {
+                if let Some(ref new_source) = resolved.mirror_of {
+                    *source_name = new_source.clone();
+                }
+                surface
+                    .compositor
+                    .set_output_mode_source(OutputModeSource::Static {
+                        size: (applied_mode.width.max(1), applied_mode.height.max(1)).into(),
+                        scale: Scale::from(1.0),
+                        transform: resolved.transform,
+                    });
+                self.mirror_redraw_pending.insert((node, crtc));
+            }
         }
-        state.redraw_requested.insert(monitor_id);
     }
 
     fn enable_output(
@@ -624,23 +699,40 @@ impl DrmManager {
             }
         };
 
-        let monitor_id = state.add_output(
-            resolved.name.clone(),
-            (resolved.mode.width, resolved.mode.height),
-            resolved.mode.refresh_mhz,
-            resolved.scale,
-            resolved.position,
-            resolved.transform,
-            conn.physical_properties,
-        );
-
-        let output = state
-            .outputs
-            .get(&monitor_id)
-            .expect("newly added output must exist in LeafState");
+        let (role, mode_source) = if let Some(ref source_name) = resolved.mirror_of {
+            let static_source = OutputModeSource::Static {
+                size: (resolved.mode.width.max(1), resolved.mode.height.max(1)).into(),
+                scale: Scale::from(1.0),
+                transform: resolved.transform,
+            };
+            (
+                OutputSurfaceRole::Mirror {
+                    source_name: source_name.clone(),
+                },
+                static_source,
+            )
+        } else {
+            let monitor_id = state.add_output(
+                resolved.name.clone(),
+                (resolved.mode.width, resolved.mode.height),
+                resolved.mode.refresh_mhz,
+                resolved.scale,
+                resolved.position,
+                resolved.transform,
+                conn.physical_properties,
+            );
+            let output = state
+                .outputs
+                .get(&monitor_id)
+                .expect("newly added output must exist in LeafState");
+            (
+                OutputSurfaceRole::Independent { monitor_id },
+                OutputModeSource::from(output),
+            )
+        };
 
         let compositor = match DrmCompositor::new(
-            output,
+            mode_source,
             drm_surface,
             None,
             gpu.allocator.clone(),
@@ -656,7 +748,9 @@ impl DrmManager {
                     "DrmCompositor::new failed for '{}': {err}; rolling back output",
                     resolved.name
                 );
-                state.remove_output(monitor_id);
+                if let OutputSurfaceRole::Independent { monitor_id } = role {
+                    state.remove_output(monitor_id);
+                }
                 return;
             }
         };
@@ -671,7 +765,9 @@ impl DrmManager {
                 0
             }
         };
-        state.set_output_gamma_size(monitor_id, gamma_size);
+        if let OutputSurfaceRole::Independent { monitor_id } = role {
+            state.set_output_gamma_size(monitor_id, gamma_size);
+        }
 
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
         let vrr_mode = state
@@ -681,21 +777,38 @@ impl DrmManager {
             .find(|o| o.name == resolved.name)
             .map_or(VrrMode::Off, |o| o.vrr);
 
-        info!(
-            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable}, gamma_size={gamma_size})",
-            resolved.name,
-            resolved.mode.width,
-            resolved.mode.height,
-            resolved.mode.refresh_mhz,
-            resolved.scale,
-            resolved.position
-        );
+        match &role {
+            OutputSurfaceRole::Independent { monitor_id } => {
+                info!(
+                    "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable}, gamma_size={gamma_size})",
+                    resolved.name,
+                    resolved.mode.width,
+                    resolved.mode.height,
+                    resolved.mode.refresh_mhz,
+                    resolved.scale,
+                    resolved.position
+                );
+                self.monitor_to_crtc.insert(*monitor_id, (node, crtc));
+                state.redraw_requested.insert(*monitor_id);
+            }
+            OutputSurfaceRole::Mirror { source_name } => {
+                info!(
+                    "enabled mirror output '{}' -> '{}' ({}x{}@{}mHz, crtc={crtc:?})",
+                    resolved.name,
+                    source_name,
+                    resolved.mode.width,
+                    resolved.mode.height,
+                    resolved.mode.refresh_mhz,
+                );
+                self.mirror_redraw_pending.insert((node, crtc));
+            }
+        }
 
         let surface = DrmOutputSurface {
             connector: conn.handle,
             connector_name: resolved.name.clone(),
             crtc,
-            monitor_id,
+            role,
             device_node: node,
             render_node,
             compositor,
@@ -705,6 +818,7 @@ impl DrmManager {
                 scale: resolved.scale,
                 transform: resolved.transform,
                 position: resolved.position,
+                mirror_of: resolved.mirror_of.clone(),
             },
             drm_mode,
             hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
@@ -714,8 +828,6 @@ impl DrmManager {
         };
 
         gpu.surfaces.insert(crtc, surface);
-        self.monitor_to_crtc.insert(monitor_id, (node, crtc));
-        state.redraw_requested.insert(monitor_id);
     }
 
     /// Reconcile DPMS power modes (`zwlr_output_power_management_v1`) for all active CRTCs.
@@ -724,8 +836,8 @@ impl DrmManager {
     /// planes) and pauses scanout; turning it back On resets compositor state and schedules an
     /// immediate redraw.
     pub fn reconcile_output_power(&mut self, state: &mut LeafState) {
-        for gpu in self.devices.values_mut() {
-            for surface in gpu.surfaces.values_mut() {
+        for (&node, gpu) in &mut self.devices {
+            for (&crtc, surface) in &mut gpu.surfaces {
                 let desired_on = state.is_output_powered_on(&surface.connector_name);
                 if surface.dpms_on == desired_on {
                     continue;
@@ -751,8 +863,15 @@ impl DrmManager {
                     }
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
-                    state.mark_gamma_dirty(surface.monitor_id);
-                    state.redraw_requested.insert(surface.monitor_id);
+                    match surface.role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            state.mark_gamma_dirty(monitor_id);
+                            state.redraw_requested.insert(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.insert((node, crtc));
+                        }
+                    }
                 }
             }
         }
@@ -821,7 +940,7 @@ impl DrmManager {
                 error!("DrmDevice::activate failed for {node}: {err}");
                 continue;
             }
-            for surface in gpu.surfaces.values_mut() {
+            for (&crtc, surface) in &mut gpu.surfaces {
                 if let Err(err) = surface.compositor.reset_state() {
                     warn!(
                         "DrmCompositor::reset_state failed on '{}': {err}",
@@ -833,7 +952,14 @@ impl DrmManager {
                 surface.hw_cursor.reset();
                 surface.vrr.reset_backoff();
                 if surface.dpms_on {
-                    state.redraw_requested.insert(surface.monitor_id);
+                    match surface.role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            state.redraw_requested.insert(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.insert((node, crtc));
+                        }
+                    }
                 } else if let Err(err) = surface.compositor.clear() {
                     debug!(
                         "re-applying DPMS Off on '{}' after VT activate returned: {err}",
@@ -859,14 +985,19 @@ impl DrmManager {
         self.reconcile_outputs(state);
         state.gamma_control_state.mark_active_luts_dirty();
         self.reconcile_gamma(state);
-        for (&mid, &(node, crtc)) in &self.monitor_to_crtc {
-            let dpms_on = self
-                .devices
-                .get(&node)
-                .and_then(|gpu| gpu.surfaces.get(&crtc))
-                .is_some_and(|s| s.dpms_on);
-            if dpms_on {
-                state.redraw_requested.insert(mid);
+        for (&node, gpu) in &self.devices {
+            for (&crtc, surface) in &gpu.surfaces {
+                if !surface.dpms_on {
+                    continue;
+                }
+                match surface.role {
+                    OutputSurfaceRole::Independent { monitor_id } => {
+                        state.redraw_requested.insert(monitor_id);
+                    }
+                    OutputSurfaceRole::Mirror { .. } => {
+                        self.mirror_redraw_pending.insert((node, crtc));
+                    }
+                }
             }
         }
     }
@@ -909,17 +1040,23 @@ impl DrmManager {
     ) {
         match event {
             DrmEvent::VBlank(crtc) => {
-                let redraw_monitor = self
+                let redraw_target = self
                     .devices
                     .get_mut(&node)
                     .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
                     .and_then(|surface| {
                         let needs_redraw = surface.on_vblank(state, metadata, elapsed);
-                        (needs_redraw && surface.dpms_on).then_some(surface.monitor_id)
+                        (needs_redraw && surface.dpms_on).then(|| surface.monitor_id())
                     });
 
-                if let Some(monitor_id) = redraw_monitor {
-                    state.redraw_requested.insert(monitor_id);
+                match redraw_target {
+                    Some(Some(monitor_id)) => {
+                        state.redraw_requested.insert(monitor_id);
+                    }
+                    Some(None) => {
+                        self.mirror_redraw_pending.insert((node, crtc));
+                    }
+                    None => {}
                 }
             }
             DrmEvent::Error(err) => {
@@ -930,36 +1067,76 @@ impl DrmManager {
 
     /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
     /// CRTCs `RedrawPending` so their independent vblank triggers the follow-up frame).
+    /// Damage on a source monitor automatically propagates redraw requests to all active
+    /// mirror CRTCs cloning it.
     pub fn flush_redraws(&mut self, state: &mut LeafState, elapsed: Duration) {
-        if state.redraw_requested.is_empty() {
-            return;
-        }
-        self.redraw_scratch.clear();
-        self.redraw_scratch.extend(state.redraw_requested.drain());
-        for idx in 0..self.redraw_scratch.len() {
-            let mid = self.redraw_scratch[idx];
-            let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
-                continue;
-            };
-            let render_target = self
-                .devices
-                .get_mut(&node)
-                .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                .and_then(|surface| {
-                    if !surface.dpms_on {
-                        return None;
-                    }
-                    surface
-                        .vblank_state
-                        .request_redraw()
-                        .then_some(surface.render_node)
-                });
+        if !state.redraw_requested.is_empty() {
+            self.redraw_scratch.clear();
+            self.redraw_scratch.extend(state.redraw_requested.drain());
+            for idx in 0..self.redraw_scratch.len() {
+                let mid = self.redraw_scratch[idx];
 
-            if let Some(render_node) = render_target {
-                self.render_crtc(node, crtc, render_node, state, elapsed);
+                // Propagate damage from this source monitor to any active mirror CRTCs cloning it.
+                if let Some(source_name) = state.outputs.get(&mid).map(|o| o.name()) {
+                    for (&m_node, gpu) in &self.devices {
+                        for (&m_crtc, surf) in &gpu.surfaces {
+                            if surf.mirror_source() == Some(source_name.as_str()) {
+                                self.mirror_redraw_pending.insert((m_node, m_crtc));
+                            }
+                        }
+                    }
+                }
+
+                let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
+                    continue;
+                };
+                let render_target = self
+                    .devices
+                    .get_mut(&node)
+                    .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+                    .and_then(|surface| {
+                        if !surface.dpms_on {
+                            return None;
+                        }
+                        surface
+                            .vblank_state
+                            .request_redraw()
+                            .then_some(surface.render_node)
+                    });
+
+                if let Some(render_node) = render_target {
+                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                }
             }
+            self.redraw_scratch.clear();
         }
-        self.redraw_scratch.clear();
+
+        if !self.mirror_redraw_pending.is_empty() {
+            self.mirror_redraw_scratch.clear();
+            self.mirror_redraw_scratch
+                .extend(self.mirror_redraw_pending.drain());
+            for idx in 0..self.mirror_redraw_scratch.len() {
+                let (node, crtc) = self.mirror_redraw_scratch[idx];
+                let render_target = self
+                    .devices
+                    .get_mut(&node)
+                    .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+                    .and_then(|surface| {
+                        if !surface.dpms_on {
+                            return None;
+                        }
+                        surface
+                            .vblank_state
+                            .request_redraw()
+                            .then_some(surface.render_node)
+                    });
+
+                if let Some(render_node) = render_target {
+                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                }
+            }
+            self.mirror_redraw_scratch.clear();
+        }
     }
 
     fn render_crtc(
@@ -977,8 +1154,9 @@ impl DrmManager {
         if let Some(gpu) = self.devices.get_mut(&node)
             && let Some(surface) = gpu.surfaces.get_mut(&crtc)
             && surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed)
+            && let Some(monitor_id) = surface.monitor_id()
         {
-            self.damaged_monitors.insert(surface.monitor_id);
+            self.damaged_monitors.insert(monitor_id);
         }
     }
 

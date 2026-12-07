@@ -781,6 +781,9 @@ pub struct OutputConfig {
     pub enabled: bool,
     pub transform: OutputTransform,
     pub vrr: VrrMode,
+    /// Optional source output connector name to mirror/clone instead of acting as an independent
+    /// monitor viewport.
+    pub mirror: Option<String>,
 }
 
 impl OutputConfig {
@@ -794,6 +797,7 @@ impl OutputConfig {
             enabled: true,
             transform: OutputTransform::Normal,
             vrr: VrrMode::Off,
+            mirror: None,
         }
     }
 }

@@ -9,6 +9,7 @@ use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
+use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::MultiRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -19,12 +20,12 @@ use smithay::reexports::drm::control::{Mode as DrmMode, connector, crtc};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::utils::{Monotonic, Time};
+use smithay::utils::{Monotonic, Physical, Size, Time};
 use smithay::wayland::presentation::Refresh;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
-use crate::backend::output_config::ActiveOutputSnapshot;
+use crate::backend::output_config::{self, ActiveOutputSnapshot};
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::rects_intersect;
@@ -390,12 +391,22 @@ impl VBlankState {
     }
 }
 
+/// Whether a DRM CRTC backs an independent `leaf-core` monitor or mirrors/clones another output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputSurfaceRole {
+    /// Independent monitor tracked in `leaf-core`'s `Monitor` table with its own `wl_output`.
+    Independent { monitor_id: MonitorId },
+    /// Mirrored/cloned output rendering `source_name`'s scene without creating a `leaf-core`
+    /// `Monitor` or consuming logical layout space.
+    Mirror { source_name: String },
+}
+
 /// Active per-CRTC scanout surface and scheduling metadata.
 pub struct DrmOutputSurface {
     pub connector: connector::Handle,
     pub connector_name: String,
     pub crtc: crtc::Handle,
-    pub monitor_id: MonitorId,
+    pub role: OutputSurfaceRole,
     pub device_node: DrmNode,
     pub render_node: DrmNode,
     pub compositor: LeafDrmCompositor,
@@ -413,8 +424,26 @@ pub struct DrmOutputSurface {
 }
 
 impl DrmOutputSurface {
-    /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for
-    /// `self.monitor_id` and queue a DRM page-flip if the frame produced damage.
+    /// Return the independent `leaf-core` [`MonitorId`] if this CRTC is not a mirror.
+    #[must_use]
+    pub const fn monitor_id(&self) -> Option<MonitorId> {
+        match self.role {
+            OutputSurfaceRole::Independent { monitor_id } => Some(monitor_id),
+            OutputSurfaceRole::Mirror { .. } => None,
+        }
+    }
+
+    /// Return the mirrored source output name if this CRTC is a mirror.
+    #[must_use]
+    pub fn mirror_source(&self) -> Option<&str> {
+        match &self.role {
+            OutputSurfaceRole::Independent { .. } => None,
+            OutputSurfaceRole::Mirror { source_name } => Some(source_name.as_str()),
+        }
+    }
+
+    /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for this CRTC
+    /// and queue a DRM page-flip if the frame produced damage.
     ///
     /// Returns `true` when the frame produced non-empty output damage.
     pub fn render_and_queue(
@@ -429,12 +458,24 @@ impl DrmOutputSurface {
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
     ) -> bool {
+        let monitor_id = match &self.role {
+            OutputSurfaceRole::Independent { monitor_id } => *monitor_id,
+            OutputSurfaceRole::Mirror { source_name } => {
+                let source_name = source_name.clone();
+                return self.render_and_queue_mirror(
+                    renderer.as_mut(),
+                    state,
+                    cursor_cache,
+                    &source_name,
+                );
+            }
+        };
+
         let layout = (!state.is_session_locked())
-            .then(|| state.cached_layout(self.monitor_id))
+            .then(|| state.cached_layout(monitor_id))
             .flatten();
 
-        let scanout_state =
-            OutputScanoutState::from_layout(state, self.monitor_id, layout.as_deref());
+        let scanout_state = OutputScanoutState::from_layout(state, monitor_id, layout.as_deref());
         let vrr_mode = self.vrr.mode;
         let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr.capable, scanout_state);
         if want_vrr != self.compositor.vrr_enabled() {
@@ -477,7 +518,7 @@ impl DrmOutputSurface {
         let elements = render::assemble_output_elements_with_cursor(
             renderer,
             state,
-            self.monitor_id,
+            monitor_id,
             layout.as_deref(),
             cursor_cache,
         );
@@ -598,7 +639,7 @@ impl DrmOutputSurface {
 
         if render_result.is_empty {
             // No damage to scan out, so no VBlank will fire; deliver pending frame callbacks now.
-            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_deref(), elapsed);
+            render::send_output_frame_callbacks(state, monitor_id, layout.as_deref(), elapsed);
             state.flush_x11_coalesced_configures();
             return false;
         }
@@ -618,7 +659,7 @@ impl DrmOutputSurface {
 
         let feedback = render::take_output_presentation_feedback(
             state,
-            self.monitor_id,
+            monitor_id,
             layout.as_deref(),
             &render_result.states,
         );
@@ -648,7 +689,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "temporary queue_frame failure (e.g. VT switch / EBUSY): {inner}"
                         );
-                        state.redraw_requested.insert(self.monitor_id);
+                        state.redraw_requested.insert(monitor_id);
                     }
                     SwapBuffersError::ContextLost(inner) => {
                         error!(
@@ -663,10 +704,106 @@ impl DrmOutputSurface {
                         }
                         self.compositor.reset_buffers();
                         self.vblank_state.reset();
-                        state.redraw_requested.insert(self.monitor_id);
+                        state.redraw_requested.insert(monitor_id);
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "frame already swapped");
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Render a mirrored/cloned CRTC by scaling `source_name`'s scene into this CRTC's physical
+    /// mode with aspect-ratio-preserving letterboxing/pillarboxing (and full session-lock parity).
+    fn render_and_queue_mirror(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        state: &mut LeafState,
+        cursor_cache: &mut CursorThemeCache,
+        source_name: &str,
+    ) -> bool {
+        let mode_size = (
+            self.snapshot.mode.width.max(1),
+            self.snapshot.mode.height.max(1),
+        );
+        let oriented = output_config::transformed_physical_size(mode_size, self.snapshot.transform);
+        let mirror_phys: Size<i32, Physical> = Size::from((oriented.0.max(1), oriented.1.max(1)));
+
+        let elements = match state.monitor_id_by_name(source_name) {
+            Some(source_mid) => render::assemble_mirror_output_elements(
+                renderer,
+                state,
+                source_mid,
+                mirror_phys,
+                cursor_cache,
+            ),
+            None => Vec::new(),
+        };
+
+        let clear_color = Color32F::new(0.0, 0.0, 0.0, 1.0);
+        let render_result = match self.compositor.render_frame(
+            renderer,
+            &elements,
+            clear_color,
+            FrameFlags::empty(),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(
+                    output = %self.connector_name,
+                    source = %source_name,
+                    "mirror DrmCompositor::render_frame failed: {err}"
+                );
+                return false;
+            }
+        };
+
+        if render_result.is_empty {
+            return false;
+        }
+
+        if render_result.needs_sync()
+            && let PrimaryPlaneElement::Swapchain(ref element) = render_result.primary_element
+            && let Err(err) = element.sync.wait()
+        {
+            warn!(
+                output = %self.connector_name,
+                "mirror primary swapchain sync wait interrupted: {err}"
+            );
+        }
+
+        match self.compositor.queue_frame(None) {
+            Ok(()) => {
+                self.vblank_state.on_frame_queued();
+                true
+            }
+            Err(err) => {
+                let swap_err = SwapBuffersError::from(err);
+                match swap_err {
+                    SwapBuffersError::TemporaryFailure(inner) => {
+                        debug!(
+                            output = %self.connector_name,
+                            "temporary mirror queue_frame failure: {inner}"
+                        );
+                    }
+                    SwapBuffersError::ContextLost(inner) => {
+                        error!(
+                            output = %self.connector_name,
+                            "DRM/EGL context lost during mirror queue_frame: {inner}"
+                        );
+                        if let Err(reset_err) = self.compositor.reset_state() {
+                            warn!(
+                                output = %self.connector_name,
+                                "mirror DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                            );
+                        }
+                        self.compositor.reset_buffers();
+                        self.vblank_state.reset();
+                    }
+                    SwapBuffersError::AlreadySwapped => {
+                        debug!(output = %self.connector_name, "mirror frame already swapped");
                     }
                 }
                 false
@@ -719,11 +856,13 @@ impl DrmOutputSurface {
         }
 
         let needs_redraw = self.vblank_state.on_vblank();
-        if self.dpms_on {
+        if self.dpms_on
+            && let Some(monitor_id) = self.monitor_id()
+        {
             let layout = (!state.is_session_locked())
-                .then(|| state.cached_layout(self.monitor_id))
+                .then(|| state.cached_layout(monitor_id))
                 .flatten();
-            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_deref(), elapsed);
+            render::send_output_frame_callbacks(state, monitor_id, layout.as_deref(), elapsed);
             state.flush_x11_coalesced_configures();
         }
         needs_redraw

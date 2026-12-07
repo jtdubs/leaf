@@ -1441,3 +1441,107 @@ fn rejects_invalid_input_tablet_configuration() {
         "errs: {errs:?}"
     );
 }
+
+#[test]
+fn parses_output_mirror_configuration_and_action() {
+    let cfg = parse_and_validate(
+        "mirror.kdl",
+        r#"
+        output "eDP-1" {
+            mode "2256x1504@60"
+            scale 1.5
+        }
+        output "HDMI-A-1" {
+            mode "1920x1080@60"
+            mirror "eDP-1"
+        }
+        binds {
+            Mod4+m { output-mirror "HDMI-A-1" "eDP-1" }
+            Mod4+Shift+m { output-mirror "HDMI-A-1" "off" }
+        }
+        "#,
+    )
+    .expect("valid output mirror config should parse");
+
+    assert_eq!(cfg.outputs.len(), 2);
+    assert_eq!(cfg.outputs[0].name, "eDP-1");
+    assert_eq!(cfg.outputs[0].mirror, None);
+    assert_eq!(cfg.outputs[1].name, "HDMI-A-1");
+    assert_eq!(cfg.outputs[1].mirror.as_deref(), Some("eDP-1"));
+
+    let binds = &cfg.modes["default"].binds;
+    assert_eq!(
+        binds[0].action,
+        ShellAction::OutputMirror {
+            output: "HDMI-A-1".to_string(),
+            source: Some("eDP-1".to_string()),
+        }
+    );
+    assert_eq!(
+        binds[1].action,
+        ShellAction::OutputMirror {
+            output: "HDMI-A-1".to_string(),
+            source: None,
+        }
+    );
+}
+
+#[test]
+fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
+    // Self-mirror
+    let self_errs = expect_validation_errors(
+        r#"
+        output "DP-1" {
+            mirror "DP-1"
+        }
+        "#,
+    );
+    assert!(
+        self_errs
+            .iter()
+            .any(|m| m.contains("output 'DP-1' cannot mirror itself")),
+        "self_errs: {self_errs:?}"
+    );
+
+    // Cycle A -> B -> A
+    let cycle_errs = expect_validation_errors(
+        r#"
+        output "A" { mirror "B" }
+        output "B" { mirror "A" }
+        "#,
+    );
+    assert!(
+        cycle_errs
+            .iter()
+            .any(|m| m.contains("mirror cycle detected")),
+        "cycle_errs: {cycle_errs:?}"
+    );
+
+    // Chain A -> B -> C
+    let chain_errs = expect_validation_errors(
+        r#"
+        output "A" { mirror "B" }
+        output "B" { mirror "C" }
+        output "C" { scale 1.0 }
+        "#,
+    );
+    assert!(
+        chain_errs
+            .iter()
+            .any(|m| m.contains("chained mirror not allowed")),
+        "chain_errs: {chain_errs:?}"
+    );
+
+    // Empty mirror target
+    let empty_errs = expect_validation_errors(
+        r#"
+        output "HDMI-A-1" { mirror "   " }
+        "#,
+    );
+    assert!(
+        empty_errs
+            .iter()
+            .any(|m| m.contains("mirror target cannot be empty")),
+        "empty_errs: {empty_errs:?}"
+    );
+}
