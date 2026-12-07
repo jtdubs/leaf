@@ -13,6 +13,7 @@ pub mod output_power;
 pub mod pointer_constraints;
 pub mod screencopy;
 pub mod seat;
+pub mod security_context;
 pub mod selection;
 pub mod session_lock;
 pub mod shortcuts_inhibit;

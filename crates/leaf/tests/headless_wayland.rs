@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
@@ -46,6 +46,16 @@ use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
+    self, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
+    self, ExtDataControlSourceV1,
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
@@ -97,6 +107,8 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{
     self, ZwpPrimarySelectionSourceV1,
 };
+use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
+use wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
@@ -106,6 +118,12 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1:
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
     self, ZxdgToplevelDecorationV1,
 };
+use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2::{self, ZxdgImportedV2};
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{
     Anchor, ConstraintAdjustment, Gravity, XdgPositioner,
@@ -238,7 +256,12 @@ struct ClientData {
     data_device_manager: Option<WlDataDeviceManager>,
     xdg_output_manager: Option<ZxdgOutputManagerV1>,
     data_control_manager: Option<ZwlrDataControlManagerV1>,
+    ext_data_control_manager: Option<ExtDataControlManagerV1>,
     primary_selection_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
+    security_context_manager: Option<WpSecurityContextManagerV1>,
+    xdg_wm_dialog: Option<XdgWmDialogV1>,
+    xdg_exporter: Option<ZxdgExporterV2>,
+    xdg_importer: Option<ZxdgImporterV2>,
     xdg_activation: Option<XdgActivationV1>,
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
@@ -293,6 +316,11 @@ struct ClientData {
     data_control_offer: Option<ZwlrDataControlOfferV1>,
     data_control_offer_mimes: Vec<String>,
     data_control_payload: Vec<u8>,
+    ext_data_control_offer: Option<ExtDataControlOfferV1>,
+    ext_data_control_offer_mimes: Vec<String>,
+    ext_data_control_payload: Vec<u8>,
+    exported_handles: Vec<String>,
+    imported_destroyed_count: usize,
     primary_offer: Option<ZwpPrimarySelectionOfferV1>,
     primary_offer_mimes: Vec<String>,
     primary_payload: Vec<u8>,
@@ -370,6 +398,23 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "zwlr_data_control_manager_v1" => {
                     state.data_control_manager = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "ext_data_control_manager_v1" => {
+                    state.ext_data_control_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_security_context_manager_v1" => {
+                    state.security_context_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_dialog_v1" => {
+                    state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zxdg_exporter_v2" => {
+                    state.xdg_exporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zxdg_importer_v2" => {
+                    state.xdg_importer = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "zwp_primary_selection_device_manager_v1" => {
                     state.primary_selection_manager =
@@ -1045,11 +1090,104 @@ delegate_noop!(ClientData: ignore WlDataDeviceManager);
 delegate_noop!(ClientData: ignore XdgPositioner);
 delegate_noop!(ClientData: ignore ZxdgOutputManagerV1);
 delegate_noop!(ClientData: ignore ZwlrDataControlManagerV1);
+delegate_noop!(ClientData: ignore ExtDataControlManagerV1);
+delegate_noop!(ClientData: ignore WpSecurityContextManagerV1);
+delegate_noop!(ClientData: ignore WpSecurityContextV1);
+delegate_noop!(ClientData: ignore XdgWmDialogV1);
+delegate_noop!(ClientData: ignore XdgDialogV1);
+delegate_noop!(ClientData: ignore ZxdgExporterV2);
+delegate_noop!(ClientData: ignore ZxdgImporterV2);
 delegate_noop!(ClientData: ignore ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(ClientData: ignore XdgActivationV1);
 delegate_noop!(ClientData: ignore ExtIdleNotifierV1);
 delegate_noop!(ClientData: ignore ZwpIdleInhibitManagerV1);
 delegate_noop!(ClientData: ignore ZwpIdleInhibitorV1);
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.ext_data_control_offer = id;
+            }
+            ext_data_control_device_v1::Event::DataOffer { .. } => {
+                state.ext_data_control_offer_mimes.clear();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.ext_data_control_offer_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_source_v1::Event::Send { fd, .. } = event {
+            let mut file = File::from(fd);
+            let _ = file.write_all(&state.ext_data_control_payload);
+        }
+    }
+}
+
+impl Dispatch<ZxdgExportedV2, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state.exported_handles.push(handle);
+        }
+    }
+}
+
+impl Dispatch<ZxdgImportedV2, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgImportedV2,
+        event: zxdg_imported_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_imported_v2::Event::Destroyed = event {
+            state.imported_destroyed_count += 1;
+        }
+    }
+}
 
 struct TestClient {
     conn: Connection,
@@ -1062,6 +1200,10 @@ impl TestClient {
         let stream = compositor
             .connect_client()
             .expect("failed to connect headless Wayland client");
+        Self::from_stream(stream, compositor)
+    }
+
+    fn from_stream(stream: UnixStream, compositor: &mut HeadlessCompositor) -> Self {
         let conn = Connection::from_socket(stream).expect("failed to wrap UnixStream");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -8509,4 +8651,354 @@ fn xdg_activation_unverified_urgency_and_ext_workspace_urgent_state() {
         "verified xdg_activation must switch workspace and focus target window"
     );
     assert!(!comp.state().core.windows[wid_a].urgent);
+}
+
+#[test]
+fn xdg_foreign_v2_export_import_pre_and_post_map_parenting() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut parent_client = TestClient::connect(&mut comp);
+    let mut child_client = TestClient::connect(&mut comp);
+    assert!(parent_client.data.globals.contains("zxdg_exporter_v2"));
+    assert!(child_client.data.globals.contains("zxdg_importer_v2"));
+
+    // 1. Parent client maps a toplevel and exports it via zxdg_exporter_v2.
+    let (surf_p, _xp, _tlp, _dp, _fsp, _pp, _bp) =
+        parent_client.create_mapped_toplevel(&mut comp, "org.example.Parent", "Parent");
+    parent_client.roundtrip(&mut comp);
+    let wid_p = comp.state().core.derived_focused_window().unwrap();
+
+    let exporter = parent_client.data.xdg_exporter.clone().unwrap();
+    let exported = exporter.export_toplevel(&surf_p, &parent_client.qh(), ());
+    parent_client.roundtrip(&mut comp);
+    let handle = parent_client
+        .data
+        .exported_handles
+        .pop()
+        .expect("zxdg_exported_v2 must emit handle");
+    assert!(!handle.is_empty());
+
+    // 2. Pre-map parenting: child client imports handle and sets parent BEFORE initial commit.
+    let importer = child_client.data.xdg_importer.clone().unwrap();
+    let imported_pre = importer.import_toplevel(handle.clone(), &child_client.qh(), ());
+
+    let qh_c = child_client.qh();
+    let comp_c = child_client.data.compositor.clone().unwrap();
+    let wm_c = child_client.data.wm_base.clone().unwrap();
+    let surf_c1 = comp_c.create_surface(&qh_c, ());
+    let xdg_c1 = wm_c.get_xdg_surface(&surf_c1, &qh_c, false);
+    let tl_c1 = xdg_c1.get_toplevel(&qh_c, ());
+    tl_c1.set_app_id("org.example.PortalDialog".to_string());
+    tl_c1.set_title("Open File".to_string());
+    imported_pre.set_parent_of(&surf_c1);
+    surf_c1.commit();
+    child_client.roundtrip(&mut comp);
+
+    let (_pool_c1, buf_c1) = child_client.create_shm_buffer(320, 200);
+    surf_c1.attach(Some(&buf_c1), 0, 0);
+    surf_c1.commit();
+    child_client.roundtrip(&mut comp);
+
+    let wid_c1 = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_c1, wid_p);
+    let win_c1 = &comp.state().core.windows[wid_c1];
+    assert_eq!(
+        win_c1.meta.transient_for,
+        Some(wid_p),
+        "pre-map xdg_foreign_v2 set_parent_of must resolve transient_for to parent WindowId"
+    );
+    assert_eq!(
+        win_c1.meta.window_type,
+        WindowType::Dialog,
+        "pre-map xdg_foreign_v2 child must classify as WindowType::Dialog"
+    );
+    assert!(
+        win_c1.floating,
+        "pre-map xdg_foreign_v2 dialog must float automatically"
+    );
+
+    // 3. Post-map parenting: child maps a normal toplevel first, then sets foreign parent later.
+    let (surf_c2, _xc2, _tlc2, _dc2, _fsc2, _pc2, _bc2) =
+        child_client.create_mapped_toplevel(&mut comp, "org.example.LateChild", "Late");
+    child_client.roundtrip(&mut comp);
+    let wid_c2 = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_c2, wid_c1);
+    assert_eq!(comp.state().core.windows[wid_c2].meta.transient_for, None);
+    assert_eq!(
+        comp.state().core.windows[wid_c2].meta.window_type,
+        WindowType::Normal
+    );
+
+    let imported_post = importer.import_toplevel(handle, &child_client.qh(), ());
+    imported_post.set_parent_of(&surf_c2);
+    child_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.windows[wid_c2].meta.transient_for,
+        Some(wid_p),
+        "post-map xdg_foreign_v2 set_parent_of must update transient_for via parent_changed"
+    );
+    assert_eq!(
+        comp.state().core.windows[wid_c2].meta.window_type,
+        WindowType::Dialog,
+        "post-map xdg_foreign_v2 set_parent_of must update window_type to Dialog"
+    );
+
+    // 4. Revoking the export clears transient_for via parent_changed and rejects new imports.
+    exported.destroy();
+    parent_client.roundtrip(&mut comp);
+    child_client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[wid_c2].meta.transient_for,
+        None,
+        "revoking export must clear transient_for via parent_changed"
+    );
+    let _imported_revoked =
+        importer.import_toplevel("revoked-handle".to_string(), &child_client.qh(), ());
+    child_client.roundtrip(&mut comp);
+    assert!(
+        child_client.data.imported_destroyed_count >= 1,
+        "importing an unknown/revoked handle must emit zxdg_imported_v2::destroyed"
+    );
+}
+
+#[test]
+fn xdg_dialog_v1_modal_and_dialog_hints_float_as_dialog() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    assert!(client.data.globals.contains("xdg_wm_dialog_v1"));
+    let wm_dialog = client.data.xdg_wm_dialog.clone().unwrap();
+    let wl_comp = client.data.compositor.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let qh = client.qh();
+
+    // 1. Pre-map Modal hint -> floating Dialog.
+    let surf_modal = wl_comp.create_surface(&qh, ());
+    let xdg_modal = wm_base.get_xdg_surface(&surf_modal, &qh, false);
+    let tl_modal = xdg_modal.get_toplevel(&qh, ());
+    let dialog_modal = wm_dialog.get_xdg_dialog(&tl_modal, &qh, ());
+    dialog_modal.set_modal();
+    surf_modal.commit();
+    client.roundtrip(&mut comp);
+    let (_pool_m, buf_m) = client.create_shm_buffer(300, 200);
+    surf_modal.attach(Some(&buf_m), 0, 0);
+    surf_modal.commit();
+    client.roundtrip(&mut comp);
+
+    let wid_modal = comp.state().core.derived_focused_window().unwrap();
+    assert_eq!(
+        comp.state().core.windows[wid_modal].meta.window_type,
+        WindowType::Dialog
+    );
+    assert!(comp.state().core.windows[wid_modal].floating);
+
+    // 2. Pre-map non-modal Dialog hint -> floating Dialog.
+    let surf_dlg = wl_comp.create_surface(&qh, ());
+    let xdg_dlg = wm_base.get_xdg_surface(&surf_dlg, &qh, false);
+    let tl_dlg = xdg_dlg.get_toplevel(&qh, ());
+    let _dialog_nonmodal = wm_dialog.get_xdg_dialog(&tl_dlg, &qh, ());
+    surf_dlg.commit();
+    client.roundtrip(&mut comp);
+    let (_pool_d, buf_d) = client.create_shm_buffer(300, 200);
+    surf_dlg.attach(Some(&buf_d), 0, 0);
+    surf_dlg.commit();
+    client.roundtrip(&mut comp);
+
+    let wid_dlg = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_dlg, wid_modal);
+    assert_eq!(
+        comp.state().core.windows[wid_dlg].meta.window_type,
+        WindowType::Dialog
+    );
+    assert!(comp.state().core.windows[wid_dlg].floating);
+
+    // 3. Post-map dialog_hint_changed updates metadata dynamically.
+    let (_surf_n, _xn, tl_n, _dn, _fsn, _pn, _bn) =
+        client.create_mapped_toplevel(&mut comp, "org.example.Normal", "Normal");
+    client.roundtrip(&mut comp);
+    let wid_n = comp.state().core.derived_focused_window().unwrap();
+    assert_eq!(
+        comp.state().core.windows[wid_n].meta.window_type,
+        WindowType::Normal
+    );
+    assert!(!comp.state().core.windows[wid_n].floating);
+
+    let dialog_n = wm_dialog.get_xdg_dialog(&tl_n, &qh, ());
+    dialog_n.set_modal();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[wid_n].meta.window_type,
+        WindowType::Dialog,
+        "post-map xdg_dialog_v1 must update WindowType via dialog_hint_changed"
+    );
+
+    dialog_n.destroy();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[wid_n].meta.window_type,
+        WindowType::Normal,
+        "destroying xdg_dialog_v1 must restore WindowType::Normal via dialog_hint_changed"
+    );
+}
+
+#[test]
+fn ext_data_control_v1_clipboard_set_and_read_roundtrip() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut writer = TestClient::connect(&mut comp);
+    let mut reader = TestClient::connect(&mut comp);
+    let mut wlr_reader = TestClient::connect(&mut comp);
+    assert!(writer.data.globals.contains("ext_data_control_manager_v1"));
+
+    writer.data.ext_data_control_payload = b"hello from ext-data-control-v1".to_vec();
+
+    let qh_w = writer.qh();
+    let w_mgr = writer.data.ext_data_control_manager.clone().unwrap();
+    let w_seat = writer.data.seat.clone().unwrap();
+    let w_dev = w_mgr.get_data_device(&w_seat, &qh_w, ());
+    let w_src = w_mgr.create_data_source(&qh_w, ());
+    w_src.offer("text/plain;charset=utf-8".to_string());
+    w_dev.set_selection(Some(&w_src));
+
+    let qh_r = reader.qh();
+    let r_mgr = reader.data.ext_data_control_manager.clone().unwrap();
+    let r_seat = reader.data.seat.clone().unwrap();
+    let _r_dev = r_mgr.get_data_device(&r_seat, &qh_r, ());
+
+    // Also verify coexistence with zwlr_data_control_manager_v1 via Smithay's unified SelectionHandler.
+    let qh_wlr = wlr_reader.qh();
+    let wlr_mgr = wlr_reader.data.data_control_manager.clone().unwrap();
+    let wlr_seat = wlr_reader.data.seat.clone().unwrap();
+    let _wlr_dev = wlr_mgr.get_data_device(&wlr_seat, &qh_wlr, ());
+
+    writer.roundtrip(&mut comp);
+    reader.roundtrip(&mut comp);
+    wlr_reader.roundtrip(&mut comp);
+
+    assert!(
+        reader
+            .data
+            .ext_data_control_offer_mimes
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8"),
+        "ext_data_control reader must see offered MIME type, got {:?}",
+        reader.data.ext_data_control_offer_mimes
+    );
+    assert!(
+        wlr_reader
+            .data
+            .data_control_offer_mimes
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8"),
+        "zwlr_data_control reader must also see selection offered via ext_data_control_v1"
+    );
+
+    let offer = reader
+        .data
+        .ext_data_control_offer
+        .clone()
+        .expect("reader must receive ext_data_control selection offer");
+
+    let (mut read_end, write_end) = UnixStream::pair().expect("UnixStream::pair failed");
+    offer.receive("text/plain;charset=utf-8".to_string(), write_end.as_fd());
+    drop(write_end);
+
+    reader.roundtrip(&mut comp);
+    writer.roundtrip(&mut comp);
+
+    let mut received = String::new();
+    read_end
+        .read_to_string(&mut received)
+        .expect("reading ext_data_control clipboard payload failed");
+    assert_eq!(received, "hello from ext-data-control-v1");
+}
+
+#[test]
+fn wp_security_context_v1_sandboxed_client_hides_privileged_globals() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut host = TestClient::connect(&mut comp);
+
+    let privileged_globals = [
+        "wp_security_context_manager_v1",
+        "zwlr_layer_shell_v1",
+        "ext_session_lock_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "zwlr_output_manager_v1",
+        "zwlr_output_power_manager_v1",
+        "zwlr_gamma_control_manager_v1",
+        "zwlr_data_control_manager_v1",
+        "ext_data_control_manager_v1",
+        "zwlr_foreign_toplevel_manager_v1",
+        "ext_foreign_toplevel_list_v1",
+        "ext_workspace_manager_v1",
+    ];
+    for global in privileged_globals {
+        assert!(
+            host.data.globals.contains(global),
+            "unsandboxed host client must see privileged global `{global}`"
+        );
+    }
+
+    // Create a sandboxed listener socket via wp_security_context_manager_v1.
+    let socket_path = unique_temp_path("leaf-secctx", "sock");
+    let listener = UnixListener::bind(&socket_path).expect("failed to bind sandbox socket");
+    let (close_read, close_write) = UnixStream::pair().expect("UnixStream::pair failed");
+
+    let sec_mgr = host.data.security_context_manager.clone().unwrap();
+    let sec_ctx = sec_mgr.create_listener(listener.as_fd(), close_read.as_fd(), &host.qh(), ());
+    sec_ctx.set_sandbox_engine("flatpak".to_string());
+    sec_ctx.set_app_id("org.example.SandboxedApp".to_string());
+    sec_ctx.set_instance_id("inst-42".to_string());
+    sec_ctx.commit();
+    sec_ctx.destroy();
+    drop(listener);
+    drop(close_read);
+    host.roundtrip(&mut comp);
+
+    // Connect a second client over the sandboxed listener socket.
+    let sandbox_stream =
+        UnixStream::connect(&socket_path).expect("failed to connect to sandboxed listener");
+    let mut sandboxed = TestClient::from_stream(sandbox_stream, &mut comp);
+
+    // Unprivileged desktop globals must remain available to sandboxed apps.
+    for allowed in [
+        "wl_compositor",
+        "wl_shm",
+        "xdg_wm_base",
+        "wp_single_pixel_buffer_manager_v1",
+        "wp_alpha_modifier_v1",
+        "zxdg_exporter_v2",
+        "zxdg_importer_v2",
+        "xdg_wm_dialog_v1",
+    ] {
+        assert!(
+            sandboxed.data.globals.contains(allowed),
+            "sandboxed client must still see unprivileged global `{allowed}`"
+        );
+    }
+
+    // Privileged globals MUST NOT be advertised to the sandboxed client.
+    for forbidden in privileged_globals {
+        assert!(
+            !sandboxed.data.globals.contains(forbidden),
+            "sandboxed client MUST NOT see privileged global `{forbidden}`"
+        );
+    }
+
+    // Sandboxed client can still map a normal toplevel window cleanly.
+    let (_surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        sandboxed.create_mapped_toplevel(&mut comp, "org.example.SandboxedApp", "Sandboxed");
+    sandboxed.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.windows.len(), 1);
+
+    // Closing close_fd tears down the listener cleanly.
+    drop(close_write);
+    comp.dispatch();
+    let _ = fs::remove_file(&socket_path);
 }

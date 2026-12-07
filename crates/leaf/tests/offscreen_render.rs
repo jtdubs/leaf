@@ -59,6 +59,11 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity, XdgPositioner};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
@@ -102,6 +107,9 @@ struct ClientData {
     session_lock_manager: Option<ExtSessionLockManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     data_device_manager: Option<WlDataDeviceManager>,
+    single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
+    alpha_modifier: Option<WpAlphaModifierV1>,
+    viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
@@ -154,6 +162,16 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "wl_data_device_manager" => {
                     state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "wp_single_pixel_buffer_manager_v1" => {
+                    state.single_pixel_buffer_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_alpha_modifier_v1" => {
+                    state.alpha_modifier = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -409,6 +427,11 @@ delegate_noop!(ClientData: ignore XdgPositioner);
 delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
 delegate_noop!(ClientData: ignore ExtSessionLockManagerV1);
 delegate_noop!(ClientData: ignore ZwlrScreencopyManagerV1);
+delegate_noop!(ClientData: ignore WpSinglePixelBufferManagerV1);
+delegate_noop!(ClientData: ignore WpAlphaModifierV1);
+delegate_noop!(ClientData: ignore WpAlphaModifierSurfaceV1);
+delegate_noop!(ClientData: ignore WpViewporter);
+delegate_noop!(ClientData: ignore WpViewport);
 
 struct TestClient {
     conn: Connection,
@@ -3713,5 +3736,136 @@ fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
         [0, 0, 255],
         2,
         "center pixel must return to blue window after hiding scratchpad again",
+    );
+}
+
+#[test]
+fn single_pixel_buffer_renders_exact_rgba_fill_color() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let spb_mgr = client
+        .data
+        .single_pixel_buffer_manager
+        .clone()
+        .expect("wp_single_pixel_buffer_manager_v1 must be advertised");
+    let viewporter = client
+        .data
+        .viewporter
+        .clone()
+        .expect("wp_viewporter must be advertised");
+    let wl_comp = client.data.compositor.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let qh = client.queue.handle();
+
+    let surface = wl_comp.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let viewport = viewporter.get_viewport(&surface, &qh, ());
+    viewport.set_destination(200, 100);
+
+    // 0x4000_0000 / u32::MAX ≈ 64/255, 0x8000_0000 ≈ 128/255, 0xC000_0000 ≈ 192/255.
+    let buf =
+        spb_mgr.create_u32_rgba_buffer(0x4000_0000, 0x8000_0000, 0xC000_0000, u32::MAX, &qh, ());
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 1, 1);
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img.pixel(100, 50),
+        [64, 128, 192],
+        2,
+        "wp_single_pixel_buffer_v1 surface must render exact RGBA fill color",
+    );
+    assert_rgb_near(
+        img.pixel(10, 10),
+        [64, 128, 192],
+        2,
+        "wp_single_pixel_buffer_v1 fill must cover full viewport destination",
+    );
+}
+
+#[test]
+fn alpha_modifier_blends_surface_over_compositor_background() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 200, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let alpha_mgr = client
+        .data
+        .alpha_modifier
+        .clone()
+        .expect("wp_alpha_modifier_v1 must be advertised");
+
+    // Map opaque red window covering the full 200x100 output.
+    let win = client.map_solid_window(&mut comp, [200, 0, 0, 255]);
+    client.roundtrip(&mut comp);
+
+    let img_opaque = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_opaque.pixel(100, 50),
+        [200, 0, 0],
+        2,
+        "window must render opaque red before alpha modifier is applied",
+    );
+
+    // Apply 50% alpha multiplier without attaching a new buffer.
+    comp.state_mut().redraw_requested.clear();
+    let qh = client.queue.handle();
+    let alpha_surf = alpha_mgr.get_surface(&win.surface, &qh, ());
+    alpha_surf.set_multiplier(u32::MAX / 2);
+    win.surface.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().redraw_requested.contains(&mid),
+        "alpha-only commit must schedule a redraw on the hosting monitor"
+    );
+
+    let img_half = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_half.pixel(100, 50),
+        [100, 0, 100],
+        3,
+        "50% wp_alpha_modifier_v1 red surface over [0, 0, 200] background must blend to [100, 0, 100]",
+    );
+
+    // Destroying the wp_alpha_modifier_surface_v1 restores full opacity on next commit.
+    alpha_surf.destroy();
+    win.surface.commit();
+    client.roundtrip(&mut comp);
+
+    let img_restored = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_restored.pixel(100, 50),
+        [200, 0, 0],
+        2,
+        "destroying wp_alpha_modifier_surface_v1 must restore opaque red rendering",
     );
 }

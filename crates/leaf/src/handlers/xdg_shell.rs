@@ -17,10 +17,12 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler};
 use smithay::wayland::shell::xdg::{
     Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
     XdgShellState, XdgToplevelSurfaceData,
 };
+use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use tracing::warn;
 
 use crate::handlers::pointer_constraints;
@@ -359,6 +361,10 @@ impl XdgShellHandler for LeafState {
         sync_window_meta_update(self, &surface);
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        sync_window_meta_update(self, &surface);
+    }
+
     fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
         self.on_ack_configure(&surface, configure);
     }
@@ -456,6 +462,18 @@ impl XdgDecorationHandler for LeafState {
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
+}
+
+impl XdgDialogHandler for LeafState {
+    fn dialog_hint_changed(&mut self, toplevel: ToplevelSurface, _hint: ToplevelDialogHint) {
+        sync_window_meta_update(self, &toplevel);
+    }
+}
+
+impl XdgForeignHandler for LeafState {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
+    }
 }
 
 /// Handle `wl_surface.commit` for pending/mapped `xdg_toplevel`s (two-stage lifecycle +
@@ -580,7 +598,8 @@ fn dedup_configure_window_effects(effects: &mut Vec<Effect>) {
 }
 
 /// Extract normalized `WindowMeta` from an `xdg_toplevel`, synthesizing `WindowType::Dialog`
-/// when `parent.is_some()` or when `min_size == max_size` with both dimensions `> 0`.
+/// when `parent.is_some()`, `dialog_hint` is `Modal`/`Dialog`, or when `min_size == max_size`
+/// with both dimensions `> 0`.
 fn extract_window_meta(state: &LeafState, toplevel: &ToplevelSurface) -> WindowMeta {
     let wl_surface = toplevel.wl_surface();
     let parent = toplevel.parent();
@@ -588,21 +607,32 @@ fn extract_window_meta(state: &LeafState, toplevel: &ToplevelSurface) -> WindowM
         .as_ref()
         .and_then(|p| state.surface_to_window.get(&p.id()).copied());
 
-    let (app_id, title, min_size, max_size) = compositor::with_states(wl_surface, |states| {
-        let (app_id, title) = states
-            .data_map
-            .get::<XdgToplevelSurfaceData>()
-            .and_then(|d| d.lock().ok())
-            .map_or((None, None), |guard| {
-                (guard.app_id.clone(), guard.title.clone())
-            });
-        let mut cached = states.cached_state.get::<SurfaceCachedState>();
-        let current = cached.current();
-        (app_id, title, current.min_size, current.max_size)
-    });
+    let (app_id, title, dialog_hint, min_size, max_size) =
+        compositor::with_states(wl_surface, |states| {
+            let (app_id, title, dialog_hint) = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|d| d.lock().ok())
+                .map_or((None, None, ToplevelDialogHint::Unknown), |guard| {
+                    (guard.app_id.clone(), guard.title.clone(), guard.dialog_hint)
+                });
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let current = cached.current();
+            (
+                app_id,
+                title,
+                dialog_hint,
+                current.min_size,
+                current.max_size,
+            )
+        });
 
     let fixed_size = min_size.w > 0 && min_size.h > 0 && min_size == max_size;
-    let window_type = if parent.is_some() || fixed_size {
+    let is_dialog_hint = matches!(
+        dialog_hint,
+        ToplevelDialogHint::Modal | ToplevelDialogHint::Dialog
+    );
+    let window_type = if parent.is_some() || fixed_size || is_dialog_hint {
         WindowType::Dialog
     } else {
         WindowType::Normal

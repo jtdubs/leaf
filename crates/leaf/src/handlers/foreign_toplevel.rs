@@ -29,7 +29,7 @@ use smithay::wayland::foreign_toplevel_list::{
 };
 use tracing::debug;
 
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 const WLR_FOREIGN_TOPLEVEL_MANAGER_VERSION: u32 = 3;
 
@@ -362,6 +362,10 @@ pub fn sync_foreign_toplevels(state: &mut LeafState) {
 }
 
 impl GlobalDispatch<ZwlrForeignToplevelManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         state: &mut Self,
         dh: &DisplayHandle,

@@ -14,7 +14,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 const OUTPUT_POWER_MANAGER_VERSION: u32 = 1;
 
@@ -85,6 +85,10 @@ pub fn notify_output_power_removed(state: &mut LeafState, output_name: &str) {
 }
 
 impl GlobalDispatch<ZwlrOutputPowerManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _display: &DisplayHandle,

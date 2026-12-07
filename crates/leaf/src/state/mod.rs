@@ -43,6 +43,7 @@ use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Transform};
+use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -58,7 +59,9 @@ use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::security_context::{SecurityContext, SecurityContextState};
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
@@ -66,10 +69,13 @@ use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
+use smithay::wayland::xdg_foreign::XdgForeignState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
@@ -108,10 +114,34 @@ const MAX_RECENT_INPUT_SERIALS: usize = 16;
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub security_context: Option<SecurityContext>,
     disconnect_ping: Mutex<Option<Ping>>,
 }
 
 impl ClientState {
+    /// Create a [`ClientState`] tagged with a `wp_security_context_v1` [`SecurityContext`].
+    #[must_use]
+    pub fn with_security_context(context: SecurityContext) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            security_context: Some(context),
+            disconnect_ping: Mutex::new(None),
+        }
+    }
+
+    /// Returns `true` when this client connected through a `wp_security_context_v1` sandboxed
+    /// listener socket.
+    #[must_use]
+    pub const fn is_sandboxed(&self) -> bool {
+        self.security_context.is_some()
+    }
+
+    /// Returns `true` when `client` is tagged with a `wp_security_context_v1` [`SecurityContext`].
+    #[must_use]
+    pub fn is_client_sandboxed(client: &Client) -> bool {
+        client.get_data::<Self>().is_some_and(Self::is_sandboxed)
+    }
+
     /// Register a `calloop` [`Ping`] notified if this Wayland client disconnects.
     pub fn set_disconnect_ping(&self, ping: Ping) {
         if let Ok(mut guard) = self.disconnect_ping.lock() {
@@ -285,11 +315,17 @@ pub struct LeafState {
     pub output_manager_state: OutputManagerState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    pub xdg_dialog_state: XdgDialogState,
+    pub xdg_foreign_state: XdgForeignState,
     pub layer_shell_state: WlrLayerShellState,
     pub session_lock_manager_state: SessionLockManagerState,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub data_control_state: DataControlState,
+    pub ext_data_control_state: ExtDataControlState,
+    pub security_context_state: SecurityContextState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub alpha_modifier_state: AlphaModifierState,
     pub xdg_activation_state: XdgActivationState,
     /// `xdg_activation_v1` tokens that passed serial or focused-client verification (eligible to
     /// steal focus); unverified tokens trigger urgency instead.
@@ -455,22 +491,43 @@ impl LeafState {
             [xdg_toplevel::WmCapabilities::Fullscreen],
         );
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
+        let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
+        let xdg_foreign_state = XdgForeignState::new::<Self>(&display_handle);
+        let layer_shell_state =
+            WlrLayerShellState::new_with_filter::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
         let session_lock_manager_state =
-            SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
+            SessionLockManagerState::new::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
         let data_control_state = DataControlState::new::<Self, _>(
             &display_handle,
             Some(&primary_selection_state),
-            |_| true,
+            |client| !ClientState::is_client_sandboxed(client),
         );
+        let ext_data_control_state = ExtDataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |client| !ClientState::is_client_sandboxed(client),
+        );
+        let security_context_state =
+            SecurityContextState::new::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
+        let alpha_modifier_state = AlphaModifierState::new::<Self>(&display_handle);
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&display_handle);
         let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle.clone());
         let keyboard_shortcuts_inhibit_state =
             KeyboardShortcutsInhibitState::new::<Self>(&display_handle);
-        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&display_handle);
+        let foreign_toplevel_list_state =
+            ForeignToplevelListState::new_with_filter::<Self>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
         let wlr_foreign_toplevel_state = WlrForeignToplevelManagerState::new(&display_handle);
         let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
         let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
@@ -529,11 +586,17 @@ impl LeafState {
             output_manager_state,
             xdg_shell_state,
             xdg_decoration_state,
+            xdg_dialog_state,
+            xdg_foreign_state,
             layer_shell_state,
             session_lock_manager_state,
             data_device_state,
             primary_selection_state,
             data_control_state,
+            ext_data_control_state,
+            security_context_state,
+            single_pixel_buffer_state,
+            alpha_modifier_state,
             xdg_activation_state,
             verified_activation_tokens: HashSet::new(),
             idle_inhibit_manager_state,

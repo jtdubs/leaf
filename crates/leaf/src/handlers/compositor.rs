@@ -1,5 +1,7 @@
 //! `wl_compositor`, `wl_shm`, `wl_buffer`, and `wp_fractional_scale_v1` handlers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use calloop::Interest;
 use smithay::backend::renderer::utils;
 use smithay::desktop;
@@ -7,6 +9,7 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
@@ -22,6 +25,16 @@ use tracing::warn;
 
 use crate::handlers::{layer_shell, session_lock, xdg_shell};
 use crate::state::{ClientState, LayerSurfaceMeta, LeafState, root_surface_of};
+
+/// Per-surface cached `wp_alpha_modifier_v1` multiplier (`u64::MAX` encodes `None`), used to
+/// detect alpha-only commits that do not attach a new buffer.
+struct LastAlphaMultiplier(AtomicU64);
+
+impl Default for LastAlphaMultiplier {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
 
 impl CompositorHandler for LeafState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -109,9 +122,23 @@ impl CompositorHandler for LeafState {
                 Some(BufferAssignment::Removed) => xdg_shell::BufferCommit::Removed,
                 None => xdg_shell::BufferCommit::None,
             };
+            let alpha = states
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .current()
+                .multiplier();
+            let encoded_alpha = alpha.map_or(u64::MAX, u64::from);
+            states
+                .data_map
+                .insert_if_missing(LastAlphaMultiplier::default);
+            let alpha_changed = states
+                .data_map
+                .get::<LastAlphaMultiplier>()
+                .is_some_and(|last| last.0.swap(encoded_alpha, Ordering::AcqRel) != encoded_alpha);
             let redraw = current.buffer.is_some()
                 || current.buffer_delta.is_some()
-                || !current.frame_callbacks.is_empty();
+                || !current.frame_callbacks.is_empty()
+                || alpha_changed;
             (commit, redraw)
         });
 

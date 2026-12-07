@@ -32,7 +32,7 @@ use tracing::warn;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::sanitize_scale;
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 const SCREENCOPY_MANAGER_VERSION: u32 = 3;
 const SCREENCOPY_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -110,6 +110,10 @@ pub struct PendingScreencopy {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,

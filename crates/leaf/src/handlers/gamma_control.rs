@@ -21,7 +21,7 @@ use smithay::reexports::wayland_server::{
 };
 use tracing::debug;
 
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 const GAMMA_CONTROL_MANAGER_VERSION: u32 = 1;
 
@@ -281,6 +281,10 @@ fn read_gamma_lut(fd: OwnedFd, gamma_size: u32) -> Result<GammaLut, &'static str
 }
 
 impl GlobalDispatch<ZwlrGammaControlManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _display: &DisplayHandle,

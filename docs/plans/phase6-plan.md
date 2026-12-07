@@ -69,7 +69,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 3: Modern Wayland & Flatpak Protocols (`xdg_foreign_v2`, `xdg_dialog_v1`, `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1`, `ext_data_control_v1`)**
+- [x] **Batch 3: Modern Wayland & Flatpak Protocols (`xdg_foreign_v2`, `xdg_dialog_v1`, `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1`, `ext_data_control_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/desktop_protocols.rs`, `handlers/xdg_shell.rs`, `handlers/selection.rs`, `handlers/mod.rs`
     - `crates/leaf/src/handlers/security_context.rs` (new), `crates/leaf/src/handlers/xdg_foreign.rs` (new, or co-located cleanly in `handlers/xdg_shell.rs`)

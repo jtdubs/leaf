@@ -21,7 +21,7 @@ use smithay::reexports::wayland_server::{
 };
 
 use crate::backend::output_config::ConnectorMode;
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 pub use self::config::{
     OutputConfigData, OutputConfigHeadData, PendingOutputConfig, RequestedHeadConfig,
@@ -104,6 +104,10 @@ pub struct OutputModeData {
 }
 
 impl GlobalDispatch<ZwlrOutputManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         state: &mut Self,
         display: &DisplayHandle,

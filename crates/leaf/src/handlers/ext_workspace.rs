@@ -26,7 +26,7 @@ use smithay::reexports::wayland_server::{
 };
 use tracing::debug;
 
-use crate::state::LeafState;
+use crate::state::{ClientState, LeafState};
 
 const EXT_WORKSPACE_MANAGER_VERSION: u32 = 1;
 
@@ -273,6 +273,10 @@ fn object_id_tag(id: &ObjectId) -> usize {
 }
 
 impl GlobalDispatch<ExtWorkspaceManagerV1, ()> for LeafState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !ClientState::is_client_sandboxed(&client)
+    }
+
     fn bind(
         state: &mut Self,
         handle: &DisplayHandle,
