@@ -17,6 +17,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::dmabuf;
 use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
+use smithay::wayland::fifo::FifoBarrierCachedState;
 use smithay::wayland::fractional_scale::{self, FractionalScaleHandler};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
@@ -135,10 +136,18 @@ impl CompositorHandler for LeafState {
                 .data_map
                 .get::<LastAlphaMultiplier>()
                 .is_some_and(|last| last.0.swap(encoded_alpha, Ordering::AcqRel) != encoded_alpha);
+            let has_fifo_barrier = states
+                .cached_state
+                .get::<FifoBarrierCachedState>()
+                .current()
+                .barrier
+                .as_ref()
+                .is_some_and(|b| !b.is_signaled());
             let redraw = current.buffer.is_some()
                 || current.buffer_delta.is_some()
                 || !current.frame_callbacks.is_empty()
-                || alpha_changed;
+                || alpha_changed
+                || has_fifo_barrier;
             (commit, redraw)
         });
 

@@ -13,9 +13,12 @@ use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::IsAlive;
-use smithay::wayland::compositor::SurfaceData;
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::{IsAlive, Monotonic, Time};
+use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, Timestamp};
+use smithay::wayland::compositor::{self, CompositorHandler, SurfaceData, TraversalAction};
 use smithay::wayland::dmabuf::DmabufFeedback;
+use smithay::wayland::fifo::FifoBarrierCachedState;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 use crate::handlers::input_method;
@@ -519,5 +522,515 @@ fn send_window_frames_throttled(
                 |_, _| None,
             );
         }
+    }
+}
+
+fn signal_surface_tree_commit_barriers(
+    root: &WlSurface,
+    target_time: Timestamp,
+    signal_fifo: bool,
+    affected_clients: &mut Vec<Client>,
+) {
+    compositor::with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, states, _| {
+            let mut signaled = false;
+
+            if signal_fifo
+                && let Some(fifo_barrier) = states
+                    .cached_state
+                    .get::<FifoBarrierCachedState>()
+                    .current()
+                    .barrier
+                    .take()
+            {
+                fifo_barrier.signal();
+                signaled = true;
+            }
+
+            if let Some(timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>()
+                && let Ok(mut guard) = timer_state.lock()
+                && guard.signal_until(target_time)
+            {
+                signaled = true;
+            }
+
+            if signaled
+                && let Some(client) = surface.client()
+                && !affected_clients.iter().any(|c| c.id() == client.id())
+            {
+                affected_clients.push(client);
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
+fn signal_window_commit_barriers(
+    window: &ManagedWindow,
+    target_time: Timestamp,
+    signal_fifo: bool,
+    affected_clients: &mut Vec<Client>,
+) {
+    let Some(surface) = window.wl_surface() else {
+        return;
+    };
+    signal_surface_tree_commit_barriers(&surface, target_time, signal_fifo, affected_clients);
+    if window.toplevel().is_some() {
+        for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            signal_surface_tree_commit_barriers(
+                popup.wl_surface(),
+                target_time,
+                signal_fifo,
+                affected_clients,
+            );
+        }
+    }
+}
+
+fn flush_cleared_blockers(state: &mut LeafState, affected_clients: Vec<Client>) -> usize {
+    let count = affected_clients.len();
+    if count == 0 {
+        return 0;
+    }
+    let dh = state.display_handle.clone();
+    for client in affected_clients {
+        state
+            .client_compositor_state(&client)
+            .blocker_cleared(state, &dh);
+    }
+    count
+}
+
+/// Signal `wp_fifo_v1` barriers and expired `wp_commit_timing_v1` timers across all visible
+/// surface trees on `monitor_id` (plus any pending unmapped toplevels), then notify Smithay's
+/// `CompositorClientState::blocker_cleared` for every affected client so blocked toplevel and
+/// subsurface commits resume immediately.
+///
+/// Returns the number of clients notified via `blocker_cleared`.
+pub fn signal_output_commit_barriers(
+    state: &mut LeafState,
+    monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
+    target_time: Timestamp,
+) -> usize {
+    let Some(output) = state.outputs.get(&monitor_id).cloned() else {
+        return 0;
+    };
+
+    let mut affected_clients = Vec::new();
+
+    if state.is_session_locked() {
+        if let Some(lock_surface) = state.lock_surface_for_output(&output) {
+            signal_surface_tree_commit_barriers(
+                lock_surface.wl_surface(),
+                target_time,
+                true,
+                &mut affected_clients,
+            );
+        }
+        if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+            && cursor_surface.alive()
+            && let Some(monitor) = state.core.monitors.get(monitor_id)
+            && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+        {
+            signal_surface_tree_commit_barriers(
+                cursor_surface,
+                target_time,
+                true,
+                &mut affected_clients,
+            );
+        }
+        return flush_cleared_blockers(state, affected_clients);
+    }
+
+    if let Some(layout) = layout {
+        for_each_visible_window(layout, |wid| {
+            if let Some(window) = state.mapped_windows.get(&wid) {
+                signal_window_commit_barriers(window, target_time, true, &mut affected_clients);
+            }
+        });
+    }
+
+    for pending in state.pending_toplevels.values() {
+        signal_surface_tree_commit_barriers(
+            pending.surface.wl_surface(),
+            target_time,
+            true,
+            &mut affected_clients,
+        );
+    }
+
+    if let Some(monitor) = state.core.monitors.get(monitor_id) {
+        let monitor_geometry = monitor.geometry;
+        for x11 in &state.override_redirect_windows {
+            if !x11.alive() || !x11.is_mapped() {
+                continue;
+            }
+            let geo = x11.last_configure();
+            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if !rects_intersect(x11_rect, monitor_geometry) {
+                continue;
+            }
+            if let Some(surface) = x11.wl_surface() {
+                signal_surface_tree_commit_barriers(
+                    &surface,
+                    target_time,
+                    true,
+                    &mut affected_clients,
+                );
+            }
+        }
+    }
+
+    {
+        let is_fullscreen = layout.is_some_and(|l| l.fullscreen.is_some());
+        let map = desktop::layer_map_for_output(&output);
+        for layer in map.layers() {
+            if is_fullscreen && layer.layer() != WlrLayer::Overlay {
+                continue;
+            }
+            signal_surface_tree_commit_barriers(
+                layer.wl_surface(),
+                target_time,
+                true,
+                &mut affected_clients,
+            );
+        }
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+        && let Some(monitor) = state.core.monitors.get(monitor_id)
+        && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+    {
+        signal_surface_tree_commit_barriers(
+            cursor_surface,
+            target_time,
+            true,
+            &mut affected_clients,
+        );
+    }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+        && let Some(monitor) = state.core.monitors.get(monitor_id)
+        && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+    {
+        signal_surface_tree_commit_barriers(
+            &dnd_icon.surface,
+            target_time,
+            true,
+            &mut affected_clients,
+        );
+    }
+
+    for popup in &state.ime_popups {
+        if input_method::resolve_ime_popup_placement(state, popup, monitor_id).is_some() {
+            signal_surface_tree_commit_barriers(
+                popup.wl_surface(),
+                target_time,
+                true,
+                &mut affected_clients,
+            );
+        }
+    }
+
+    flush_cleared_blockers(state, affected_clients)
+}
+
+/// Signal only expired `wp_commit_timing_v1` timers (`CommitTimerBarrierStateUserData`) across
+/// all tracked surface trees without clearing active `wp_fifo_v1` barriers, then invoke
+/// `blocker_cleared` for every affected client.
+///
+/// Used by commit-timing deadline wakeups so timed commits fire precisely on deadline without
+/// prematurely releasing active FIFO barriers before vblank.
+pub fn signal_expired_commit_timers(state: &mut LeafState, target_time: Timestamp) -> usize {
+    let mut affected_clients = Vec::new();
+
+    for window in state.mapped_windows.values() {
+        signal_window_commit_barriers(window, target_time, false, &mut affected_clients);
+    }
+
+    for pending in state.pending_toplevels.values() {
+        signal_surface_tree_commit_barriers(
+            pending.surface.wl_surface(),
+            target_time,
+            false,
+            &mut affected_clients,
+        );
+    }
+
+    for x11 in &state.override_redirect_windows {
+        if x11.alive()
+            && let Some(surface) = x11.wl_surface()
+        {
+            signal_surface_tree_commit_barriers(
+                &surface,
+                target_time,
+                false,
+                &mut affected_clients,
+            );
+        }
+    }
+
+    for output in state.outputs.values() {
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            signal_surface_tree_commit_barriers(
+                lock_surface.wl_surface(),
+                target_time,
+                false,
+                &mut affected_clients,
+            );
+        }
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            signal_surface_tree_commit_barriers(
+                layer.wl_surface(),
+                target_time,
+                false,
+                &mut affected_clients,
+            );
+        }
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+    {
+        signal_surface_tree_commit_barriers(
+            cursor_surface,
+            target_time,
+            false,
+            &mut affected_clients,
+        );
+    }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        signal_surface_tree_commit_barriers(
+            &dnd_icon.surface,
+            target_time,
+            false,
+            &mut affected_clients,
+        );
+    }
+
+    for popup in &state.ime_popups {
+        signal_surface_tree_commit_barriers(
+            popup.wl_surface(),
+            target_time,
+            false,
+            &mut affected_clients,
+        );
+    }
+
+    flush_cleared_blockers(state, affected_clients)
+}
+
+/// Fallback barrier signaling (called on the 1 Hz fallback timer) walking every tracked surface
+/// tree across all windows, pending toplevels, layer surfaces, lock surfaces, override-redirect
+/// windows, and popups so occluded, unviewed, or DPMS-off clients using `wp_fifo_v1` or
+/// `wp_commit_timing_v1` never deadlock.
+///
+/// Windows currently visible on an active scanout monitor (`active_monitors`) while unlocked are
+/// paced by that monitor's vblank loop and keep their `wp_fifo_v1` barriers intact (only expired
+/// commit timers are signaled for them).
+///
+/// Returns the number of clients notified via `blocker_cleared`.
+pub fn signal_fallback_commit_barriers(
+    state: &mut LeafState,
+    active_monitors: &HashSet<MonitorId>,
+    target_time: Timestamp,
+) -> usize {
+    let mut visible_on_active: HashSet<WindowId> = HashSet::new();
+    let is_locked = state.is_session_locked();
+    if !is_locked {
+        for &mid in active_monitors {
+            if let Some(layout) = state.cached_layout(mid) {
+                for_each_visible_window(&layout, |wid| {
+                    visible_on_active.insert(wid);
+                });
+            }
+        }
+    }
+
+    let mut affected_clients = Vec::new();
+
+    for (&wid, window) in &state.mapped_windows {
+        let signal_fifo = !visible_on_active.contains(&wid);
+        signal_window_commit_barriers(window, target_time, signal_fifo, &mut affected_clients);
+    }
+
+    for pending in state.pending_toplevels.values() {
+        signal_surface_tree_commit_barriers(
+            pending.surface.wl_surface(),
+            target_time,
+            true,
+            &mut affected_clients,
+        );
+    }
+
+    for x11 in &state.override_redirect_windows {
+        if x11.alive()
+            && let Some(surface) = x11.wl_surface()
+        {
+            signal_surface_tree_commit_barriers(&surface, target_time, true, &mut affected_clients);
+        }
+    }
+
+    for (&mid, output) in &state.outputs {
+        let monitor_active = active_monitors.contains(&mid);
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            signal_surface_tree_commit_barriers(
+                lock_surface.wl_surface(),
+                target_time,
+                !monitor_active,
+                &mut affected_clients,
+            );
+        }
+        let is_fullscreen = !is_locked
+            && state
+                .cached_layout(mid)
+                .is_some_and(|l| l.fullscreen.is_some());
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            let visible_on_active_output = monitor_active
+                && !is_locked
+                && (!is_fullscreen || layer.layer() == WlrLayer::Overlay);
+            signal_surface_tree_commit_barriers(
+                layer.wl_surface(),
+                target_time,
+                !visible_on_active_output,
+                &mut affected_clients,
+            );
+        }
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+    {
+        signal_surface_tree_commit_barriers(
+            cursor_surface,
+            target_time,
+            active_monitors.is_empty(),
+            &mut affected_clients,
+        );
+    }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        signal_surface_tree_commit_barriers(
+            &dnd_icon.surface,
+            target_time,
+            active_monitors.is_empty(),
+            &mut affected_clients,
+        );
+    }
+
+    for popup in &state.ime_popups {
+        signal_surface_tree_commit_barriers(
+            popup.wl_surface(),
+            target_time,
+            active_monitors.is_empty(),
+            &mut affected_clients,
+        );
+    }
+
+    flush_cleared_blockers(state, affected_clients)
+}
+
+fn collect_surface_tree_deadline(root: &WlSurface, earliest: &mut Option<Timestamp>) {
+    compositor::with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            if let Some(timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>()
+                && let Ok(guard) = timer_state.lock()
+                && let Some(ts) = guard.next_deadline()
+            {
+                *earliest = Some(match *earliest {
+                    Some(cur) => cur.min(ts),
+                    None => ts,
+                });
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
+/// Return the earliest pending `wp_commit_timing_v1` deadline across all tracked surface trees,
+/// or `None` when no commits are waiting on a commit timer.
+#[must_use]
+pub fn next_commit_timer_deadline(state: &LeafState) -> Option<Timestamp> {
+    let mut earliest = None;
+
+    for window in state.mapped_windows.values() {
+        if let Some(surface) = window.wl_surface() {
+            collect_surface_tree_deadline(&surface, &mut earliest);
+            if window.toplevel().is_some() {
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    collect_surface_tree_deadline(popup.wl_surface(), &mut earliest);
+                }
+            }
+        }
+    }
+
+    for pending in state.pending_toplevels.values() {
+        collect_surface_tree_deadline(pending.surface.wl_surface(), &mut earliest);
+    }
+
+    for x11 in &state.override_redirect_windows {
+        if x11.alive()
+            && let Some(surface) = x11.wl_surface()
+        {
+            collect_surface_tree_deadline(&surface, &mut earliest);
+        }
+    }
+
+    for output in state.outputs.values() {
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            collect_surface_tree_deadline(lock_surface.wl_surface(), &mut earliest);
+        }
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            collect_surface_tree_deadline(layer.wl_surface(), &mut earliest);
+        }
+    }
+
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+    {
+        collect_surface_tree_deadline(cursor_surface, &mut earliest);
+    }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        collect_surface_tree_deadline(&dnd_icon.surface, &mut earliest);
+    }
+
+    for popup in &state.ime_popups {
+        collect_surface_tree_deadline(popup.wl_surface(), &mut earliest);
+    }
+
+    earliest
+}
+
+/// Compute how long until the earliest pending `wp_commit_timing_v1` deadline relative to
+/// `state.clock.now()`. Returns `None` if no commit timers are active, or `Some(Duration::ZERO)`
+/// if a deadline is already due.
+#[must_use]
+pub fn commit_timer_timeout(state: &LeafState) -> Option<Duration> {
+    let deadline: Time<Monotonic> = next_commit_timer_deadline(state)?.into();
+    let now = state.clock.now();
+    if deadline <= now {
+        Some(Duration::ZERO)
+    } else {
+        Some(Duration::from(deadline).saturating_sub(Duration::from(now)))
     }
 }

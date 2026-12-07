@@ -33,6 +33,7 @@ use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
+use smithay::reexports::drm::{Device as DrmCapDevice, DriverCapability};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
@@ -86,6 +87,9 @@ pub struct DrmGpu {
     /// Per-surface `zwp_linux_dmabuf_v1` feedback tranches for windows displayed on this GPU's
     /// outputs (strictly anchored on `render_node.dev_id()`, never mismatched `cardN` dev IDs).
     pub surface_dmabuf_feedback: Option<DmabufFeedback>,
+    /// Whether the kernel DRM driver advertises asynchronous page-flip support
+    /// (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` or `DRM_CAP_ASYNC_PAGE_FLIP`).
+    pub async_page_flip_capable: bool,
 }
 
 /// Manages all DRM GPUs, EGL/GBM multi-GPU renderer state, and active CRTC surfaces.
@@ -179,8 +183,16 @@ impl DrmManager {
         let other_names = self.other_gpu_connector_names(node);
         let scanned_connectors =
             disambiguate_connectors(node.minor(), scan_connectors(&drm), &other_names);
+        let atomic_async_flip = drm
+            .get_driver_capability(DriverCapability::AtomicASyncPageFlip)
+            .is_ok_and(|v| v != 0);
+        let legacy_async_flip = drm
+            .get_driver_capability(DriverCapability::ASyncPageFlip)
+            .is_ok_and(|v| v != 0);
+        let async_page_flip_capable = atomic_async_flip || legacy_async_flip;
         info!(
-            "opened DRM device {node} (render_node={render_node:?}, connected_outputs={})",
+            "opened DRM device {node} (render_node={render_node:?}, connected_outputs={}, \
+             async_page_flip={async_page_flip_capable} [atomic={atomic_async_flip}, legacy={legacy_async_flip}])",
             scanned_connectors.len()
         );
 
@@ -196,6 +208,7 @@ impl DrmManager {
             surfaces: HashMap::new(),
             scanned_connectors,
             surface_dmabuf_feedback: None,
+            async_page_flip_capable,
         };
         self.devices.insert(node, gpu);
 
@@ -626,19 +639,28 @@ impl DrmManager {
             }
         }
 
-        // Refresh cached VRR mode unconditionally across all active surfaces (a VRR-only
-        // config reload produces no mode/scale/position `OutputChange`).
+        // Refresh cached VRR mode and opt-in `allow-tearing` setting unconditionally across all
+        // active surfaces (VRR-only or tearing-only config reloads produce no `OutputChange`).
         for (&node, gpu) in &mut self.devices {
             for (&crtc, surface) in &mut gpu.surfaces {
-                let new_vrr = state
+                let output_cfg = state
                     .config
                     .outputs
                     .iter()
-                    .find(|o| o.name == surface.connector_name)
-                    .map_or(VrrMode::Off, |o| o.vrr);
+                    .find(|o| o.name == surface.connector_name);
+                let new_vrr = output_cfg.map_or(VrrMode::Off, |o| o.vrr);
+                let new_allow_tearing = output_cfg.is_some_and(|o| o.allow_tearing);
+                let mut changed = false;
                 if surface.vrr.mode != new_vrr {
                     surface.vrr.mode = new_vrr;
                     surface.vrr.reset_backoff();
+                    changed = true;
+                }
+                if surface.allow_tearing != new_allow_tearing {
+                    surface.allow_tearing = new_allow_tearing;
+                    changed = true;
+                }
+                if changed {
                     match surface.role {
                         OutputSurfaceRole::Independent { monitor_id } => {
                             state.redraw_requested.insert(monitor_id);
@@ -1009,17 +1031,21 @@ impl DrmManager {
         }
 
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
-        let vrr_mode = state
+        let output_cfg = state
             .config
             .outputs
             .iter()
-            .find(|o| o.name == resolved.name)
-            .map_or(VrrMode::Off, |o| o.vrr);
+            .find(|o| o.name == resolved.name);
+        let vrr_mode = output_cfg.map_or(VrrMode::Off, |o| o.vrr);
+        let allow_tearing = output_cfg.is_some_and(|o| o.allow_tearing);
+        let async_page_flip_capable = gpu.async_page_flip_capable;
 
         match &role {
             OutputSurfaceRole::Independent { monitor_id } => {
                 info!(
-                    "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable}, gamma_size={gamma_size})",
+                    "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, \
+                     vrr_capable={vrr_capable}, allow_tearing={allow_tearing}, \
+                     async_flip_capable={async_page_flip_capable}, gamma_size={gamma_size})",
                     resolved.name,
                     resolved.mode.width,
                     resolved.mode.height,
@@ -1062,6 +1088,9 @@ impl DrmManager {
             drm_mode,
             hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
             vrr: VrrPolicy::new(vrr_capable, vrr_mode),
+            allow_tearing,
+            async_page_flip_capable,
+            tearing_eligible: false,
             direct_scanout_active: false,
             dpms_on: true,
         };

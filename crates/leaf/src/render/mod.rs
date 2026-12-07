@@ -50,8 +50,10 @@ use crate::render::geometry::{
 use crate::state::{LeafState, ManagedWindow};
 
 pub use self::frame_callbacks::{
-    has_occluded_or_unviewed_windows, send_fallback_frame_callbacks, send_output_dmabuf_feedback,
-    send_output_frame_callbacks, take_output_presentation_feedback,
+    commit_timer_timeout, has_occluded_or_unviewed_windows, next_commit_timer_deadline,
+    send_fallback_frame_callbacks, send_output_dmabuf_feedback, send_output_frame_callbacks,
+    signal_expired_commit_timers, signal_fallback_commit_barriers, signal_output_commit_barriers,
+    take_output_presentation_feedback,
 };
 pub use self::solid_cache::{BorderEdge, OverlayKind, SolidElementCache, SolidElementKey};
 

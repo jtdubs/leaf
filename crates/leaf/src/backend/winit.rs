@@ -128,13 +128,23 @@ pub fn run_winit(
     let mut last_winit_cursor: Option<(bool, CursorIcon)> = None;
 
     while state.running {
-        let dispatch_timeout = if !state.redraw_requested.is_empty() {
+        let mut dispatch_timeout = if !state.redraw_requested.is_empty() {
             Some(Duration::from_millis(16))
         } else {
             None
         };
+        if let Some(timer_wait) = render::commit_timer_timeout(&state) {
+            dispatch_timeout = Some(match dispatch_timeout {
+                Some(cur) => cur.min(timer_wait),
+                None => timer_wait,
+            });
+        }
         event_loop.dispatch(dispatch_timeout, &mut state)?;
         display.dispatch_clients(&mut state)?;
+        if render::commit_timer_timeout(&state) == Some(Duration::ZERO) {
+            let now = state.clock.now().into();
+            render::signal_expired_commit_timers(&mut state, now);
+        }
         state.flush_ipc_events();
         if state.cursor_config_dirty {
             state.cursor_config_dirty = false;
@@ -210,6 +220,8 @@ pub fn run_winit(
                 layout.as_deref(),
                 start_time.elapsed(),
             );
+            let now = state.clock.now().into();
+            render::signal_output_commit_barriers(&mut state, monitor_id, layout.as_deref(), now);
             state.flush_x11_coalesced_configures();
         }
 

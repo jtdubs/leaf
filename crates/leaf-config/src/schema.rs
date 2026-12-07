@@ -781,6 +781,9 @@ pub struct OutputConfig {
     pub enabled: bool,
     pub transform: OutputTransform,
     pub vrr: VrrMode,
+    /// Opt-in flag permitting tearing (asynchronous page flips) for unoccluded fullscreen
+    /// windows that request `wp_tearing_control_v1::PresentationHint::Async`. Defaults to `false`.
+    pub allow_tearing: bool,
     /// Optional source output connector name to mirror/clone instead of acting as an independent
     /// monitor viewport.
     pub mirror: Option<String>,
@@ -797,6 +800,7 @@ impl OutputConfig {
             enabled: true,
             transform: OutputTransform::Normal,
             vrr: VrrMode::Off,
+            allow_tearing: false,
             mirror: None,
         }
     }

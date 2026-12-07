@@ -1600,3 +1600,33 @@ fn rejects_invalid_xwayland_scale_values() {
         );
     }
 }
+
+#[test]
+fn parses_output_allow_tearing_opt_in() {
+    let kdl = r#"
+        output "DP-1" {
+            allow-tearing #true
+        }
+        output "DP-2" {
+            allow-tearing #false
+        }
+        output "eDP-1" {
+            scale 1.5
+        }
+    "#;
+    let cfg = parse_and_validate("tearing.kdl", kdl).unwrap();
+    assert_eq!(cfg.outputs.len(), 3);
+    assert!(cfg.outputs[0].allow_tearing);
+    assert!(!cfg.outputs[1].allow_tearing);
+    // Default is strictly opt-in (`false`).
+    assert!(!cfg.outputs[2].allow_tearing);
+}
+
+#[test]
+fn rejects_non_boolean_output_allow_tearing() {
+    let errs = expect_validation_errors(r#"output "DP-1" { allow-tearing "yes" }"#);
+    assert!(
+        errs.iter().any(|m| m.contains("boolean")),
+        "expected boolean type error, got {errs:?}"
+    );
+}

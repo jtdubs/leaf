@@ -24,6 +24,7 @@ use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{self, ActiveOutputSnapshot};
+use crate::handlers::tearing;
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::rects_intersect;
 use crate::render::{self, LeafMultiRenderer};
@@ -187,7 +188,8 @@ impl VrrPolicy {
     }
 }
 
-/// Snapshot of an output's fullscreen and occlusion state used to gate direct scanout and VRR.
+/// Snapshot of an output's fullscreen, occlusion, and tearing-hint state used to gate direct
+/// scanout, VRR (`on-demand`), and tearing (`wp_tearing_control_v1`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OutputScanoutState {
     pub session_locked: bool,
@@ -196,6 +198,7 @@ pub struct OutputScanoutState {
     pub has_overlay_layer: bool,
     pub has_override_redirect: bool,
     pub has_fullscreen_popups: bool,
+    pub fullscreen_requests_async_flip: bool,
 }
 
 impl OutputScanoutState {
@@ -212,8 +215,19 @@ impl OutputScanoutState {
             && !self.has_fullscreen_popups
     }
 
+    /// Returns `true` iff tearing (asynchronous page flips) is permitted for this output:
+    /// the output config opted into `allow-tearing`, the output is unlocked with an unoccluded
+    /// fullscreen window, and that fullscreen window's surface tree requested
+    /// `wp_tearing_control_v1::PresentationHint::Async`.
+    #[must_use]
+    pub const fn tearing_allowed(self, output_allow_tearing: bool) -> bool {
+        output_allow_tearing
+            && self.is_unoccluded_fullscreen()
+            && self.fullscreen_requests_async_flip
+    }
+
     /// Inspect live [`LeafState`] for `monitor_id` (fetching cached layout) to determine
-    /// fullscreen direct-scanout and VRR (`on-demand`) eligibility.
+    /// fullscreen direct-scanout, VRR (`on-demand`), and tearing eligibility.
     #[must_use]
     pub fn from_leaf_state(state: &LeafState, monitor_id: MonitorId) -> Self {
         let layout = (!state.is_session_locked())
@@ -223,7 +237,7 @@ impl OutputScanoutState {
     }
 
     /// Inspect live [`LeafState`] and a precomputed [`WorkspaceLayout`] for `monitor_id` to
-    /// determine fullscreen direct-scanout and VRR (`on-demand`) eligibility.
+    /// determine fullscreen direct-scanout, VRR (`on-demand`), and tearing eligibility.
     #[must_use]
     pub fn from_layout(
         state: &LeafState,
@@ -277,6 +291,12 @@ impl OutputScanoutState {
                         .is_some()
                 });
 
+        let fullscreen_requests_async_flip = state
+            .mapped_windows
+            .get(&fs_wid)
+            .and_then(ManagedWindow::wl_surface)
+            .is_some_and(|surface| tearing::surface_tree_requests_async_flip(&surface));
+
         Self {
             session_locked: false,
             has_fullscreen_window: true,
@@ -284,6 +304,7 @@ impl OutputScanoutState {
             has_overlay_layer,
             has_override_redirect,
             has_fullscreen_popups,
+            fullscreen_requests_async_flip,
         }
     }
 }
@@ -415,6 +436,14 @@ pub struct DrmOutputSurface {
     pub hw_cursor: HwCursorPolicy,
     /// DRM Variable Refresh Rate capability, configured mode, and retry backoff policy.
     pub vrr: VrrPolicy,
+    /// Opt-in `output { allow-tearing #true }` setting for this connector.
+    pub allow_tearing: bool,
+    /// Whether the underlying DRM driver advertises `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` /
+    /// `DRM_CAP_ASYNC_PAGE_FLIP`.
+    pub async_page_flip_capable: bool,
+    /// Whether the most recently evaluated frame met all tearing eligibility conditions
+    /// (`allow_tearing && is_unoccluded_fullscreen() && fullscreen_requests_async_flip`).
+    pub tearing_eligible: bool,
     /// Whether the most recently rendered frame used primary-plane direct scanout.
     pub direct_scanout_active: bool,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
@@ -478,6 +507,27 @@ impl DrmOutputSurface {
         }
 
         let scanout_state = OutputScanoutState::from_layout(state, monitor_id, layout.as_deref());
+        let tearing_eligible = scanout_state.tearing_allowed(self.allow_tearing);
+        if tearing_eligible != self.tearing_eligible {
+            self.tearing_eligible = tearing_eligible;
+            if tearing_eligible {
+                // Note: Smithay `cb93115`'s `DrmCompositor` / `FrameFlags` does not yet expose
+                // `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC`, so eligible
+                // frames safely fall back to VSync/VRR scanout until upstream Smithay adds
+                // async-flip submission support.
+                info!(
+                    output = %self.connector_name,
+                    drm_async_capable = self.async_page_flip_capable,
+                    "fullscreen tearing eligible (wp_tearing_control_v1 Async + output allow-tearing); \
+                     falling back to VSync/VRR scanout (Smithay DrmCompositor async-flip flags pending)"
+                );
+            } else {
+                debug!(
+                    output = %self.connector_name,
+                    "fullscreen tearing no longer eligible; using synchronized scanout"
+                );
+            }
+        }
         let vrr_mode = self.vrr.mode;
         let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr.capable, scanout_state);
         if want_vrr != self.compositor.vrr_enabled() {
@@ -640,8 +690,11 @@ impl DrmOutputSurface {
         };
 
         if render_result.is_empty {
-            // No damage to scan out, so no VBlank will fire; deliver pending frame callbacks now.
+            // No damage to scan out, so no VBlank will fire; deliver pending frame callbacks
+            // and signal FIFO / commit-timing barriers now so clients never stall.
             render::send_output_frame_callbacks(state, monitor_id, layout.as_deref(), elapsed);
+            let now = state.clock.now().into();
+            render::signal_output_commit_barriers(state, monitor_id, layout.as_deref(), now);
             state.flush_x11_coalesced_configures();
             return false;
         }
@@ -880,6 +933,8 @@ impl DrmOutputSurface {
                 .then(|| state.cached_layout(monitor_id))
                 .flatten();
             render::send_output_frame_callbacks(state, monitor_id, layout.as_deref(), elapsed);
+            let now = state.clock.now().into();
+            render::signal_output_commit_barriers(state, monitor_id, layout.as_deref(), now);
             state.flush_x11_coalesced_configures();
         }
         needs_redraw
@@ -1122,5 +1177,55 @@ mod tests {
         // Next VBlank with no new commits returns false (no phantom extra render).
         assert!(!vb.on_vblank());
         assert_eq!(vb, VBlankState::Idle);
+    }
+
+    #[test]
+    fn tearing_allowed_policy_enforces_opt_in_fullscreen_and_lock_exclusion() {
+        let eligible = OutputScanoutState {
+            has_fullscreen_window: true,
+            fullscreen_requests_async_flip: true,
+            ..OutputScanoutState::default()
+        };
+
+        // Strictly opt-in: disabled unless output `allow-tearing` is `#true`.
+        assert!(!eligible.tearing_allowed(false));
+        assert!(eligible.tearing_allowed(true));
+
+        // Client must explicitly request `PresentationHint::Async`.
+        let vsync_client = OutputScanoutState {
+            fullscreen_requests_async_flip: false,
+            ..eligible
+        };
+        assert!(!vsync_client.tearing_allowed(true));
+
+        // Session lock and any fullscreen occlusion unconditionally forbid tearing.
+        for blocked in [
+            OutputScanoutState {
+                session_locked: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_fullscreen_window: false,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_above_fullscreen_floating: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_overlay_layer: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_override_redirect: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_fullscreen_popups: true,
+                ..eligible
+            },
+        ] {
+            assert!(!blocked.tearing_allowed(true));
+        }
     }
 }

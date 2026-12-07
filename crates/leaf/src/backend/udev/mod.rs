@@ -210,13 +210,23 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut fallback_topology_dirty = true;
 
     while state.running {
-        let dispatch_timeout = if session_active && !state.redraw_requested.is_empty() {
+        let mut dispatch_timeout = if session_active && !state.redraw_requested.is_empty() {
             Some(Duration::from_millis(16))
         } else {
             None
         };
+        if session_active && let Some(timer_wait) = render::commit_timer_timeout(&state) {
+            dispatch_timeout = Some(match dispatch_timeout {
+                Some(cur) => cur.min(timer_wait),
+                None => timer_wait,
+            });
+        }
         event_loop.dispatch(dispatch_timeout, &mut state)?;
         display.dispatch_clients(&mut state)?;
+        if session_active && render::commit_timer_timeout(&state) == Some(Duration::ZERO) {
+            let now = state.clock.now().into();
+            render::signal_expired_commit_timers(&mut state, now);
+        }
 
         // Drain queued backend events sequentially.
         while let Some(ev) = event_queue.borrow_mut().pop_front() {
@@ -367,6 +377,8 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                             &fallback_output,
                             start_time.elapsed(),
                         );
+                        let now = state.clock.now().into();
+                        render::signal_fallback_commit_barriers(&mut state, &active_monitors, now);
                     }
                 }
             }

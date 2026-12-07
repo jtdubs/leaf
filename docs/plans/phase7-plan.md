@@ -70,7 +70,7 @@ This plan decomposes **Phase 7** of [`docs/roadmap.md`](../roadmap.md) into 6 co
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/phase7-gpu-capture`
 
-- [ ] **Batch 4: Gaming & Frame Pacing (`wp_tearing_control_v1`, `wp_fifo_v1`, `wp_commit_timing_v1`)**
+- [x] **Batch 4: Gaming & Frame Pacing (`wp_tearing_control_v1`, `wp_fifo_v1`, `wp_commit_timing_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`:
       - Add opt-in `allow-tearing` boolean on `output` blocks (default `#false`) so tearing is never enabled unless both compositor config and client explicitly opt in.

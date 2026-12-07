@@ -45,10 +45,12 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
+use smithay::wayland::commit_timing::CommitTimingManagerState;
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
+use smithay::wayland::fifo::FifoManagerState;
 use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
@@ -102,6 +104,7 @@ use crate::handlers::output_management::{OutputManagementState, PendingOutputCon
 use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
+use crate::handlers::tearing::TearingControlManagerState;
 use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
 use crate::input::gestures::GestureState;
@@ -372,6 +375,9 @@ pub struct LeafState {
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub clock: Clock<Monotonic>,
     pub presentation_state: PresentationState,
+    pub fifo_manager_state: FifoManagerState,
+    pub commit_timing_manager_state: CommitTimingManagerState,
+    pub tearing_control_manager_state: TearingControlManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
@@ -596,6 +602,9 @@ impl LeafState {
             RelativePointerManagerState::new::<Self>(&display_handle);
         let clock = Clock::<Monotonic>::new();
         let presentation_state = PresentationState::new::<Self>(&display_handle, clock.id() as u32);
+        let fifo_manager_state = FifoManagerState::new::<Self>(&display_handle);
+        let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&display_handle);
+        let tearing_control_manager_state = TearingControlManagerState::new(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let text_input_manager_state = TextInputManagerState::new::<Self>(&display_handle);
         let input_method_manager_state =
@@ -685,6 +694,9 @@ impl LeafState {
             relative_pointer_manager_state,
             clock,
             presentation_state,
+            fifo_manager_state,
+            commit_timing_manager_state,
+            tearing_control_manager_state,
             xwayland_shell_state,
             text_input_manager_state,
             input_method_manager_state,
