@@ -13,7 +13,7 @@ use leaf_core::{
     Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
     WorkspaceId, WorkspaceLayout,
 };
-use smithay::backend::allocator::dmabuf::AsDmabuf;
+use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
@@ -27,8 +27,8 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::multigpu::MultiRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+use smithay::backend::renderer::multigpu::{MultiRenderer, MultiTexture};
 use smithay::backend::renderer::{
     Bind, Color32F, ImportAll, ImportDma, ImportMem, Offscreen, Renderer,
 };
@@ -236,7 +236,109 @@ pub fn compute_mirror_dest_rect(
     Rectangle::new(Point::from((dst_x, dst_y)), Size::from((dst_w, dst_h)))
 }
 
-/// Render `source_monitor_id`'s scene into an offscreen `GlesTexture` and return a single
+/// Persistent offscreen render target backing a mirrored output.
+pub enum MirrorRenderTarget {
+    /// Same-GPU persistent GL texture (avoids per-frame GBM BO allocation, dmabuf import,
+    /// and CPU `sync.wait()`).
+    GlesTexture(GlesTexture),
+    /// Cross-GPU persistent primary-GPU `Dmabuf` (reallocated only when source geometry changes).
+    Dmabuf(Dmabuf),
+}
+
+/// Per-mirror persistent offscreen render target and damage tracker cached on `DrmOutputSurface`.
+///
+/// Reallocated only when the mirrored source monitor, physical size, scale, or GPU route changes,
+/// allowing incremental `age = 1` damage tracking across frames.
+pub struct MirrorRenderCache {
+    source_monitor: MonitorId,
+    source_phys: Size<i32, Physical>,
+    source_scale_bits: u64,
+    tracker: OutputDamageTracker,
+    target: MirrorRenderTarget,
+    has_rendered: bool,
+    last_render_had_damage: bool,
+}
+
+impl MirrorRenderCache {
+    #[must_use]
+    fn new(
+        source_monitor: MonitorId,
+        source_phys: Size<i32, Physical>,
+        source_scale: f64,
+        target: MirrorRenderTarget,
+    ) -> Self {
+        Self {
+            source_monitor,
+            source_phys,
+            source_scale_bits: source_scale.to_bits(),
+            tracker: OutputDamageTracker::new(
+                source_phys,
+                Scale::from(source_scale),
+                Transform::Normal,
+            ),
+            target,
+            has_rendered: false,
+            last_render_had_damage: false,
+        }
+    }
+
+    /// Returns `true` if this cache matches the requested source monitor, size, scale, and target kind.
+    #[must_use]
+    pub fn matches(
+        &self,
+        source_monitor: MonitorId,
+        source_phys: Size<i32, Physical>,
+        source_scale: f64,
+        want_gles_texture: bool,
+    ) -> bool {
+        self.source_monitor == source_monitor
+            && self.source_phys == source_phys
+            && self.source_scale_bits == source_scale.to_bits()
+            && self.is_gles_texture() == want_gles_texture
+    }
+
+    /// Return the source [`MonitorId`] currently cached.
+    #[must_use]
+    pub const fn source_monitor(&self) -> MonitorId {
+        self.source_monitor
+    }
+
+    /// Return the cached source physical size.
+    #[must_use]
+    pub const fn source_phys(&self) -> Size<i32, Physical> {
+        self.source_phys
+    }
+
+    /// Return whether at least one frame has been rendered into the cached target (`age = 1` eligible).
+    #[must_use]
+    pub const fn has_rendered(&self) -> bool {
+        self.has_rendered
+    }
+
+    /// Return whether the most recent offscreen render produced non-empty damage.
+    #[must_use]
+    pub const fn last_render_had_damage(&self) -> bool {
+        self.last_render_had_damage
+    }
+
+    /// Return `true` if backed by a same-GPU [`GlesTexture`], `false` if backed by a cross-GPU [`Dmabuf`].
+    #[must_use]
+    pub const fn is_gles_texture(&self) -> bool {
+        matches!(self.target, MirrorRenderTarget::GlesTexture(_))
+    }
+
+    /// Return the underlying OpenGL texture ID when backed by a [`GlesTexture`].
+    #[must_use]
+    pub fn gles_tex_id(&self) -> Option<u32> {
+        match &self.target {
+            MirrorRenderTarget::GlesTexture(tex) => Some(tex.tex_id()),
+            MirrorRenderTarget::Dmabuf(_) => None,
+        }
+    }
+}
+
+/// Render `source_monitor_id`'s scene into a persistent offscreen `GlesTexture` (cached in
+/// `cache` with an [`OutputDamageTracker`] for `age = 1` incremental damage) and return a single
 /// aspect-ratio-preserving [`LeafRenderElement::Texture`] sized to fit `mirror_phys_size`
 /// (with symmetric black letterbox/pillarbox bars provided by the mirror output's opaque black
 /// clear color).
@@ -250,14 +352,18 @@ pub fn assemble_mirror_output_elements(
     source_monitor_id: MonitorId,
     mirror_phys_size: Size<i32, Physical>,
     cursor_cache: &mut CursorThemeCache,
+    cache: &mut Option<MirrorRenderCache>,
 ) -> Vec<LeafRenderElement<GlesRenderer>> {
     let Some(source_output) = state.outputs.get(&source_monitor_id).cloned() else {
+        *cache = None;
         return Vec::new();
     };
 
     // Security invariant: when session-locked without a lock surface (including LockedClientDied),
-    // return no elements so the mirror output clears to 100% solid opaque black immediately.
+    // drop any cached desktop framebuffer and return no elements so the mirror output clears to
+    // 100% solid opaque black immediately.
     if state.is_session_locked() && state.lock_surface_for_output(&source_output).is_none() {
+        *cache = None;
         return Vec::new();
     }
 
@@ -288,32 +394,64 @@ pub fn assemble_mirror_output_elements(
         output_clear_color(&state.config.general, fullscreen_black)
     };
 
-    let buf_size: Size<i32, Buffer> = Size::from((source_phys.w, source_phys.h));
-    let mut texture: GlesTexture = match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
-        Ok(tex) => tex,
-        Err(err) => {
-            warn!("mirror offscreen texture allocation failed: {err}");
-            return Vec::new();
-        }
-    };
-
+    if !cache
+        .as_ref()
+        .is_some_and(|c| c.matches(source_monitor_id, source_phys, source_scale, true))
     {
-        let mut fb = match renderer.bind(&mut texture) {
-            Ok(fb) => fb,
+        let buf_size: Size<i32, Buffer> = Size::from((source_phys.w, source_phys.h));
+        let texture: GlesTexture = match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
+            Ok(tex) => tex,
             Err(err) => {
-                warn!("mirror offscreen texture bind failed: {err}");
+                warn!("mirror offscreen texture allocation failed: {err}");
+                *cache = None;
                 return Vec::new();
             }
         };
-        let mut tracker =
-            OutputDamageTracker::new(source_phys, Scale::from(source_scale), Transform::Normal);
-        if let Err(err) =
-            tracker.render_output(renderer, &mut fb, 0, &source_elements, source_clear)
-        {
-            warn!("mirror offscreen render_output failed: {err}");
-            return Vec::new();
-        }
+        *cache = Some(MirrorRenderCache::new(
+            source_monitor_id,
+            source_phys,
+            source_scale,
+            MirrorRenderTarget::GlesTexture(texture),
+        ));
     }
+
+    let texture = {
+        let entry = cache
+            .as_mut()
+            .expect("mirror render cache must be initialized");
+        let age = usize::from(entry.has_rendered);
+        let MirrorRenderTarget::GlesTexture(ref mut tex) = entry.target else {
+            unreachable!("GlesRenderer mirror cache must hold GlesTexture");
+        };
+        let render_ok = match renderer.bind(tex) {
+            Ok(mut fb) => match entry.tracker.render_output(
+                renderer,
+                &mut fb,
+                age,
+                &source_elements,
+                source_clear,
+            ) {
+                Ok(res) => {
+                    entry.has_rendered = true;
+                    entry.last_render_had_damage = res.damage.is_some();
+                    true
+                }
+                Err(err) => {
+                    warn!("mirror offscreen render_output failed: {err}");
+                    false
+                }
+            },
+            Err(err) => {
+                warn!("mirror offscreen texture bind failed: {err}");
+                false
+            }
+        };
+        render_ok.then(|| tex.clone())
+    };
+    let Some(texture) = texture else {
+        *cache = None;
+        return Vec::new();
+    };
 
     let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
     // `OutputDamageTracker` renders into the `GlesTexture` FBO in OpenGL bottom-up coordinates,
@@ -338,31 +476,42 @@ pub type LeafMultiRenderer<'render, 'target> = MultiRenderer<
     GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
 >;
 
-/// Render `source_monitor_id`'s scene into a primary-GPU offscreen `Dmabuf` (allocated via
-/// `primary_allocator`, bound on the primary `GlesRenderer` via `Bind<Dmabuf>`), and import it
-/// into `renderer` (`MultiRenderer`) via `ImportDma::import_dmabuf` to produce a `MultiTexture`
-/// compatible with `DrmCompositor::render_frame` on any target GPU (including cross-GPU
-/// secondary outputs).
+/// Render `source_monitor_id`'s scene into a persistent per-mirror offscreen target cached in
+/// `cache` and return a single aspect-ratio-preserving [`LeafRenderElement::Texture`] sized to
+/// fit `mirror_phys_size`:
+/// - **Same-GPU** (`renderer.target_as_ref().is_none()`): renders into a persistent `GlesTexture`
+///   with `age = 1` incremental damage and wraps it via [`MultiTexture::from_native_texture`],
+///   eliminating per-frame GBM BO allocation, `Dmabuf` export/import, and blocking CPU `sync.wait()`.
+/// - **Cross-GPU** (`renderer.target_as_ref().is_some()`): renders into a persistent primary-GPU
+///   `Dmabuf` (allocated via `primary_allocator` only when source size/scale changes) with
+///   `age = 1` incremental damage, waits on the sync fence only when new damage was rendered, and
+///   imports it into `renderer` via `ImportDma::import_dmabuf`.
 ///
 /// **Session-Lock Security**: Matches [`assemble_mirror_output_elements`] — when
-/// `state.is_session_locked()` is `true` and the source output has no lock surface, returns an
-/// empty element list so the mirror output clears to 100% solid opaque black immediately.
+/// `state.is_session_locked()` is `true` and the source output has no lock surface, clears
+/// `cache` and returns an empty element list so the mirror output clears to 100% solid opaque
+/// black immediately.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
     renderer: &mut LeafMultiRenderer<'a, 'b>,
-    primary_allocator: &mut GbmAllocator<DrmDeviceFd>,
+    primary_allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
     primary_render_node: DrmNode,
     state: &mut LeafState,
     source_monitor_id: MonitorId,
     mirror_phys_size: Size<i32, Physical>,
     cursor_cache: &mut CursorThemeCache,
+    cache: &mut Option<MirrorRenderCache>,
 ) -> Vec<LeafRenderElement<LeafMultiRenderer<'a, 'b>>> {
     let Some(source_output) = state.outputs.get(&source_monitor_id).cloned() else {
+        *cache = None;
         return Vec::new();
     };
 
     // Security invariant: when session-locked without a lock surface (including LockedClientDied),
-    // return no elements so the mirror output clears to 100% solid opaque black immediately.
+    // drop any cached desktop framebuffer and return no elements so the mirror output clears to
+    // 100% solid opaque black immediately.
     if state.is_session_locked() && state.lock_surface_for_output(&source_output).is_none() {
+        *cache = None;
         return Vec::new();
     }
 
@@ -386,101 +535,212 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
         output_clear_color(&state.config.general, fullscreen_black)
     };
 
-    let render_modifiers: Vec<Modifier> = renderer
-        .as_mut()
-        .egl_context()
-        .dmabuf_render_formats()
-        .iter()
-        .filter(|fmt| fmt.code == Fourcc::Abgr8888)
-        .map(|fmt| fmt.modifier)
-        .collect();
-    let fallback_modifiers = [Modifier::Linear, Modifier::Invalid];
-    let preferred_modifiers = if render_modifiers.is_empty() {
-        fallback_modifiers.as_slice()
-    } else {
-        render_modifiers.as_slice()
-    };
+    let same_gpu = renderer.target_as_ref().is_none();
 
-    let width = source_phys.w as u32;
-    let height = source_phys.h as u32;
-    let bo = match primary_allocator.create_buffer(
-        width,
-        height,
-        Fourcc::Abgr8888,
-        preferred_modifiers,
-    ) {
-        Ok(bo) => bo,
-        Err(first_err) => {
-            match primary_allocator.create_buffer(
-                width,
-                height,
-                Fourcc::Abgr8888,
-                &fallback_modifiers,
-            ) {
-                Ok(bo) => bo,
-                Err(fallback_err) => {
-                    warn!(
-                        "mirror offscreen Dmabuf allocation failed ({first_err}; linear fallback: {fallback_err})"
-                    );
+    if !cache
+        .as_ref()
+        .is_some_and(|c| c.matches(source_monitor_id, source_phys, source_scale, same_gpu))
+    {
+        let target = if same_gpu {
+            let buf_size: Size<i32, Buffer> = Size::from((source_phys.w, source_phys.h));
+            let primary_gles = renderer.as_mut();
+            match primary_gles.create_buffer(Fourcc::Abgr8888, buf_size) {
+                Ok(tex) => MirrorRenderTarget::GlesTexture(tex),
+                Err(err) => {
+                    warn!("same-GPU mirror offscreen texture allocation failed: {err}");
+                    *cache = None;
                     return Vec::new();
                 }
             }
-        }
-    };
-
-    let mut dmabuf = match bo.export() {
-        Ok(dmabuf) => dmabuf,
-        Err(err) => {
-            warn!("mirror offscreen Dmabuf export failed: {err}");
-            return Vec::new();
-        }
-    };
-    // Tag the exported Dmabuf with `primary_render_node` (`renderDN`) rather than `cardN` so
-    // `MultiRenderer::import_dmabuf` matches the primary render node registered in `GpuManager`.
-    dmabuf.set_node(primary_render_node);
-
-    {
-        let primary_gles = renderer.as_mut();
-        let source_elements = assemble_output_elements_with_cursor(
-            primary_gles,
-            state,
-            source_monitor_id,
-            layout.as_deref(),
-            cursor_cache,
-        );
-        let mut fb = match primary_gles.bind(&mut dmabuf) {
-            Ok(fb) => fb,
-            Err(err) => {
-                warn!("mirror offscreen Dmabuf bind failed: {err}");
+        } else {
+            let Some(allocator) = primary_allocator else {
+                warn!("cross-GPU mirror rendering skipped: primary GPU GBM allocator unavailable");
+                *cache = None;
                 return Vec::new();
-            }
-        };
-        let mut tracker =
-            OutputDamageTracker::new(source_phys, Scale::from(source_scale), Transform::Normal);
-        match tracker.render_output(primary_gles, &mut fb, 0, &source_elements, source_clear) {
-            Ok(res) => {
-                drop(fb);
-                if let Err(err) = res.sync.wait() {
-                    warn!("mirror offscreen Dmabuf sync wait interrupted: {err}");
+            };
+            let render_modifiers: Vec<Modifier> = renderer
+                .as_mut()
+                .egl_context()
+                .dmabuf_render_formats()
+                .iter()
+                .filter(|fmt| fmt.code == Fourcc::Abgr8888)
+                .map(|fmt| fmt.modifier)
+                .collect();
+            let fallback_modifiers = [Modifier::Linear, Modifier::Invalid];
+            let preferred_modifiers = if render_modifiers.is_empty() {
+                fallback_modifiers.as_slice()
+            } else {
+                render_modifiers.as_slice()
+            };
+
+            let width = source_phys.w as u32;
+            let height = source_phys.h as u32;
+            let bo = match allocator.create_buffer(
+                width,
+                height,
+                Fourcc::Abgr8888,
+                preferred_modifiers,
+            ) {
+                Ok(bo) => bo,
+                Err(first_err) => {
+                    match allocator.create_buffer(
+                        width,
+                        height,
+                        Fourcc::Abgr8888,
+                        &fallback_modifiers,
+                    ) {
+                        Ok(bo) => bo,
+                        Err(fallback_err) => {
+                            warn!(
+                                "cross-GPU mirror offscreen Dmabuf allocation failed ({first_err}; linear fallback: {fallback_err})"
+                            );
+                            *cache = None;
+                            return Vec::new();
+                        }
+                    }
                 }
-            }
-            Err(err) => {
-                warn!("mirror offscreen Dmabuf render_output failed: {err}");
-                return Vec::new();
-            }
-        }
+            };
+
+            let dmabuf = match bo.export() {
+                Ok(dmabuf) => dmabuf,
+                Err(err) => {
+                    warn!("cross-GPU mirror offscreen Dmabuf export failed: {err}");
+                    *cache = None;
+                    return Vec::new();
+                }
+            };
+            // Tag the exported Dmabuf with `primary_render_node` (`renderDN`) rather than `cardN`
+            // so `MultiRenderer::import_dmabuf` matches the primary render node in `GpuManager`.
+            dmabuf.set_node(primary_render_node);
+            MirrorRenderTarget::Dmabuf(dmabuf)
+        };
+
+        *cache = Some(MirrorRenderCache::new(
+            source_monitor_id,
+            source_phys,
+            source_scale,
+            target,
+        ));
     }
 
-    let texture = match renderer.import_dmabuf(&dmabuf, None) {
-        Ok(tex) => tex,
-        Err(err) => {
-            warn!("mirror offscreen Dmabuf import into MultiRenderer failed: {err}");
-            return Vec::new();
+    let texture = {
+        let entry = cache
+            .as_mut()
+            .expect("mirror render cache must be initialized");
+        let age = usize::from(entry.has_rendered);
+
+        match &mut entry.target {
+            MirrorRenderTarget::GlesTexture(tex) => {
+                let primary_gles = renderer.as_mut();
+                let source_elements = assemble_output_elements_with_cursor(
+                    primary_gles,
+                    state,
+                    source_monitor_id,
+                    layout.as_deref(),
+                    cursor_cache,
+                );
+                let render_ok = match primary_gles.bind(tex) {
+                    Ok(mut fb) => match entry.tracker.render_output(
+                        primary_gles,
+                        &mut fb,
+                        age,
+                        &source_elements,
+                        source_clear,
+                    ) {
+                        Ok(res) => {
+                            entry.has_rendered = true;
+                            entry.last_render_had_damage = res.damage.is_some();
+                            true
+                        }
+                        Err(err) => {
+                            warn!("same-GPU mirror offscreen render_output failed: {err}");
+                            false
+                        }
+                    },
+                    Err(err) => {
+                        warn!("same-GPU mirror offscreen texture bind failed: {err}");
+                        false
+                    }
+                };
+                if render_ok {
+                    let ctx_id = primary_gles.context_id();
+                    let wrapped = MultiTexture::from_native_texture::<
+                        GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
+                    >(&ctx_id, tex.clone());
+                    if wrapped.is_none() {
+                        warn!("failed to wrap persistent mirror GlesTexture into MultiTexture");
+                    }
+                    wrapped
+                } else {
+                    None
+                }
+            }
+            MirrorRenderTarget::Dmabuf(dmabuf) => {
+                let render_ok = {
+                    let primary_gles = renderer.as_mut();
+                    let source_elements = assemble_output_elements_with_cursor(
+                        primary_gles,
+                        state,
+                        source_monitor_id,
+                        layout.as_deref(),
+                        cursor_cache,
+                    );
+                    match primary_gles.bind(dmabuf) {
+                        Ok(mut fb) => match entry.tracker.render_output(
+                            primary_gles,
+                            &mut fb,
+                            age,
+                            &source_elements,
+                            source_clear,
+                        ) {
+                            Ok(res) => {
+                                drop(fb);
+                                let had_damage = res.damage.is_some();
+                                entry.has_rendered = true;
+                                entry.last_render_had_damage = had_damage;
+                                if had_damage && let Err(err) = res.sync.wait() {
+                                    warn!(
+                                        "cross-GPU mirror offscreen Dmabuf sync wait interrupted: {err}"
+                                    );
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "cross-GPU mirror offscreen Dmabuf render_output failed: {err}"
+                                );
+                                false
+                            }
+                        },
+                        Err(err) => {
+                            warn!("cross-GPU mirror offscreen Dmabuf bind failed: {err}");
+                            false
+                        }
+                    }
+                };
+                if render_ok {
+                    match renderer.import_dmabuf(dmabuf, None) {
+                        Ok(tex) => Some(tex),
+                        Err(err) => {
+                            warn!(
+                                "cross-GPU mirror offscreen Dmabuf import into MultiRenderer failed: {err}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
         }
+    };
+    let Some(texture) = texture else {
+        *cache = None;
+        return Vec::new();
     };
 
     let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
-    // `OutputDamageTracker` renders into the bound Dmabuf FBO in OpenGL bottom-up coordinates,
+    // `OutputDamageTracker` renders into the bound FBO in OpenGL bottom-up coordinates,
     // so `Transform::Flipped180` samples the mirrored texture upright.
     let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
     let elem = TextureRenderElement::from_texture_buffer(

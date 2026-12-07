@@ -1090,6 +1090,34 @@ impl LeafState {
         }
     }
 
+    /// Reconcile `wp_linux_drm_syncobj_manager_v1` explicit synchronization against the current
+    /// primary DRM device (`None` when all GPUs have been removed).
+    ///
+    /// Updates the existing [`DrmSyncobjState`] in place when the new primary supports
+    /// `syncobj_eventfd`, initializes it if absent, or removes the Wayland global cleanly without
+    /// leaking when the new primary lacks `syncobj_eventfd` or no GPUs remain.
+    pub fn reconcile_drm_syncobj_device(&mut self, import_device: Option<DrmDeviceFd>) {
+        match import_device {
+            Some(fd) if drm_syncobj::supports_syncobj_eventfd(&fd) => {
+                if let Some(ref mut syncobj) = self.drm_syncobj_state {
+                    syncobj.update_device(fd);
+                    info!("updated wp_linux_drm_syncobj_manager_v1 import device");
+                } else {
+                    self.init_drm_syncobj_global(fd);
+                }
+            }
+            _ => {
+                if let Some(old) = self.drm_syncobj_state.take() {
+                    let global = old.into_global();
+                    self.display_handle.remove_global::<Self>(global);
+                    info!(
+                        "removed wp_linux_drm_syncobj_manager_v1 global (no syncobj_eventfd-capable primary GPU)"
+                    );
+                }
+            }
+        }
+    }
+
     /// Request a redraw for the monitor hosting `wid`, skipping the redraw when `wid` is
     /// currently occluded by a fullscreen or monocle window on its workspace.
     pub fn request_window_redraw(&mut self, wid: WindowId) {

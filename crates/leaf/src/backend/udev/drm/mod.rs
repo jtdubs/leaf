@@ -47,11 +47,12 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
-    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, VBlankState, VrrPolicy,
+    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, RenderQueueOutcome,
+    VBlankState, VrrPolicy,
 };
 use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
-use crate::state::LeafState;
+use crate::state::{LeafState, SessionLockState};
 
 pub use self::connector::{ScannedConnector, drm_mode_to_connector_mode};
 
@@ -72,6 +73,27 @@ const SUPPORTED_COLOR_FORMATS: &[Fourcc] = &[
     Fourcc::Argb8888,
     Fourcc::Abgr8888,
 ];
+
+/// Compact tag of [`SessionLockState`] used to detect lock transitions (including
+/// `Locked -> LockedClientDied`) and force mirror CRTC redraws immediately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SessionLockTag {
+    #[default]
+    Unlocked,
+    Locked,
+    LockedClientDied,
+}
+
+impl SessionLockTag {
+    #[must_use]
+    const fn from_state(lock: &SessionLockState) -> Self {
+        match lock {
+            SessionLockState::Unlocked => Self::Unlocked,
+            SessionLockState::Locked { .. } => Self::Locked,
+            SessionLockState::LockedClientDied => Self::LockedClientDied,
+        }
+    }
+}
 
 /// Per-GPU DRM + GBM + scanout state.
 pub struct DrmGpu {
@@ -103,6 +125,7 @@ pub struct DrmManager {
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
     pub mirror_redraw_pending: HashSet<(DrmNode, crtc::Handle)>,
+    last_session_lock: SessionLockTag,
     redraw_scratch: Vec<MonitorId>,
     mirror_redraw_scratch: Vec<(DrmNode, crtc::Handle)>,
 }
@@ -121,6 +144,7 @@ impl DrmManager {
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
             mirror_redraw_pending: HashSet::new(),
+            last_session_lock: SessionLockTag::Unlocked,
             redraw_scratch: Vec::new(),
             mirror_redraw_scratch: Vec::new(),
         })
@@ -196,7 +220,8 @@ impl DrmManager {
             scanned_connectors.len()
         );
 
-        let syncobj_fd = drm.device_fd().clone();
+        let old_primary_gpu = self.primary_gpu;
+        let had_primary_device = self.devices.contains_key(&old_primary_gpu);
         let gpu = DrmGpu {
             node,
             render_node,
@@ -214,10 +239,14 @@ impl DrmManager {
 
         self.reelect_primary_gpu("device add");
 
-        // Advertise `wp_linux_drm_syncobj_manager_v1` (explicit sync) when supported by the
-        // primary DRM device.
-        if node == self.primary_gpu || state.drm_syncobj_state.is_none() {
-            state.init_drm_syncobj_global(syncobj_fd);
+        // Reconcile `wp_linux_drm_syncobj_manager_v1` (explicit sync) against the elected
+        // primary DRM device without leaking globals if the primary changes.
+        if self.primary_gpu != old_primary_gpu || !had_primary_device {
+            let primary_fd = self
+                .devices
+                .get(&self.primary_gpu)
+                .map(|g| g.drm.device_fd().clone());
+            state.reconcile_drm_syncobj_device(primary_fd);
         }
 
         // Initialize or refresh `zwp_linux_dmabuf_v1` default + per-GPU surface feedback.
@@ -474,8 +503,18 @@ impl DrmManager {
             self.gpus.as_mut().remove_node(&rn);
         }
 
+        let old_primary_gpu = self.primary_gpu;
         let old_primary_rn = self.primary_render_node;
         self.reelect_primary_gpu("device remove");
+
+        if node == old_primary_gpu || self.primary_gpu != old_primary_gpu || self.devices.is_empty()
+        {
+            let primary_fd = self
+                .devices
+                .get(&self.primary_gpu)
+                .map(|g| g.drm.device_fd().clone());
+            state.reconcile_drm_syncobj_device(primary_fd);
+        }
 
         if self.primary_render_node != old_primary_rn {
             // Any surviving render-less DRM devices had their `DrmCompositor`s backed by the
@@ -795,8 +834,11 @@ impl DrmManager {
                 state.redraw_requested.insert(monitor_id);
             }
             OutputSurfaceRole::Mirror { source_name } => {
-                if let Some(ref new_source) = resolved.mirror_of {
+                if let Some(ref new_source) = resolved.mirror_of
+                    && *source_name != *new_source
+                {
                     *source_name = new_source.clone();
+                    surface.mirror_cache = None;
                 }
                 surface
                     .compositor
@@ -1086,6 +1128,7 @@ impl DrmManager {
                 mirror_of: resolved.mirror_of.clone(),
             },
             drm_mode,
+            mirror_cache: None,
             hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
             vrr: VrrPolicy::new(vrr_capable, vrr_mode),
             allow_tearing,
@@ -1119,6 +1162,7 @@ impl DrmManager {
                         );
                     }
                     surface.vblank_state.reset();
+                    surface.mirror_cache = None;
                     surface.dpms_on = false;
                 } else {
                     info!("setting DPMS On for output '{}'", surface.connector_name);
@@ -1131,6 +1175,7 @@ impl DrmManager {
                     }
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
+                    surface.mirror_cache = None;
                     match surface.role {
                         OutputSurfaceRole::Independent { monitor_id } => {
                             state.mark_gamma_dirty(monitor_id);
@@ -1199,8 +1244,8 @@ impl DrmManager {
     }
 
     /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
-    /// reset compositor state/buffers, re-scan connectors, re-apply active gamma LUTs, and
-    /// schedule full redraws.
+    /// reset compositor state/buffers, re-scan connectors, mark active gamma LUTs dirty for
+    /// post-redraw upload, and schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
         for (&node, gpu) in &mut self.devices {
@@ -1217,6 +1262,7 @@ impl DrmManager {
                 }
                 surface.compositor.reset_buffers();
                 surface.vblank_state.reset();
+                surface.mirror_cache = None;
                 surface.hw_cursor.reset();
                 surface.vrr.reset_backoff();
                 if surface.dpms_on {
@@ -1251,8 +1297,9 @@ impl DrmManager {
 
         state.output_config_dirty = false;
         self.reconcile_outputs(state);
+        // Mark active LUTs dirty so the post-`flush_redraws` pass in `run_udev` uploads them
+        // once CRTCs have committed their post-VT-switch modeset.
         state.gamma_control_state.mark_active_luts_dirty();
-        self.reconcile_gamma(state);
         for (&node, gpu) in &self.devices {
             for (&crtc, surface) in &gpu.surfaces {
                 if !surface.dpms_on {
@@ -1366,28 +1413,43 @@ impl DrmManager {
         }
     }
 
+    /// Enqueue all active (DPMS-On) mirror CRTCs cloning `source_monitor_id` into
+    /// `self.mirror_redraw_pending`.
+    fn enqueue_mirrors_for_monitor(&mut self, source_monitor_id: MonitorId, state: &LeafState) {
+        let Some(source_name) = state.outputs.get(&source_monitor_id).map(|o| o.name()) else {
+            return;
+        };
+        for (&m_node, gpu) in &self.devices {
+            for (&m_crtc, surf) in &gpu.surfaces {
+                if surf.dpms_on && surf.mirror_source() == Some(source_name.as_str()) {
+                    self.mirror_redraw_pending.insert((m_node, m_crtc));
+                }
+            }
+        }
+    }
+
     /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
     /// CRTCs `RedrawPending` so their independent vblank triggers the follow-up frame).
-    /// Damage on a source monitor automatically propagates redraw requests to all active
-    /// mirror CRTCs cloning it.
+    /// Mirror CRTCs are only enqueued when their source monitor actually rendered non-empty
+    /// damage or when session-lock state transitions.
     pub fn flush_redraws(&mut self, state: &mut LeafState, elapsed: Duration) {
+        let lock_tag = SessionLockTag::from_state(&state.session_lock);
+        if lock_tag != self.last_session_lock {
+            self.last_session_lock = lock_tag;
+            for (&m_node, gpu) in &self.devices {
+                for (&m_crtc, surf) in &gpu.surfaces {
+                    if surf.dpms_on && surf.mirror_source().is_some() {
+                        self.mirror_redraw_pending.insert((m_node, m_crtc));
+                    }
+                }
+            }
+        }
+
         if !state.redraw_requested.is_empty() {
             self.redraw_scratch.clear();
             self.redraw_scratch.extend(state.redraw_requested.drain());
             for idx in 0..self.redraw_scratch.len() {
                 let mid = self.redraw_scratch[idx];
-
-                // Propagate damage from this source monitor to any active mirror CRTCs cloning it.
-                if let Some(source_name) = state.outputs.get(&mid).map(|o| o.name()) {
-                    for (&m_node, gpu) in &self.devices {
-                        for (&m_crtc, surf) in &gpu.surfaces {
-                            if surf.mirror_source() == Some(source_name.as_str()) {
-                                self.mirror_redraw_pending.insert((m_node, m_crtc));
-                            }
-                        }
-                    }
-                }
-
                 let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
                     continue;
                 };
@@ -1452,7 +1514,14 @@ impl DrmManager {
                 primary_render_node,
             } => primary_render_node,
         };
-        let mut primary_allocator = self.allocator_for_render_node(primary_rn);
+        let is_mirror = self
+            .devices
+            .get(&node)
+            .and_then(|gpu| gpu.surfaces.get(&crtc))
+            .is_some_and(|surface| matches!(surface.role, OutputSurfaceRole::Mirror { .. }));
+        let mut primary_allocator = is_mirror
+            .then(|| self.allocator_for_render_node(primary_rn))
+            .flatten();
 
         let mut renderer = match route {
             GpuRenderRoute::PrimarySingle { render_node } => {
@@ -1493,10 +1562,13 @@ impl DrmManager {
             },
         };
 
+        let mut rendered_source_monitor = None;
+        let mut retry_target = None;
+
         if let Some(gpu) = self.devices.get_mut(&node) {
             let surface_feedback = gpu.surface_dmabuf_feedback.as_ref();
-            if let Some(surface) = gpu.surfaces.get_mut(&crtc)
-                && surface.render_and_queue(
+            if let Some(surface) = gpu.surfaces.get_mut(&crtc) {
+                let outcome = surface.render_and_queue(
                     &mut renderer,
                     primary_allocator.as_mut(),
                     primary_rn,
@@ -1504,16 +1576,39 @@ impl DrmManager {
                     state,
                     &mut self.cursor_cache,
                     elapsed,
-                )
-                && let Some(monitor_id) = surface.monitor_id()
-            {
-                self.damaged_monitors.insert(monitor_id);
+                );
+                match outcome {
+                    RenderQueueOutcome::Queued => {
+                        if let Some(monitor_id) = surface.monitor_id() {
+                            self.damaged_monitors.insert(monitor_id);
+                            rendered_source_monitor = Some(monitor_id);
+                        }
+                    }
+                    RenderQueueOutcome::RetryNeeded => {
+                        retry_target = Some(surface.monitor_id());
+                    }
+                    RenderQueueOutcome::Skipped => {}
+                }
+            }
+        }
+
+        if let Some(mid) = rendered_source_monitor {
+            self.enqueue_mirrors_for_monitor(mid, state);
+        }
+        if let Some(target) = retry_target {
+            match target {
+                Some(monitor_id) => {
+                    state.redraw_requested.insert(monitor_id);
+                }
+                None => {
+                    self.mirror_redraw_pending.insert((node, crtc));
+                }
             }
         }
     }
 
     /// Service any queued `zwlr_screencopy_frame_v1`, `ext_image_copy_capture_frame_v1`, and
-    /// `zwlr_export_dmabuf_frame_v1` requests using the GPU renderer / GBM allocator.
+    /// `zwlr_export_dmabuf_frame_v1` requests using the primary GPU renderer / GBM allocator.
     pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
         state
             .pending_screencopies
@@ -1541,20 +1636,16 @@ impl DrmManager {
                     continue;
                 }
 
-                let render_node = self
-                    .monitor_to_crtc
-                    .get(&mid)
-                    .and_then(|(node, _)| self.devices.get(node))
-                    .and_then(|gpu| gpu.render_node)
-                    .or(self.primary_render_node);
-
-                let Some(render_node) = render_node else {
-                    warn!("no render node available for screencopy; failing queued frames");
+                // Always service `zwlr_screencopy` on `primary_render_node` (matching
+                // `ext_image_copy_capture_v1`) so secondary-GPU monitors can import primary-GPU
+                // tiled client textures cleanly.
+                let Some(primary_rn) = self.primary_render_node else {
+                    warn!("no primary render node available for screencopy; failing queued frames");
                     screencopy::fail_pending_screencopies(state, mid);
                     continue;
                 };
-                let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
-                    warn!("failed to acquire renderer for screencopy on {render_node}");
+                let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn) else {
+                    warn!("failed to acquire primary renderer for screencopy on {primary_rn}");
                     screencopy::fail_pending_screencopies(state, mid);
                     continue;
                 };
@@ -1602,25 +1693,23 @@ impl DrmManager {
                 .collect();
 
             for mid in monitor_ids {
-                let render_node = self
-                    .monitor_to_crtc
-                    .get(&mid)
-                    .and_then(|(node, _)| self.devices.get(node))
-                    .and_then(|gpu| gpu.render_node)
-                    .or(self.primary_render_node);
-
-                let Some(render_node) = render_node else {
-                    warn!("no render node available for export-dmabuf; cancelling queued frames");
+                // Always service `zwlr_export_dmabuf` on `primary_render_node` using the primary
+                // allocator (matching `ext_image_copy_capture_v1`) so secondary-GPU monitors can
+                // import primary-GPU tiled client textures cleanly.
+                let Some(primary_rn) = self.primary_render_node else {
+                    warn!(
+                        "no primary render node available for export-dmabuf; cancelling queued frames"
+                    );
                     export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Permanent);
                     continue;
                 };
-                let Some(mut allocator) = self.allocator_for_render_node(render_node) else {
-                    warn!("no GBM allocator available for export-dmabuf on {render_node}");
+                let Some(mut allocator) = self.allocator_for_render_node(primary_rn) else {
+                    warn!("no primary GBM allocator available for export-dmabuf on {primary_rn}");
                     export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Permanent);
                     continue;
                 };
-                let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
-                    warn!("failed to acquire renderer for export-dmabuf on {render_node}");
+                let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn) else {
+                    warn!("failed to acquire primary renderer for export-dmabuf on {primary_rn}");
                     export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Temporary);
                     continue;
                 };
@@ -1628,7 +1717,7 @@ impl DrmManager {
                     state,
                     renderer.as_mut(),
                     &mut allocator,
-                    render_node,
+                    primary_rn,
                     &mut self.cursor_cache,
                     mid,
                     elapsed,

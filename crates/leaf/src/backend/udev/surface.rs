@@ -27,7 +27,7 @@ use crate::backend::output_config::{self, ActiveOutputSnapshot};
 use crate::handlers::{input_method, tearing};
 use crate::render::cursor::{self, CursorThemeCache};
 use crate::render::geometry::rects_intersect;
-use crate::render::{self, LeafMultiRenderer};
+use crate::render::{self, LeafMultiRenderer, MirrorRenderCache};
 use crate::state::{LeafState, ManagedWindow};
 
 /// Consecutive hardware cursor plane failures tolerated before disabling HW cursor scanout.
@@ -434,6 +434,29 @@ pub enum OutputSurfaceRole {
     Mirror { source_name: String },
 }
 
+/// Outcome of [`DrmOutputSurface::render_and_queue`] for both independent and mirrored CRTCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderQueueOutcome {
+    /// Non-empty output damage was rendered and queued to DRM.
+    Queued,
+    /// No frame was queued (empty damage, non-retryable render error, or `AlreadySwapped`).
+    Skipped,
+    /// `queue_frame` failed with a retryable error (`TemporaryFailure` or `ContextLost`);
+    /// the caller should re-enqueue this CRTC for a retry on the next redraw pass.
+    RetryNeeded,
+}
+
+/// Classify a `DrmCompositor::queue_frame` [`SwapBuffersError`] into a [`RenderQueueOutcome`]
+/// and whether the caller must reset DRM/EGL compositor state (`ContextLost`).
+#[must_use]
+pub fn classify_queue_frame_error(err: &SwapBuffersError) -> (RenderQueueOutcome, bool) {
+    match err {
+        SwapBuffersError::TemporaryFailure(_) => (RenderQueueOutcome::RetryNeeded, false),
+        SwapBuffersError::ContextLost(_) => (RenderQueueOutcome::RetryNeeded, true),
+        SwapBuffersError::AlreadySwapped => (RenderQueueOutcome::Skipped, false),
+    }
+}
+
 /// Active per-CRTC scanout surface and scheduling metadata.
 pub struct DrmOutputSurface {
     pub connector: connector::Handle,
@@ -446,6 +469,9 @@ pub struct DrmOutputSurface {
     pub vblank_state: VBlankState,
     pub snapshot: ActiveOutputSnapshot,
     pub drm_mode: DrmMode,
+    /// Persistent per-mirror offscreen render target and damage tracker (`None` for independent
+    /// outputs or before first mirror frame / after invalidation).
+    pub mirror_cache: Option<MirrorRenderCache>,
     /// Hardware cursor plane scanout resilience policy.
     pub hw_cursor: HwCursorPolicy,
     /// DRM Variable Refresh Rate capability, configured mode, and retry backoff policy.
@@ -485,8 +511,7 @@ impl DrmOutputSurface {
 
     /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for this CRTC
     /// and queue a DRM page-flip if the frame produced damage.
-    ///
-    /// Returns `true` when the frame produced non-empty output damage.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_and_queue(
         &mut self,
         renderer: &mut LeafMultiRenderer<'_, '_>,
@@ -496,7 +521,7 @@ impl DrmOutputSurface {
         state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
-    ) -> bool {
+    ) -> RenderQueueOutcome {
         let monitor_id = match &self.role {
             OutputSurfaceRole::Independent { monitor_id } => *monitor_id,
             OutputSurfaceRole::Mirror { source_name } => {
@@ -650,7 +675,7 @@ impl DrmOutputSurface {
                                     output = %self.connector_name,
                                     "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
                                 );
-                                return false;
+                                return RenderQueueOutcome::Skipped;
                             }
                         }
                     }
@@ -659,7 +684,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "DrmCompositor::render_frame failed after GL compositing fallback: {gl_err}"
                         );
-                        return false;
+                        return RenderQueueOutcome::Skipped;
                     }
                 }
             }
@@ -690,7 +715,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
                         );
-                        return false;
+                        return RenderQueueOutcome::Skipped;
                     }
                 }
             }
@@ -699,7 +724,7 @@ impl DrmOutputSurface {
                     output = %self.connector_name,
                     "DrmCompositor::render_frame failed: {err}"
                 );
-                return false;
+                return RenderQueueOutcome::Skipped;
             }
         };
 
@@ -710,7 +735,7 @@ impl DrmOutputSurface {
             let now = state.clock.now().into();
             render::signal_output_commit_barriers(state, monitor_id, layout.as_deref(), now);
             state.flush_x11_coalesced_configures();
-            return false;
+            return RenderQueueOutcome::Skipped;
         }
 
         let scanned_out = matches!(
@@ -748,45 +773,46 @@ impl DrmOutputSurface {
         match self.compositor.queue_frame(feedback) {
             Ok(()) => {
                 self.vblank_state.on_frame_queued();
-                true
+                RenderQueueOutcome::Queued
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);
-                match swap_err {
+                let (outcome, needs_reset) = classify_queue_frame_error(&swap_err);
+                match &swap_err {
                     SwapBuffersError::TemporaryFailure(inner) => {
                         debug!(
                             output = %self.connector_name,
                             "temporary queue_frame failure (e.g. VT switch / EBUSY): {inner}"
                         );
-                        state.redraw_requested.insert(monitor_id);
                     }
                     SwapBuffersError::ContextLost(inner) => {
                         error!(
                             output = %self.connector_name,
                             "DRM/EGL context lost during queue_frame: {inner}"
                         );
-                        if let Err(reset_err) = self.compositor.reset_state() {
-                            warn!(
-                                output = %self.connector_name,
-                                "DrmCompositor::reset_state after ContextLost failed: {reset_err}"
-                            );
-                        }
-                        self.compositor.reset_buffers();
-                        self.vblank_state.reset();
-                        state.redraw_requested.insert(monitor_id);
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "frame already swapped");
                     }
                 }
-                false
+                if needs_reset {
+                    if let Err(reset_err) = self.compositor.reset_state() {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                        );
+                    }
+                    self.compositor.reset_buffers();
+                    self.vblank_state.reset();
+                }
+                outcome
             }
         }
     }
 
     /// Render a mirrored/cloned CRTC by scaling `source_name`'s scene into this CRTC's physical
     /// mode with aspect-ratio-preserving letterboxing/pillarboxing (and full session-lock parity),
-    /// using the cross-GPU-safe offscreen `Dmabuf` + `MultiRenderer` pipeline.
+    /// using the persistent offscreen `MirrorRenderCache` + `MultiRenderer` pipeline.
     fn render_and_queue_mirror(
         &mut self,
         renderer: &mut LeafMultiRenderer<'_, '_>,
@@ -795,7 +821,7 @@ impl DrmOutputSurface {
         state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         source_name: &str,
-    ) -> bool {
+    ) -> RenderQueueOutcome {
         let mode_size = (
             self.snapshot.mode.width.max(1),
             self.snapshot.mode.height.max(1),
@@ -803,27 +829,21 @@ impl DrmOutputSurface {
         let oriented = output_config::transformed_physical_size(mode_size, self.snapshot.transform);
         let mirror_phys: Size<i32, Physical> = Size::from((oriented.0.max(1), oriented.1.max(1)));
 
-        let elements = match (state.monitor_id_by_name(source_name), primary_allocator) {
-            (Some(source_mid), Some(allocator)) => {
-                render::assemble_mirror_output_elements_multigpu(
-                    renderer,
-                    allocator,
-                    primary_render_node,
-                    state,
-                    source_mid,
-                    mirror_phys,
-                    cursor_cache,
-                )
-            }
-            (Some(_), None) => {
-                warn!(
-                    output = %self.connector_name,
-                    source = %source_name,
-                    "mirror rendering skipped: primary GPU GBM allocator unavailable"
-                );
+        let elements = match state.monitor_id_by_name(source_name) {
+            Some(source_mid) => render::assemble_mirror_output_elements_multigpu(
+                renderer,
+                primary_allocator,
+                primary_render_node,
+                state,
+                source_mid,
+                mirror_phys,
+                cursor_cache,
+                &mut self.mirror_cache,
+            ),
+            None => {
+                self.mirror_cache = None;
                 Vec::new()
             }
-            (None, _) => Vec::new(),
         };
 
         let clear_color = Color32F::new(0.0, 0.0, 0.0, 1.0);
@@ -840,12 +860,12 @@ impl DrmOutputSurface {
                     source = %source_name,
                     "mirror DrmCompositor::render_frame failed: {err}"
                 );
-                return false;
+                return RenderQueueOutcome::Skipped;
             }
         };
 
         if render_result.is_empty {
-            return false;
+            return RenderQueueOutcome::Skipped;
         }
 
         if render_result.needs_sync()
@@ -861,11 +881,12 @@ impl DrmOutputSurface {
         match self.compositor.queue_frame(None) {
             Ok(()) => {
                 self.vblank_state.on_frame_queued();
-                true
+                RenderQueueOutcome::Queued
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);
-                match swap_err {
+                let (outcome, needs_reset) = classify_queue_frame_error(&swap_err);
+                match &swap_err {
                     SwapBuffersError::TemporaryFailure(inner) => {
                         debug!(
                             output = %self.connector_name,
@@ -877,20 +898,23 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "DRM/EGL context lost during mirror queue_frame: {inner}"
                         );
-                        if let Err(reset_err) = self.compositor.reset_state() {
-                            warn!(
-                                output = %self.connector_name,
-                                "mirror DrmCompositor::reset_state after ContextLost failed: {reset_err}"
-                            );
-                        }
-                        self.compositor.reset_buffers();
-                        self.vblank_state.reset();
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "mirror frame already swapped");
                     }
                 }
-                false
+                if needs_reset {
+                    if let Err(reset_err) = self.compositor.reset_state() {
+                        warn!(
+                            output = %self.connector_name,
+                            "mirror DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                        );
+                    }
+                    self.compositor.reset_buffers();
+                    self.vblank_state.reset();
+                    self.mirror_cache = None;
+                }
+                outcome
             }
         }
     }
@@ -1257,5 +1281,47 @@ mod tests {
         ] {
             assert!(!blocked.tearing_allowed(true));
         }
+    }
+
+    #[test]
+    fn queue_frame_error_retry_semantics_for_independent_and_mirror_crtcs() {
+        use std::io;
+
+        let temp_err = SwapBuffersError::TemporaryFailure(Box::new(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "EBUSY",
+        )));
+        assert_eq!(
+            classify_queue_frame_error(&temp_err),
+            (RenderQueueOutcome::RetryNeeded, false)
+        );
+
+        let lost_err = SwapBuffersError::ContextLost(Box::new(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "EGL_CONTEXT_LOST",
+        )));
+        assert_eq!(
+            classify_queue_frame_error(&lost_err),
+            (RenderQueueOutcome::RetryNeeded, true)
+        );
+
+        assert_eq!(
+            classify_queue_frame_error(&SwapBuffersError::AlreadySwapped),
+            (RenderQueueOutcome::Skipped, false)
+        );
+
+        // Verify OutputSurfaceRole keeps clean value-type derives and mirror retry routing.
+        let mirror_role = OutputSurfaceRole::Mirror {
+            source_name: "eDP-1".to_string(),
+        };
+        assert_eq!(mirror_role.clone(), mirror_role);
+        let mut mirror_redraw_pending: HashSet<&str> = HashSet::new();
+        for err in [&temp_err, &lost_err] {
+            let (outcome, _) = classify_queue_frame_error(err);
+            if outcome == RenderQueueOutcome::RetryNeeded {
+                mirror_redraw_pending.insert("HDMI-A-1");
+            }
+        }
+        assert!(mirror_redraw_pending.contains("HDMI-A-1"));
     }
 }

@@ -103,7 +103,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/audit-b5-render-pacing`
 
-- [ ] **Batch 6: DRM Gamma, Mirroring & Multi-GPU Capture Hardening**
+- [x] **Batch 6: DRM Gamma, Mirroring & Multi-GPU Capture Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/mod.rs`
     - `crates/leaf/src/backend/udev/drm/mod.rs`

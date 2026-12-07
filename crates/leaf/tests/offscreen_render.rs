@@ -4024,20 +4024,22 @@ fn ime_popup_renders_at_cursor_offset_clamps_to_output_and_hides_on_dismiss_or_l
     );
 }
 
-fn render_mirror_output_to_rgba(
+fn render_mirror_output_to_rgba_cached(
     renderer: &mut GlesRenderer,
     comp: &mut HeadlessCompositor,
     source_mid: leaf_core::MonitorId,
     mirror_size: (i32, i32),
+    cursor_cache: &mut CursorThemeCache,
+    cache: &mut Option<render::MirrorRenderCache>,
 ) -> FramebufferImage {
     let mirror_phys: Size<i32, Physical> = Size::from(mirror_size);
-    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
     let elements = render::assemble_mirror_output_elements(
         renderer,
         comp.state_mut(),
         source_mid,
         mirror_phys,
-        &mut cursor_cache,
+        cursor_cache,
+        cache,
     );
 
     let buf_size: Size<i32, Buffer> = Size::from(mirror_size);
@@ -4070,6 +4072,24 @@ fn render_mirror_output_to_rgba(
         height: mirror_size.1 as u32,
         rgba,
     }
+}
+
+fn render_mirror_output_to_rgba(
+    renderer: &mut GlesRenderer,
+    comp: &mut HeadlessCompositor,
+    source_mid: leaf_core::MonitorId,
+    mirror_size: (i32, i32),
+) -> FramebufferImage {
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
+    let mut cache = None;
+    render_mirror_output_to_rgba_cached(
+        renderer,
+        comp,
+        source_mid,
+        mirror_size,
+        &mut cursor_cache,
+        &mut cache,
+    )
 }
 
 #[test]
@@ -4457,5 +4477,205 @@ fn session_lock_suppresses_unlocked_client_cursor_surface_and_allows_lock_client
     assert_eq!(
         locker.data.frame_done_count, 1,
         "cursor surface must NOT receive frame callbacks in LockedClientDied"
+    );
+}
+
+#[test]
+fn offscreen_persistent_mirror_cache_incremental_damage_resize_and_lock_transition() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.theme.border_width = 0;
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let source_mid = comp.add_output("eDP-1", (300, 200), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.queue.handle();
+    let compositor = client.data.compositor.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let shm = client.data.shm.clone().unwrap();
+
+    let wl_surf = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&wl_surf, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    // Frame 1: solid red window -> allocates cache and renders full age=0 damage.
+    let (_pool1, buf1) = create_shm_buffer_fn(&shm, &qh, 300, 200, |_, _| [220, 10, 10, 255]);
+    wl_surf.attach(Some(&buf1), 0, 0);
+    wl_surf.damage_buffer(0, 0, 300, 200);
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
+    let mut cache: Option<render::MirrorRenderCache> = None;
+    let img1 = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (300, 200),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_rgb_near(img1.pixel(150, 100), [220, 10, 10], 3, "frame 1 red");
+    let first_entry = cache.as_ref().expect("mirror cache must be populated");
+    assert!(first_entry.is_gles_texture());
+    assert!(first_entry.has_rendered());
+    assert!(
+        first_entry.last_render_had_damage(),
+        "initial age=0 mirror render must report damage"
+    );
+    let initial_tex_id = first_entry.gles_tex_id().expect("GlesTexture tex_id");
+    assert_eq!(first_entry.source_phys(), Size::from((300, 200)));
+
+    // Frame 2: no scene changes -> reuses exact same GlesTexture with age=1 and zero damage.
+    let img2 = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (300, 200),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_rgb_near(
+        img2.pixel(150, 100),
+        [220, 10, 10],
+        3,
+        "frame 2 preserves red",
+    );
+    let second_entry = cache.as_ref().expect("mirror cache must remain populated");
+    assert_eq!(
+        second_entry.gles_tex_id(),
+        Some(initial_tex_id),
+        "persistent mirror cache must reuse the same GlesTexture across unchanged frames"
+    );
+    assert!(
+        !second_entry.last_render_had_damage(),
+        "unchanged age=1 mirror render must report zero damage"
+    );
+
+    // Frame 3: client commits a blue buffer -> reuses same GlesTexture with age=1 incremental damage.
+    let (_pool2, buf2) = create_shm_buffer_fn(&shm, &qh, 300, 200, |_, _| [10, 10, 220, 255]);
+    wl_surf.attach(Some(&buf2), 0, 0);
+    wl_surf.damage_buffer(0, 0, 300, 200);
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let img3 = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (300, 200),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_rgb_near(
+        img3.pixel(150, 100),
+        [10, 10, 220],
+        3,
+        "frame 3 updates to blue",
+    );
+    let third_entry = cache.as_ref().expect("mirror cache must remain populated");
+    assert_eq!(
+        third_entry.gles_tex_id(),
+        Some(initial_tex_id),
+        "persistent mirror cache must reuse the same GlesTexture on damaged frames"
+    );
+    assert!(
+        third_entry.last_render_had_damage(),
+        "client commit must produce incremental damage in mirror cache"
+    );
+
+    // Source resize (300x200 -> 320x240): cache must invalidate and reallocate for the new size.
+    comp.state_mut().update_output_geometry(
+        source_mid,
+        (320, 240),
+        60_000,
+        1.0,
+        (0, 0),
+        Transform::Normal,
+    );
+    let (_pool3, buf3) = create_shm_buffer_fn(&shm, &qh, 320, 240, |_, _| [10, 200, 10, 255]);
+    wl_surf.attach(Some(&buf3), 0, 0);
+    wl_surf.damage_buffer(0, 0, 320, 240);
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let img_resized = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (320, 240),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_rgb_near(
+        img_resized.pixel(160, 120),
+        [10, 200, 10],
+        3,
+        "resized mirror must display green window",
+    );
+    let resized_entry = cache
+        .as_ref()
+        .expect("mirror cache must reallocate after resize");
+    assert_eq!(resized_entry.source_phys(), Size::from((320, 240)));
+    assert!(
+        resized_entry.last_render_had_damage(),
+        "reallocated cache must perform a full age=0 render with damage"
+    );
+
+    // Session-lock transition without lock surface -> drops cache immediately and clears to black.
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let locker_qh = locker.queue.handle();
+    let lock = lock_mgr.lock(&locker_qh, ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let img_locked_blank = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (320, 240),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert!(
+        cache.is_none(),
+        "mirror cache must be dropped when session-locked without a lock surface"
+    );
+    assert_rgb_near(
+        img_locked_blank.pixel(160, 120),
+        [0, 0, 0],
+        1,
+        "locked mirror without lock surface must be opaque black",
+    );
+
+    // Unlocking restores desktop rendering with a fresh cache entry.
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+    let img_unlocked = render_mirror_output_to_rgba_cached(
+        &mut renderer,
+        &mut comp,
+        source_mid,
+        (320, 240),
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_rgb_near(
+        img_unlocked.pixel(160, 120),
+        [10, 200, 10],
+        3,
+        "unlocked mirror must restore green desktop window",
+    );
+    assert!(
+        cache
+            .as_ref()
+            .is_some_and(render::MirrorRenderCache::last_render_had_damage),
+        "first frame after unlock must perform fresh age=0 render"
     );
 }

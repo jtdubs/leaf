@@ -212,7 +212,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut fallback_topology_dirty = true;
 
     while state.running {
-        let mut dispatch_timeout = if session_active && !state.redraw_requested.is_empty() {
+        let mut dispatch_timeout = if session_active
+            && (!state.redraw_requested.is_empty() || !drm_manager.mirror_redraw_pending.is_empty())
+        {
             Some(Duration::from_millis(16))
         } else {
             None
@@ -446,17 +448,18 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             fallback_topology_dirty = true;
         }
 
-        // Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates.
-        if session_active && state.has_dirty_gamma() {
-            drm_manager.reconcile_gamma(&mut state);
-        }
-
         state.flush_ipc_events();
         drm_manager.process_dmabuf_imports(&mut state);
 
         if session_active {
             let elapsed = start_time.elapsed();
             drm_manager.flush_redraws(&mut state, elapsed);
+            // Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates after
+            // `flush_redraws` so newly enabled / DPMS-On / VT-activated CRTCs have an active
+            // modeset committed before `drmModeCrtcSetGamma` is invoked.
+            if state.has_dirty_gamma() {
+                drm_manager.reconcile_gamma(&mut state);
+            }
             drm_manager.process_pending_screencopies(&mut state, elapsed);
         }
 
