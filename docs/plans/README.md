@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(No active work plans)* | — | — |
+| [perf-standards-audit.md](perf-standards-audit.md) | Performance, Latency & Standards Compliance Audit (4 Batches) | Audit Report |
