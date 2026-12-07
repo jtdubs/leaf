@@ -14,7 +14,7 @@ This plan decomposes **Phase 7** of [`docs/roadmap.md`](../roadmap.md) into 6 co
 
 ## Batches
 
-- [ ] **Batch 1: Hybrid & Multi-GPU Rendering (`MultiRenderer`, Cross-GPU Dmabuf & Hotplug)**
+- [x] **Batch 1: Hybrid & Multi-GPU Rendering (`MultiRenderer`, Cross-GPU Dmabuf & Hotplug)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/render/mod.rs`: Keep `assemble_output_elements*` generic over `R: Renderer + ImportAll + ImportMem` and add a cross-GPU-safe mirror rendering pipeline for `MultiRenderer`: render the source output into an offscreen `Dmabuf` (allocated on `primary_render_node` via `GbmAllocator`, bound via `Bind<Dmabuf>`) and import it into `MultiRenderer` via `ImportDma::import_dmabuf` (producing a `MultiTexture` compatible with `TextureBuffer::from_texture` and `DrmCompositor::render_frame` on the target GPU), removing the `renderer.as_mut()` escape hatch in `surface.rs` while retaining the `Offscreen<GlesTexture>` path for `GlesRenderer`-only tests.
     - `crates/leaf/src/backend/udev/drm/mod.rs` & `crates/leaf/src/backend/udev/surface.rs`:

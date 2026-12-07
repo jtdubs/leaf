@@ -10,9 +10,6 @@ use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneE
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
 use smithay::backend::renderer::Color32F;
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::multigpu::MultiRenderer;
-use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -21,14 +18,15 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::utils::{Monotonic, Physical, Size, Time};
+use smithay::wayland::dmabuf::DmabufFeedback;
 use smithay::wayland::presentation::Refresh;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{self, ActiveOutputSnapshot};
-use crate::render;
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::rects_intersect;
+use crate::render::{self, LeafMultiRenderer};
 use crate::state::{LeafState, ManagedWindow};
 
 /// Consecutive hardware cursor plane failures tolerated before disabling HW cursor scanout.
@@ -448,12 +446,10 @@ impl DrmOutputSurface {
     /// Returns `true` when the frame produced non-empty output damage.
     pub fn render_and_queue(
         &mut self,
-        renderer: &mut MultiRenderer<
-            '_,
-            '_,
-            GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
-            GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
-        >,
+        renderer: &mut LeafMultiRenderer<'_, '_>,
+        primary_allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
+        primary_render_node: DrmNode,
+        surface_dmabuf_feedback: Option<&DmabufFeedback>,
         state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
@@ -463,7 +459,9 @@ impl DrmOutputSurface {
             OutputSurfaceRole::Mirror { source_name } => {
                 let source_name = source_name.clone();
                 return self.render_and_queue_mirror(
-                    renderer.as_mut(),
+                    renderer,
+                    primary_allocator,
+                    primary_render_node,
                     state,
                     cursor_cache,
                     &source_name,
@@ -474,6 +472,10 @@ impl DrmOutputSurface {
         let layout = (!state.is_session_locked())
             .then(|| state.cached_layout(monitor_id))
             .flatten();
+
+        if let Some(feedback) = surface_dmabuf_feedback {
+            render::send_output_dmabuf_feedback(state, monitor_id, layout.as_deref(), feedback);
+        }
 
         let scanout_state = OutputScanoutState::from_layout(state, monitor_id, layout.as_deref());
         let vrr_mode = self.vrr.mode;
@@ -716,10 +718,13 @@ impl DrmOutputSurface {
     }
 
     /// Render a mirrored/cloned CRTC by scaling `source_name`'s scene into this CRTC's physical
-    /// mode with aspect-ratio-preserving letterboxing/pillarboxing (and full session-lock parity).
+    /// mode with aspect-ratio-preserving letterboxing/pillarboxing (and full session-lock parity),
+    /// using the cross-GPU-safe offscreen `Dmabuf` + `MultiRenderer` pipeline.
     fn render_and_queue_mirror(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut LeafMultiRenderer<'_, '_>,
+        primary_allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
+        primary_render_node: DrmNode,
         state: &mut LeafState,
         cursor_cache: &mut CursorThemeCache,
         source_name: &str,
@@ -731,15 +736,27 @@ impl DrmOutputSurface {
         let oriented = output_config::transformed_physical_size(mode_size, self.snapshot.transform);
         let mirror_phys: Size<i32, Physical> = Size::from((oriented.0.max(1), oriented.1.max(1)));
 
-        let elements = match state.monitor_id_by_name(source_name) {
-            Some(source_mid) => render::assemble_mirror_output_elements(
-                renderer,
-                state,
-                source_mid,
-                mirror_phys,
-                cursor_cache,
-            ),
-            None => Vec::new(),
+        let elements = match (state.monitor_id_by_name(source_name), primary_allocator) {
+            (Some(source_mid), Some(allocator)) => {
+                render::assemble_mirror_output_elements_multigpu(
+                    renderer,
+                    allocator,
+                    primary_render_node,
+                    state,
+                    source_mid,
+                    mirror_phys,
+                    cursor_cache,
+                )
+            }
+            (Some(_), None) => {
+                warn!(
+                    output = %self.connector_name,
+                    source = %source_name,
+                    "mirror rendering skipped: primary GPU GBM allocator unavailable"
+                );
+                Vec::new()
+            }
+            (None, _) => Vec::new(),
         };
 
         let clear_color = Color32F::new(0.0, 0.0, 0.0, 1.0);

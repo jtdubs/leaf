@@ -2,6 +2,7 @@
 //! `zwp_linux_dmabuf_v1` feedback tranches, and live multi-output reconciliation.
 
 mod connector;
+pub mod multigpu;
 mod output_mgmt;
 
 use std::cell::RefCell;
@@ -33,10 +34,9 @@ use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
-use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{DeviceFd, Scale};
-use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::DmabufFeedback;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{
@@ -55,6 +55,10 @@ pub use self::connector::{ScannedConnector, drm_mode_to_connector_mode};
 use self::connector::{
     assign_crtcs_with_reserved, disambiguate_connectors, find_matching_drm_mode, scan_connectors,
     select_free_crtc,
+};
+use self::multigpu::{
+    GpuRenderRoute, build_dmabuf_feedback_spec, dmabuf_import_node_order, elect_primary_gpu,
+    prime_linear_fallback_formats, select_gpu_render_route,
 };
 
 /// Preferred scanout color formats in priority order (opaque formats first so primary-plane
@@ -77,6 +81,9 @@ pub struct DrmGpu {
     pub notifier_token: RegistrationToken,
     pub surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
     pub scanned_connectors: HashMap<String, ScannedConnector>,
+    /// Per-surface `zwp_linux_dmabuf_v1` feedback tranches for windows displayed on this GPU's
+    /// outputs (strictly anchored on `render_node.dev_id()`, never mismatched `cardN` dev IDs).
+    pub surface_dmabuf_feedback: Option<DmabufFeedback>,
 }
 
 /// Manages all DRM GPUs, EGL/GBM multi-GPU renderer state, and active CRTC surfaces.
@@ -186,14 +193,11 @@ impl DrmManager {
             notifier_token,
             surfaces: HashMap::new(),
             scanned_connectors,
+            surface_dmabuf_feedback: None,
         };
         self.devices.insert(node, gpu);
 
-        if let Some(rn) = render_node
-            && (node == self.primary_gpu || self.primary_render_node.is_none())
-        {
-            self.primary_render_node = Some(rn);
-        }
+        self.reelect_primary_gpu("device add");
 
         // Advertise `wp_linux_drm_syncobj_manager_v1` (explicit sync) when supported by the
         // primary DRM device.
@@ -201,78 +205,181 @@ impl DrmManager {
             state.init_drm_syncobj_global(syncobj_fd);
         }
 
-        // Initialize `zwp_linux_dmabuf_v1` feedback once a render-capable GPU is available.
-        if !self.dmabuf_initialized {
-            let preferred_render_node = render_node
-                .or(self.primary_render_node)
-                .unwrap_or(self.primary_gpu);
-            if self.init_dmabuf_feedback(node, preferred_render_node, state) {
-                self.dmabuf_initialized = true;
-            }
-        }
+        // Initialize or refresh `zwp_linux_dmabuf_v1` default + per-GPU surface feedback.
+        self.refresh_dmabuf_feedback(state);
 
         self.reconcile_outputs(state);
         Ok(())
     }
 
-    /// Advertise `zwp_linux_dmabuf_v1` with scanout + render tranches for the primary GPU
-    /// and bind `wl_display` for EGL hardware-accelerated clients.
-    fn init_dmabuf_feedback(
-        &mut self,
-        drm_node: DrmNode,
-        render_node: DrmNode,
-        state: &mut LeafState,
-    ) -> bool {
-        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
-            return false;
-        };
+    /// Deterministically elect `primary_gpu` and `primary_render_node` from currently attached
+    /// devices via [`elect_primary_gpu`].
+    fn reelect_primary_gpu(&mut self, reason: &str) {
+        let attached: Vec<(DrmNode, Option<DrmNode>)> = self
+            .devices
+            .iter()
+            .map(|(&n, gpu)| (n, gpu.render_node))
+            .collect();
+        let old_primary_gpu = self.primary_gpu;
+        let old_primary_rn = self.primary_render_node;
 
-        match renderer.bind_wl_display(&state.display_handle) {
-            Ok(()) => info!("bound EGL wl_display for hardware-accelerated clients"),
-            Err(err) => debug!("EGL wl_display binding unavailable (non-fatal): {err}"),
+        match elect_primary_gpu(self.primary_gpu, &attached) {
+            Some((next_gpu, next_rn)) => {
+                self.primary_gpu = next_gpu;
+                self.primary_render_node = next_rn;
+            }
+            None => {
+                self.primary_render_node = None;
+            }
         }
 
-        let render_formats = renderer.dmabuf_formats();
+        if self.primary_gpu != old_primary_gpu || self.primary_render_node != old_primary_rn {
+            info!(
+                reason,
+                primary_gpu = %self.primary_gpu,
+                primary_render_node = ?self.primary_render_node,
+                "updated primary GPU election"
+            );
+        }
+    }
 
-        // Restrict the scanout preference tranche to formats that the EGL renderer can also
-        // sample, ensuring a safe composited fallback if direct scanout is rejected.
-        let scanout_formats: Option<FormatSet> = self.devices.get(&drm_node).and_then(|gpu| {
+    /// Clone the [`GbmAllocator`] belonging to the DRM device that owns `render_node` (falling
+    /// back to `primary_gpu`'s allocator if available).
+    fn allocator_for_render_node(&self, render_node: DrmNode) -> Option<GbmAllocator<DrmDeviceFd>> {
+        if let Some(gpu) = self.devices.get(&self.primary_gpu)
+            && gpu.render_node == Some(render_node)
+        {
+            return Some(gpu.allocator.clone());
+        }
+        self.devices
+            .values()
+            .find(|gpu| gpu.render_node == Some(render_node))
+            .or_else(|| self.devices.get(&self.primary_gpu))
+            .map(|gpu| gpu.allocator.clone())
+    }
+
+    /// Query the primary-plane scanout formats for `drm_node` intersected with `render_formats`,
+    /// ensuring a safe composited fallback if direct scanout is rejected.
+    fn gpu_scanout_formats(
+        &self,
+        drm_node: DrmNode,
+        render_formats: &FormatSet,
+    ) -> Option<FormatSet> {
+        self.devices.get(&drm_node).and_then(|gpu| {
             let crtc = gpu.drm.crtcs().first().copied()?;
             let planes = gpu.drm.planes(&crtc).ok()?;
             let primary = planes.primary.first()?;
             let intersected: FormatSet = primary
                 .formats
-                .intersection(&render_formats)
+                .intersection(render_formats)
                 .copied()
                 .collect();
             intersected.iter().next().is_some().then_some(intersected)
-        });
+        })
+    }
 
-        // Anchor both `main_device` and the scanout preference tranche on `render_node.dev_id()`
-        // (same physical GPU). Advertising the primary `cardN` dev_t in a tranche while
-        // `main_device` is `renderDN` triggers a `wl_array_release` double-free bug in NVIDIA's
-        // `libnvidia-egl-wayland2.so.1` when it discards non-matching target_device tranches.
-        let mut builder = DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats);
-        if let Some(scanout) = scanout_formats {
-            builder = builder.add_preference_tranche(
-                render_node.dev_id(),
-                TrancheFlags::Scanout,
-                scanout,
-                4u32..=6,
-            );
-        }
+    /// Initialize or refresh `zwp_linux_dmabuf_v1` default feedback (anchored on the primary
+    /// render node) and per-GPU surface feedback tranches for all attached DRM devices.
+    ///
+    /// Strictly anchors `main_device` and all preference tranches on `render_node.dev_id()`
+    /// (never mismatched `cardN` dev IDs) so NVIDIA's `libnvidia-egl-wayland2.so.1` never hits
+    /// its `wl_array_release` double-free.
+    fn refresh_dmabuf_feedback(&mut self, state: &mut LeafState) {
+        let Some(primary_rn) = self.primary_render_node else {
+            for gpu in self.devices.values_mut() {
+                gpu.surface_dmabuf_feedback = None;
+            }
+            return;
+        };
 
-        match builder.build() {
+        let primary_render_formats = {
+            let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn) else {
+                return;
+            };
+            if !self.dmabuf_initialized {
+                match renderer.bind_wl_display(&state.display_handle) {
+                    Ok(()) => info!("bound EGL wl_display for hardware-accelerated clients"),
+                    Err(err) => debug!("EGL wl_display binding unavailable (non-fatal): {err}"),
+                }
+            }
+            renderer.dmabuf_formats()
+        };
+
+        let primary_scanout = self.gpu_scanout_formats(self.primary_gpu, &primary_render_formats);
+        let default_spec = build_dmabuf_feedback_spec(
+            primary_rn,
+            &primary_render_formats,
+            Some(primary_rn),
+            Some(&primary_render_formats),
+            primary_scanout.as_ref(),
+        );
+
+        let default_feedback = match default_spec.build() {
             Ok(feedback) => {
-                state.init_dmabuf_global_with_feedback(&feedback);
-                info!("advertised zwp_linux_dmabuf_v1 with DmabufFeedback (render={render_node})");
-                true
+                if !self.dmabuf_initialized {
+                    state.init_dmabuf_global_with_feedback(&feedback);
+                    self.dmabuf_initialized = true;
+                    info!(
+                        "advertised zwp_linux_dmabuf_v1 with DmabufFeedback (render={primary_rn})"
+                    );
+                } else {
+                    state.update_dmabuf_default_feedback(&feedback);
+                    debug!(
+                        "refreshed default zwp_linux_dmabuf_v1 DmabufFeedback (render={primary_rn})"
+                    );
+                }
+                Some(feedback)
             }
             Err(err) => {
-                warn!("failed to build DmabufFeedback: {err}; falling back to v3 dmabuf global");
-                let formats = renderer.dmabuf_formats();
-                state.init_dmabuf_global(formats);
-                true
+                warn!("failed to build DmabufFeedback: {err}");
+                if !self.dmabuf_initialized {
+                    warn!("falling back to v3 zwp_linux_dmabuf_v1 global");
+                    state.init_dmabuf_global(primary_render_formats.clone());
+                    self.dmabuf_initialized = true;
+                }
+                None
+            }
+        };
+
+        let device_nodes: Vec<(DrmNode, Option<DrmNode>)> = self
+            .devices
+            .iter()
+            .map(|(&node, gpu)| (node, gpu.render_node))
+            .collect();
+
+        for (drm_node, target_rn) in device_nodes {
+            let feedback = match target_rn {
+                Some(rn) if rn == primary_rn => default_feedback.clone(),
+                Some(sec_rn) => {
+                    let sec_render_formats = self
+                        .gpus
+                        .single_renderer(&sec_rn)
+                        .ok()
+                        .map(|r| r.dmabuf_formats());
+                    let sec_scanout = sec_render_formats
+                        .as_ref()
+                        .and_then(|fmts| self.gpu_scanout_formats(drm_node, fmts));
+                    let spec = build_dmabuf_feedback_spec(
+                        primary_rn,
+                        &primary_render_formats,
+                        Some(sec_rn),
+                        sec_render_formats.as_ref(),
+                        sec_scanout.as_ref(),
+                    );
+                    spec.build().ok()
+                }
+                None => build_dmabuf_feedback_spec(
+                    primary_rn,
+                    &primary_render_formats,
+                    None,
+                    None,
+                    None,
+                )
+                .build()
+                .ok(),
+            };
+            if let Some(gpu) = self.devices.get_mut(&drm_node) {
+                gpu.surface_dmabuf_feedback = feedback;
             }
         }
     }
@@ -304,7 +411,8 @@ impl DrmManager {
         self.reconcile_outputs(state);
     }
 
-    /// Handle `UdevEvent::Removed` for `node`: tear down its surfaces and detach outputs.
+    /// Handle `UdevEvent::Removed` for `node`: tear down its surfaces, detach outputs,
+    /// re-elect `primary_gpu`/`primary_render_node` if needed, and refresh dmabuf feedback.
     pub fn remove_device(
         &mut self,
         node: DrmNode,
@@ -334,27 +442,54 @@ impl DrmManager {
             self.gpus.as_mut().remove_node(&rn);
         }
 
-        // Re-elect `primary_gpu` and `primary_render_node` if the removed device owned either.
-        if self.primary_gpu == node
-            && let Some((&next_node, _)) = self
+        let old_primary_rn = self.primary_render_node;
+        self.reelect_primary_gpu("device remove");
+
+        if self.primary_render_node != old_primary_rn {
+            // Any surviving render-less DRM devices had their `DrmCompositor`s backed by the
+            // removed primary GPU's `GbmAllocator`; tear down their surfaces so
+            // `reconcile_outputs` rebuilds them cleanly against the newly elected primary GPU.
+            let renderless_nodes: Vec<DrmNode> = self
                 .devices
                 .iter()
-                .find(|(_, other)| other.render_node.is_some())
-                .or_else(|| self.devices.iter().next())
-        {
-            self.primary_gpu = next_node;
-            info!("re-elected primary GPU node after {node} removal: {next_node}");
-        }
-        if gpu.render_node.is_some() && gpu.render_node == self.primary_render_node {
-            self.primary_render_node = self
-                .devices
-                .get(&self.primary_gpu)
-                .and_then(|other| other.render_node)
-                .or_else(|| self.devices.values().find_map(|other| other.render_node));
-            info!(
-                "re-elected primary render node after GPU {node} removal: {:?}",
-                self.primary_render_node
-            );
+                .filter(|(_, other)| other.render_node.is_none())
+                .map(|(&n, _)| n)
+                .collect();
+            for rl_node in renderless_nodes {
+                if let Some(rl_gpu) = self.devices.get_mut(&rl_node) {
+                    for (crtc, mut surface) in rl_gpu.surfaces.drain() {
+                        let _ = surface.compositor.clear();
+                        match surface.role {
+                            OutputSurfaceRole::Independent { monitor_id } => {
+                                self.monitor_to_crtc.remove(&monitor_id);
+                                state.remove_output(monitor_id);
+                            }
+                            OutputSurfaceRole::Mirror { .. } => {
+                                self.mirror_redraw_pending.remove(&(rl_node, crtc));
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.refresh_dmabuf_feedback(state);
+
+            // Schedule redraws on surviving outputs so updated per-surface dmabuf feedback is pushed.
+            for (&surv_node, surv_gpu) in &self.devices {
+                for (&crtc, surface) in &surv_gpu.surfaces {
+                    if !surface.dpms_on {
+                        continue;
+                    }
+                    match surface.role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            state.redraw_requested.insert(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.insert((surv_node, crtc));
+                        }
+                    }
+                }
+            }
         }
 
         self.reconcile_outputs(state);
@@ -663,10 +798,50 @@ impl DrmManager {
             return;
         };
 
-        let render_node = gpu
-            .render_node
-            .or(self.primary_render_node)
-            .unwrap_or(self.primary_gpu);
+        let Some(route) = select_gpu_render_route(self.primary_render_node, gpu.render_node) else {
+            warn!(
+                "no render-capable GPU available while enabling '{}' on {node}",
+                resolved.name
+            );
+            return;
+        };
+
+        let (render_node, compositor_allocator, compositor_exporter, is_renderless_prime) =
+            match route {
+                GpuRenderRoute::PrimarySingle { render_node } => (
+                    render_node,
+                    gpu.allocator.clone(),
+                    gpu.exporter.clone(),
+                    false,
+                ),
+                GpuRenderRoute::SecondaryMultiGpu {
+                    target_render_node, ..
+                } => (
+                    target_render_node,
+                    gpu.allocator.clone(),
+                    gpu.exporter.clone(),
+                    false,
+                ),
+                GpuRenderRoute::SecondaryRenderlessPrime {
+                    primary_render_node,
+                } => {
+                    let Some(primary_allocator) =
+                        self.allocator_for_render_node(primary_render_node)
+                    else {
+                        warn!(
+                            "primary GPU GBM allocator unavailable for render-less device {node} while enabling '{}'",
+                            resolved.name
+                        );
+                        return;
+                    };
+                    let prime_exporter = GbmFramebufferExporter::new(
+                        gpu.gbm.clone(),
+                        Some(primary_render_node).into(),
+                    );
+                    (primary_render_node, primary_allocator, prime_exporter, true)
+                }
+            };
+
         let render_formats = {
             let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
                 warn!(
@@ -732,17 +907,62 @@ impl DrmManager {
         };
 
         let compositor = match DrmCompositor::new(
-            mode_source,
+            mode_source.clone(),
             drm_surface,
             None,
-            gpu.allocator.clone(),
-            gpu.exporter.clone(),
+            compositor_allocator.clone(),
+            compositor_exporter.clone(),
             SUPPORTED_COLOR_FORMATS.iter().copied(),
-            render_formats,
+            render_formats.clone(),
             gpu.drm.cursor_size(),
             Some(gpu.gbm.clone()),
         ) {
             Ok(c) => c,
+            Err(first_err) if is_renderless_prime => {
+                let linear_formats =
+                    prime_linear_fallback_formats(SUPPORTED_COLOR_FORMATS, &render_formats);
+                warn!(
+                    "DrmCompositor::new failed for render-less PRIME output '{}' ({first_err}); \
+                     retrying with linear modifier fallback",
+                    resolved.name
+                );
+                let retry_surface = match gpu.drm.create_surface(crtc, drm_mode, &[conn.handle]) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        error!(
+                            "DrmDevice::create_surface retry failed for '{}': {err}; rolling back output",
+                            resolved.name
+                        );
+                        if let OutputSurfaceRole::Independent { monitor_id } = role {
+                            state.remove_output(monitor_id);
+                        }
+                        return;
+                    }
+                };
+                match DrmCompositor::new(
+                    mode_source,
+                    retry_surface,
+                    None,
+                    compositor_allocator,
+                    compositor_exporter,
+                    SUPPORTED_COLOR_FORMATS.iter().copied(),
+                    linear_formats,
+                    gpu.drm.cursor_size(),
+                    Some(gpu.gbm.clone()),
+                ) {
+                    Ok(c) => c,
+                    Err(retry_err) => {
+                        error!(
+                            "DrmCompositor::new linear fallback failed for '{}': {retry_err}; rolling back output",
+                            resolved.name
+                        );
+                        if let OutputSurfaceRole::Independent { monitor_id } = role {
+                            state.remove_output(monitor_id);
+                        }
+                        return;
+                    }
+                }
+            }
             Err(err) => {
                 error!(
                     "DrmCompositor::new failed for '{}': {err}; rolling back output",
@@ -1002,29 +1222,62 @@ impl DrmManager {
         }
     }
 
-    /// Validate any queued `zwp_linux_dmabuf_v1` imports against the primary GPU's EGL renderer.
+    /// Validate any queued `zwp_linux_dmabuf_v1` imports against the primary GPU's EGL renderer
+    /// and any attached secondary render nodes (instead of failing secondary-GPU client buffers).
     pub fn process_dmabuf_imports(&mut self, state: &mut LeafState) {
         if state.pending_dmabuf_imports.is_empty() {
             return;
         }
         let pending = mem::take(&mut state.pending_dmabuf_imports);
-        let render_node = self.primary_render_node.unwrap_or(self.primary_gpu);
-        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+        let device_render_nodes: Vec<DrmNode> = self
+            .devices
+            .values()
+            .filter_map(|gpu| gpu.render_node)
+            .collect();
+
+        if self.primary_render_node.is_none() && device_render_nodes.is_empty() {
             for (_, notifier) in pending {
                 notifier.failed();
             }
             return;
-        };
+        }
 
         for (dmabuf, notifier) in pending {
-            match renderer.import_dmabuf(&dmabuf, None) {
-                Ok(_) => {
-                    let _ = notifier.successful::<LeafState>();
+            let candidates = dmabuf_import_node_order(
+                self.primary_render_node,
+                &device_render_nodes,
+                dmabuf.node(),
+            );
+            let mut imported = false;
+            let mut last_err = None;
+
+            for rn in &candidates {
+                let Ok(mut renderer) = self.gpus.single_renderer(rn) else {
+                    continue;
+                };
+                match renderer.as_mut().import_dmabuf(&dmabuf, None) {
+                    Ok(_) => {
+                        imported = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some((*rn, err));
+                    }
                 }
-                Err(err) => {
-                    warn!("EGL dmabuf import failed: {err}");
-                    notifier.failed();
+            }
+
+            if imported {
+                let _ = notifier.successful::<LeafState>();
+            } else {
+                if let Some((rn, err)) = last_err {
+                    warn!(
+                        "EGL dmabuf import failed across {} render node(s) (last={rn}): {err}",
+                        candidates.len()
+                    );
+                } else {
+                    warn!("EGL dmabuf import failed: no usable EGL renderer available");
                 }
+                notifier.failed();
             }
         }
     }
@@ -1090,22 +1343,16 @@ impl DrmManager {
                 let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
                     continue;
                 };
-                let render_target = self
+                let should_render = self
                     .devices
                     .get_mut(&node)
                     .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                    .and_then(|surface| {
-                        if !surface.dpms_on {
-                            return None;
-                        }
-                        surface
-                            .vblank_state
-                            .request_redraw()
-                            .then_some(surface.render_node)
+                    .is_some_and(|surface| {
+                        surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if let Some(render_node) = render_target {
-                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                if should_render {
+                    self.render_crtc(node, crtc, state, elapsed);
                 }
             }
             self.redraw_scratch.clear();
@@ -1117,22 +1364,16 @@ impl DrmManager {
                 .extend(self.mirror_redraw_pending.drain());
             for idx in 0..self.mirror_redraw_scratch.len() {
                 let (node, crtc) = self.mirror_redraw_scratch[idx];
-                let render_target = self
+                let should_render = self
                     .devices
                     .get_mut(&node)
                     .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                    .and_then(|surface| {
-                        if !surface.dpms_on {
-                            return None;
-                        }
-                        surface
-                            .vblank_state
-                            .request_redraw()
-                            .then_some(surface.render_node)
+                    .is_some_and(|surface| {
+                        surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if let Some(render_node) = render_target {
-                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                if should_render {
+                    self.render_crtc(node, crtc, state, elapsed);
                 }
             }
             self.mirror_redraw_scratch.clear();
@@ -1143,20 +1384,83 @@ impl DrmManager {
         &mut self,
         node: DrmNode,
         crtc: crtc::Handle,
-        render_node: DrmNode,
         state: &mut LeafState,
         elapsed: Duration,
     ) {
-        let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
-            warn!("failed to acquire renderer for {render_node}");
+        let device_render_node = self.devices.get(&node).and_then(|gpu| gpu.render_node);
+        let Some(route) = select_gpu_render_route(self.primary_render_node, device_render_node)
+        else {
+            warn!("no render-capable GPU available to render CRTC {crtc:?} on {node}");
             return;
         };
-        if let Some(gpu) = self.devices.get_mut(&node)
-            && let Some(surface) = gpu.surfaces.get_mut(&crtc)
-            && surface.render_and_queue(&mut renderer, state, &mut self.cursor_cache, elapsed)
-            && let Some(monitor_id) = surface.monitor_id()
-        {
-            self.damaged_monitors.insert(monitor_id);
+
+        let primary_rn = match route {
+            GpuRenderRoute::PrimarySingle { render_node } => render_node,
+            GpuRenderRoute::SecondaryMultiGpu {
+                primary_render_node,
+                ..
+            }
+            | GpuRenderRoute::SecondaryRenderlessPrime {
+                primary_render_node,
+            } => primary_render_node,
+        };
+        let mut primary_allocator = self.allocator_for_render_node(primary_rn);
+
+        let mut renderer = match route {
+            GpuRenderRoute::PrimarySingle { render_node } => {
+                match self.gpus.single_renderer(&render_node) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!("failed to acquire single renderer for {render_node}: {err}");
+                        return;
+                    }
+                }
+            }
+            GpuRenderRoute::SecondaryMultiGpu {
+                primary_render_node,
+                target_render_node,
+            } => match self.gpus.renderer(
+                &primary_render_node,
+                &target_render_node,
+                Fourcc::Abgr8888,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(
+                        "failed to acquire multi-GPU renderer ({primary_render_node} -> {target_render_node}): {err}"
+                    );
+                    return;
+                }
+            },
+            GpuRenderRoute::SecondaryRenderlessPrime {
+                primary_render_node,
+            } => match self.gpus.single_renderer(&primary_render_node) {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(
+                        "failed to acquire primary renderer for render-less device {node} ({primary_render_node}): {err}"
+                    );
+                    return;
+                }
+            },
+        };
+
+        if let Some(gpu) = self.devices.get_mut(&node) {
+            let surface_feedback = gpu.surface_dmabuf_feedback.as_ref();
+            if let Some(surface) = gpu.surfaces.get_mut(&crtc)
+                && surface.render_and_queue(
+                    &mut renderer,
+                    primary_allocator.as_mut(),
+                    primary_rn,
+                    surface_feedback,
+                    state,
+                    &mut self.cursor_cache,
+                    elapsed,
+                )
+                && let Some(monitor_id) = surface.monitor_id()
+            {
+                self.damaged_monitors.insert(monitor_id);
+            }
         }
     }
 

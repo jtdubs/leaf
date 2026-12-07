@@ -6,7 +6,7 @@ use std::time::Duration;
 use leaf_core::{LayoutMode, LeafContent, MonitorId, Rect, WindowId, WorkspaceLayout};
 use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::{
-    OutputPresentationFeedback, send_frames_surface_tree,
+    OutputPresentationFeedback, send_dmabuf_feedback_surface_tree, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, take_presentation_feedback_surface_tree,
 };
 use smithay::desktop::{self, PopupManager};
@@ -15,6 +15,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
 use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::dmabuf::DmabufFeedback;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 use crate::handlers::input_method;
@@ -213,6 +214,109 @@ fn take_window_presentation_feedback(
                 output_feedback,
                 primary_output,
                 feedback_flags,
+            );
+        }
+    }
+}
+
+/// Send per-surface `zwp_linux_dmabuf_v1` feedback tranches to all visible surfaces on
+/// `monitor_id` (session lock surface when locked, or visible windows + popups, intersecting
+/// X11 override-redirect windows, visible layer-shell surfaces, and IME popups when unlocked).
+///
+/// Smithay's `SurfaceDmabufFeedbackState::set_feedback` deduplicates unchanged feedback, so
+/// calling this during output render is a no-op unless a window moves across GPUs or GPU
+/// hotplug refreshes the feedback tranches.
+pub fn send_output_dmabuf_feedback(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
+    feedback: &DmabufFeedback,
+) {
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return;
+    };
+    let primary_output = |_: &WlSurface, _: &SurfaceData| Some(output.clone());
+    let select_feedback = |_: &WlSurface, _: &SurfaceData| feedback;
+
+    if state.is_session_locked() {
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            send_dmabuf_feedback_surface_tree(
+                lock_surface.wl_surface(),
+                output,
+                primary_output,
+                select_feedback,
+            );
+        }
+        return;
+    }
+
+    if let Some(layout) = layout {
+        for_each_visible_window(layout, |wid| {
+            if let Some(window) = state.mapped_windows.get(&wid) {
+                send_window_dmabuf_feedback(window, output, feedback);
+            }
+        });
+    }
+
+    if let Some(monitor) = state.core.monitors.get(monitor_id) {
+        let monitor_geometry = monitor.geometry;
+        for x11 in &state.override_redirect_windows {
+            if !x11.alive() || !x11.is_mapped() {
+                continue;
+            }
+            let geo = x11.last_configure();
+            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if !rects_intersect(x11_rect, monitor_geometry) {
+                continue;
+            }
+            if let Some(surface) = x11.wl_surface() {
+                send_dmabuf_feedback_surface_tree(
+                    &surface,
+                    output,
+                    primary_output,
+                    select_feedback,
+                );
+            }
+        }
+    }
+
+    {
+        let is_fullscreen = layout.is_some_and(|l| l.fullscreen.is_some());
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            if is_fullscreen && layer.layer() != WlrLayer::Overlay {
+                continue;
+            }
+            layer.send_dmabuf_feedback(output, primary_output, select_feedback);
+        }
+    }
+
+    for popup in &state.ime_popups {
+        if input_method::resolve_ime_popup_placement(state, popup, monitor_id).is_some() {
+            send_dmabuf_feedback_surface_tree(
+                popup.wl_surface(),
+                output,
+                primary_output,
+                select_feedback,
+            );
+        }
+    }
+}
+
+fn send_window_dmabuf_feedback(window: &ManagedWindow, output: &Output, feedback: &DmabufFeedback) {
+    let Some(surface) = window.wl_surface() else {
+        return;
+    };
+    let primary_output = |_: &WlSurface, _: &SurfaceData| Some(output.clone());
+    let select_feedback = |_: &WlSurface, _: &SurfaceData| feedback;
+    send_dmabuf_feedback_surface_tree(&surface, output, primary_output, select_feedback);
+    if window.toplevel().is_some() {
+        for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            send_dmabuf_feedback_surface_tree(
+                popup.wl_surface(),
+                output,
+                primary_output,
+                select_feedback,
             );
         }
     }

@@ -966,6 +966,14 @@ impl LeafState {
         self.defer_dmabuf_import = true;
     }
 
+    /// Update the default `DmabufFeedback` advertised on the live `zwp_linux_dmabuf_v1` global
+    /// (e.g. after primary GPU hotplug re-election).
+    pub fn update_dmabuf_default_feedback(&self, feedback: &DmabufFeedback) {
+        if let Some(ref global) = self.dmabuf_global {
+            self.dmabuf_state.set_default_feedback(global, feedback);
+        }
+    }
+
     /// Advertise `wp_linux_drm_syncobj_manager_v1` explicit synchronization when `import_device`
     /// supports `syncobj_eventfd`.
     pub fn init_drm_syncobj_global(&mut self, import_device: DrmDeviceFd) -> bool {

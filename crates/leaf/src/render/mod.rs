@@ -13,7 +13,10 @@ use leaf_core::{
     Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
     WorkspaceId, WorkspaceLayout,
 };
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::dmabuf::AsDmabuf;
+use smithay::backend::allocator::gbm::GbmAllocator;
+use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
+use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -24,7 +27,11 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::{Bind, Color32F, ImportAll, ImportMem, Offscreen, Renderer};
+use smithay::backend::renderer::multigpu::MultiRenderer;
+use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+use smithay::backend::renderer::{
+    Bind, Color32F, ImportAll, ImportDma, ImportMem, Offscreen, Renderer,
+};
 use smithay::desktop::{self, PopupManager};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -43,8 +50,8 @@ use crate::render::geometry::{
 use crate::state::{LeafState, ManagedWindow};
 
 pub use self::frame_callbacks::{
-    has_occluded_or_unviewed_windows, send_fallback_frame_callbacks, send_output_frame_callbacks,
-    take_output_presentation_feedback,
+    has_occluded_or_unviewed_windows, send_fallback_frame_callbacks, send_output_dmabuf_feedback,
+    send_output_frame_callbacks, take_output_presentation_feedback,
 };
 pub use self::solid_cache::{BorderEdge, OverlayKind, SolidElementCache, SolidElementKey};
 
@@ -257,6 +264,170 @@ pub fn assemble_mirror_output_elements(
 
     let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
     // `OutputDamageTracker` renders into the `GlesTexture` FBO in OpenGL bottom-up coordinates,
+    // so `Transform::Flipped180` samples the mirrored texture upright.
+    let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
+    let elem = TextureRenderElement::from_texture_buffer(
+        Point::from((f64::from(dest.loc.x), f64::from(dest.loc.y))),
+        &tex_buf,
+        Some(1.0),
+        None,
+        Some(Size::from((dest.size.w, dest.size.h))),
+        Kind::Unspecified,
+    );
+    vec![LeafRenderElement::Texture(elem)]
+}
+
+/// Concrete [`MultiRenderer`] specialization used by the `udev` DRM/GBM backend.
+pub type LeafMultiRenderer<'render, 'target> = MultiRenderer<
+    'render,
+    'target,
+    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
+    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
+>;
+
+/// Render `source_monitor_id`'s scene into a primary-GPU offscreen `Dmabuf` (allocated via
+/// `primary_allocator`, bound on the primary `GlesRenderer` via `Bind<Dmabuf>`), and import it
+/// into `renderer` (`MultiRenderer`) via `ImportDma::import_dmabuf` to produce a `MultiTexture`
+/// compatible with `DrmCompositor::render_frame` on any target GPU (including cross-GPU
+/// secondary outputs).
+///
+/// **Session-Lock Security**: Matches [`assemble_mirror_output_elements`] — when
+/// `state.is_session_locked()` is `true` and the source output has no lock surface, returns an
+/// empty element list so the mirror output clears to 100% solid opaque black immediately.
+pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
+    renderer: &mut LeafMultiRenderer<'a, 'b>,
+    primary_allocator: &mut GbmAllocator<DrmDeviceFd>,
+    primary_render_node: DrmNode,
+    state: &mut LeafState,
+    source_monitor_id: MonitorId,
+    mirror_phys_size: Size<i32, Physical>,
+    cursor_cache: &mut CursorThemeCache,
+) -> Vec<LeafRenderElement<LeafMultiRenderer<'a, 'b>>> {
+    let Some(source_output) = state.outputs.get(&source_monitor_id).cloned() else {
+        return Vec::new();
+    };
+
+    // Security invariant: when session-locked without a lock surface (including LockedClientDied),
+    // return no elements so the mirror output clears to 100% solid opaque black immediately.
+    if state.is_session_locked() && state.lock_surface_for_output(&source_output).is_none() {
+        return Vec::new();
+    }
+
+    let source_scale = sanitize_scale(source_output.current_scale().fractional_scale());
+    let source_transform = source_output.current_transform();
+    let source_phys: Size<i32, Physical> =
+        source_output
+            .current_mode()
+            .map_or(Size::from((1, 1)), |mode| {
+                let s = source_transform.transform_size(mode.size);
+                Size::from((s.w.max(1), s.h.max(1)))
+            });
+
+    let layout = (!state.is_session_locked())
+        .then(|| state.cached_layout(source_monitor_id))
+        .flatten();
+    let source_clear = if state.is_session_locked() {
+        Color32F::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        let fullscreen_black = layout.as_deref().is_some_and(|l| l.fullscreen.is_some());
+        output_clear_color(&state.config.general, fullscreen_black)
+    };
+
+    let render_modifiers: Vec<Modifier> = renderer
+        .as_mut()
+        .egl_context()
+        .dmabuf_render_formats()
+        .iter()
+        .filter(|fmt| fmt.code == Fourcc::Abgr8888)
+        .map(|fmt| fmt.modifier)
+        .collect();
+    let fallback_modifiers = [Modifier::Linear, Modifier::Invalid];
+    let preferred_modifiers = if render_modifiers.is_empty() {
+        fallback_modifiers.as_slice()
+    } else {
+        render_modifiers.as_slice()
+    };
+
+    let width = source_phys.w as u32;
+    let height = source_phys.h as u32;
+    let bo = match primary_allocator.create_buffer(
+        width,
+        height,
+        Fourcc::Abgr8888,
+        preferred_modifiers,
+    ) {
+        Ok(bo) => bo,
+        Err(first_err) => {
+            match primary_allocator.create_buffer(
+                width,
+                height,
+                Fourcc::Abgr8888,
+                &fallback_modifiers,
+            ) {
+                Ok(bo) => bo,
+                Err(fallback_err) => {
+                    warn!(
+                        "mirror offscreen Dmabuf allocation failed ({first_err}; linear fallback: {fallback_err})"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+    };
+
+    let mut dmabuf = match bo.export() {
+        Ok(dmabuf) => dmabuf,
+        Err(err) => {
+            warn!("mirror offscreen Dmabuf export failed: {err}");
+            return Vec::new();
+        }
+    };
+    // Tag the exported Dmabuf with `primary_render_node` (`renderDN`) rather than `cardN` so
+    // `MultiRenderer::import_dmabuf` matches the primary render node registered in `GpuManager`.
+    dmabuf.set_node(primary_render_node);
+
+    {
+        let primary_gles = renderer.as_mut();
+        let source_elements = assemble_output_elements_with_cursor(
+            primary_gles,
+            state,
+            source_monitor_id,
+            layout.as_deref(),
+            cursor_cache,
+        );
+        let mut fb = match primary_gles.bind(&mut dmabuf) {
+            Ok(fb) => fb,
+            Err(err) => {
+                warn!("mirror offscreen Dmabuf bind failed: {err}");
+                return Vec::new();
+            }
+        };
+        let mut tracker =
+            OutputDamageTracker::new(source_phys, Scale::from(source_scale), Transform::Normal);
+        match tracker.render_output(primary_gles, &mut fb, 0, &source_elements, source_clear) {
+            Ok(res) => {
+                drop(fb);
+                if let Err(err) = res.sync.wait() {
+                    warn!("mirror offscreen Dmabuf sync wait interrupted: {err}");
+                }
+            }
+            Err(err) => {
+                warn!("mirror offscreen Dmabuf render_output failed: {err}");
+                return Vec::new();
+            }
+        }
+    }
+
+    let texture = match renderer.import_dmabuf(&dmabuf, None) {
+        Ok(tex) => tex,
+        Err(err) => {
+            warn!("mirror offscreen Dmabuf import into MultiRenderer failed: {err}");
+            return Vec::new();
+        }
+    };
+
+    let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
+    // `OutputDamageTracker` renders into the bound Dmabuf FBO in OpenGL bottom-up coordinates,
     // so `Transform::Flipped180` samples the mirrored texture upright.
     let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
     let elem = TextureRenderElement::from_texture_buffer(
