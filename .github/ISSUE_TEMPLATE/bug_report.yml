@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a crash, rendering defect, protocol bug, or unexpected behavior in leaf
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check [docs/getting-started.md](https://github.com/jtdubs/leaf/blob/main/docs/getting-started.md) for common NVIDIA, portal, and session troubleshooting steps first.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Start leaf with ...
+        2. Open ...
+        3. Press ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - Native TTY / DRM (`--backend drm`)
+        - Nested window (`winit`)
+        - Headless / tests
+        - "`leafctl` CLI"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment (Version, Distro, GPU & Driver)
+      description: Include `leaf --version`, Linux distro/kernel, GPU model, and driver version (e.g., `nvidia-smi` or Mesa version).
+      placeholder: |
+        - leaf version / commit:
+        - Distro & kernel:
+        - GPU & driver:
+        - Monitors (resolution & scale):
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant Config (`config.kdl`)
+      description: Minimal `config.kdl` snippet (and `leafctl validate` output if relevant).
+      render: kdl
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`$XDG_RUNTIME_DIR/leaf.log`)
+      description: Paste the relevant excerpt from `$XDG_RUNTIME_DIR/leaf.log` (ideally reproduced with `RUST_LOG=leaf=debug`).
+      render: text

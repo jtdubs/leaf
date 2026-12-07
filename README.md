@@ -218,52 +218,75 @@ See [docs/config-and-ipc.md](docs/config-and-ipc.md) for the full KDL schema and
 
 ---
 
+## Current Status (Supported vs. Missing)
+
+`leaf` is a daily-driver Wayland tiling compositor for single-GPU desktop (including NVIDIA) and HiDPI laptop setups. The matrix below summarizes what works today versus what is planned for future phases (see [docs/roadmap.md](docs/roadmap.md)):
+
+| Area | Supported Today | Planned / Missing |
+| :--- | :--- | :--- |
+| **Backends & Hardware** | Native TTY (`drm`/`gbm`/`udev`/`libseat`/`libinput`), NVIDIA explicit sync (`wp_linux_drm_syncobj_manager_v1`), HiDPI fractional scaling (`1.5x`/`2x`, edge-rounded, zero seams), per-output page-flip scheduling, VRR, hardware cursor w/ software fallback, nested `winit`, headless test backend | Hybrid / multi-GPU offload (`MultiRenderer` cross-GPU import), output mirroring/cloning (Phase 6/7) |
+| **Core & Desktop Protocols** | `xdg-shell`, `xdg-decoration`, `zwp_linux_dmabuf_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `wp_cursor_shape_manager_v1`, `zwlr_layer_shell_v1`, `ext_session_lock_manager_v1`, `ext_workspace_manager_v1`, `zxdg_output_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`, `zwlr_screencopy_manager_v1`, `zwlr_data_control_manager_v1`, `zwp_primary_selection_v1`, `xdg_activation_v1`, `zwp_idle_inhibit_v1`, `ext_idle_notifier_v1`, `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_keyboard_shortcuts_inhibit_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_foreign_toplevel_management_v1`, `ext_foreign_toplevel_list_v1`, DnD drag-icon rendering | `xdg_foreign_v2`, `xdg_dialog_v1`, `wp_security_context_v1`, `wlr-export-dmabuf-v1` / `ext-image-copy-capture-v1`, `wp_tearing_control_v1`, HDR / `wp_color_management_v1` (Phase 6–8) |
+| **Input & XKB** | Per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, `device` name/type rules, `scroll-factor`, `click-method`, `tap-button-map`, `drag`/`drag-lock`, `dwt`, `disable-while-trackpointing`), multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`, `leafctl query inputs`), lid switch bindings | IME (`zwp_text_input_v3` / `zwp_input_method_v2` for `fcitx5`/`ibus`), touchpad gestures (`zwp_pointer_gestures_v1`), `wl_touch`, graphics tablets (`zwp_tablet_v2`), virtual input (`wayvnc`/`wtype`) (Phase 6/7) |
+| **XWayland** | Integrated `xwayland_shell_v1` + `X11Wm`, override-redirect popups, X11 window rules (`class`, `instance`, `role`, `window-type`, `is-xwayland`), bidirectional clipboard/primary selection sync, Wayland ↔ XWayland DnD, automatic crash respawn | Unscaled HiDPI XWayland scaling (Phase 7) |
+| **Config, IPC & Packaging** | Declarative KDL config with `include` directives, atomic reload with `miette` diagnostics, safe built-in fallback config, `leafctl` CLI/IPC (`query`, `node`, `workspace`, `monitor`, `input`, `rule`, `layout save/restore`, `subscribe`, `validate`, `completions`), Debian/Ubuntu `.deb` packages, `leaf-portals.conf`, `leaf-session.target` | Scratchpad, urgency hints, AUR/Nix/Fedora packages, man pages (Phase 6/7) |
+
+---
+
 ## Getting Started
 
-### Prerequisites
+For a full walkthrough covering NVIDIA explicit sync, `xdg-desktop-portal`, polkit, `systemd --user` services, night-light (`wlsunset`/`gammastep`), and VM shortcut inhibition, see **[docs/getting-started.md](docs/getting-started.md)**.
 
-- **Rust 1.85+** (edition 2024)
-- System libraries required by Smithay: `libwayland`, `libxkbcommon`, `libudev`, `libinput`, `libseat`, `libgbm`, `libdrm`, `libegl`, `libglesv2`, `pkg-config`
-- Optional: [`just`](https://github.com/casey/just) for convenience recipes
+### Option 1: Install the Debian / Ubuntu `.deb`
 
-### 1. Copy the Starter Config
+Download the latest `.deb` from [GitHub Releases](https://github.com/jtdubs/leaf/releases) and install it via `apt`:
 
 ```bash
-mkdir -p ~/.config/leaf
-cp contrib/config.kdl ~/.config/leaf/config.kdl
-# Edit outputs, startup apps, and keybindings to match your machine, then validate:
-cargo run --bin leafctl -- validate
+sudo apt install ./leaf_<version>-1_amd64.deb
 ```
 
-### 2. Try `leaf` Nested (Inside Your Current Session)
+### Option 2: Build and Install from Source
 
-When `WAYLAND_DISPLAY` or `DISPLAY` is set, `leaf` automatically starts in a nested `winit` window. Pass `--nested-mod alt` so your host compositor doesn't intercept `Mod4`:
-
-```bash
-cargo run --bin leaf -- --config contrib/config.kdl --nested-mod alt
-```
-
-*(Or simply `just run-nested`.)*
-
-### 3. Install for Native TTY / Display Manager
+Requires **Rust 1.85+** (edition 2024), Smithay native libraries (`libwayland`, `libxkbcommon`, `libudev`, `libinput`, `libseat`, `libgbm`, `libdrm`, `libegl`, `libglesv2`, `pkg-config`), and optionally [`just`](https://github.com/casey/just):
 
 ```bash
 just install
 ```
 
-This builds release binaries and installs:
-- `/usr/local/bin/leaf`
-- `/usr/local/bin/leafctl`
+This builds release binaries and installs (respecting `PREFIX`, default `/usr/local`, and `DESTDIR`):
+- `${PREFIX}/bin/leaf` and `${PREFIX}/bin/leafctl`
 - `/usr/share/wayland-sessions/leaf.desktop`
+- `/usr/share/xdg-desktop-portal/leaf-portals.conf`
+- `/usr/lib/systemd/user/leaf-session.target`
+- `/etc/leaf/config.kdl`
+- Shell completions for `bash`, `zsh`, and `fish` (also available via `leafctl completions <bash|zsh|fish>`)
 
-You can then select **leaf** from your display manager or launch `leaf --backend drm` directly from a TTY.
+### Configuration & Safe First Boot
 
-### Companion Tools & Waybar
+When `--config` is omitted, `leaf` loads `$XDG_CONFIG_HOME/leaf/config.kdl` → `/etc/leaf/config.kdl` → a **built-in safe fallback config** (terminal, navigation, close window, workspaces `1`..`10`, reload, exit), so booting from a display manager without pre-writing a config never traps you on a blank screen.
 
-`leaf` implements the standard Wayland desktop ecosystem protocols (`zwlr_layer_shell_v1`, `ext_session_lock_manager_v1`, `ext_workspace_v1`, `zwlr_screencopy_manager_v1`, `zxdg_output_manager_v1`, `zwlr_data_control_manager_v1`, `zwp_primary_selection_v1`, `xdg_activation_v1`, `ext_idle_notifier_v1`, `zwp_idle_inhibit_v1`).
+```bash
+mkdir -p ~/.config/leaf
+cp /etc/leaf/config.kdl ~/.config/leaf/config.kdl   # or contrib/config.kdl
+leafctl validate                                    # offline syntax & semantic check
+```
 
-- **Waybar (>= 0.12):** Works natively with the built-in `ext/workspaces` module—plus an optional mode/monocle badge script in [contrib/waybar/README.md](contrib/waybar/README.md).
-- **Launchers, Lock, Screenshots, Notifications:** Tested with `tofi`, `swaylock`, `swaybg`, `grim`/`slurp`/`farge`, `mako`, `wob`, `wl-clipboard`, and `xdg-desktop-portal-wlr`.
+Split large configs across files with top-level `include "outputs.kdl"` or `include "local.kdl" optional=#true` directives—validated atomically on `leafctl reload`.
+
+### Try `leaf` Nested (Inside Your Current Session)
+
+When `WAYLAND_DISPLAY` or `DISPLAY` is set, `leaf` automatically starts in a nested `winit` window. Pass `--nested-mod alt` so your host compositor doesn't intercept `Mod4`:
+
+```bash
+cargo run --bin leaf -- --config contrib/config.kdl --nested-mod alt
+# or:
+just run-nested
+```
+
+### Companion Tools & Ecosystem
+
+- **Waybar (>= 0.12):** Native `ext/workspaces` module and `wlr/taskbar` (via `zwlr_foreign_toplevel_management_v1`), plus an optional mode/monocle badge script in [contrib/waybar/README.md](contrib/waybar/README.md).
+- **Launchers, Switchers, Lock, Screenshots, Notifications:** Tested with `tofi`, `rofi`/`wofi`, `swaylock`, `swaybg`, `grim`/`slurp`/`farge`, `mako`, `wob`, `wl-clipboard`, and `xdg-desktop-portal-wlr` (routed via `contrib/leaf-portals.conf`).
+- **Night-Light & VMs:** `wlsunset`/`gammastep` (`zwlr_gamma_control_manager_v1`) and `virt-manager`/QEMU/Moonlight (`zwp_keyboard_shortcuts_inhibit_v1`).
 
 ---
 
@@ -276,7 +299,7 @@ crates/
 ├── leaf-core/    # 100% pure Rust state machine (N-ary tree, workspaces, focus, rules, layout)
 ├── leaf-ipc/     # Pure NDJSON protocol types and ShellAction wrapper
 ├── leaf-config/  # Pure KDL parser, schema, and miette semantic validator
-├── leafctl/      # Zero-Smithay CLI client + offline `validate`
+├── leafctl/      # Zero-Smithay CLI client + offline `validate` + shell `completions`
 └── leaf/         # Smithay compositor (winit, DRM/GBM/udev/libinput, GLES, Wayland protocols)
 ```
 
@@ -286,13 +309,17 @@ Run the full check suite (formatting, clippy, unit tests, `proptest` invariants,
 just presubmit
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and PR expectations.
+
 ### Further Reading
 
+- [docs/getting-started.md](docs/getting-started.md) — Installation, NVIDIA explicit sync, portals, polkit, `leaf-session.target`, night-light, VMs, and troubleshooting
 - [docs/interaction-model.md](docs/interaction-model.md) — Quasi-mode, latched Layout/Visual/Resize modes, sticky-depth nav, and mouse vocabulary
 - [docs/bsp-model.md](docs/bsp-model.md) — Canonical alternating N-ary tree, global workspace pool, layers, and property-tested invariants
-- [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL schema, atomic reload, `leafctl` CLI, and NDJSON IPC
+- [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL schema, `include`, atomic reload, `leafctl` CLI, and NDJSON IPC
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, async `configure`/`commit` lifecycle, NVIDIA explicit sync, fractional scaling, and session-lock security
-- [docs/roadmap.md](docs/roadmap.md) — Implementation phases and XWayland plan
+- [docs/releasing.md](docs/releasing.md) — Local `.deb` builds and tag-driven GitHub Releases
+- [docs/roadmap.md](docs/roadmap.md) — Completed phases and upcoming milestones
 
 ---
 

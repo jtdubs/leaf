@@ -29,11 +29,11 @@ leaf/
 leaf-core      (100% pure Rust + serde; zero Wayland/Smithay/IO)
 leaf-ipc       (depends on leaf-core, serde/serde_json)
 leaf-config    (depends on leaf-core, leaf-ipc, kdl, miette)
-leafctl        (depends on leaf-ipc, leaf-config, clap; zero Smithay)
+leafctl        (depends on leaf-ipc, leaf-config, clap, clap_complete; zero Smithay)
 leaf           (depends on leaf-core, leaf-ipc, leaf-config, smithay, calloop, clap)
 ```
 
-Letting `leaf-ipc` and `leaf-config` depend on pure `leaf-core` avoids duplicating core domain types (`CoreAction`, `WindowRule`, `WindowMeta`, `Direction`, `LayoutMode`, `Rect`). `leaf-ipc` defines `ShellAction` wrapping `Core(CoreAction)` alongside shell-level actions (`Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `LatchNormal`, `StepBackMode`, `OutputEnable`, `OutputDisable`).
+Letting `leaf-ipc` and `leaf-config` depend on pure `leaf-core` avoids duplicating core domain types (`CoreAction`, `WindowRule`, `WindowMeta`, `Direction`, `LayoutMode`, `Rect`). `leaf-ipc` defines `ShellAction` wrapping `Core(CoreAction)` alongside shell-level actions (`Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `LatchNormal`, `StepBackMode`, `OutputEnable`, `OutputDisable`, `SwitchXkbLayout`).
 
 ---
 
@@ -123,8 +123,9 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
   - Per-output DRM page-flip / vblank scheduling (so a 60Hz output never throttles a higher-refresh output), with a fallback frame-callback timer for occluded/unviewed/DPMS-off outputs.
   - Software cursor fallback when DRM cursor plane format/modifier constraints fail.
   - Structured panic-hook logging (`$XDG_RUNTIME_DIR/leaf.log`) and clean TTY/libseat teardown in Phase 2 so bare-metal bring-up never fails silently.
-- **Laptop Input & Power**:
-  - `libinput` configuration for touchpad (`tap`, `dwt`, natural scroll, accel) and XKB keyboard options (`caps:escape`, `numlock`).
+- **Laptop & Per-Device Input / Power**:
+  - Per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, plus regex/type `device` override rules covering `accel-profile`, `accel-speed`, `click-method`, `tap-button-map`, `drag`, `drag-lock`, `dwt`, `disable-while-trackpointing`, `natural-scroll`, `left-handed`, `middle-emulation`, `scroll-method`, `scroll-button`, and axis `scroll-factor`) re-applied live on `leafctl reload`.
+  - Multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`, `leafctl query inputs`) and keyboard options (`caps:escape`, `numlock`).
   - `libinput` switch events (`lid:on` / `lid:off`) wired into config actions (e.g., disable/enable `eDP-1`).
 
 ### Wayland Protocol Surface (Daily-Driver Set)
@@ -142,6 +143,12 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
   - `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1` (pointer lock/confine and relative motion for games/3D apps)
   - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for `hyprpolkitagent` and portals.
 - **XWayland (Phase 4)**: `xwayland_shell_v1` (Smithay `XWayland` + `X11Wm` surface adapter).
+- **Public Release Readiness (Phase 5)**:
+  - `zwp_keyboard_shortcuts_inhibit_v1`: Allows focused VM/remote-desktop/nested-compositor clients to inhibit compositor keybinds and quasi-mode while preserving DRM VT switching (`Ctrl+Alt+F1..F12`) and session-lock override.
+  - `ext_foreign_toplevel_list_v1` & `zwlr_foreign_toplevel_management_v1`: Exposes active managed windows, state/output updates, and actions (`activate`, `close`, `set_fullscreen`) for taskbars (`waybar`'s `wlr/taskbar`), window switchers (`rofi`/`wofi`), and portal pickers (mutating requests gated on `!is_session_locked()`).
+  - `zwlr_gamma_control_manager_v1`: Single-controller-per-output DRM CRTC gamma LUT control (`wlsunset`, `gammastep`) with safe non-`mmap` fd reads, automatic identity-ramp restore on disconnect, and VT-switch re-application.
+  - **Drag-and-drop (DnD) drag-icon rendering & Wayland ↔ XWayland DnD**: Unified `PointerFocusTarget` (`Wayland(WlSurface)` | `X11(Box<X11Surface>)`) implementing `PointerTarget` and `DndFocus`, rendering active drag-icon surfaces above windows/popups and below the cursor (strictly cancelled and suppressed while session-locked).
+  - **Session integration**: `contrib/leaf-portals.conf` (`xdg-desktop-portal` routing) and best-effort, non-blocking `systemd --user` `leaf-session.target` start/stop lifecycle.
 
 ---
 
@@ -159,7 +166,7 @@ XWayland is integrated as a clean surface adapter alongside native `xdg-shell` u
   - `is_xwayland: bool`
 - **Logical scale 1.0**: X11 clients operate in `leaf`'s logical coordinate space (`client_scale = 1.0`), ensuring consistent geometry across integer and fractionally scaled monitors.
 - **Override-redirect tracking**: Override-redirect X11 windows (menus, tooltips, dropdowns) bypass `leaf-core` tiling, are tracked separately in `LeafState`, and are rendered monitor-culled above managed windows.
-- **Selection sync**: Clipboard and primary selection synchronize bidirectionally between Wayland and X11 via `XwmHandler` (gated on `!is_session_locked()`).
+- **Selection & DnD sync**: Clipboard, primary selection, and drag-and-drop synchronize bidirectionally between Wayland and X11 via `XwmHandler` and `PointerFocusTarget` (`DndFocus`), gated on `!is_session_locked()`.
 - **Crash-respawn policy**: `XWaylandStatus` (`Stopped | Starting | Running | RespawnScheduled`) manages clean teardown of orphaned X11 windows on unexpected `Xwayland` exit and schedules delayed respawn with a bounded consecutive-crash cap (`MAX_XWAYLAND_RESPAWN_ATTEMPTS`).
 - Managed X11 windows emit the exact same lifecycle events (`on_window_pending`, `WindowActivated`, `WindowClosed`, interactive move/resize) into `leaf-core`.
 

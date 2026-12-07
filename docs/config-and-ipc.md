@@ -50,15 +50,54 @@ cursor {
     size 24
 }
 
+// Optional modular includes (resolved relative to this file; supports `~/`)
+include "theme.kdl"
+include "local.kdl" optional=#true
+
 // Input devices
 input {
     keyboard {
+        xkb-layout "us,de"
         xkb-options "caps:escape"
         numlock #true
+        repeat-delay 300
+        repeat-rate 30
     }
     touchpad {
         tap #true
         dwt #false
+        disable-while-trackpointing #true
+        click-method "clickfinger"       // "button-areas" or "clickfinger"
+        tap-button-map "lrm"             // "lrm" or "lmr"
+        drag #true
+        drag-lock #false
+        accel-profile "adaptive"         // "flat" or "adaptive"
+        accel-speed 0.2                  // -1.0..=1.0
+        natural-scroll #true
+        left-handed #false
+        middle-emulation #false
+        scroll-method "two-finger"       // "two-finger", "edge", "on-button-down", or "no-scroll"
+        scroll-factor 1.0                // > 0.0
+    }
+    pointer {
+        accel-profile "flat"
+        accel-speed 0.0
+        natural-scroll #false
+        left-handed #false
+        middle-emulation #false
+        scroll-factor 1.0
+    }
+    trackpoint {
+        accel-profile "adaptive"
+        accel-speed 0.3
+        scroll-method "on-button-down"
+        scroll-button 274                // Linux evdev button code (274 = BTN_MIDDLE)
+    }
+    // Per-device rules override type-level settings (matched by regex `name` and/or `type`)
+    device {
+        match name="Logitech.*MX.*" type="pointer"
+        accel-profile "flat"
+        scroll-factor 1.5
     }
 }
 
@@ -116,6 +155,7 @@ binds {
     Mod4+Shift+t { toggle-floating }
     Mod4+t       { focus-layer-toggle }
     Mod4+Shift+c { reload-config }
+    Mod4+Space   { switch-xkb-layout "next" } // "next", "prev", or 0-based index
 
     // Spatial & tree navigation
     Mod4+h { focus-direction "west" }
@@ -146,12 +186,17 @@ binds {
 }
 ```
 
+### Startup Config Lookup, Fallback & `include` Directives
+- **Lookup chain (when `--config` is omitted):** `$XDG_CONFIG_HOME/leaf/config.kdl` (or `~/.config/leaf/config.kdl`) → `/etc/leaf/config.kdl` → built-in safe fallback (`Config::fallback_default()`), ensuring display-manager users without a config file always have working terminal, navigation, close, workspace, reload, and exit bindings.
+- **`include "<path>" [optional=#true]`:** Resolves relative to the including file's parent directory (with `~/` expansion), enforces cycle detection and bounded nesting depth (16), and merges repeated blocks across files (last-wins for scalar fields in `general`/`theme`/`cursor`/`input`/`switches`, while still rejecting duplicate output names, duplicate workspace names, or duplicate keybindings in the same mode). Syntax and semantic errors report the exact included file and span via `miette`.
+
 ### Atomic Reload & Live-State Reconciliation
-1. Read and parse `config.kdl` in `leaf-config`.
-2. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes, valid mode references).
-3. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leafctl reload`).
-4. If valid, apply updates with explicit reconciliation rules:
-   - **`general`, `theme`, `input`, `switches`, `binds`**: Applied immediately; `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
+1. When `--config` was omitted at startup, re-evaluate the lookup chain (`$XDG_CONFIG_HOME/leaf/config.kdl` → `/etc/leaf/config.kdl`) so newly created user configs take effect immediately on reload.
+2. Read and parse the root config and all `include`d files in `leaf-config`.
+3. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes, `accel-speed` in `-1.0..=1.0`, finite `scroll-factor > 0.0`, valid regexes, valid mode references).
+4. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leafctl reload`).
+5. If valid, apply updates with explicit reconciliation rules:
+   - **`general`, `theme`, `input`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
    - **`output` blocks**: Diffed and applied (mode/position/scale); outputs whose block was removed fall back to preferred/auto mode.
    - **`workspace ... output=...`**: Updates `preferred_output` metadata only; never forcibly shuffles currently viewed workspaces.
    - **`window-rule`**: Applies to newly mapped windows only; never retroactively moves/floats existing windows.
@@ -179,7 +224,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `monitor`, `rule`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `monitor`, `input`, `rule`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and status bar integration.
@@ -191,6 +236,7 @@ leafctl query workspaces [--json]
 leafctl query windows [--workspace <name>] [--floating] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
+leafctl query inputs [--json]
 
 # Tree & window manipulation (all targetable ops accept optional --node <id> or --window <id>)
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
@@ -215,11 +261,12 @@ leafctl node close
 leafctl node toggle-floating
 leafctl node toggle-fullscreen
 
-# Workspaces & monitors
+# Workspaces, monitors & input
 leafctl workspace focus <name>
 leafctl workspace send-window <name>
 leafctl workspace layout <tiled|monocle|toggle>
 leafctl monitor focus <west|south|north|east|next|prev|name>
+leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
 leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
@@ -235,8 +282,9 @@ leafctl reload
 leafctl exit
 leafctl subscribe <event-types...>   # Streams NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)
 
-# Offline config validation (zero-Smithay, no running compositor needed)
+# Offline config validation & shell completions (zero-Smithay, no running compositor needed)
 leafctl validate [--config <path>]
+leafctl completions <bash|zsh|fish>
 ```
 
 ### Event Stream (for `waybar` & Scripting)

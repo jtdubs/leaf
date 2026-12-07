@@ -1,0 +1,31 @@
+name: Feature Request
+description: Propose a new feature, Wayland protocol, config option, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/roadmap.md](https://github.com/jtdubs/leaf/blob/main/docs/roadmap.md) first to see if this feature is already planned (or listed under Explicit Non-Goals).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or ecosystem tool are you trying to use, and what is currently missing or awkward?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, Wayland protocol, KDL config syntax, or `leafctl` subcommand.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.

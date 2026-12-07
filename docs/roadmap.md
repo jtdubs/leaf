@@ -76,29 +76,29 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 5: Public Release Readiness (Public Beta Gate) — **Planned**
+## Phase 5: Public Release Readiness (Public Beta Gate) — **Complete**
 **Goal:** Close the day-1 usability, protocol, packaging, and CI gaps needed to publish `leaf` publicly on GitHub so outside users can install and try it safely.
 
 ### First-Run UX, Config & Session Plumbing
-- [ ] **Safe built-in fallback config:** Ship sane default keybindings (open terminal, close window, focus/navigate, reload, exit) when `~/.config/leaf/config.kdl` is absent so new users launching from GDM/SDDM are never trapped on a blank screen.
-- [ ] **Config `include` directives:** Allow splitting outputs, themes, rules, and keybinds across multiple KDL files (validated atomically on reload).
-- [ ] **Session integration & install layout:** Add `leaf-portals.conf` (`xdg-desktop-portal` routing), optional `systemd --user` `leaf-session.target`, install targets (`leaf`, `leafctl`, `contrib/leaf.desktop`, default config), and `clap_complete` shell completions for `leafctl`.
+- [x] **Safe built-in fallback config:** Ship sane default keybindings (open terminal, close window, focus/navigate, reload, exit) when `~/.config/leaf/config.kdl` is absent so new users launching from GDM/SDDM are never trapped on a blank screen.
+- [x] **Config `include` directives:** Allow splitting outputs, themes, rules, and keybinds across multiple KDL files (validated atomically on reload).
+- [x] **Session integration & install layout:** Add `leaf-portals.conf` (`xdg-desktop-portal` routing), optional `systemd --user` `leaf-session.target`, install targets (`leaf`, `leafctl`, `contrib/leaf.desktop`, default config), and `clap_complete` shell completions for `leafctl`.
 
 ### Day-1 Input & Wayland Protocols
-- [ ] **Richer per-device `libinput` configuration:**
+- [x] **Richer per-device `libinput` configuration:**
   - Mouse/pointer/trackpoint settings: `accel_profile` (`flat` / `adaptive`), `accel_speed`, `natural_scroll`, `left_handed`, `scroll_method`, `scroll_button`, `scroll_factor`.
   - Expanded touchpad settings: `click_method` (`buttonareas` / `clickfinger`), `tap_button_map` (`lrm` / `lmr`), `drag`, `drag_lock`, `disable_while_trackpointing`.
   - Per-device / per-type matching rules and multi-layout XKB switching (including IPC layout toggle).
-- [ ] **`zwp_keyboard_shortcuts_inhibit_v1`:** Allow VMs (`virt-manager`/QEMU), remote desktop clients (Moonlight, Parsec, VNC), and nested compositors to inhibit compositor keybinds while focused.
-- [ ] **`zwlr_gamma_control_manager_v1`:** DRM CRTC gamma LUT control for night-light tools (`gammastep`, `wlsunset`).
-- [ ] **`zwlr_foreign_toplevel_management_v1` & `ext_foreign_toplevel_list_v1`:** Expose window lists and actions for taskbars (`waybar`'s `wlr/taskbar`), window switchers (`rofi`/`wofi`), and per-window portal pickers.
-- [ ] **Drag-and-drop (DnD) polish:** Render client drag-icon surfaces in `WaylandDndGrabHandler` and bridge Wayland ↔ XWayland DnD.
+- [x] **`zwp_keyboard_shortcuts_inhibit_v1`:** Allow VMs (`virt-manager`/QEMU), remote desktop clients (Moonlight, Parsec, VNC), and nested compositors to inhibit compositor keybinds while focused.
+- [x] **`zwlr_gamma_control_manager_v1`:** DRM CRTC gamma LUT control for night-light tools (`gammastep`, `wlsunset`).
+- [x] **`zwlr_foreign_toplevel_management_v1` & `ext_foreign_toplevel_list_v1`:** Expose window lists and actions for taskbars (`waybar`'s `wlr/taskbar`), window switchers (`rofi`/`wofi`), and per-window portal pickers.
+- [x] **Drag-and-drop (DnD) polish:** Render client drag-icon surfaces in `WaylandDndGrabHandler` and bridge Wayland ↔ XWayland DnD.
 
 ### Packaging, CI, Releases & Public Docs
-- [ ] **GitHub Actions CI:** Automated `just presubmit`, headless `wayland-client` integration tests, and offscreen `llvmpipe` pixel-assertion render tests on every push/PR.
-- [ ] **Debian/Ubuntu `.deb` packaging:** Configure `cargo-deb` (bundling `leaf`, `leafctl`, `leaf.desktop`, `leaf-portals.conf`, default config, and shell completions with declared runtime shared-library dependencies) built automatically in CI.
-- [ ] **Versioning & release process:** Define SemVer versioning, changelog/release-notes workflow, and tag-triggered GitHub Releases publishing `.deb` packages and release artifacts (with optional static APT repo on GitHub Pages).
-- [ ] **Public documentation & repo hygiene:** Add a transparent "Current Status / Supported vs. Missing" matrix to `README.md`, quick-start & troubleshooting guides (NVIDIA, portals, polkit), `CONTRIBUTING.md`, and issue templates.
+- [x] **GitHub Actions CI:** Automated `just presubmit`, headless `wayland-client` integration tests, and offscreen `llvmpipe` pixel-assertion render tests on every push/PR.
+- [x] **Debian/Ubuntu `.deb` packaging:** Configure `cargo-deb` (bundling `leaf`, `leafctl`, `leaf.desktop`, `leaf-portals.conf`, default config, and shell completions with declared runtime shared-library dependencies) built automatically in CI.
+- [x] **Versioning & release process:** Define SemVer versioning, changelog/release-notes workflow, and tag-triggered GitHub Releases publishing `.deb` packages and release artifacts (with optional static APT repo on GitHub Pages).
+- [x] **Public documentation & repo hygiene:** Add a transparent "Current Status / Supported vs. Missing" matrix to `README.md`, quick-start & troubleshooting guides (NVIDIA, portals, polkit), `CONTRIBUTING.md`, and issue templates.
 
 **Exit criteria:** A new user can install `leaf` via a GitHub Release `.deb` (or `just install` from source), boot from a display manager without pre-writing a config, configure mouse/touchpad/night-light/VMs cleanly, and report issues against a CI-verified public repo with a repeatable tag-driven release pipeline.
 
