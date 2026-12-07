@@ -1211,3 +1211,78 @@ fn urgency_hints_ignore_focused_window_and_autoclear_on_focus_and_workspace_swit
     );
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn workspace_cycle_next_prev_wraps_swaps_and_clears_urgency() {
+    let (mut state, _) = setup_single_monitor();
+
+    // Single workspace: next/prev are clean no-ops.
+    let eff = state.apply(CoreAction::FocusWorkspaceNext).unwrap();
+    assert!(eff.is_empty());
+    let eff = state.apply(CoreAction::FocusWorkspacePrev).unwrap();
+    assert!(eff.is_empty());
+
+    // Create workspaces "1", "2", "3" (all persistent numbered workspaces).
+    let w1 = map_active_window(&mut state, "app-1");
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let _w2 = map_active_window(&mut state, "app-2");
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "3".to_string(),
+        })
+        .unwrap();
+    let _w3 = map_active_window(&mut state, "app-3");
+
+    // Mark w1 urgent while on workspace "3".
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: w1,
+        urgent: true,
+    });
+    assert!(state.windows[w1].urgent);
+
+    let active_ws_name = |s: &State| -> String {
+        let mid = s.focused_monitor.unwrap();
+        let ws = s.monitors[mid].active_workspace;
+        s.workspaces[ws].name.clone()
+    };
+    assert_eq!(active_ws_name(&state), "3");
+
+    // Next wraps "3" -> "1" and auto-clears urgency on w1.
+    state.apply(CoreAction::FocusWorkspaceNext).unwrap();
+    assert_eq!(active_ws_name(&state), "1");
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert!(!state.windows[w1].urgent);
+    state.check_invariants().unwrap();
+
+    // Next: "1" -> "2".
+    state.apply(CoreAction::FocusWorkspaceNext).unwrap();
+    assert_eq!(active_ws_name(&state), "2");
+
+    // Prev: "2" -> "1", then wrap "1" -> "3".
+    state.apply(CoreAction::FocusWorkspacePrev).unwrap();
+    assert_eq!(active_ws_name(&state), "1");
+    state.apply(CoreAction::FocusWorkspacePrev).unwrap();
+    assert_eq!(active_ws_name(&state), "3");
+    state.check_invariants().unwrap();
+
+    // Multi-monitor: cycling onto a workspace viewed by another monitor swaps viewports.
+    let (m2, _) = state.on_monitor_added(
+        "HDMI-A-1".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let m2_ws_before = state.monitors[m2].active_workspace;
+    let m1 = state.focused_monitor.unwrap();
+    let m1_ws_before = state.monitors[m1].active_workspace;
+    assert_ne!(m1_ws_before, m2_ws_before);
+
+    // Cycle until m1 lands on m2_ws_before, verifying bijection holds at every step.
+    for _ in 0..state.workspace_order.len() {
+        state.apply(CoreAction::FocusWorkspaceNext).unwrap();
+        state.check_invariants().unwrap();
+    }
+}

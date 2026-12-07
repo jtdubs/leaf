@@ -123,7 +123,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 5: Touchscreen, Touchpad Gestures & Configurable Swipe Bindings (`wl_touch`, `zwp_pointer_gestures_v1`)**
+- [x] **Batch 5: Touchscreen, Touchpad Gestures & Configurable Swipe Bindings (`wl_touch`, `zwp_pointer_gestures_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/action.rs`, `crates/leaf-core/src/state.rs` (add `CoreAction::FocusWorkspaceNext` / `FocusWorkspacePrev` cycling `workspace_order`)
     - `crates/leaf-config/src/schema.rs`, `parser/blocks.rs`, `parser/actions.rs`, `validate.rs` (add declarative `gestures { swipe fingers=3 direction="left" { ... } }` block)

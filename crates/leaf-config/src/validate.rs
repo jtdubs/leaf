@@ -180,6 +180,8 @@ pub struct SpanTable {
     pub trackpoint_accel_speed: Option<LocatedSpan>,
     pub trackpoint_scroll_factor: Option<LocatedSpan>,
     pub input_devices: Vec<DeviceInputSpans>,
+    pub gesture_swipe_threshold: Option<LocatedSpan>,
+    pub gesture_swipes: Vec<GestureSwipeSpans>,
     pub outputs: Vec<OutputSpans>,
     pub workspaces: Vec<LocatedSpan>,
     pub spawn_at_startup: Vec<LocatedSpan>,
@@ -189,6 +191,12 @@ pub struct SpanTable {
     pub preselect_ratios: Vec<(f32, LocatedSpan)>,
     pub spawns: Vec<(Vec<String>, LocatedSpan)>,
     pub non_empty_action_args: Vec<(&'static str, String, LocatedSpan)>,
+}
+
+#[derive(Debug)]
+pub struct GestureSwipeSpans {
+    pub node: LocatedSpan,
+    pub fingers: Option<LocatedSpan>,
 }
 
 #[derive(Debug)]
@@ -642,6 +650,47 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
     // Fallback action scan for any category not populated in `SpanTable` (e.g. programmatic configs).
     let check_modes_fallback = spans.mode_references.is_empty();
     let check_ratios_fallback = spans.preselect_ratios.is_empty();
+    // Gestures validation: threshold > 0, fingers in 3..=5, no duplicate (fingers, direction).
+    if !config.gestures.swipe_threshold.is_finite() || config.gestures.swipe_threshold <= 0.0 {
+        issues.push(ValidationIssue::new(
+            format!(
+                "gestures swipe-threshold must be > 0 (got {})",
+                config.gestures.swipe_threshold
+            ),
+            "expected a finite positive number",
+            spans.gesture_swipe_threshold.unwrap_or(fallback_span),
+            None,
+        ));
+    }
+    let mut seen_swipes = HashSet::new();
+    for (idx, binding) in config.gestures.swipes.iter().enumerate() {
+        let swipe_spans = spans.gesture_swipes.get(idx);
+        let node_span = swipe_spans.map_or(fallback_span, |s| s.node);
+        let fingers_span = swipe_spans.and_then(|s| s.fingers).unwrap_or(node_span);
+        if !(3..=5).contains(&binding.fingers) {
+            issues.push(ValidationIssue::new(
+                format!(
+                    "swipe finger count must be between 3 and 5 (got {})",
+                    binding.fingers
+                ),
+                "invalid finger count",
+                fingers_span,
+                Some("expected 3, 4, or 5".to_string()),
+            ));
+        }
+        if !seen_swipes.insert((binding.fingers, binding.direction)) {
+            issues.push(ValidationIssue::new(
+                format!(
+                    "duplicate swipe binding for {}-finger {:?} gesture",
+                    binding.fingers, binding.direction
+                ),
+                "duplicate swipe binding",
+                node_span,
+                None,
+            ));
+        }
+    }
+
     let check_spawns_fallback = spans.spawns.is_empty();
     let check_non_empty_args_fallback = spans.non_empty_action_args.is_empty();
     if check_modes_fallback
@@ -660,6 +709,9 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
         if let Some(a) = &config.switches.lid_open {
             all_actions.push(a);
+        }
+        for swipe in &config.gestures.swipes {
+            all_actions.push(&swipe.action);
         }
         for action in all_actions {
             match action {

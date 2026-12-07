@@ -852,21 +852,21 @@ impl State {
                 if let Some((ws_id, changed)) = self.focus_workspace_by_name(&name)
                     && changed
                 {
-                    // Reconfigure all viewed workspaces involved (in case of monitor swap).
-                    let viewed: Vec<(MonitorId, WorkspaceId)> = self
-                        .monitors
-                        .iter()
-                        .map(|(mid, m)| (mid, m.active_workspace))
-                        .collect();
-                    for (mid, viewed_ws) in viewed {
-                        self.emit_workspace_configures(viewed_ws, &mut effects);
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
-                    }
-                    effects.push(Effect::ReevaluateFocus);
-                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
-                        workspace_id: ws_id,
-                    }));
-                    effects.push(self.focus_changed_event());
+                    self.emit_workspace_switch_effects(ws_id, &mut effects);
+                }
+            }
+            CoreAction::FocusWorkspaceNext => {
+                if let Some((ws_id, changed)) = self.focus_workspace_cycle(true)
+                    && changed
+                {
+                    self.emit_workspace_switch_effects(ws_id, &mut effects);
+                }
+            }
+            CoreAction::FocusWorkspacePrev => {
+                if let Some((ws_id, changed)) = self.focus_workspace_cycle(false)
+                    && changed
+                {
+                    self.emit_workspace_switch_effects(ws_id, &mut effects);
                 }
             }
             CoreAction::MoveToWorkspace { name, target } => {
@@ -1416,6 +1416,25 @@ impl State {
                 activated: active_wid == Some(fl.window_id),
             });
         }
+    }
+
+    /// Emit configure, redraw, focus, and IPC effects after switching `focused_monitor` to `ws_id`.
+    fn emit_workspace_switch_effects(&self, ws_id: WorkspaceId, effects: &mut Vec<Effect>) {
+        // Reconfigure all viewed workspaces involved (in case of monitor swap).
+        let viewed: Vec<(MonitorId, WorkspaceId)> = self
+            .monitors
+            .iter()
+            .map(|(mid, m)| (mid, m.active_workspace))
+            .collect();
+        for (mid, viewed_ws) in viewed {
+            self.emit_workspace_configures(viewed_ws, effects);
+            effects.push(Effect::RequestRedraw { monitor_id: mid });
+        }
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: ws_id,
+        }));
+        effects.push(self.focus_changed_event());
     }
 }
 

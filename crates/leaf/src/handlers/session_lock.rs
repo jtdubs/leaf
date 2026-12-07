@@ -46,6 +46,11 @@ impl SessionLockHandler for LeafState {
                 InputTime::from_millis(0),
             );
         }
+        if let Some(touch) = self.seat.get_touch() {
+            touch.cancel(self);
+            touch.unset_grab(self);
+        }
+        self.gestures.reset();
         if self.seat.input_method().keyboard_grabbed()
             && let Some(keyboard) = self.seat.get_keyboard()
         {

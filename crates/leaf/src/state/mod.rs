@@ -60,6 +60,7 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 };
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::security_context::{SecurityContext, SecurityContextState};
@@ -95,6 +96,7 @@ use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
+use crate::input::gestures::GestureState;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
@@ -352,6 +354,7 @@ pub struct LeafState {
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
+    pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub clock: Clock<Monotonic>,
     pub presentation_state: PresentationState,
@@ -405,9 +408,10 @@ pub struct LeafState {
     /// Queued `zwlr_output_configuration_v1` requests handled by the `udev` DRM backend.
     pub pending_output_configs: Vec<PendingOutputConfig>,
 
-    // Input, keybinding modes & pointer tracking
+    // Input, keybinding modes, pointer & gesture tracking
     pub keybinds: KeybindEngine,
     pub pointer: PointerState,
+    pub gestures: GestureState,
     /// Bounded ring of recent `(client_id, serial)` pairs delivered via pointer button or
     /// forwarded keyboard events, used to validate `xdg_popup.grab` serials.
     pub recent_input_serials: VecDeque<(ClientId, Serial)>,
@@ -492,6 +496,7 @@ impl LeafState {
             }
         }
         seat.add_pointer();
+        seat.add_touch();
 
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
@@ -548,6 +553,7 @@ impl LeafState {
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
         let relative_pointer_manager_state =
             RelativePointerManagerState::new::<Self>(&display_handle);
         let clock = Clock::<Monotonic>::new();
@@ -630,6 +636,7 @@ impl LeafState {
             viewporter_state,
             cursor_shape_manager_state,
             pointer_constraints_state,
+            pointer_gestures_state,
             relative_pointer_manager_state,
             clock,
             presentation_state,
@@ -665,6 +672,7 @@ impl LeafState {
             pending_output_configs: Vec::new(),
             keybinds,
             pointer: PointerState::default(),
+            gestures: GestureState::default(),
             recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
             interactive_resize_active: false,
             in_flight_configures: HashMap::new(),

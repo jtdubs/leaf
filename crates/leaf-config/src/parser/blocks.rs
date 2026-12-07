@@ -6,11 +6,14 @@ use leaf_core::{AutomaticScheme, Point, RuleAction, RuleMatcher, WindowRule};
 
 use crate::schema::{
     AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
-    DeviceInputRule, GeneralConfig, InputConfig, InputDeviceType, Keybind, KeyboardConfig,
-    Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig, ScrollMethod, SwitchConfig,
-    TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig,
+    DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
+    KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
+    ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TapButtonMap, ThemeConfig,
+    TouchpadConfig, VrrMode, WorkspaceConfig,
 };
-use crate::validate::{DeviceInputSpans, LocatedSpan, OutputSpans, WindowRuleSpans};
+use crate::validate::{
+    DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
+};
 
 use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
@@ -845,6 +848,148 @@ pub(super) fn parse_switches(node: &KdlNode, switches: &mut SwitchConfig, ctx: &
                 ctx.error(
                     format!("unknown switch '{other}' in `switches` block"),
                     "unknown switch",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn parse_gestures(node: &KdlNode, gestures: &mut GesturesConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "gestures", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "swipe-threshold" => {
+                if let Some((val, span)) = expect_single_f64(child, ctx) {
+                    gestures.swipe_threshold = val;
+                    ctx.spans.gesture_swipe_threshold = Some(ctx.loc(span));
+                }
+            }
+            "swipe" => {
+                let mut fingers: Option<u32> = None;
+                let mut fingers_span: Option<LocatedSpan> = None;
+                let mut saw_fingers = false;
+                let mut direction: Option<SwipeDirection> = None;
+                let mut saw_direction = false;
+                let mut positional = Vec::new();
+
+                for entry in child.entries() {
+                    match entry.name().map(|n| n.value()) {
+                        None => positional.push(entry),
+                        Some("fingers") => {
+                            saw_fingers = true;
+                            if let Some(n) = entry_as_i32(entry, ctx) {
+                                if let Ok(f) = u32::try_from(n) {
+                                    fingers = Some(f);
+                                    fingers_span = Some(ctx.loc(entry.span()));
+                                } else {
+                                    ctx.error_with_help(
+                                        format!(
+                                            "swipe finger count must be between 3 and 5 (got {n})"
+                                        ),
+                                        "invalid finger count",
+                                        entry.span(),
+                                        "expected 3, 4, or 5",
+                                    );
+                                }
+                            }
+                        }
+                        Some("direction") => {
+                            saw_direction = true;
+                            if let Some(s) = entry_as_str(entry, ctx) {
+                                match SwipeDirection::parse(s) {
+                                    Some(d) => direction = Some(d),
+                                    None => ctx.error_with_help(
+                                        format!("unknown swipe direction '{s}'"),
+                                        "invalid swipe direction",
+                                        entry.span(),
+                                        "expected \"left\", \"right\", \"up\", or \"down\"",
+                                    ),
+                                }
+                            }
+                        }
+                        Some(other) => {
+                            ctx.error(
+                                format!("unknown property '{other}' on `swipe`"),
+                                "unknown property",
+                                entry.span(),
+                            );
+                        }
+                    }
+                }
+
+                if !positional.is_empty() {
+                    if positional.len() == 2 && !saw_fingers && !saw_direction {
+                        saw_fingers = true;
+                        saw_direction = true;
+                        if let Some(n) = entry_as_i32(positional[0], ctx) {
+                            if let Ok(f) = u32::try_from(n) {
+                                fingers = Some(f);
+                                fingers_span = Some(ctx.loc(positional[0].span()));
+                            } else {
+                                ctx.error_with_help(
+                                    format!("swipe finger count must be between 3 and 5 (got {n})"),
+                                    "invalid finger count",
+                                    positional[0].span(),
+                                    "expected 3, 4, or 5",
+                                );
+                            }
+                        }
+                        if let Some(s) = entry_as_str(positional[1], ctx) {
+                            match SwipeDirection::parse(s) {
+                                Some(d) => direction = Some(d),
+                                None => ctx.error_with_help(
+                                    format!("unknown swipe direction '{s}'"),
+                                    "invalid swipe direction",
+                                    positional[1].span(),
+                                    "expected \"left\", \"right\", \"up\", or \"down\"",
+                                ),
+                            }
+                        }
+                    } else {
+                        ctx.error(
+                            "`swipe` expects `fingers=<3..=5> direction=\"<left|right|up|down>\"` or `<fingers> \"<direction>\"`",
+                            "invalid swipe arguments",
+                            child.span(),
+                        );
+                    }
+                }
+
+                let action = parse_single_action_block(child, "swipe", ctx);
+                if !saw_fingers && positional.is_empty() {
+                    ctx.error(
+                        "`swipe` requires `fingers=<3..=5>`",
+                        "missing fingers",
+                        child.span(),
+                    );
+                }
+                if !saw_direction && positional.is_empty() {
+                    ctx.error(
+                        "`swipe` requires `direction=\"<left|right|up|down>\"`",
+                        "missing direction",
+                        child.span(),
+                    );
+                }
+
+                if let (Some(fingers), Some(direction), Some(action)) = (fingers, direction, action)
+                {
+                    gestures.swipes.push(SwipeBinding {
+                        fingers,
+                        direction,
+                        action,
+                    });
+                    ctx.spans.gesture_swipes.push(GestureSwipeSpans {
+                        node: ctx.loc(child.span()),
+                        fingers: fingers_span,
+                    });
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `gestures` block"),
+                    "unknown gestures option",
                     child.span(),
                 );
             }

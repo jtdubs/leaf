@@ -224,8 +224,9 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
         export_cursor_activation_environment(state);
     }
 
-    // 5. Reset active keybinding mode to `"default"` and clear suppressed keys.
+    // 5. Reset active keybinding mode to `"default"` and clear suppressed keys/gestures.
     state.keybinds.clear_suppressed();
+    state.gestures.reset();
     state.reset_interaction_mode();
 
     // 6. Request redraw on all outputs so theme/background changes take effect immediately.

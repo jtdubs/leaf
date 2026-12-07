@@ -802,6 +802,80 @@ pub struct SwitchConfig {
     pub lid_open: Option<ShellAction>,
 }
 
+/// Cardinal touchpad swipe gesture direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwipeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl SwipeDirection {
+    /// Parse a swipe direction string (`left`, `right`, `up`, `down`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+/// A single touchpad multi-finger swipe gesture binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwipeBinding {
+    pub fingers: u32,
+    pub direction: SwipeDirection,
+    pub action: ShellAction,
+}
+
+/// Default touchpad swipe trigger threshold in logical pixels.
+pub const DEFAULT_SWIPE_THRESHOLD: f64 = 120.0;
+
+/// Declarative touchpad gesture bindings (`gestures { ... }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GesturesConfig {
+    /// Accumulated dominant-axis delta (in logical pixels) required to trigger a swipe binding.
+    pub swipe_threshold: f64,
+    /// Configured compositor-level multi-finger swipe bindings.
+    pub swipes: Vec<SwipeBinding>,
+}
+
+impl Default for GesturesConfig {
+    fn default() -> Self {
+        Self {
+            swipe_threshold: DEFAULT_SWIPE_THRESHOLD,
+            swipes: Vec::new(),
+        }
+    }
+}
+
+impl GesturesConfig {
+    /// Returns `true` if any configured swipe binding matches `fingers`.
+    #[must_use]
+    pub fn has_binding_for_fingers(&self, fingers: u32) -> bool {
+        self.swipes.iter().any(|b| b.fingers == fingers)
+    }
+
+    /// Look up the bound [`ShellAction`] for `(fingers, direction)`, if any.
+    #[must_use]
+    pub fn action_for_swipe(
+        &self,
+        fingers: u32,
+        direction: SwipeDirection,
+    ) -> Option<&ShellAction> {
+        self.swipes
+            .iter()
+            .find(|b| b.fingers == fingers && b.direction == direction)
+            .map(|b| &b.action)
+    }
+}
+
 /// Top-level validated `leaf` configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -809,6 +883,7 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub cursor: CursorConfig,
     pub input: InputConfig,
+    pub gestures: GesturesConfig,
     pub outputs: Vec<OutputConfig>,
     pub workspaces: Vec<WorkspaceConfig>,
     pub spawn_at_startup: Vec<Vec<String>>,
@@ -833,6 +908,7 @@ impl Default for Config {
             theme: ThemeConfig::default(),
             cursor: CursorConfig::default(),
             input: InputConfig::default(),
+            gestures: GesturesConfig::default(),
             outputs: Vec::new(),
             workspaces: Vec::new(),
             spawn_at_startup: Vec::new(),

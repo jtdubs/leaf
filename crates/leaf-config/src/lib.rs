@@ -11,15 +11,17 @@ pub use leaf_ipc;
 pub use miette;
 pub use parser::{MAX_INCLUDE_DEPTH, load_from_path, parse_and_validate};
 pub use schema::{
-    AccelProfile, ClickMethod, Color, ColorParseError, Config, CursorConfig, DeviceInputMatcher,
-    DeviceInputOverrides, DeviceInputRule, EffectiveDeviceConfig, GeneralConfig, InputConfig,
-    InputDeviceType, KeyChord, KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier,
-    OutputConfig, OutputMode, OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod,
-    SwitchConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig,
+    AccelProfile, ClickMethod, Color, ColorParseError, Config, CursorConfig,
+    DEFAULT_SWIPE_THRESHOLD, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule,
+    EffectiveDeviceConfig, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, KeyChord,
+    KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
+    OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
+    SwipeDirection, SwitchConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
+    WorkspaceConfig,
 };
 pub use validate::{
-    ConfigDiagnostic, ConfigError, DeviceInputSpans, LocatedSpan, SourceId, SpanTable,
-    ValidationIssue, validate_config, validate_config_standalone,
+    ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,
+    SpanTable, ValidationIssue, validate_config, validate_config_standalone,
 };
 
 #[cfg(test)]

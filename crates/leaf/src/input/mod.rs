@@ -1,8 +1,10 @@
 //! Unified input pipeline: mode-capable keybinding engine, interactive pointer
 //! hit-testing/move/resize/reposition, and `ShellAction` dispatcher.
 
+pub mod gestures;
 pub mod keybinds;
 pub mod pointer;
+pub mod touch;
 
 use std::path::Path;
 use std::process::Command;
@@ -202,12 +204,44 @@ pub fn handle_input_event<B: InputBackend>(
         }
         InputEvent::PointerButton { event } => pointer::handle_pointer_button::<B>(state, event),
         InputEvent::PointerAxis { event } => pointer::handle_pointer_axis::<B>(state, event),
-        InputEvent::TouchDown { .. }
-        | InputEvent::TouchMotion { .. }
-        | InputEvent::TouchUp { .. }
-        | InputEvent::TouchCancel { .. }
-        | InputEvent::TouchFrame { .. } => {
-            state.notify_idle_activity();
+        InputEvent::TouchDown { event } => {
+            touch::handle_touch_down::<B>(state, event, output_monitor);
+        }
+        InputEvent::TouchMotion { event } => {
+            touch::handle_touch_motion::<B>(state, event, output_monitor);
+        }
+        InputEvent::TouchUp { event } => {
+            touch::handle_touch_up::<B>(state, event);
+        }
+        InputEvent::TouchCancel { .. } => {
+            touch::handle_touch_cancel(state);
+        }
+        InputEvent::TouchFrame { .. } => {
+            touch::handle_touch_frame(state);
+        }
+        InputEvent::GestureSwipeBegin { event } => {
+            gestures::handle_gesture_swipe_begin::<B>(state, event);
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            gestures::handle_gesture_swipe_update::<B>(state, event);
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            gestures::handle_gesture_swipe_end::<B>(state, event);
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            gestures::handle_gesture_pinch_begin::<B>(state, event);
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            gestures::handle_gesture_pinch_update::<B>(state, event);
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            gestures::handle_gesture_pinch_end::<B>(state, event);
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            gestures::handle_gesture_hold_begin::<B>(state, event);
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            gestures::handle_gesture_hold_end::<B>(state, event);
         }
         InputEvent::SwitchToggle { event } => {
             if let Some(switch) = event.switch() {

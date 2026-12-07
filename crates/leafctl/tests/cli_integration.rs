@@ -1068,3 +1068,28 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
         }))
     );
 }
+
+#[test]
+fn workspace_next_and_prev_cli_commands() {
+    let dir = temp_dir("ws-cycle");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 2);
+
+    let out = run_leafctl_with_socket(&socket, &["workspace", "next"]);
+    assert!(out.status.success());
+    let out = run_leafctl_with_socket(&socket, &["workspace", "prev"]);
+    assert!(out.status.success());
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        reqs[0],
+        Request::Action(ShellAction::Core(CoreAction::FocusWorkspaceNext))
+    );
+    assert_eq!(
+        reqs[1],
+        Request::Action(ShellAction::Core(CoreAction::FocusWorkspacePrev))
+    );
+}

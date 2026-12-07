@@ -103,6 +103,10 @@ pub enum CoreAction {
     FocusWorkspace {
         name: String,
     },
+    /// Cycle focus to the next workspace in `workspace_order` (wrapping around).
+    FocusWorkspaceNext,
+    /// Cycle focus to the previous workspace in `workspace_order` (wrapping around).
+    FocusWorkspacePrev,
     MoveToWorkspace {
         name: String,
         target: Option<NodeSelector>,

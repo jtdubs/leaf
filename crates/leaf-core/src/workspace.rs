@@ -115,8 +115,35 @@ impl State {
     /// currently displays it (maintaining viewport bijection), and pruning empty unviewed
     /// ad-hoc workspaces on switch-away.
     pub(crate) fn focus_workspace_by_name(&mut self, name: &str) -> Option<(WorkspaceId, bool)> {
-        let mon_id = self.focused_monitor?;
+        let _ = self.focused_monitor?;
         let target_ws = self.get_or_create_workspace(name);
+        self.focus_workspace_by_id(target_ws)
+    }
+
+    /// Cycle `focused_monitor` to the next (`forward = true`) or previous (`forward = false`)
+    /// workspace in `workspace_order`, wrapping around at the ends.
+    pub(crate) fn focus_workspace_cycle(&mut self, forward: bool) -> Option<(WorkspaceId, bool)> {
+        let mon_id = self.focused_monitor?;
+        let len = self.workspace_order.len();
+        if len <= 1 {
+            return None;
+        }
+        let cur_ws = self.monitors.get(mon_id)?.active_workspace;
+        let idx = self.workspace_order.iter().position(|&id| id == cur_ws)?;
+        let next_idx = if forward {
+            (idx + 1) % len
+        } else {
+            (idx + len - 1) % len
+        };
+        let target_ws = self.workspace_order[next_idx];
+        self.focus_workspace_by_id(target_ws)
+    }
+
+    /// Switch `focused_monitor` to display `target_ws`, swapping if another monitor currently
+    /// displays it (maintaining viewport bijection), and pruning empty unviewed ad-hoc
+    /// workspaces on switch-away.
+    fn focus_workspace_by_id(&mut self, target_ws: WorkspaceId) -> Option<(WorkspaceId, bool)> {
+        let mon_id = self.focused_monitor?;
         let cur_ws = self.monitors.get(mon_id)?.active_workspace;
 
         if target_ws == cur_ws {

@@ -527,6 +527,28 @@ impl WaylandDndGrabHandler for LeafState {
             return;
         }
 
+        let attach_dnd_icon = |state: &mut Self, icon: Option<WlSurface>| {
+            state.dnd_icon = icon.map(|surface| {
+                let mut offset = Point::from((0, 0));
+                compositor::with_states(&surface, |states| {
+                    if let Some(delta) = states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer_delta
+                        .take()
+                    {
+                        offset += delta;
+                    }
+                });
+                let mid = pointer::monitor_at(state, state.pointer.location)
+                    .or(state.pointer.last_cursor_monitor);
+                state.sync_surface_output(&surface, mid);
+                DndIcon { surface, offset }
+            });
+            state.request_cursor_redraw();
+        };
+
         match type_ {
             GrabType::Pointer => {
                 let Some(pointer) = seat.get_pointer() else {
@@ -544,30 +566,24 @@ impl WaylandDndGrabHandler for LeafState {
                     serial,
                     Focus::Keep,
                 );
-
-                self.dnd_icon = icon.map(|surface| {
-                    let mut offset = Point::from((0, 0));
-                    compositor::with_states(&surface, |states| {
-                        if let Some(delta) = states
-                            .cached_state
-                            .get::<SurfaceAttributes>()
-                            .current()
-                            .buffer_delta
-                            .take()
-                        {
-                            offset += delta;
-                        }
-                    });
-                    let mid = pointer::monitor_at(self, self.pointer.location)
-                        .or(self.pointer.last_cursor_monitor);
-                    self.sync_surface_output(&surface, mid);
-                    DndIcon { surface, offset }
-                });
-                self.request_cursor_redraw();
+                attach_dnd_icon(self, icon);
             }
             GrabType::Touch => {
-                debug!("rejecting touch DnD grab (touch input not yet enabled)");
-                source.cancel();
+                let Some(touch) = seat.get_touch() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = touch.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+
+                touch.set_grab(
+                    self,
+                    DnDGrab::new_touch(&self.display_handle, start_data, source, seat),
+                    serial,
+                );
+                attach_dnd_icon(self, icon);
             }
         }
     }

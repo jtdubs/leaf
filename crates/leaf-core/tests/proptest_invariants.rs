@@ -117,6 +117,8 @@ enum Op {
     FocusWorkspace {
         name_idx: u8,
     },
+    FocusWorkspaceNext,
+    FocusWorkspacePrev,
     MoveToWorkspace {
         name_idx: u8,
         target: TargetChoice,
@@ -270,6 +272,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => arb_target_choice().prop_map(|target| Op::ToggleFloating { target }),
         3 => arb_target_choice().prop_map(|target| Op::ToggleFullscreen { target }),
         3 => (0u8..6).prop_map(|name_idx| Op::FocusWorkspace { name_idx }),
+        2 => Just(Op::FocusWorkspaceNext),
+        2 => Just(Op::FocusWorkspacePrev),
         3 => (0u8..6, arb_target_choice()).prop_map(|(name_idx, target)| Op::MoveToWorkspace { name_idx, target }),
         2 => arb_layout_selection().prop_map(Op::SetLayout),
         2 => (0u8..6).prop_map(|idx| Op::FocusMonitor { idx }),
@@ -559,6 +563,12 @@ fn apply_op(state: &mut State, op: Op) {
             let _ = state.apply_action(CoreAction::FocusWorkspace {
                 name: ws_name(name_idx),
             });
+        }
+        Op::FocusWorkspaceNext => {
+            let _ = state.apply_action(CoreAction::FocusWorkspaceNext);
+        }
+        Op::FocusWorkspacePrev => {
+            let _ = state.apply_action(CoreAction::FocusWorkspacePrev);
         }
         Op::MoveToWorkspace { name_idx, target } => {
             let _ = state.apply_action(CoreAction::MoveToWorkspace {

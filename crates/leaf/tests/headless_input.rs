@@ -9,26 +9,38 @@ use std::time::Duration;
 use common::{create_shm_buffer, ipc_request, poll_until, roundtrip_client, unique_temp_path};
 use leaf::HeadlessCompositor;
 use leaf::config_reload;
+use leaf::input::gestures::{
+    handle_gesture_hold_begin_raw, handle_gesture_hold_end_raw, handle_gesture_pinch_begin_raw,
+    handle_gesture_pinch_end_raw, handle_gesture_pinch_update_raw, handle_gesture_swipe_begin_raw,
+    handle_gesture_swipe_end_raw, handle_gesture_swipe_update_raw,
+};
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_axis_raw, handle_pointer_button_raw,
     handle_pointer_motion_at, handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
 };
+use leaf::input::touch::{
+    handle_touch_cancel, handle_touch_down_raw, handle_touch_frame, handle_touch_motion_raw,
+    handle_touch_up_raw,
+};
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf::ipc;
-use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier};
+use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection};
 use leaf_core::{
     CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, NodeKind, Rect, WindowId,
     compute_layout,
 };
 use leaf_ipc::{IpcEvent, Query, Request, ResponseData, ShellAction, XkbLayoutTarget};
-use smithay::backend::input::{AxisSource, ButtonState, InputTime, KeyState, Switch, SwitchState};
+use smithay::backend::input::{
+    AxisSource, ButtonState, InputTime, KeyState, Switch, SwitchState, TouchSlot,
+};
 use smithay::input::keyboard::{Keycode, keysyms};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::{Logical, Point};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -36,8 +48,12 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
@@ -54,6 +70,16 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     Lifetime, ZwpPointerConstraintsV1,
 };
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::{
+    self, ZwpPointerGestureHoldV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{
+    self, ZwpPointerGesturePinchV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::{
+    self, ZwpPointerGestureSwipeV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
@@ -94,11 +120,14 @@ struct ToplevelConfigure {
 struct InputClientData {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
+    output: Option<WlOutput>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    touch: Option<WlTouch>,
     wm_base: Option<XdgWmBase>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
     relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     session_lock_manager: Option<ExtSessionLockManagerV1>,
@@ -115,6 +144,19 @@ struct InputClientData {
     pointer_axes: Vec<(wl_pointer::Axis, f64)>,
     pointer_axis_v120: Vec<(wl_pointer::Axis, i32)>,
     relative_motions: Vec<(f64, f64, f64, f64)>,
+    touch_downs: Vec<(i32, f64, f64)>,
+    touch_motions: Vec<(i32, f64, f64)>,
+    touch_ups: Vec<i32>,
+    touch_frames: usize,
+    touch_cancels: usize,
+    swipe_begins: Vec<u32>,
+    swipe_updates: Vec<(f64, f64)>,
+    swipe_ends: Vec<bool>,
+    pinch_begins: Vec<u32>,
+    pinch_updates: Vec<(f64, f64, f64, f64)>,
+    pinch_ends: Vec<bool>,
+    hold_begins: Vec<u32>,
+    hold_ends: Vec<bool>,
     locked_events: usize,
     unlocked_events: usize,
     confined_events: usize,
@@ -122,6 +164,7 @@ struct InputClientData {
     shortcuts_inhibit_active_events: usize,
     shortcuts_inhibit_inactive_events: usize,
     session_locked: bool,
+    lock_surface_configures: Vec<(u32, u32, u32)>,
 }
 
 impl Dispatch<WlRegistry, ()> for InputClientData {
@@ -146,6 +189,11 @@ impl Dispatch<WlRegistry, ()> for InputClientData {
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "wl_output" => {
+                    if state.output.is_none() {
+                        state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                    }
+                }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
                 }
@@ -154,6 +202,9 @@ impl Dispatch<WlRegistry, ()> for InputClientData {
                 }
                 "zwp_pointer_constraints_v1" => {
                     state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_pointer_gestures_v1" => {
+                    state.pointer_gestures = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     state.relative_pointer_manager =
@@ -190,6 +241,9 @@ impl Dispatch<WlSeat, ()> for InputClientData {
             }
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Touch) && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
             }
         }
     }
@@ -421,13 +475,141 @@ impl Dispatch<ExtSessionLockV1, ()> for InputClientData {
     }
 }
 
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            lock_surface.ack_configure(serial);
+            state.lock_surface_configures.push((serial, width, height));
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down { id, x, y, .. } => {
+                state.touch_downs.push((id, x, y));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                state.touch_motions.push((id, x, y));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                state.touch_ups.push(id);
+            }
+            wl_touch::Event::Frame => {
+                state.touch_frames += 1;
+            }
+            wl_touch::Event::Cancel => {
+                state.touch_cancels += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureSwipeV1, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPointerGestureSwipeV1,
+        event: zwp_pointer_gesture_swipe_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_swipe_v1::Event::Begin { fingers, .. } => {
+                state.swipe_begins.push(fingers);
+            }
+            zwp_pointer_gesture_swipe_v1::Event::Update { dx, dy, .. } => {
+                state.swipe_updates.push((dx, dy));
+            }
+            zwp_pointer_gesture_swipe_v1::Event::End { cancelled, .. } => {
+                state.swipe_ends.push(cancelled != 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGesturePinchV1, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin { fingers, .. } => {
+                state.pinch_begins.push(fingers);
+            }
+            zwp_pointer_gesture_pinch_v1::Event::Update {
+                dx,
+                dy,
+                scale,
+                rotation,
+                ..
+            } => {
+                state.pinch_updates.push((dx, dy, scale, rotation));
+            }
+            zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
+                state.pinch_ends.push(cancelled != 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureHoldV1, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPointerGestureHoldV1,
+        event: zwp_pointer_gesture_hold_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin { fingers, .. } => {
+                state.hold_begins.push(fingers);
+            }
+            zwp_pointer_gesture_hold_v1::Event::End { cancelled, .. } => {
+                state.hold_ends.push(cancelled != 0);
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(InputClientData: ignore WlCompositor);
+delegate_noop!(InputClientData: ignore WlOutput);
 delegate_noop!(InputClientData: ignore WlRegion);
 delegate_noop!(InputClientData: ignore WlSurface);
 delegate_noop!(InputClientData: ignore WlShm);
 delegate_noop!(InputClientData: ignore WlShmPool);
 delegate_noop!(InputClientData: ignore WlBuffer);
 delegate_noop!(InputClientData: ignore ZwpPointerConstraintsV1);
+delegate_noop!(InputClientData: ignore ZwpPointerGesturesV1);
 delegate_noop!(InputClientData: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(InputClientData: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(InputClientData: ignore ExtSessionLockManagerV1);
@@ -3332,4 +3514,359 @@ fn keyboard_shortcuts_inhibit_mid_chord_drains_suppressed_releases_and_exits_qua
         "releasing quasi_modifier after inhibitor activation must exit quasi_active"
     );
     assert_eq!(comp.state().keybinds.current_mode(), "default");
+}
+
+#[test]
+fn wl_touch_delivers_events_focuses_window_and_respects_session_lock() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1200, 800), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+    assert!(
+        c1.data.touch.is_some(),
+        "wl_seat must advertise wl_seat::Capability::Touch"
+    );
+    assert!(c2.data.touch.is_some());
+
+    let _w1 = c1.spawn_mapped_window(&mut comp, None);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+
+    // Layout has w1 on the left [0..600, 0..800] and w2 on the right [600..1200, 0..800].
+    let layout = compute_layout(&comp.state().core, mid).unwrap();
+    let w1_rect = layout.leaves[0].content_rect;
+    let w2_rect = layout.leaves[1].content_rect;
+    let w1_id = match layout.leaves[0].content {
+        LeafContent::Window(id) => id,
+        LeafContent::Receptacle => panic!("expected window"),
+    };
+    let w2_id = match layout.leaves[1].content {
+        LeafContent::Window(id) => id,
+        LeafContent::Receptacle => panic!("expected window"),
+    };
+
+    // w2 is focused after mapping; tap inside w1 to focus it and deliver wl_touch events.
+    assert_eq!(comp.state().core.derived_focused_window(), Some(w2_id));
+    let slot0 = TouchSlot::from(Some(0));
+    let down_pt =
+        Point::<f64, Logical>::from((f64::from(w1_rect.x) + 50.0, f64::from(w1_rect.y) + 60.0));
+    let move_pt =
+        Point::<f64, Logical>::from((f64::from(w1_rect.x) + 85.0, f64::from(w1_rect.y) + 95.0));
+
+    handle_touch_down_raw(comp.state_mut(), slot0, down_pt, ts(10));
+    handle_touch_frame(comp.state_mut());
+    handle_touch_motion_raw(comp.state_mut(), slot0, move_pt, ts(20));
+    handle_touch_frame(comp.state_mut());
+    handle_touch_up_raw(comp.state_mut(), slot0, ts(30));
+    handle_touch_frame(comp.state_mut());
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(w1_id),
+        "TouchDown on unfocused window must focus it"
+    );
+    assert_eq!(c1.data.touch_downs.len(), 1);
+    assert_eq!(c1.data.touch_downs[0].0, 0);
+    assert!((c1.data.touch_downs[0].1 - 50.0).abs() < 1e-3);
+    assert!((c1.data.touch_downs[0].2 - 60.0).abs() < 1e-3);
+    assert_eq!(c1.data.touch_motions.len(), 1);
+    assert!((c1.data.touch_motions[0].1 - 85.0).abs() < 1e-3);
+    assert!((c1.data.touch_motions[0].2 - 95.0).abs() < 1e-3);
+    assert_eq!(c1.data.touch_ups, vec![0]);
+    assert_eq!(c1.data.touch_frames, 3);
+    assert!(c2.data.touch_downs.is_empty());
+
+    // Verify TouchCancel delivery while a touch point is active.
+    let w2_pt =
+        Point::<f64, Logical>::from((f64::from(w2_rect.x) + 40.0, f64::from(w2_rect.y) + 40.0));
+    handle_touch_down_raw(comp.state_mut(), slot0, w2_pt, ts(40));
+    handle_touch_cancel(comp.state_mut());
+    c2.roundtrip(&mut comp);
+    assert_eq!(c2.data.touch_downs.len(), 1);
+    assert_eq!(c2.data.touch_cancels, 1);
+
+    // Lock the session with a lock client and verify desktop clients receive zero touch events
+    // while the lock surface receives touch events.
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .clone();
+    let lock = lock_mgr.lock(&locker.qh, ());
+    let output = locker.data.output.as_ref().expect("wl_output").clone();
+    let lock_wl_surf = locker
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&locker.qh, ());
+    let _lock_surf = lock.get_lock_surface(&lock_wl_surf, &output, &locker.qh, ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.session_locked);
+    let (_pool, buf) = create_shm_buffer(locker.data.shm.as_ref().unwrap(), &locker.qh, 1200, 800);
+    lock_wl_surf.attach(Some(&buf), 0, 0);
+    lock_wl_surf.commit();
+    locker.roundtrip(&mut comp);
+
+    c1.data.touch_downs.clear();
+    c2.data.touch_downs.clear();
+    locker.data.touch_downs.clear();
+
+    let locked_pt = Point::<f64, Logical>::from((200.0, 250.0));
+    handle_touch_down_raw(comp.state_mut(), slot0, locked_pt, ts(50));
+    handle_touch_frame(comp.state_mut());
+    handle_touch_up_raw(comp.state_mut(), slot0, ts(60));
+    handle_touch_frame(comp.state_mut());
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    locker.roundtrip(&mut comp);
+
+    assert!(
+        c1.data.touch_downs.is_empty() && c2.data.touch_downs.is_empty(),
+        "desktop windows must never receive touch events while session is locked"
+    );
+    assert_eq!(locker.data.touch_downs.len(), 1);
+    assert!((locker.data.touch_downs[0].1 - 200.0).abs() < 1e-3);
+    assert!((locker.data.touch_downs[0].2 - 250.0).abs() < 1e-3);
+
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+}
+
+#[test]
+fn pointer_gestures_forward_swipe_pinch_hold_and_suppress_when_locked() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let gestures = client
+        .data
+        .pointer_gestures
+        .as_ref()
+        .expect("zwp_pointer_gestures_v1 global must be advertised")
+        .clone();
+    let pointer = client.data.pointer.as_ref().expect("wl_pointer").clone();
+    let _swipe = gestures.get_swipe_gesture(&pointer, &client.qh, ());
+    let _pinch = gestures.get_pinch_gesture(&pointer, &client.qh, ());
+    let _hold = gestures.get_hold_gesture(&pointer, &client.qh, ());
+    client.roundtrip(&mut comp);
+
+    // Move pointer onto the mapped window so it has pointer focus.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+
+    // 1. Unbound swipe gesture forwards begin/update/end to client.
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(20));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-25.5, 12.25)), ts(30));
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(40));
+
+    // 2. Pinch gesture forwards begin/update/end to client.
+    handle_gesture_pinch_begin_raw(comp.state_mut(), 2, ts(50));
+    handle_gesture_pinch_update_raw(
+        comp.state_mut(),
+        Point::from((4.0, -2.0)),
+        1.5,
+        15.0,
+        ts(60),
+    );
+    handle_gesture_pinch_end_raw(comp.state_mut(), true, ts(70));
+
+    // 3. Hold gesture forwards begin/end to client.
+    handle_gesture_hold_begin_raw(comp.state_mut(), 3, ts(80));
+    handle_gesture_hold_end_raw(comp.state_mut(), false, ts(90));
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.swipe_begins, vec![3]);
+    assert_eq!(client.data.swipe_updates.len(), 1);
+    assert!((client.data.swipe_updates[0].0 - (-25.5)).abs() < 1e-2);
+    assert!((client.data.swipe_updates[0].1 - 12.25).abs() < 1e-2);
+    assert_eq!(client.data.swipe_ends, vec![false]);
+
+    assert_eq!(client.data.pinch_begins, vec![2]);
+    assert_eq!(client.data.pinch_updates.len(), 1);
+    assert!((client.data.pinch_updates[0].2 - 1.5).abs() < 1e-2);
+    assert!((client.data.pinch_updates[0].3 - 15.0).abs() < 1e-2);
+    assert_eq!(client.data.pinch_ends, vec![true]);
+
+    assert_eq!(client.data.hold_begins, vec![3]);
+    assert_eq!(client.data.hold_ends, vec![false]);
+
+    // 4. Session lock strictly suppresses all pointer gesture delivery.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .clone();
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(client.data.session_locked);
+
+    client.data.swipe_begins.clear();
+    client.data.pinch_begins.clear();
+    client.data.hold_begins.clear();
+
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(100));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((50.0, 0.0)), ts(110));
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(120));
+    handle_gesture_pinch_begin_raw(comp.state_mut(), 2, ts(130));
+    handle_gesture_pinch_end_raw(comp.state_mut(), false, ts(140));
+    handle_gesture_hold_begin_raw(comp.state_mut(), 3, ts(150));
+    handle_gesture_hold_end_raw(comp.state_mut(), false, ts(160));
+    client.roundtrip(&mut comp);
+
+    assert!(client.data.swipe_begins.is_empty());
+    assert!(client.data.pinch_begins.is_empty());
+    assert!(client.data.hold_begins.is_empty());
+
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
+}
+
+#[test]
+fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_delivery() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    cfg.gestures.swipe_threshold = 100.0;
+    cfg.gestures.swipes = vec![
+        SwipeBinding {
+            fingers: 3,
+            direction: SwipeDirection::Left,
+            action: ShellAction::Core(CoreAction::FocusWorkspaceNext),
+        },
+        SwipeBinding {
+            fingers: 3,
+            direction: SwipeDirection::Right,
+            action: ShellAction::Core(CoreAction::FocusWorkspacePrev),
+        },
+    ];
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let gestures = client
+        .data
+        .pointer_gestures
+        .as_ref()
+        .expect("zwp_pointer_gestures_v1")
+        .clone();
+    let pointer = client.data.pointer.as_ref().expect("wl_pointer").clone();
+    let _swipe = gestures.get_swipe_gesture(&pointer, &client.qh, ());
+    client.roundtrip(&mut comp);
+
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+
+    // Populate persistent workspaces "1", "2", "3" and start on "1".
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "3".to_string(),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+
+    let active_ws = |c: &HeadlessCompositor| -> String {
+        let ws = c.state().core.monitors[mid].active_workspace;
+        c.state().core.workspaces[ws].name.clone()
+    };
+    assert_eq!(active_ws(&comp), "1");
+
+    // 1. 3-finger swipe left crossing threshold switches "1" -> "2" and suppresses client delivery.
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(20));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-60.0, 10.0)), ts(30));
+    assert_eq!(
+        active_ws(&comp),
+        "1",
+        "below threshold should not switch yet"
+    );
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-50.0, -5.0)), ts(40));
+    assert_eq!(
+        active_ws(&comp),
+        "2",
+        "crossing threshold should switch to next workspace"
+    );
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-150.0, 0.0)), ts(50));
+    assert_eq!(
+        active_ws(&comp),
+        "2",
+        "same gesture must trigger at most once"
+    );
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(60));
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.swipe_begins.is_empty(),
+        "compositor-bound 3-finger swipe must be suppressed from client"
+    );
+
+    // 2. Cancelled 3-finger swipe below threshold does not switch workspaces.
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(70));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-80.0, 0.0)), ts(80));
+    handle_gesture_swipe_end_raw(comp.state_mut(), true, ts(90));
+    assert_eq!(active_ws(&comp), "2");
+
+    // 3. 3-finger swipe right switches back "2" -> "1".
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(100));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((120.0, 0.0)), ts(110));
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(120));
+    assert_eq!(active_ws(&comp), "1");
+
+    // 4. Unbound 4-finger swipe forwards to the focused client surface.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((410.0, 310.0)), ts(125));
+    client.roundtrip(&mut comp);
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 4, ts(130));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-140.0, 0.0)), ts(140));
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(150));
+    client.roundtrip(&mut comp);
+    assert_eq!(active_ws(&comp), "1");
+    assert_eq!(client.data.swipe_begins, vec![4]);
+    assert_eq!(client.data.swipe_ends, vec![false]);
+
+    // 5. While session-locked, 3-finger swipe must NOT switch workspaces.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .clone();
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(client.data.session_locked);
+
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(160));
+    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-200.0, 0.0)), ts(170));
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(180));
+    assert_eq!(
+        active_ws(&comp),
+        "1",
+        "workspace swipe binding must be suppressed while session is locked"
+    );
+
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
 }

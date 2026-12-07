@@ -134,6 +134,12 @@ fn parse_zero_arg_action(name: &str) -> Option<ShellAction> {
         "step-back-mode" => ShellAction::StepBackMode,
         "scratchpad-move" => ShellAction::Core(CoreAction::ScratchpadMove { target: None }),
         "scratchpad-toggle" => ShellAction::Core(CoreAction::ScratchpadToggle),
+        "workspace-next" | "focus-workspace-next" => {
+            ShellAction::Core(CoreAction::FocusWorkspaceNext)
+        }
+        "workspace-prev" | "focus-workspace-prev" => {
+            ShellAction::Core(CoreAction::FocusWorkspacePrev)
+        }
         _ => return None,
     };
     Some(action)

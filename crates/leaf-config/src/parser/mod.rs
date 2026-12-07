@@ -18,8 +18,8 @@ use crate::validate::{
 
 use self::actions::parse_binds_block;
 use self::blocks::{
-    parse_cursor, parse_general, parse_input, parse_mode, parse_output, parse_switches,
-    parse_theme, parse_window_rule, parse_workspace,
+    parse_cursor, parse_general, parse_gestures, parse_input, parse_mode, parse_output,
+    parse_switches, parse_theme, parse_window_rule, parse_workspace,
 };
 
 /// Maximum allowed nesting depth for `include` directives (root file is depth 0).
@@ -139,6 +139,7 @@ fn parse_document_into(
             "theme" => parse_theme(node, &mut config.theme, ctx),
             "cursor" => parse_cursor(node, &mut config.cursor, ctx),
             "input" => parse_input(node, &mut config.input, ctx),
+            "gestures" => parse_gestures(node, &mut config.gestures, ctx),
             "output" => {
                 if let Some((out_cfg, out_spans)) = parse_output(node, ctx) {
                     config.outputs.push(out_cfg);

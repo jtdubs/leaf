@@ -209,6 +209,10 @@ pub struct WorkspaceArgs {
 pub enum WorkspaceCommand {
     /// Focus (or create) a named workspace on the focused monitor.
     Focus { name: String },
+    /// Cycle focus to the next workspace in workspace order.
+    Next,
+    /// Cycle focus to the previous workspace in workspace order.
+    Prev,
     /// Move the focused (or explicitly targeted) window to a named workspace.
     SendWindow {
         name: String,
@@ -815,6 +819,8 @@ pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
 pub fn request_from_workspace(cmd: WorkspaceCommand) -> Request {
     let core = match cmd {
         WorkspaceCommand::Focus { name } => CoreAction::FocusWorkspace { name },
+        WorkspaceCommand::Next => CoreAction::FocusWorkspaceNext,
+        WorkspaceCommand::Prev => CoreAction::FocusWorkspacePrev,
         WorkspaceCommand::SendWindow { name, target } => CoreAction::MoveToWorkspace {
             name,
             target: target.to_selector(),

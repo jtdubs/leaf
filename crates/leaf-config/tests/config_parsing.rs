@@ -1287,3 +1287,104 @@ fn parses_scratchpad_actions_window_rule_and_urgent_border() {
             .any(|m| m.contains("`scratchpad-show` expects at most 1 optional index argument"))
     );
 }
+
+#[test]
+fn parses_gestures_block_and_workspace_cycle_actions() {
+    let kdl = r#"
+        gestures {
+            swipe-threshold 150
+            swipe fingers=3 direction="left" { workspace-next }
+            swipe fingers=3 direction="right" { workspace-prev }
+            swipe 4 "up" { toggle-fullscreen }
+        }
+        binds {
+            Mod4+BracketRight { focus-workspace-next }
+            Mod4+BracketLeft  { focus-workspace-prev }
+        }
+    "#;
+
+    let cfg = parse_and_validate("<test>", kdl).unwrap();
+    assert!((cfg.gestures.swipe_threshold - 150.0).abs() < 1e-6);
+    assert_eq!(cfg.gestures.swipes.len(), 3);
+    assert_eq!(cfg.gestures.swipes[0].fingers, 3);
+    assert_eq!(
+        cfg.gestures.swipes[0].direction,
+        leaf_config::SwipeDirection::Left
+    );
+    assert_eq!(
+        cfg.gestures.swipes[0].action,
+        ShellAction::Core(CoreAction::FocusWorkspaceNext)
+    );
+    assert_eq!(cfg.gestures.swipes[1].fingers, 3);
+    assert_eq!(
+        cfg.gestures.swipes[1].direction,
+        leaf_config::SwipeDirection::Right
+    );
+    assert_eq!(
+        cfg.gestures.swipes[1].action,
+        ShellAction::Core(CoreAction::FocusWorkspacePrev)
+    );
+    assert_eq!(cfg.gestures.swipes[2].fingers, 4);
+    assert_eq!(
+        cfg.gestures.swipes[2].direction,
+        leaf_config::SwipeDirection::Up
+    );
+    assert_eq!(
+        cfg.gestures.swipes[2].action,
+        ShellAction::Core(CoreAction::ToggleFullscreen { target: None })
+    );
+
+    let binds = &cfg.modes["default"].binds;
+    assert_eq!(
+        binds[0].action,
+        ShellAction::Core(CoreAction::FocusWorkspaceNext)
+    );
+    assert_eq!(
+        binds[1].action,
+        ShellAction::Core(CoreAction::FocusWorkspacePrev)
+    );
+}
+
+#[test]
+fn rejects_invalid_gestures_configuration() {
+    let msgs = expect_validation_errors(
+        r#"
+        gestures {
+            swipe-threshold 0
+            swipe fingers=2 direction="left" { workspace-next }
+            swipe fingers=6 direction="right" { workspace-prev }
+            swipe fingers=-1 direction="up" { workspace-next }
+            swipe fingers=3 direction="diagonal" { workspace-next }
+            swipe fingers=3 direction="left" { workspace-next }
+            swipe fingers=3 direction="left" { workspace-prev }
+            unknown-opt 42
+        }
+        "#,
+    );
+
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("gestures swipe-threshold must be > 0")),
+        "msgs: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .filter(|m| m.contains("swipe finger count must be between 3 and 5"))
+            .count()
+            >= 3,
+        "msgs: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("unknown swipe direction")),
+        "msgs: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("duplicate swipe binding")),
+        "msgs: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown option 'unknown-opt' in `gestures` block")),
+        "msgs: {msgs:?}"
+    );
+}
