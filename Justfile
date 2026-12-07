@@ -56,6 +56,24 @@ install:
     $SUDO install -Dm644 "${COMP_DIR}/_leafctl" "${DESTDIR}${PREFIX}/share/zsh/site-functions/_leafctl"
     $SUDO install -Dm644 "${COMP_DIR}/leafctl.fish" "${DESTDIR}${PREFIX}/share/fish/vendor_completions.d/leafctl.fish"
 
+# Generate shell completions for `leafctl` into `target/release/completions/` (or a custom directory).
+completions out_dir="target/release/completions":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -x target/release/leafctl ]]; then
+        cargo build --release --bin leafctl
+    fi
+    mkdir -p "{{out_dir}}"
+    target/release/leafctl completions bash > "{{out_dir}}/leafctl.bash"
+    target/release/leafctl completions zsh > "{{out_dir}}/_leafctl"
+    target/release/leafctl completions fish > "{{out_dir}}/leafctl.fish"
+
+# Build release binaries, generate shell completions, and package a Debian/Ubuntu `.deb` via `cargo-deb`.
+package-deb:
+    cargo build --release --bin leaf --bin leafctl
+    just completions
+    cargo deb -p leaf --no-build
+
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.
 dev-reload *args:
     #!/usr/bin/env bash

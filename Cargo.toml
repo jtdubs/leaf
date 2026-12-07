@@ -13,6 +13,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
+authors = ["jtdubs <jtdubs@gmail.com>"]
+repository = "https://github.com/jtdubs/leaf"
+homepage = "https://github.com/jtdubs/leaf"
 
 [workspace.dependencies]
 calloop = { version = "0.14", features = ["signals"] }

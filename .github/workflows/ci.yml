@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgles2-mesa-dev \
+            libgl1-mesa-dri \
+            pkg-config \
+            xwayland
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (unit, proptest, headless Wayland & llvmpipe render)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
+        run: |
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cargo test --workspace
+
+      - name: Validate example configuration
+        run: cargo run --bin leafctl -- validate --config contrib/config.kdl
+
+  package-deb:
+    name: Debian (.deb) Packaging
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgles2-mesa-dev \
+            libgl1-mesa-dri \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deb
+        uses: taiki-e/install-action@cargo-deb
+
+      - name: Build release binaries and shell completions
+        run: |
+          cargo build --release --bin leaf --bin leafctl
+          mkdir -p target/release/completions
+          target/release/leafctl completions bash > target/release/completions/leafctl.bash
+          target/release/leafctl completions zsh > target/release/completions/_leafctl
+          target/release/leafctl completions fish > target/release/completions/leafctl.fish
+
+      - name: Build .deb package
+        run: cargo deb -p leaf --no-build
+
+      - name: Verify .deb metadata and contents
+        run: |
+          set -euo pipefail
+          DEB_FILE="$(ls target/debian/leaf_*.deb)"
+          echo "Inspecting $DEB_FILE"
+          dpkg-deb --info "$DEB_FILE"
+          CONTENTS="$(dpkg-deb --contents "$DEB_FILE")"
+          echo "$CONTENTS"
+
+          for expected in \
+            "./usr/bin/leaf" \
+            "./usr/bin/leafctl" \
+            "./usr/share/wayland-sessions/leaf.desktop" \
+            "./usr/share/xdg-desktop-portal/leaf-portals.conf" \
+            "./usr/lib/systemd/user/leaf-session.target" \
+            "./etc/leaf/config.kdl" \
+            "./usr/share/bash-completion/completions/leafctl" \
+            "./usr/share/zsh/vendor-completions/_leafctl" \
+            "./usr/share/fish/vendor_completions.d/leafctl.fish"
+          do
+            if ! grep -Fq "$expected" <<< "$CONTENTS"; then
+              echo "error: missing expected file in .deb: $expected" >&2
+              exit 1
+            fi
+          done
+
+          CTRL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$CTRL_DIR"' EXIT
+          dpkg-deb --control "$DEB_FILE" "$CTRL_DIR"
+          grep -Fxq "/etc/leaf/config.kdl" "$CTRL_DIR/conffiles"

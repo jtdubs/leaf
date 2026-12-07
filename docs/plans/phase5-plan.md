@@ -165,7 +165,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland` (`just presubmit` including headless `wayland-client` DnD test + offscreen `GlesRenderer` pixel-assertion test).
   - **Suggested Worktree Name**: `.worktrees/phase5-dnd-polish`
 
-- [ ] **Batch 7: GitHub Actions CI, Debian/Ubuntu `.deb` Packaging (`cargo-deb`) & Release Pipeline**
+- [x] **Batch 7: GitHub Actions CI, Debian/Ubuntu `.deb` Packaging (`cargo-deb`) & Release Pipeline**
   - **Scope & Primary Files**:
     - `crates/leaf/Cargo.toml`:
       - Add required package metadata (`description`, `authors`/`repository`) and `[package.metadata.deb]` configuring the `leaf` Debian/Ubuntu package:

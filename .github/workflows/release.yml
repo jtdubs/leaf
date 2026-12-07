@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace Cargo.toml version
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          echo "Tag version:   $TAG_VERSION"
+          echo "Cargo version: $CARGO_VERSION"
+          if [[ "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "error: git tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgles2-mesa-dev \
+            libgl1-mesa-dri \
+            pkg-config \
+            xwayland
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deb
+        uses: taiki-e/install-action@cargo-deb
+
+      - name: Run pre-release verification suite
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
+        run: |
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binaries and shell completions
+        run: |
+          cargo build --release --bin leaf --bin leafctl
+          mkdir -p target/release/completions
+          target/release/leafctl completions bash > target/release/completions/leafctl.bash
+          target/release/leafctl completions zsh > target/release/completions/_leafctl
+          target/release/leafctl completions fish > target/release/completions/leafctl.fish
+
+      - name: Build and verify .deb package
+        run: |
+          set -euo pipefail
+          cargo deb -p leaf --no-build
+          DEB_FILE="$(ls target/debian/leaf_*.deb)"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+
+      - name: Assemble release artifacts and SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/debian/leaf_*.deb dist/
+
+          STAGE_DIR="dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions"
+          cp target/release/leaf target/release/leafctl "$STAGE_DIR/bin/"
+          cp -r contrib "$STAGE_DIR/contrib"
+          cp target/release/completions/* "$STAGE_DIR/completions/"
+          tar -C dist -czf "dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
+            "leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          rm -rf "$STAGE_DIR"
+
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - "${GITHUB_REF_NAME#v}" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match and match.group(1).strip():
+              notes = match.group(1).strip() + "\n"
+          else:
+              notes = f"Release `leaf` {version}.\n\nSee [CHANGELOG.md](CHANGELOG.md) for details.\n"
+          Path("RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          EOF
+          cat RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/* \
+            --title "leaf $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            "${PRERELEASE_FLAG[@]}"

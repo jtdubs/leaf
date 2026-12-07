@@ -3,6 +3,10 @@ name = "leaf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A Wayland BSP tiling compositor written in Rust on top of Smithay"
 
 [dependencies]
 calloop.workspace = true
@@ -23,3 +27,29 @@ wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 x11rb.workspace = true
+
+[package.metadata.deb]
+name = "leaf"
+maintainer = "jtdubs <jtdubs@gmail.com>"
+copyright = "2026, leaf contributors"
+section = "x11"
+priority = "optional"
+extended-description = """\
+leaf is a Wayland tiling compositor built in Rust on top of Smithay, \
+combining bspwm-style binary space partitioning (preselection, receptacles, \
+monocle mode) with a declarative KDL configuration, a global workspace pool, \
+and the leafctl IPC CLI."""
+depends = "$auto, libegl1, libgles2"
+recommends = "xwayland, xdg-desktop-portal-wlr, xdg-desktop-portal-gtk"
+conf-files = ["/etc/leaf/config.kdl"]
+assets = [
+    ["target/release/leaf", "usr/bin/leaf", "755"],
+    ["target/release/leafctl", "usr/bin/leafctl", "755"],
+    ["../../contrib/leaf.desktop", "usr/share/wayland-sessions/leaf.desktop", "644"],
+    ["../../contrib/leaf-portals.conf", "usr/share/xdg-desktop-portal/leaf-portals.conf", "644"],
+    ["../../contrib/systemd/leaf-session.target", "usr/lib/systemd/user/leaf-session.target", "644"],
+    ["../../contrib/config.kdl", "etc/leaf/config.kdl", "644"],
+    ["target/release/completions/leafctl.bash", "usr/share/bash-completion/completions/leafctl", "644"],
+    ["target/release/completions/_leafctl", "usr/share/zsh/vendor-completions/_leafctl", "644"],
+    ["target/release/completions/leafctl.fish", "usr/share/fish/vendor_completions.d/leafctl.fish", "644"],
+]
