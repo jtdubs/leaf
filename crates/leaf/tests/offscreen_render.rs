@@ -547,7 +547,10 @@ fn render_output_to_rgba(
         .then(|| compute_layout(&state.core, monitor_id))
         .flatten();
     let elements = render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref());
-    let clear_color = render::background_clear_color(&state.config.general);
+    let clear_color = render::output_clear_color(
+        &state.config.general,
+        !state.is_session_locked() && layout.as_ref().is_some_and(|l| l.fullscreen.is_some()),
+    );
     let mut damage_tracker =
         OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);
 
@@ -3058,4 +3061,269 @@ fn offscreen_screencopy_rotated_outputs_region_xbgr_and_cache_reuse() {
             "output removal must evict cached screencopy renderbuffer"
         );
     }
+}
+
+#[test]
+fn offscreen_fullscreen_omits_non_overlay_layers_and_uses_black_clear() {
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(40, 80, 160, 255);
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut layer_client = TestClient::connect(&mut comp);
+
+    let mut app_win = app_client.map_solid_window(&mut comp, [220, 30, 30, 255]);
+
+    let map_layer = |client: &mut TestClient,
+                     comp: &mut HeadlessCompositor,
+                     layer: ClientLayer,
+                     anchor: LayerAnchor,
+                     w: u32,
+                     h: u32,
+                     rgba: [u8; 4]| {
+        let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+        let ls = client.data.layer_shell.as_ref().unwrap().clone();
+        let surf = wl_comp.create_surface(&client.qh, ());
+        let layer_surf =
+            ls.get_layer_surface(&surf, None, layer, "fs-test".to_string(), &client.qh, ());
+        layer_surf.set_anchor(anchor);
+        layer_surf.set_size(w, h);
+        surf.commit();
+        client.roundtrip(comp);
+
+        let (pool, buf) = client.create_shm_buffer_fn(w as i32, h as i32, |_, _| rgba);
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, w as i32, h as i32);
+        surf.commit();
+        client.roundtrip(comp);
+
+        (surf, layer_surf, pool, buf)
+    };
+
+    // Map Background, Bottom, and Top layers covering the full output or top-right corner.
+    let _bg = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Background,
+        LayerAnchor::Top | LayerAnchor::Bottom | LayerAnchor::Left | LayerAnchor::Right,
+        400,
+        300,
+        [20, 40, 120, 255],
+    );
+    let _bottom = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Bottom,
+        LayerAnchor::Top | LayerAnchor::Bottom | LayerAnchor::Left | LayerAnchor::Right,
+        400,
+        300,
+        [140, 30, 180, 255],
+    );
+    let _top = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Top,
+        LayerAnchor::Top | LayerAnchor::Right,
+        200,
+        150,
+        [30, 200, 50, 255],
+    );
+
+    // Enter fullscreen on app_win, but attach an under-filled 200x150 red buffer so
+    // the uncovered region (e.g. x=350, y=250) reveals the clear color (and any leaked layers).
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    app_client.roundtrip(&mut comp);
+    let (fs_pool, fs_buf) = app_client.create_shm_buffer_fn(200, 150, |_, _| [220, 30, 30, 255]);
+    app_win.surface.attach(Some(&fs_buf), 0, 0);
+    app_win.surface.damage_buffer(0, 0, 200, 150);
+    app_win.surface.commit();
+    app_client.roundtrip(&mut comp);
+    app_win._pool = fs_pool;
+    app_win._buffer = fs_buf;
+
+    let mut renderer = create_offscreen_renderer();
+
+    // Verify only the single fullscreen window element is emitted (Top/Bottom/Background omitted).
+    let layout = compute_layout(&comp.state().core, dp1).expect("layout must exist");
+    let elements =
+        render::assemble_output_elements(&mut renderer, comp.state_mut(), dp1, Some(&layout));
+    assert_eq!(
+        elements.len(),
+        1,
+        "unoccluded fullscreen must emit only the fullscreen window element (omitting Top/Bottom/Background layers)"
+    );
+
+    // Render offscreen and verify pixels: red inside fullscreen buffer, solid opaque black
+    // outside (never general.background [40, 80, 160] and never Background/Bottom/Top layers).
+    let img_fs = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img_fs.pixel(100, 75),
+        [220, 30, 30],
+        1,
+        "fullscreen window content pixel",
+    );
+    assert_rgb_near(
+        img_fs.pixel(350, 75),
+        [0, 0, 0],
+        1,
+        "top-right behind omitted Top layer must be opaque black clear color",
+    );
+    assert_rgb_near(
+        img_fs.pixel(350, 250),
+        [0, 0, 0],
+        1,
+        "bottom-right uncovered region must be opaque black clear color (not general.background or Background/Bottom)",
+    );
+
+    // Mapping an Overlay layer while fullscreen still renders above the fullscreen window.
+    let _overlay = map_layer(
+        &mut layer_client,
+        &mut comp,
+        ClientLayer::Overlay,
+        LayerAnchor::Top | LayerAnchor::Left,
+        80,
+        60,
+        [240, 220, 20, 255],
+    );
+    let img_overlay = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img_overlay.pixel(40, 30),
+        [240, 220, 20],
+        1,
+        "Overlay layer must still render above fullscreen window",
+    );
+}
+
+#[test]
+fn offscreen_fullscreen_frame_callbacks_skip_non_overlay_layers() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut bg_client = TestClient::connect(&mut comp);
+    let mut bottom_client = TestClient::connect(&mut comp);
+    let mut top_client = TestClient::connect(&mut comp);
+    let mut overlay_client = TestClient::connect(&mut comp);
+
+    let app_win = app_client.map_solid_window(&mut comp, [220, 30, 30, 255]);
+
+    let map_layer = |client: &mut TestClient,
+                     comp: &mut HeadlessCompositor,
+                     layer: ClientLayer,
+                     w: u32,
+                     h: u32| {
+        let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+        let ls = client.data.layer_shell.as_ref().unwrap().clone();
+        let surf = wl_comp.create_surface(&client.qh, ());
+        let layer_surf =
+            ls.get_layer_surface(&surf, None, layer, "cb-test".to_string(), &client.qh, ());
+        layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+        layer_surf.set_size(w, h);
+        surf.commit();
+        client.roundtrip(comp);
+
+        let (pool, buf) = client.create_shm_buffer_fn(w as i32, h as i32, |_, _| [80, 80, 80, 255]);
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, w as i32, h as i32);
+        surf.commit();
+        client.roundtrip(comp);
+
+        (surf, layer_surf, pool, buf)
+    };
+
+    let (bg_surf, _bg_ls, _bg_p, _bg_b) =
+        map_layer(&mut bg_client, &mut comp, ClientLayer::Background, 400, 300);
+    let (bottom_surf, _bot_ls, _bot_p, _bot_b) =
+        map_layer(&mut bottom_client, &mut comp, ClientLayer::Bottom, 200, 100);
+    let (top_surf, _top_ls, _top_p, _top_b) =
+        map_layer(&mut top_client, &mut comp, ClientLayer::Top, 200, 40);
+    let (overlay_surf, _ov_ls, _ov_p, _ov_b) =
+        map_layer(&mut overlay_client, &mut comp, ClientLayer::Overlay, 80, 40);
+
+    // Enter fullscreen on app_win.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    app_client.roundtrip(&mut comp);
+
+    // Request frame callbacks on all 5 surfaces.
+    let _cb_app = app_win.surface.frame(&app_client.qh, ());
+    app_win.surface.commit();
+    app_client.roundtrip(&mut comp);
+
+    let _cb_bg = bg_surf.frame(&bg_client.qh, ());
+    bg_surf.commit();
+    bg_client.roundtrip(&mut comp);
+
+    let _cb_bot = bottom_surf.frame(&bottom_client.qh, ());
+    bottom_surf.commit();
+    bottom_client.roundtrip(&mut comp);
+
+    let _cb_top = top_surf.frame(&top_client.qh, ());
+    top_surf.commit();
+    top_client.roundtrip(&mut comp);
+
+    let _cb_ov = overlay_surf.frame(&overlay_client.qh, ());
+    overlay_surf.commit();
+    overlay_client.roundtrip(&mut comp);
+
+    let fs_layout = comp.state().cached_layout(dp1);
+    render::send_output_frame_callbacks(
+        comp.state(),
+        dp1,
+        fs_layout.as_deref(),
+        Duration::from_millis(100),
+    );
+    app_client.roundtrip(&mut comp);
+    bg_client.roundtrip(&mut comp);
+    bottom_client.roundtrip(&mut comp);
+    top_client.roundtrip(&mut comp);
+    overlay_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        app_client.data.frame_done_count, 1,
+        "fullscreen window must receive frame callback"
+    );
+    assert_eq!(
+        overlay_client.data.frame_done_count, 1,
+        "Overlay layer must receive frame callback during fullscreen"
+    );
+    assert_eq!(
+        bg_client.data.frame_done_count, 0,
+        "Background layer must NOT receive frame callback during fullscreen"
+    );
+    assert_eq!(
+        bottom_client.data.frame_done_count, 0,
+        "Bottom layer must NOT receive frame callback during fullscreen"
+    );
+    assert_eq!(
+        top_client.data.frame_done_count, 0,
+        "Top layer must NOT receive frame callback during fullscreen"
+    );
+
+    // Exit fullscreen and send output frame callbacks again: non-Overlay layers now receive them.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let normal_layout = comp.state().cached_layout(dp1);
+    render::send_output_frame_callbacks(
+        comp.state(),
+        dp1,
+        normal_layout.as_deref(),
+        Duration::from_millis(116),
+    );
+    bg_client.roundtrip(&mut comp);
+    bottom_client.roundtrip(&mut comp);
+    top_client.roundtrip(&mut comp);
+
+    assert_eq!(bg_client.data.frame_done_count, 1);
+    assert_eq!(bottom_client.data.frame_done_count, 1);
+    assert_eq!(top_client.data.frame_done_count, 1);
 }

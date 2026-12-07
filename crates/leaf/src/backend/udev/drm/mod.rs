@@ -20,7 +20,9 @@ use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, VrrSupport};
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, VrrSupport,
+};
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::GpuManager;
@@ -40,7 +42,9 @@ use crate::backend::output_config::{
     self, ActiveOutputSnapshot, DiscoveredOutput, OutputChange, ResolvedOutput,
 };
 use crate::backend::udev::UdevLoopEvent;
-use crate::backend::udev::surface::{DrmOutputSurface, LeafDrmCompositor, VBlankState};
+use crate::backend::udev::surface::{
+    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, VBlankState, VrrPolicy,
+};
 use crate::handlers::screencopy;
 use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
@@ -52,12 +56,13 @@ use self::connector::{
     select_free_crtc,
 };
 
-/// Preferred scanout color formats in priority order.
+/// Preferred scanout color formats in priority order (opaque formats first so primary-plane
+/// direct scanout is not blocked by an alpha-bearing swapchain format).
 const SUPPORTED_COLOR_FORMATS: &[Fourcc] = &[
-    Fourcc::Argb8888,
     Fourcc::Xrgb8888,
-    Fourcc::Abgr8888,
     Fourcc::Xbgr8888,
+    Fourcc::Argb8888,
+    Fourcc::Abgr8888,
 ];
 
 /// Per-GPU DRM + GBM + scanout state.
@@ -135,10 +140,12 @@ impl DrmManager {
         let gbm = GbmDevice::new(fd)?;
 
         let queue_clone = Rc::clone(event_queue);
-        let notifier_token = loop_handle.insert_source(notifier, move |event, _metadata, _| {
-            queue_clone
-                .borrow_mut()
-                .push_back(UdevLoopEvent::Drm { node, event });
+        let notifier_token = loop_handle.insert_source(notifier, move |event, metadata, _| {
+            queue_clone.borrow_mut().push_back(UdevLoopEvent::Drm {
+                node,
+                event,
+                metadata: metadata.take(),
+            });
         })?;
 
         let render_node = match init_egl_render_node(&mut self.gpus, &gbm, node) {
@@ -444,8 +451,9 @@ impl DrmManager {
                     .iter()
                     .find(|o| o.name == surface.connector_name)
                     .map_or(VrrMode::Off, |o| o.vrr);
-                if surface.vrr_mode != new_vrr {
-                    surface.vrr_mode = new_vrr;
+                if surface.vrr.mode != new_vrr {
+                    surface.vrr.mode = new_vrr;
+                    surface.vrr.reset_backoff();
                     state.redraw_requested.insert(surface.monitor_id);
                 }
             }
@@ -518,9 +526,10 @@ impl DrmManager {
                     surface.drm_mode = new_drm_mode;
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
-                    surface.use_hardware_cursor = env::var_os("LEAF_NO_HW_CURSOR").is_none();
-                    surface.vrr_capable =
+                    surface.hw_cursor.reset();
+                    surface.vrr.capable =
                         query_vrr_capable(&surface.compositor, surface.connector, &resolved.name);
+                    surface.vrr.reset_backoff();
                     applied_mode = resolved.mode;
                 }
             }
@@ -681,9 +690,8 @@ impl DrmManager {
                 position: resolved.position,
             },
             drm_mode,
-            use_hardware_cursor: env::var_os("LEAF_NO_HW_CURSOR").is_none(),
-            vrr_capable,
-            vrr_mode,
+            hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
+            vrr: VrrPolicy::new(vrr_capable, vrr_mode),
             direct_scanout_active: false,
             dpms_on: true,
         };
@@ -745,7 +753,6 @@ impl DrmManager {
     /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
     /// reset compositor state/buffers, re-scan connectors, and schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
-        let allow_hw_cursor = env::var_os("LEAF_NO_HW_CURSOR").is_none();
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
         for (&node, gpu) in &mut self.devices {
             if let Err(err) = gpu.drm.activate(false) {
@@ -761,7 +768,8 @@ impl DrmManager {
                 }
                 surface.compositor.reset_buffers();
                 surface.vblank_state.reset();
-                surface.use_hardware_cursor = allow_hw_cursor;
+                surface.hw_cursor.reset();
+                surface.vrr.reset_backoff();
                 if surface.dpms_on {
                     state.redraw_requested.insert(surface.monitor_id);
                 } else if let Err(err) = surface.compositor.clear() {
@@ -831,22 +839,23 @@ impl DrmManager {
         &mut self,
         node: DrmNode,
         event: DrmEvent,
+        metadata: Option<DrmEventMetadata>,
         state: &mut LeafState,
         elapsed: Duration,
     ) {
         match event {
             DrmEvent::VBlank(crtc) => {
-                let render_target = self
+                let redraw_monitor = self
                     .devices
                     .get_mut(&node)
                     .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
                     .and_then(|surface| {
-                        let needs_redraw = surface.on_vblank();
-                        (needs_redraw && surface.dpms_on).then_some(surface.render_node)
+                        let needs_redraw = surface.on_vblank(state, metadata, elapsed);
+                        (needs_redraw && surface.dpms_on).then_some(surface.monitor_id)
                     });
 
-                if let Some(render_node) = render_target {
-                    self.render_crtc(node, crtc, render_node, state, elapsed);
+                if let Some(monitor_id) = redraw_monitor {
+                    state.redraw_requested.insert(monitor_id);
                 }
             }
             DrmEvent::Error(err) => {

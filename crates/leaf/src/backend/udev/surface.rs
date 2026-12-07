@@ -1,6 +1,6 @@
 //! Per-CRTC `DrmCompositor` output surface and independent per-output vblank scheduling.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use leaf_config::VrrMode;
 use leaf_core::{MonitorId, Rect, WorkspaceLayout};
@@ -8,12 +8,19 @@ use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDeviceFd, DrmNode};
+use smithay::backend::drm::{DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::MultiRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::desktop::{self, PopupManager};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::drm::control::{Mode as DrmMode, connector, crtc};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::utils::{Monotonic, Time};
+use smithay::wayland::presentation::Refresh;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
@@ -23,9 +30,163 @@ use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::rects_intersect;
 use crate::state::{LeafState, ManagedWindow};
 
+/// Consecutive hardware cursor plane failures tolerated before disabling HW cursor scanout.
+const HW_CURSOR_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Consecutive `use_vrr` failures tolerated before entering retry backoff.
+const VRR_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Backoff duration after [`VRR_MAX_CONSECUTIVE_FAILURES`] consecutive `use_vrr` failures.
+const VRR_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Concrete `DrmCompositor` type used for every active CRTC surface in the `udev` backend.
-pub type LeafDrmCompositor =
-    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+pub type LeafDrmCompositor = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<OutputPresentationFeedback>,
+    DrmDeviceFd,
+>;
+
+/// Comparable key for [`CursorImageStatus`] used to detect cursor shape/surface changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorStatusKey {
+    Hidden,
+    Named(CursorIcon),
+    Surface(ObjectId),
+}
+
+impl CursorStatusKey {
+    #[must_use]
+    pub fn from_status(status: &CursorImageStatus) -> Self {
+        match status {
+            CursorImageStatus::Hidden => Self::Hidden,
+            CursorImageStatus::Named(icon) => Self::Named(*icon),
+            CursorImageStatus::Surface(surface) => Self::Surface(surface.id()),
+        }
+    }
+}
+
+/// Resilience policy for DRM hardware cursor plane scanout.
+///
+/// Tolerates up to [`HW_CURSOR_MAX_CONSECUTIVE_FAILURES`] transient failures before disabling
+/// hardware cursor scanout, and automatically re-enables whenever the cursor shape/surface
+/// changes, on DRM mode switches, or on VT activate (unless disabled via `LEAF_NO_HW_CURSOR`).
+#[derive(Debug, Clone)]
+pub struct HwCursorPolicy {
+    env_disabled: bool,
+    disabled: bool,
+    consecutive_failures: u32,
+    last_cursor_key: Option<CursorStatusKey>,
+}
+
+impl HwCursorPolicy {
+    #[must_use]
+    pub const fn new(env_disabled: bool) -> Self {
+        Self {
+            env_disabled,
+            disabled: false,
+            consecutive_failures: 0,
+            last_cursor_key: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !self.env_disabled && !self.disabled
+    }
+
+    /// Synchronize with the current cursor status; if the cursor shape/surface changed,
+    /// clear any latched failure state so the new cursor can attempt HW plane scanout.
+    pub fn sync_cursor_status(&mut self, status: &CursorImageStatus) {
+        let key = CursorStatusKey::from_status(status);
+        if self.last_cursor_key.as_ref() != Some(&key) {
+            self.last_cursor_key = Some(key);
+            self.consecutive_failures = 0;
+            self.disabled = false;
+        }
+    }
+
+    /// Record a successful `render_frame` with `ALLOW_CURSOR_PLANE_SCANOUT` enabled.
+    pub fn on_hw_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// Record that `render_frame` with `ALLOW_CURSOR_PLANE_SCANOUT` failed while the
+    /// software-composited fallback (`FrameFlags::empty()`) succeeded.
+    ///
+    /// Returns `true` on the transition that latches hardware cursor scanout off.
+    pub fn on_hw_fallback_succeeded(&mut self) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= HW_CURSOR_MAX_CONSECUTIVE_FAILURES && !self.disabled {
+            self.disabled = true;
+            return true;
+        }
+        false
+    }
+
+    /// Clear transient failure state (e.g. on VT activate or DRM mode switch) without
+    /// overriding `env_disabled`.
+    pub fn reset(&mut self) {
+        self.disabled = false;
+        self.consecutive_failures = 0;
+    }
+}
+
+/// Resilience policy for DRM Variable Refresh Rate (`use_vrr`) transitions.
+///
+/// Never clears `capable` on transient errors; instead tolerates up to
+/// [`VRR_MAX_CONSECUTIVE_FAILURES`] consecutive failures before backing off for
+/// [`VRR_RETRY_BACKOFF`]. Backoff is cleared immediately on config change, DRM mode switch,
+/// or VT activate.
+#[derive(Debug, Clone)]
+pub struct VrrPolicy {
+    pub capable: bool,
+    pub mode: VrrMode,
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl VrrPolicy {
+    #[must_use]
+    pub const fn new(capable: bool, mode: VrrMode) -> Self {
+        Self {
+            capable,
+            mode,
+            consecutive_failures: 0,
+            backoff_until: None,
+        }
+    }
+
+    /// Returns `true` if a `use_vrr` call is currently permitted (not in retry backoff).
+    #[must_use]
+    pub fn can_attempt(&self, now: Instant) -> bool {
+        self.backoff_until.is_none_or(|until| now >= until)
+    }
+
+    /// Record a successful `use_vrr` call.
+    pub fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    /// Record a failed `use_vrr` call at `now`.
+    ///
+    /// Returns `true` when entering retry backoff.
+    pub fn on_failure(&mut self, now: Instant) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= VRR_MAX_CONSECUTIVE_FAILURES {
+            self.backoff_until = Some(now + VRR_RETRY_BACKOFF);
+            self.consecutive_failures = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Clear retry backoff and consecutive failure counter (e.g. on VRR config reload,
+    /// DRM mode change, or VT activate).
+    pub fn reset_backoff(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+}
 
 /// Snapshot of an output's fullscreen and occlusion state used to gate direct scanout and VRR.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,8 +307,9 @@ pub const fn desired_vrr_enabled(
 }
 
 /// Build [`FrameFlags`] for `DrmCompositor::render_frame`, enabling
-/// `ALLOW_PRIMARY_PLANE_SCANOUT` only when `allow_primary_scanout` is `true` and
-/// `ALLOW_CURSOR_PLANE_SCANOUT` only when `use_hardware_cursor` is `true`.
+/// `ALLOW_PRIMARY_PLANE_SCANOUT | ALLOW_PRIMARY_PLANE_SCANOUT_ANY` only when
+/// `allow_primary_scanout` is `true` and `ALLOW_CURSOR_PLANE_SCANOUT` only when
+/// `use_hardware_cursor` is `true`.
 #[must_use]
 pub fn compute_frame_flags(use_hardware_cursor: bool, allow_primary_scanout: bool) -> FrameFlags {
     let mut flags = FrameFlags::empty();
@@ -155,9 +317,24 @@ pub fn compute_frame_flags(use_hardware_cursor: bool, allow_primary_scanout: boo
         flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
     }
     if allow_primary_scanout {
-        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT;
+        flags |=
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
     }
     flags
+}
+
+/// Convert a mode refresh rate in millihertz and VRR state into a `wp_presentation` [`Refresh`].
+#[must_use]
+fn presentation_refresh_for_mode(refresh_mhz: i32, vrr_enabled: bool) -> Refresh {
+    if refresh_mhz <= 0 {
+        return Refresh::Unknown;
+    }
+    let period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
+    if vrr_enabled {
+        Refresh::Variable(period)
+    } else {
+        Refresh::Fixed(period)
+    }
 }
 
 /// Per-output page-flip / vblank scheduling state machine.
@@ -200,7 +377,7 @@ impl VBlankState {
     /// Record receipt of `DrmEvent::VBlank` for this CRTC.
     ///
     /// Transitions back to `Idle` and returns `true` if a redraw was queued while waiting
-    /// (`RedrawPending`), signalling that the caller should immediately render the next frame.
+    /// (`RedrawPending`), signalling that the caller should schedule the next frame.
     pub fn on_vblank(&mut self) -> bool {
         let needs_redraw = matches!(self, Self::RedrawPending);
         *self = Self::Idle;
@@ -225,14 +402,10 @@ pub struct DrmOutputSurface {
     pub vblank_state: VBlankState,
     pub snapshot: ActiveOutputSnapshot,
     pub drm_mode: DrmMode,
-    /// Attempt DRM hardware cursor plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`); automatically
-    /// falls back to composited software cursor rendering if cursor plane presentation fails
-    /// while software compositing succeeds, and re-enables on VT activate / mode changes.
-    pub use_hardware_cursor: bool,
-    /// Whether the DRM connector advertises VRR (`vrr_capable`).
-    pub vrr_capable: bool,
-    /// Cached configured [`VrrMode`] for this output (refreshed on output reconciliation).
-    pub vrr_mode: VrrMode,
+    /// Hardware cursor plane scanout resilience policy.
+    pub hw_cursor: HwCursorPolicy,
+    /// DRM Variable Refresh Rate capability, configured mode, and retry backoff policy.
+    pub vrr: VrrPolicy,
     /// Whether the most recently rendered frame used primary-plane direct scanout.
     pub direct_scanout_active: bool,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
@@ -262,30 +435,44 @@ impl DrmOutputSurface {
 
         let scanout_state =
             OutputScanoutState::from_layout(state, self.monitor_id, layout.as_deref());
-        let vrr_mode = self.vrr_mode;
-        let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr_capable, scanout_state);
+        let vrr_mode = self.vrr.mode;
+        let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr.capable, scanout_state);
         if want_vrr != self.compositor.vrr_enabled() {
-            match self.compositor.use_vrr(want_vrr) {
-                Ok(()) => {
-                    info!(
-                        output = %self.connector_name,
-                        enabled = want_vrr,
-                        ?vrr_mode,
-                        "updated DRM VRR state"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        output = %self.connector_name,
-                        enabled = want_vrr,
-                        "DrmCompositor::use_vrr failed: {err}; disabling VRR until next mode change"
-                    );
-                    if want_vrr {
-                        self.vrr_capable = false;
+            let now = Instant::now();
+            if self.vrr.can_attempt(now) {
+                match self.compositor.use_vrr(want_vrr) {
+                    Ok(()) => {
+                        self.vrr.on_success();
+                        info!(
+                            output = %self.connector_name,
+                            enabled = want_vrr,
+                            ?vrr_mode,
+                            "updated DRM VRR state"
+                        );
+                    }
+                    Err(err) => {
+                        let backed_off = self.vrr.on_failure(now);
+                        if backed_off {
+                            warn!(
+                                output = %self.connector_name,
+                                enabled = want_vrr,
+                                backoff_secs = VRR_RETRY_BACKOFF.as_secs(),
+                                "DrmCompositor::use_vrr failed consecutively: {err}; backing off"
+                            );
+                        } else {
+                            debug!(
+                                output = %self.connector_name,
+                                enabled = want_vrr,
+                                "transient DrmCompositor::use_vrr failure: {err}"
+                            );
+                        }
                     }
                 }
             }
         }
+
+        self.hw_cursor.sync_cursor_status(&state.cursor_status);
+        let use_hw_cursor = self.hw_cursor.is_enabled();
 
         let elements = render::assemble_output_elements_with_cursor(
             renderer,
@@ -294,9 +481,11 @@ impl DrmOutputSurface {
             layout.as_deref(),
             cursor_cache,
         );
-        let clear_color = render::background_clear_color(&state.config.general);
+        let fullscreen_black =
+            !state.is_session_locked() && layout.as_deref().is_some_and(|l| l.fullscreen.is_some());
+        let clear_color = render::output_clear_color(&state.config.general, fullscreen_black);
         let allow_primary_scanout = scanout_state.is_unoccluded_fullscreen();
-        let frame_flags = compute_frame_flags(self.use_hardware_cursor, allow_primary_scanout);
+        let frame_flags = compute_frame_flags(use_hw_cursor, allow_primary_scanout);
 
         let render_result = match self.compositor.render_frame(
             renderer,
@@ -304,20 +493,30 @@ impl DrmOutputSurface {
             clear_color,
             frame_flags,
         ) {
-            Ok(res) => res,
+            Ok(res) => {
+                if use_hw_cursor {
+                    self.hw_cursor.on_hw_success();
+                }
+                res
+            }
             Err(err) if allow_primary_scanout => {
                 debug!(
                     output = %self.connector_name,
                     "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
                      falling back to GL compositing"
                 );
-                let gl_flags = compute_frame_flags(self.use_hardware_cursor, false);
+                let gl_flags = compute_frame_flags(use_hw_cursor, false);
                 match self
                     .compositor
                     .render_frame(renderer, &elements, clear_color, gl_flags)
                 {
-                    Ok(res) => res,
-                    Err(gl_err) if self.use_hardware_cursor => {
+                    Ok(res) => {
+                        if use_hw_cursor {
+                            self.hw_cursor.on_hw_success();
+                        }
+                        res
+                    }
+                    Err(gl_err) if use_hw_cursor => {
                         match self.compositor.render_frame(
                             renderer,
                             &elements,
@@ -325,14 +524,18 @@ impl DrmOutputSurface {
                             FrameFlags::empty(),
                         ) {
                             Ok(res) => {
-                                // Only disable HW cursor if SW compositing actually succeeded
-                                // (avoiding latching on transient EBUSY / VT-switch failures).
-                                warn!(
-                                    output = %self.connector_name,
-                                    "DrmCompositor::render_frame with hardware cursor plane failed ({gl_err}); \
-                                     falling back to software cursor compositing until next VT activate/mode change"
-                                );
-                                self.use_hardware_cursor = false;
+                                if self.hw_cursor.on_hw_fallback_succeeded() {
+                                    warn!(
+                                        output = %self.connector_name,
+                                        "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({gl_err}); \
+                                         falling back to software cursor compositing until cursor/mode/VT change"
+                                    );
+                                } else {
+                                    debug!(
+                                        output = %self.connector_name,
+                                        "transient hardware cursor plane failure ({gl_err}); used software fallback for this frame"
+                                    );
+                                }
                                 res
                             }
                             Err(sw_err) => {
@@ -353,7 +556,7 @@ impl DrmOutputSurface {
                     }
                 }
             }
-            Err(err) if self.use_hardware_cursor => {
+            Err(err) if use_hw_cursor => {
                 match self.compositor.render_frame(
                     renderer,
                     &elements,
@@ -361,12 +564,18 @@ impl DrmOutputSurface {
                     FrameFlags::empty(),
                 ) {
                     Ok(res) => {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::render_frame with hardware cursor plane failed ({err}); \
-                             falling back to software cursor compositing until next VT activate/mode change"
-                        );
-                        self.use_hardware_cursor = false;
+                        if self.hw_cursor.on_hw_fallback_succeeded() {
+                            warn!(
+                                output = %self.connector_name,
+                                "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({err}); \
+                                 falling back to software cursor compositing until cursor/mode/VT change"
+                            );
+                        } else {
+                            debug!(
+                                output = %self.connector_name,
+                                "transient hardware cursor plane failure ({err}); used software fallback for this frame"
+                            );
+                        }
                         res
                     }
                     Err(sw_err) => {
@@ -388,7 +597,7 @@ impl DrmOutputSurface {
         };
 
         if render_result.is_empty {
-            // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
+            // No damage to scan out, so no VBlank will fire; deliver pending frame callbacks now.
             render::send_output_frame_callbacks(state, self.monitor_id, layout.as_deref(), elapsed);
             state.flush_x11_coalesced_configures();
             return false;
@@ -407,18 +616,28 @@ impl DrmOutputSurface {
             );
         }
 
-        // Rely on kernel dma-buf implicit/explicit sync in `DrmCompositor::queue_frame()` rather
-        // than blocking the main compositor thread on GPU fence completion.
-        match self.compositor.queue_frame(()) {
+        let feedback = render::take_output_presentation_feedback(
+            state,
+            self.monitor_id,
+            layout.as_deref(),
+            &render_result.states,
+        );
+
+        // Wait on the primary swapchain sync fence when Smithay indicates explicit sync is
+        // required (e.g. multi-GPU or drivers lacking implicit dma-buf synchronization).
+        if render_result.needs_sync()
+            && let PrimaryPlaneElement::Swapchain(ref element) = render_result.primary_element
+            && let Err(err) = element.sync.wait()
+        {
+            warn!(
+                output = %self.connector_name,
+                "primary swapchain sync wait interrupted: {err}"
+            );
+        }
+
+        match self.compositor.queue_frame(feedback) {
             Ok(()) => {
                 self.vblank_state.on_frame_queued();
-                render::send_output_frame_callbacks(
-                    state,
-                    self.monitor_id,
-                    layout.as_deref(),
-                    elapsed,
-                );
-                state.flush_x11_coalesced_configures();
                 true
             }
             Err(err) => {
@@ -455,21 +674,66 @@ impl DrmOutputSurface {
         }
     }
 
-    /// Mark the in-flight page-flip as submitted on `DrmEvent::VBlank` and return whether
-    /// another frame should be rendered immediately.
-    pub fn on_vblank(&mut self) -> bool {
-        if let Err(err) = self.compositor.frame_submitted() {
-            warn!(
-                output = %self.connector_name,
-                "DrmCompositor::frame_submitted failed: {err}"
-            );
+    /// Mark the in-flight page-flip as submitted on `DrmEvent::VBlank`, deliver
+    /// `wp_presentation` feedback and VBlank-paced `wl_surface.frame` callbacks, and return
+    /// whether another frame was requested while the flip was in flight.
+    pub fn on_vblank(
+        &mut self,
+        state: &mut LeafState,
+        metadata: Option<DrmEventMetadata>,
+        elapsed: Duration,
+    ) -> bool {
+        match self.compositor.frame_submitted() {
+            Ok(Some(Some(mut feedback))) => {
+                let refresh = presentation_refresh_for_mode(
+                    self.snapshot.mode.refresh_mhz,
+                    self.compositor.vrr_enabled(),
+                );
+                let (time, seq, flags) = match metadata {
+                    Some(DrmEventMetadata {
+                        time: DrmEventTime::Monotonic(tp),
+                        sequence,
+                    }) if !tp.is_zero() => (
+                        Time::<Monotonic>::from(tp),
+                        u64::from(sequence),
+                        wp_presentation_feedback::Kind::Vsync
+                            | wp_presentation_feedback::Kind::HwClock
+                            | wp_presentation_feedback::Kind::HwCompletion,
+                    ),
+                    Some(DrmEventMetadata { sequence, .. }) => (
+                        state.clock.now(),
+                        u64::from(sequence),
+                        wp_presentation_feedback::Kind::Vsync,
+                    ),
+                    None => (state.clock.now(), 0, wp_presentation_feedback::Kind::Vsync),
+                };
+                feedback.presented(time, refresh, seq, flags);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    output = %self.connector_name,
+                    "DrmCompositor::frame_submitted failed: {err}"
+                );
+            }
         }
-        self.vblank_state.on_vblank()
+
+        let needs_redraw = self.vblank_state.on_vblank();
+        if self.dpms_on {
+            let layout = (!state.is_session_locked())
+                .then(|| state.cached_layout(self.monitor_id))
+                .flatten();
+            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_deref(), elapsed);
+            state.flush_x11_coalesced_configures();
+        }
+        needs_redraw
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -563,16 +827,144 @@ mod tests {
             unoccluded_fs
         ));
 
-        // FrameFlags gating.
+        // FrameFlags gating (including ALLOW_PRIMARY_PLANE_SCANOUT_ANY).
         let fs_hw = compute_frame_flags(true, true);
         assert!(fs_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(fs_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
         assert!(fs_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
 
         let desktop_hw = compute_frame_flags(true, false);
         assert!(!desktop_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(!desktop_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
         assert!(desktop_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
 
         let sw_only = compute_frame_flags(false, false);
         assert!(sw_only.is_empty());
+    }
+
+    #[test]
+    fn hw_cursor_policy_tolerates_transient_failures_and_resets_on_cursor_change() {
+        let mut policy = HwCursorPolicy::new(false);
+        assert!(policy.is_enabled());
+
+        policy.sync_cursor_status(&CursorImageStatus::Named(CursorIcon::Default));
+        // Two transient failures are tolerated without latching off.
+        assert!(!policy.on_hw_fallback_succeeded());
+        assert!(policy.is_enabled());
+        assert!(!policy.on_hw_fallback_succeeded());
+        assert!(policy.is_enabled());
+
+        // A single HW success resets the consecutive failure streak.
+        policy.on_hw_success();
+        assert!(!policy.on_hw_fallback_succeeded());
+        assert!(!policy.on_hw_fallback_succeeded());
+        assert!(policy.is_enabled());
+
+        // Third consecutive failure latches HW cursor off.
+        assert!(policy.on_hw_fallback_succeeded());
+        assert!(!policy.is_enabled());
+
+        // Same cursor status keeps it disabled.
+        policy.sync_cursor_status(&CursorImageStatus::Named(CursorIcon::Default));
+        assert!(!policy.is_enabled());
+
+        // Changing cursor shape clears the latched failure and re-enables HW cursor.
+        policy.sync_cursor_status(&CursorImageStatus::Named(CursorIcon::Pointer));
+        assert!(policy.is_enabled());
+
+        // Latch off again, then verify reset() re-enables unless env_disabled is set.
+        for _ in 0..HW_CURSOR_MAX_CONSECUTIVE_FAILURES {
+            policy.on_hw_fallback_succeeded();
+        }
+        assert!(!policy.is_enabled());
+        policy.reset();
+        assert!(policy.is_enabled());
+
+        let mut env_off = HwCursorPolicy::new(true);
+        assert!(!env_off.is_enabled());
+        env_off.sync_cursor_status(&CursorImageStatus::Named(CursorIcon::Pointer));
+        env_off.reset();
+        assert!(!env_off.is_enabled());
+    }
+
+    #[test]
+    fn vrr_policy_tolerates_transient_failures_and_backs_off_without_clearing_capable() {
+        let t0 = Instant::now();
+        let mut vrr = VrrPolicy::new(true, VrrMode::OnDemand);
+        assert!(vrr.capable);
+        assert!(vrr.can_attempt(t0));
+
+        // First two transient failures do not enter backoff and never clear `capable`.
+        assert!(!vrr.on_failure(t0));
+        assert!(vrr.capable);
+        assert!(vrr.can_attempt(t0));
+        assert!(!vrr.on_failure(t0));
+        assert!(vrr.capable);
+        assert!(vrr.can_attempt(t0));
+
+        // Success resets failure counter.
+        vrr.on_success();
+        assert!(!vrr.on_failure(t0));
+        assert!(!vrr.on_failure(t0));
+        assert!(vrr.can_attempt(t0));
+
+        // Third consecutive failure enters backoff for VRR_RETRY_BACKOFF, keeping `capable = true`.
+        assert!(vrr.on_failure(t0));
+        assert!(vrr.capable);
+        assert!(!vrr.can_attempt(t0));
+        assert!(!vrr.can_attempt(t0 + Duration::from_secs(4)));
+        assert!(vrr.can_attempt(t0 + VRR_RETRY_BACKOFF));
+
+        // reset_backoff() immediately re-enables attempts (e.g. config/mode/VT change).
+        assert!(vrr.on_failure(t0) || vrr.on_failure(t0) || vrr.on_failure(t0));
+        assert!(!vrr.can_attempt(t0));
+        vrr.reset_backoff();
+        assert!(vrr.capable);
+        assert!(vrr.can_attempt(t0));
+    }
+
+    #[test]
+    fn vblank_and_redraw_requested_coalesce_without_phantom_double_render() {
+        // Simulate the loop turn where a redraw was requested while WaitingForVBlank,
+        // and then both VBlank and another client commit arrive before flush_redraws.
+        let mut vb = VBlankState::Idle;
+        let mut redraw_requested: HashSet<u32> = HashSet::new();
+        let mon = 1u32;
+
+        // Frame 1 renders and queues flip.
+        assert!(vb.request_redraw());
+        vb.on_frame_queued();
+        assert_eq!(vb, VBlankState::WaitingForVBlank);
+
+        // Commit arrives while flip is in flight -> flush_redraws marks RedrawPending.
+        assert!(!vb.request_redraw());
+        assert_eq!(vb, VBlankState::RedrawPending);
+
+        // In the next loop turn:
+        // 1. A client commit inserts `mon` into `redraw_requested`.
+        redraw_requested.insert(mon);
+        // 2. DrmEvent::VBlank arrives: on_vblank() transitions to Idle and inserts `mon` into
+        //    `redraw_requested` instead of calling render_crtc directly.
+        if vb.on_vblank() {
+            redraw_requested.insert(mon);
+        }
+        assert_eq!(vb, VBlankState::Idle);
+        assert_eq!(redraw_requested.len(), 1);
+
+        // 3. Single flush_redraws pass drains `redraw_requested` and renders exactly once,
+        //    leaving VBlankState in WaitingForVBlank (NOT RedrawPending).
+        let mut renders = 0usize;
+        for _ in redraw_requested.drain() {
+            if vb.request_redraw() {
+                renders += 1;
+                vb.on_frame_queued();
+            }
+        }
+        assert_eq!(renders, 1);
+        assert_eq!(vb, VBlankState::WaitingForVBlank);
+
+        // Next VBlank with no new commits returns false (no phantom extra render).
+        assert!(!vb.on_vblank());
+        assert_eq!(vb, VBlankState::Idle);
     }
 }

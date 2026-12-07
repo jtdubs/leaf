@@ -65,14 +65,11 @@ impl WlrLayerShellHandler for LeafState {
     fn layer_destroyed(&mut self, surface: LayerSurface) {
         let wl_surface = surface.wl_surface();
         let surface_id = wl_surface.id();
-        let affected_monitor = self
-            .layer_surface_to_monitor
-            .remove(&surface_id)
-            .map(|meta| meta.monitor_id);
+        let affected_meta = self.layer_surface_to_monitor.remove(&surface_id);
         self.unmapped_layer_surfaces.remove(&surface_id);
 
-        if let Some(mid) = affected_monitor
-            && let Some(output) = self.outputs.get(&mid)
+        if let Some(meta) = affected_meta
+            && let Some(output) = self.outputs.get(&meta.monitor_id)
         {
             let mut map = desktop::layer_map_for_output(output);
             let found = map.layers().find(|l| l.wl_surface() == wl_surface).cloned();
@@ -89,9 +86,9 @@ impl WlrLayerShellHandler for LeafState {
         }
         self.dismiss_popup_grabs_for_root(wl_surface);
 
-        if let Some(mid) = affected_monitor {
-            self.sync_workarea_for_monitor(mid);
-            self.redraw_requested.insert(mid);
+        if let Some(meta) = affected_meta {
+            self.sync_workarea_for_monitor(meta.monitor_id);
+            self.request_layer_redraw(meta.monitor_id, meta.layer);
         }
         self.reevaluate_focus();
     }
@@ -151,7 +148,7 @@ pub fn handle_surface_commit(
         };
         if let Some(layer) = unmapped {
             let surface_id = surface.id();
-            state.layer_surface_to_monitor.remove(&surface_id);
+            let removed_meta = state.layer_surface_to_monitor.remove(&surface_id);
             state
                 .unmapped_layer_surfaces
                 .insert(surface_id, (monitor_id, layer));
@@ -165,7 +162,8 @@ pub fn handle_surface_commit(
             state.sync_workarea_for_monitor(monitor_id);
             state.reevaluate_focus();
             if !state.is_session_locked() {
-                state.redraw_requested.insert(monitor_id);
+                let effective_layer = removed_meta.map_or(Layer::Overlay, |meta| meta.layer);
+                state.request_layer_redraw(monitor_id, effective_layer);
             }
         }
         return;
@@ -205,15 +203,16 @@ pub fn handle_surface_commit(
         )
     };
 
-    let focus_meta_changed = if let Some(meta) =
+    let (focus_meta_changed, prev_layer) = if let Some(meta) =
         state.layer_surface_to_monitor.get_mut(&surface.id())
     {
+        let prev = meta.layer;
         let changed = meta.keyboard_interactivity != cur_interactivity || meta.layer != cur_layer;
         meta.keyboard_interactivity = cur_interactivity;
         meta.layer = cur_layer;
-        changed
+        (changed, prev)
     } else {
-        true
+        (true, cur_layer)
     };
 
     if !initial_configure_sent || force_focus_reevaluate {
@@ -226,7 +225,12 @@ pub fn handle_surface_commit(
         state.reevaluate_focus();
     }
     if !state.is_session_locked() {
-        state.redraw_requested.insert(monitor_id);
+        let effective_layer = if prev_layer == Layer::Overlay || cur_layer == Layer::Overlay {
+            Layer::Overlay
+        } else {
+            cur_layer
+        };
+        state.request_layer_redraw(monitor_id, effective_layer);
     }
 }
 

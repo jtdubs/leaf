@@ -53,7 +53,7 @@ Batches are ordered so all **Tier 1/2** batches land first with full automated v
   - **Verification Tier**: Tier 2 (`just presubmit` + headless `wayland-client` + offscreen pixel-assertion render tests)
   - **Suggested Worktree Name**: `.worktrees/perf-batch-3-screencopy-polish`
 
-- [ ] **Batch 4: Direct Scanout, VBlank Pacing & `wp_presentation`**
+- [x] **Batch 4: Direct Scanout, VBlank Pacing & `wp_presentation`**
   - **Findings**: `R-H1`, `R-H2`, `R-H3`, `R-H4`, `R-M1`, `R-M2`, `R-M3`
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/drm/mod.rs`, `crates/leaf/src/backend/udev/surface.rs`, `crates/leaf/src/backend/udev/mod.rs` (`Xrgb8888`/`Xbgr8888` first in `SUPPORTED_COLOR_FORMATS`, `ALLOW_PRIMARY_PLANE_SCANOUT_ANY`, opaque black `clear_color` during direct-scanout-eligible fullscreen, VBlank-timed `send_output_frame_callbacks` + `flush_x11_coalesced_configures`, eliminate phantom extra VBlank render pass via `redraw_requested` clearing, `wp_presentation` via Smithay `PresentationState` + `DrmEventMetadata`, `render_result.needs_sync()` wait guard, consecutive-failure resilience for HW cursor & VRR).

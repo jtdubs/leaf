@@ -22,8 +22,8 @@ use calloop::ping::{self, Ping};
 use calloop::signals::{Signal, Signals};
 use leaf_config::{Config, Modifier};
 use leaf_core::{
-    CoreAction, CoreEvent, MonitorId, Rect, State, WindowId, WorkspaceId, WorkspaceLayout,
-    compute_layout,
+    CoreAction, CoreEvent, LayoutMode, MonitorId, Rect, State, WindowId, WorkspaceId,
+    WorkspaceLayout, compute_layout,
 };
 use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
@@ -42,7 +42,7 @@ use smithay::reexports::wayland_server::backend::{
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{Clock, Monotonic, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -52,6 +52,7 @@ use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
@@ -288,6 +289,8 @@ pub struct LeafState {
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
+    pub clock: Clock<Monotonic>,
+    pub presentation_state: PresentationState,
     pub xwayland_shell_state: XWaylandShellState,
     pub popups: PopupManager,
     /// Active tracked `xdg_popup` surface IDs for O(1) popup short-circuiting.
@@ -452,6 +455,8 @@ impl LeafState {
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let relative_pointer_manager_state =
             RelativePointerManagerState::new::<Self>(&display_handle);
+        let clock = Clock::<Monotonic>::new();
+        let presentation_state = PresentationState::new::<Self>(&display_handle, clock.id() as u32);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
 
         let (session_lock_ping, ping_source) =
@@ -514,6 +519,8 @@ impl LeafState {
             cursor_shape_manager_state,
             pointer_constraints_state,
             relative_pointer_manager_state,
+            clock,
+            presentation_state,
             xwayland_shell_state,
             popups: PopupManager::default(),
             tracked_popups: HashSet::new(),
@@ -825,6 +832,53 @@ impl LeafState {
         } else {
             info!("DRM device does not support syncobj_eventfd; explicit sync disabled");
             false
+        }
+    }
+
+    /// Request a redraw for the monitor hosting `wid`, skipping the redraw when `wid` is
+    /// currently occluded by a fullscreen or monocle window on its workspace.
+    pub fn request_window_redraw(&mut self, wid: WindowId) {
+        let Some(win) = self.core.windows.get(wid) else {
+            return;
+        };
+        let ws_id = win.workspace;
+        let Some(mid) = self.core.monitor_for_workspace(ws_id) else {
+            return;
+        };
+        if let Some(ws) = self.core.workspaces.get(ws_id) {
+            if let Some(fs_wid) = ws.fullscreen {
+                let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
+                if wid != fs_wid && !above_fs {
+                    return;
+                }
+            } else if !win.floating
+                && ws.layout == LayoutMode::Monocle
+                && self.core.derived_monocle_window(ws_id) != Some(wid)
+            {
+                return;
+            }
+        }
+        self.redraw_requested.insert(mid);
+    }
+
+    /// Request a redraw for a layer-shell surface on `monitor_id`, skipping non-`Overlay`
+    /// layers while a fullscreen window is active on that monitor.
+    pub fn request_layer_redraw(&mut self, monitor_id: MonitorId, layer: WlrLayer) {
+        if layer != WlrLayer::Overlay
+            && self
+                .cached_layout(monitor_id)
+                .is_some_and(|l| l.fullscreen.is_some())
+        {
+            return;
+        }
+        self.redraw_requested.insert(monitor_id);
+    }
+
+    /// Look up a mapped layer-shell surface by `surface_id` and request a redraw on its host
+    /// monitor if visible (skipping non-`Overlay` layers during fullscreen).
+    pub fn request_layer_redraw_by_id(&mut self, surface_id: &ObjectId) {
+        if let Some(meta) = self.layer_surface_to_monitor.get(surface_id).copied() {
+            self.request_layer_redraw(meta.monitor_id, meta.layer);
         }
     }
 

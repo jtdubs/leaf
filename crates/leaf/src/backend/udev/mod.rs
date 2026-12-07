@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, RegistrationToken};
 use leaf_config::Config;
-use smithay::backend::drm::{DrmEvent, DrmNode, NodeType};
+use smithay::backend::drm::{DrmEvent, DrmEventMetadata, DrmNode, NodeType};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::LibSeatSession;
@@ -36,12 +36,19 @@ use crate::logging;
 use crate::render;
 use crate::state::LeafState;
 
+/// 1 Hz fallback frame-callback timer interval for occluded, unviewed, or DPMS-off windows.
+const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Events queued by `calloop` sources and drained sequentially in the main loop with full
 /// mutable access to both [`LeafState`] and [`DrmManager`].
 pub enum UdevLoopEvent {
     Session(SessionEvent),
     Udev(UdevEvent),
-    Drm { node: DrmNode, event: DrmEvent },
+    Drm {
+        node: DrmNode,
+        event: DrmEvent,
+        metadata: Option<DrmEventMetadata>,
+    },
     InputDeviceAdded(libinput::Device),
     InputDeviceRemoved(libinput::Device),
     FallbackFrameTick,
@@ -297,9 +304,19 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                         Err(err) => debug!("ignoring udev Removed for non-DRM node: {err}"),
                     }
                 }
-                UdevLoopEvent::Drm { node, event } => {
+                UdevLoopEvent::Drm {
+                    node,
+                    event,
+                    metadata,
+                } => {
                     if session_active {
-                        drm_manager.handle_drm_event(node, event, &mut state, start_time.elapsed());
+                        drm_manager.handle_drm_event(
+                            node,
+                            event,
+                            metadata,
+                            &mut state,
+                            start_time.elapsed(),
+                        );
                     }
                 }
                 UdevLoopEvent::InputDeviceAdded(device) => {
@@ -372,8 +389,8 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
             drm_manager.process_pending_screencopies(&mut state, elapsed);
         }
 
-        // Dynamically arm/disarm the ~60 Hz fallback frame timer so idle sessions with all
-        // mapped windows visible sleep completely without unconditional 60 Hz wakeups.
+        // Dynamically arm/disarm the 1 Hz fallback frame timer so idle sessions with all
+        // mapped windows visible sleep completely without unconditional wakeups.
         let need_fallback_timer = if !session_active {
             last_fallback_check = None;
             false
@@ -399,12 +416,12 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
             (true, None) => {
                 let timer_queue = Rc::clone(&event_queue);
                 match event_loop.handle().insert_source(
-                    Timer::from_duration(Duration::from_millis(16)),
+                    Timer::from_duration(FALLBACK_FRAME_INTERVAL),
                     move |_, _, _| {
                         timer_queue
                             .borrow_mut()
                             .push_back(UdevLoopEvent::FallbackFrameTick);
-                        TimeoutAction::ToDuration(Duration::from_millis(16))
+                        TimeoutAction::ToDuration(FALLBACK_FRAME_INTERVAL)
                     },
                 ) {
                     Ok(token) => fallback_timer_token = Some(token),

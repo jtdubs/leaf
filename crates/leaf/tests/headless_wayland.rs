@@ -12,16 +12,23 @@ use std::time::Duration;
 
 use common::{create_shm_buffer, ipc_roundtrip, poll_until, roundtrip_client, unique_temp_path};
 use leaf::input::{keybinds, pointer};
-use leaf::render::cursor;
+use leaf::render::{self, cursor};
 use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Config, KeyChord, Keybind, Modifier};
-use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
+use leaf_core::{
+    CoreAction, LayoutSelection, MonitorTarget, WindowLifecycle, WindowType, compute_layout,
+};
 use leaf_ipc::{EventKind, Query, Request, ShellAction};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState};
+use smithay::backend::renderer::element::RenderElementStates;
 use smithay::input::keyboard::Keycode;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::output::{Output, PhysicalProperties, Subpixel};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback as server_presentation_feedback;
 use smithay::utils::{Point, Transform};
+use smithay::wayland::presentation::Refresh;
 use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
@@ -73,6 +80,10 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointe
 };
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     Lifetime as ConstraintLifetime, ZwpPointerConstraintsV1,
+};
+use wayland_protocols::wp::presentation_time::client::wp_presentation::{self, WpPresentation};
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
+    self, WpPresentationFeedback,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
@@ -193,10 +204,16 @@ struct ClientData {
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    presentation: Option<WpPresentation>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
     compositor_version: u32,
+    presentation_clock_id: Option<u32>,
+    presentation_sync_outputs: usize,
+    presentation_presented: Vec<(u32, u64, wp_presentation_feedback::Kind)>,
+    presentation_discarded: usize,
+    frame_done_count: usize,
     wm_capabilities: Vec<xdg_toplevel::WmCapabilities>,
     last_toplevel_configure: ToplevelConfigure,
     toplevel_configures: Vec<ToplevelConfigure>,
@@ -328,8 +345,74 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 "zwp_pointer_constraints_v1" => {
                     state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "wp_presentation" => {
+                    state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
+                }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::SyncOutput { .. } => {
+                state.presentation_sync_outputs += 1;
+            }
+            wp_presentation_feedback::Event::Presented {
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+                ..
+            } => {
+                let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                if let WEnum::Value(kind) = flags {
+                    state.presentation_presented.push((refresh, seq, kind));
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                state.presentation_discarded += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.frame_done_count += 1;
         }
     }
 }
@@ -6016,5 +6099,300 @@ fn ext_workspace_v1_multi_monitor_active_and_immutable_id_across_rename() {
         bar.data.ext_workspace_ids.get(&ws1_proto_id),
         Some(&initial_id),
         "ext_workspace_handle_v1.id must remain immutable across workspace rename"
+    );
+}
+
+#[test]
+fn wp_presentation_global_bind_and_feedback_lifecycle() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    client.roundtrip(&mut comp);
+
+    assert!(
+        client.data.globals.contains("wp_presentation"),
+        "wp_presentation global must be advertised"
+    );
+    let expected_clk = comp.state().clock.id() as u32;
+    assert_eq!(
+        client.data.presentation_clock_id,
+        Some(expected_clk),
+        "wp_presentation.clock_id must match compositor monotonic clock"
+    );
+
+    let (surface, _xdg_surf, _toplevel, _dec, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app", "App");
+    let presentation = client
+        .data
+        .presentation
+        .clone()
+        .expect("wp_presentation must be bound");
+
+    // 1. Presented lifecycle: request feedback, commit, take via take_output_presentation_feedback,
+    //    and mark presented with Vsync | HwClock | HwCompletion.
+    let _fb1 = presentation.feedback(&surface, &client.qh(), ());
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let layout = comp.state().cached_layout(dp1);
+    let mut out_fb = render::take_output_presentation_feedback(
+        comp.state(),
+        dp1,
+        layout.as_deref(),
+        &RenderElementStates::default(),
+    )
+    .expect("take_output_presentation_feedback must return feedback for active output");
+    out_fb.presented(
+        comp.state().clock.now(),
+        Refresh::Fixed(Duration::from_nanos(16_666_666)),
+        42,
+        server_presentation_feedback::Kind::Vsync
+            | server_presentation_feedback::Kind::HwClock
+            | server_presentation_feedback::Kind::HwCompletion,
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.presentation_sync_outputs, 1);
+    assert_eq!(client.data.presentation_presented.len(), 1);
+    let (refresh_ns, seq, flags) = client.data.presentation_presented[0];
+    assert_eq!(refresh_ns, 16_666_666);
+    assert_eq!(seq, 42);
+    assert!(flags.contains(wp_presentation_feedback::Kind::Vsync));
+    assert!(flags.contains(wp_presentation_feedback::Kind::HwClock));
+    assert!(flags.contains(wp_presentation_feedback::Kind::HwCompletion));
+    assert_eq!(client.data.presentation_discarded, 0);
+
+    // 2. Discarded lifecycle: request feedback, commit, take and discard.
+    let _fb2 = presentation.feedback(&surface, &client.qh(), ());
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let mut out_fb2 = render::take_output_presentation_feedback(
+        comp.state(),
+        dp1,
+        layout.as_deref(),
+        &RenderElementStates::default(),
+    )
+    .expect("take_output_presentation_feedback must return feedback");
+    out_fb2.discarded();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.presentation_discarded, 1);
+}
+
+#[test]
+fn occluded_window_and_layer_commits_skip_redraw_requested() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+    let mut layer_client = TestClient::connect(&mut comp);
+
+    let (surf_a, _xs_a, _tl_a, _da, _fa, _pa, buf_a) =
+        client_a.create_mapped_toplevel(&mut comp, "win-a", "A");
+    let (surf_b, _xs_b, _tl_b, _db, _fb, _pb, buf_b) =
+        client_b.create_mapped_toplevel(&mut comp, "win-b", "B");
+
+    // Map a Top layer and an Overlay layer.
+    let map_layer = |client: &mut TestClient, comp: &mut HeadlessCompositor, layer: ClientLayer| {
+        let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+        let ls = client.data.layer_shell.as_ref().unwrap().clone();
+        let qh = client.qh();
+        let surf = wl_comp.create_surface(&qh, ());
+        let layer_surf =
+            ls.get_layer_surface(&surf, None, layer, "occlude-test".to_string(), &qh, ());
+        layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+        layer_surf.set_size(200, 40);
+        surf.commit();
+        client.roundtrip(comp);
+
+        let (pool, buf) = create_shm_buffer(client.data.shm.as_ref().unwrap(), &qh, 200, 40);
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, 200, 40);
+        surf.commit();
+        client.roundtrip(comp);
+        (surf, layer_surf, pool, buf)
+    };
+
+    let (top_surf, top_ls, _top_p, top_buf) =
+        map_layer(&mut layer_client, &mut comp, ClientLayer::Top);
+    let (overlay_surf, overlay_ls, _ov_p, ov_buf) =
+        map_layer(&mut layer_client, &mut comp, ClientLayer::Overlay);
+
+    // 1. Monocle mode: focused window (win-b) is visible; win-a is occluded.
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    comp.state_mut().redraw_requested.clear();
+    surf_a.attach(Some(&buf_a), 0, 0);
+    surf_a.damage_buffer(0, 0, 100, 100);
+    surf_a.commit();
+    client_a.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "commit on monocle-occluded window must NOT schedule redraw"
+    );
+
+    surf_b.attach(Some(&buf_b), 0, 0);
+    surf_b.damage_buffer(0, 0, 100, 100);
+    surf_b.commit();
+    client_b.roundtrip(&mut comp);
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "commit on visible monocle window must schedule redraw"
+    );
+
+    // 2. Fullscreen mode on win-b: win-a and Top layer are occluded; Overlay layer is visible.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    client_b.roundtrip(&mut comp);
+
+    // Occluded window commit skips redraw.
+    comp.state_mut().redraw_requested.clear();
+    surf_a.attach(Some(&buf_a), 0, 0);
+    surf_a.damage_buffer(0, 0, 100, 100);
+    surf_a.commit();
+    client_a.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "commit on fullscreen-occluded window must NOT schedule redraw"
+    );
+
+    // Top layer commit while fullscreen skips redraw.
+    comp.state_mut().redraw_requested.clear();
+    top_surf.attach(Some(&top_buf), 0, 0);
+    top_surf.damage_buffer(0, 0, 200, 40);
+    top_surf.commit();
+    layer_client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "commit on Top layer during fullscreen must NOT schedule redraw"
+    );
+
+    // Overlay layer commit while fullscreen DOES schedule redraw.
+    comp.state_mut().redraw_requested.clear();
+    overlay_surf.attach(Some(&ov_buf), 0, 0);
+    overlay_surf.damage_buffer(0, 0, 200, 40);
+    overlay_surf.commit();
+    layer_client.roundtrip(&mut comp);
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "commit on Overlay layer during fullscreen must schedule redraw"
+    );
+
+    // Overlay -> Top transition while fullscreen MUST schedule redraw to clear old overlay pixels.
+    comp.state_mut().redraw_requested.clear();
+    overlay_ls.set_layer(ClientLayer::Top);
+    overlay_surf.commit();
+    layer_client.roundtrip(&mut comp);
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "Overlay -> Top layer transition while fullscreen must schedule redraw"
+    );
+
+    // Subsequent commit on the now-Top layer while fullscreen skips redraw.
+    comp.state_mut().redraw_requested.clear();
+    overlay_surf.attach(Some(&ov_buf), 0, 0);
+    overlay_surf.damage_buffer(0, 0, 200, 40);
+    overlay_surf.commit();
+    layer_client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "commit on layer after Overlay -> Top transition while fullscreen must NOT schedule redraw"
+    );
+
+    // Destroying a Top layer while fullscreen skips redraw.
+    comp.state_mut().redraw_requested.clear();
+    top_ls.destroy();
+    top_surf.destroy();
+    layer_client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "destroying occluded Top layer while fullscreen must NOT schedule redraw"
+    );
+}
+
+#[test]
+fn fallback_frame_callbacks_throttle_occluded_at_1hz() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+
+    let (surf_a, _xs_a, _tl_a, _da, _fa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "occluded", "Occluded");
+    let (_surf_b, _xs_b, _tl_b, _db, _fb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "fullscreen", "Fullscreen");
+
+    // Fullscreen win-b so win-a is occluded.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    client_b.roundtrip(&mut comp);
+
+    let active_monitors: HashSet<_> = [dp1].into_iter().collect();
+    let fallback_output = Output::new(
+        "leaf-fallback".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "leaf".into(),
+            model: "fallback".into(),
+            serial_number: "0".into(),
+        },
+    );
+
+    // First fallback tick at t=1000ms delivers the initial callback to occluded win-a.
+    let _cb1 = surf_a.frame(&client_a.qh(), ());
+    surf_a.commit();
+    client_a.roundtrip(&mut comp);
+    render::send_fallback_frame_callbacks(
+        comp.state(),
+        &active_monitors,
+        &fallback_output,
+        Duration::from_millis(1000),
+    );
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.frame_done_count, 1,
+        "occluded window must receive initial fallback frame callback"
+    );
+
+    // Request a second callback; a tick only 500ms later (< 950ms throttle) must NOT deliver.
+    let _cb2 = surf_a.frame(&client_a.qh(), ());
+    surf_a.commit();
+    client_a.roundtrip(&mut comp);
+    render::send_fallback_frame_callbacks(
+        comp.state(),
+        &active_monitors,
+        &fallback_output,
+        Duration::from_millis(1500),
+    );
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.frame_done_count, 1,
+        "occluded window fallback callback must be throttled below 950ms"
+    );
+
+    // Tick at t=2000ms (+1000ms >= 950ms throttle) DOES deliver the 1 Hz callback.
+    render::send_fallback_frame_callbacks(
+        comp.state(),
+        &active_monitors,
+        &fallback_output,
+        Duration::from_millis(2000),
+    );
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.frame_done_count, 2,
+        "occluded window must receive fallback frame callback once 1 Hz interval elapses"
     );
 }

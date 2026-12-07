@@ -14,10 +14,12 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::output::{PhysicalProperties, Subpixel};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
 use smithay::utils::Transform;
+use smithay::wayland::presentation::Refresh;
 use tracing::{debug, info, warn};
 
 use crate::backend;
@@ -165,7 +167,7 @@ pub fn run_winit(
                 .then(|| state.cached_layout(monitor_id))
                 .flatten();
             let age = backend.buffer_age().unwrap_or(0);
-            let render_damage = {
+            let (render_damage, render_states) = {
                 let (renderer, mut fb) = backend.bind()?;
                 let elements = render::assemble_output_elements(
                     renderer,
@@ -173,16 +175,33 @@ pub fn run_winit(
                     monitor_id,
                     layout.as_deref(),
                 );
-                let clear_color = render::background_clear_color(&state.config.general);
+                let clear_color = render::output_clear_color(
+                    &state.config.general,
+                    !state.is_session_locked()
+                        && layout.as_deref().is_some_and(|l| l.fullscreen.is_some()),
+                );
                 let res =
                     damage_tracker.render_output(renderer, &mut fb, age, &elements, clear_color)?;
-                res.damage.cloned()
+                (res.damage.cloned(), res.states)
             };
             if let Some(damage) = render_damage
                 && !damage.is_empty()
             {
                 frame_damaged = true;
                 backend.submit(Some(&damage))?;
+                if let Some(mut feedback) = render::take_output_presentation_feedback(
+                    &state,
+                    monitor_id,
+                    layout.as_deref(),
+                    &render_states,
+                ) {
+                    feedback.presented(
+                        state.clock.now(),
+                        Refresh::Fixed(Duration::from_nanos(16_666_667)),
+                        0,
+                        wp_presentation_feedback::Kind::empty(),
+                    );
+                }
             }
             render::send_output_frame_callbacks(
                 &state,

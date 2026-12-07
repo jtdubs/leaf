@@ -427,7 +427,11 @@ pub fn process_pending_screencopies(
     let clear_color = if state.is_session_locked() {
         Color32F::new(0.0, 0.0, 0.0, 1.0)
     } else {
-        render::background_clear_color(&state.config.general)
+        let layout = state.cached_layout(monitor_id);
+        render::output_clear_color(
+            &state.config.general,
+            layout.as_deref().is_some_and(|l| l.fullscreen.is_some()),
+        )
     };
 
     let mut without_cursor = Vec::new();

@@ -38,6 +38,7 @@ use crate::state::{LeafState, ManagedWindow};
 
 pub use self::frame_callbacks::{
     has_occluded_or_unviewed_windows, send_fallback_frame_callbacks, send_output_frame_callbacks,
+    take_output_presentation_feedback,
 };
 pub use self::solid_cache::{BorderEdge, OverlayKind, SolidElementCache, SolidElementKey};
 
@@ -67,6 +68,19 @@ pub fn color_to_premultiplied_f32(color: Color) -> Color32F {
 pub fn background_clear_color(general: &GeneralConfig) -> Color32F {
     let [r, g, b, _] = general.background.to_f32_rgba();
     Color32F::new(r, g, b, 1.0)
+}
+
+/// Compute the output clear color for `OutputDamageTracker` / `DrmCompositor`.
+///
+/// Uses solid opaque black when `fullscreen_black` is `true` so fullscreen direct scanout
+/// is never blocked by a non-black desktop background color.
+#[must_use]
+pub fn output_clear_color(general: &GeneralConfig, fullscreen_black: bool) -> Color32F {
+    if fullscreen_black {
+        Color32F::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        background_clear_color(general)
+    }
 }
 
 /// Translucent highlight color used for the selected internal `NodeKind::Split`,
@@ -283,6 +297,8 @@ fn push_output_elements<R>(
         );
 
         // 5. Fullscreen window surface (borderless, clipped to output bounds).
+        // `Top`, `Bottom`, and `Background` layers are occluded behind fullscreen and omitted
+        // so Smithay's `DrmCompositor` sees a single primary-plane element for direct scanout.
         push_window_elements(
             renderer,
             &state.mapped_windows,
@@ -292,32 +308,6 @@ fn push_output_elements<R>(
             output_phys_bounds,
             None,
             scale,
-            elements,
-        );
-
-        // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
-        push_layer_elements(
-            renderer,
-            &output,
-            WlrLayer::Top,
-            scale,
-            has_popups,
-            elements,
-        );
-        push_layer_elements(
-            renderer,
-            &output,
-            WlrLayer::Bottom,
-            scale,
-            has_popups,
-            elements,
-        );
-        push_layer_elements(
-            renderer,
-            &output,
-            WlrLayer::Background,
-            scale,
-            has_popups,
             elements,
         );
 

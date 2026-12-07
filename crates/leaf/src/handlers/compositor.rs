@@ -172,34 +172,24 @@ impl CompositorHandler for LeafState {
             }
             // Fast path: root toplevel window commit without subsurface parent walk.
             if let Some(&wid) = self.surface_to_window.get(&surface_id) {
-                if let Some(win) = self.core.windows.get(wid)
-                    && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
-                {
-                    self.redraw_requested.insert(mid);
-                }
+                self.request_window_redraw(wid);
                 return;
             }
             let root = root_surface_of(surface);
-            if let Some(&wid) = self.surface_to_window.get(&root.id()) {
-                if let Some(win) = self.core.windows.get(wid)
-                    && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
-                {
-                    self.redraw_requested.insert(mid);
-                }
-            } else if let Some(mid) = self.monitor_for_layer_surface(&root) {
-                self.redraw_requested.insert(mid);
+            let root_id = root.id();
+            if let Some(&wid) = self.surface_to_window.get(&root_id) {
+                self.request_window_redraw(wid);
+            } else if self.layer_surface_to_monitor.contains_key(&root_id) {
+                self.request_layer_redraw_by_id(&root_id);
             } else if self.has_active_popups()
                 && let Some(popup) = self.popups.find_popup(&root)
                 && let Ok(popup_root) = desktop::find_popup_root_surface(&popup)
             {
-                if let Some(&wid) = self.surface_to_window.get(&popup_root.id()) {
-                    if let Some(win) = self.core.windows.get(wid)
-                        && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
-                    {
-                        self.redraw_requested.insert(mid);
-                    }
-                } else if let Some(mid) = self.monitor_for_layer_surface(&popup_root) {
-                    self.redraw_requested.insert(mid);
+                let popup_root_id = popup_root.id();
+                if let Some(&wid) = self.surface_to_window.get(&popup_root_id) {
+                    self.request_window_redraw(wid);
+                } else if self.layer_surface_to_monitor.contains_key(&popup_root_id) {
+                    self.request_layer_redraw_by_id(&popup_root_id);
                 }
             } else {
                 let is_cursor_surface = matches!(

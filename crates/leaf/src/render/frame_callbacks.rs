@@ -1,18 +1,30 @@
-//! Wayland `wl_surface.frame` callback delivery (per-output vblank and occluded/DPMS fallback).
+//! Wayland `wl_surface.frame` callback delivery and `wp_presentation` feedback collection.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use leaf_core::{LayoutMode, LeafContent, MonitorId, Rect, WindowId, WorkspaceLayout};
-use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::backend::renderer::element::RenderElementStates;
+use smithay::desktop::utils::{
+    OutputPresentationFeedback, send_frames_surface_tree,
+    surface_presentation_feedback_flags_from_states, take_presentation_feedback_surface_tree,
+};
 use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 use crate::render::cursor;
 use crate::render::geometry::rects_intersect;
 use crate::state::{LeafState, ManagedWindow};
+
+/// Fallback frame callback throttle interval for occluded, unviewed, or DPMS-off windows (~1 Hz).
+const OCCLUDED_FRAME_THROTTLE: Duration = Duration::from_millis(950);
+/// Overdue threshold before fallback delivery fires for a window visible on an active output.
+const VISIBLE_OVERDUE_FRAME_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Invoke `f` for every window ID currently visible in `layout` (excluding windows occluded
 /// by fullscreen or monocle mode).
@@ -43,8 +55,8 @@ fn for_each_visible_window(layout: &WorkspaceLayout, mut f: impl FnMut(WindowId)
 /// Returns `true` if any mapped window is currently occluded (by fullscreen or monocle),
 /// on an unviewed workspace, or on a monitor that is not actively scanning out (e.g. DPMS-off).
 ///
-/// Zero-allocation check used to gate the ~60 Hz fallback frame callback timer so idle
-/// sessions with all windows visible sleep completely without 60 Hz wakeups.
+/// Zero-allocation check used to gate the 1 Hz fallback frame callback timer so idle
+/// sessions with all windows visible sleep completely without periodic wakeups.
 #[must_use]
 pub fn has_occluded_or_unviewed_windows(
     state: &LeafState,
@@ -85,11 +97,119 @@ pub fn has_occluded_or_unviewed_windows(
     false
 }
 
+/// Collect committed `wp_presentation_feedback` callbacks from all visible surfaces on
+/// `monitor_id` (session lock surface when locked, or visible windows + popups, intersecting
+/// X11 override-redirect windows, and visible layer-shell surfaces when unlocked).
+///
+/// Uses [`surface_presentation_feedback_flags_from_states`] so surfaces scanned out directly
+/// onto hardware planes automatically receive `wp_presentation_feedback::Kind::ZeroCopy`.
+#[must_use]
+pub fn take_output_presentation_feedback(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
+    states: &RenderElementStates,
+) -> Option<OutputPresentationFeedback> {
+    let output = state.outputs.get(&monitor_id)?;
+    let mut output_feedback = OutputPresentationFeedback::new(output);
+    let primary_output = |_: &WlSurface, _: &SurfaceData| Some(output.clone());
+    let feedback_flags = |surface: &WlSurface, _: &SurfaceData| {
+        surface_presentation_feedback_flags_from_states(surface, None, states)
+    };
+
+    if state.is_session_locked() {
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            take_presentation_feedback_surface_tree(
+                lock_surface.wl_surface(),
+                &mut output_feedback,
+                primary_output,
+                feedback_flags,
+            );
+        }
+        return Some(output_feedback);
+    }
+
+    if let Some(layout) = layout {
+        for_each_visible_window(layout, |wid| {
+            if let Some(window) = state.mapped_windows.get(&wid) {
+                take_window_presentation_feedback(window, &mut output_feedback, output, states);
+            }
+        });
+    }
+
+    if let Some(monitor) = state.core.monitors.get(monitor_id) {
+        let monitor_geometry = monitor.geometry;
+        for x11 in &state.override_redirect_windows {
+            if !x11.alive() || !x11.is_mapped() {
+                continue;
+            }
+            let geo = x11.geometry();
+            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if !rects_intersect(x11_rect, monitor_geometry) {
+                continue;
+            }
+            if let Some(surface) = x11.wl_surface() {
+                take_presentation_feedback_surface_tree(
+                    &surface,
+                    &mut output_feedback,
+                    primary_output,
+                    feedback_flags,
+                );
+            }
+        }
+    }
+
+    {
+        let is_fullscreen = layout.is_some_and(|l| l.fullscreen.is_some());
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            if is_fullscreen && layer.layer() != WlrLayer::Overlay {
+                continue;
+            }
+            layer.take_presentation_feedback(&mut output_feedback, primary_output, feedback_flags);
+        }
+    }
+
+    Some(output_feedback)
+}
+
+fn take_window_presentation_feedback(
+    window: &ManagedWindow,
+    output_feedback: &mut OutputPresentationFeedback,
+    output: &Output,
+    states: &RenderElementStates,
+) {
+    let Some(surface) = window.wl_surface() else {
+        return;
+    };
+    let primary_output = |_: &WlSurface, _: &SurfaceData| Some(output.clone());
+    let feedback_flags = |s: &WlSurface, _: &SurfaceData| {
+        surface_presentation_feedback_flags_from_states(s, None, states)
+    };
+    take_presentation_feedback_surface_tree(
+        &surface,
+        output_feedback,
+        primary_output,
+        feedback_flags,
+    );
+    if window.toplevel().is_some() {
+        for (popup, _) in PopupManager::popups_for_surface(&surface) {
+            take_presentation_feedback_surface_tree(
+                popup.wl_surface(),
+                output_feedback,
+                primary_output,
+                feedback_flags,
+            );
+        }
+    }
+}
+
 /// Send `wl_surface.frame` callbacks to all visible windows, mapped layer-shell surfaces
 /// (and their popups), and any active client cursor surface on `monitor_id`.
 ///
 /// When session-locked, only the output's active `lock_surface` and cursor surface receive
-/// frame callbacks.
+/// frame callbacks. When a fullscreen window is active, non-`Overlay` layer surfaces are
+/// occluded and skipped.
 pub fn send_output_frame_callbacks(
     state: &LeafState,
     monitor_id: MonitorId,
@@ -158,8 +278,12 @@ pub fn send_output_frame_callbacks(
     }
 
     {
+        let is_fullscreen = layout.is_some_and(|l| l.fullscreen.is_some());
         let map = desktop::layer_map_for_output(output);
         for layer in map.layers() {
+            if is_fullscreen && layer.layer() != WlrLayer::Overlay {
+                continue;
+            }
             layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
                 Some(output.clone())
             });
@@ -181,7 +305,7 @@ pub fn send_output_frame_callbacks(
     }
 }
 
-/// Fallback frame callback delivery (~60Hz) for occluded windows, unviewed workspaces, or
+/// Fallback frame callback delivery (1 Hz) for occluded windows, unviewed workspaces, or
 /// DPMS-off/disabled outputs so Wayland clients never stall waiting for `wl_surface.frame`.
 ///
 /// Windows currently visible on an active scanout monitor (`active_monitors`) are driven by
@@ -203,9 +327,9 @@ pub fn send_fallback_frame_callbacks(
 
     for (&wid, window) in &state.mapped_windows {
         let throttle = if visible_on_active.contains(&wid) {
-            Duration::from_millis(100)
+            VISIBLE_OVERDUE_FRAME_THROTTLE
         } else {
-            Duration::from_millis(16)
+            OCCLUDED_FRAME_THROTTLE
         };
         send_window_frames_throttled(window, fallback_output, elapsed, throttle);
     }
