@@ -98,6 +98,7 @@ jobs:
           STAGE_DIR="dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
           mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions" "$STAGE_DIR/man/man1" "$STAGE_DIR/man/man5"
           cp target/release/leaf target/release/leafctl "$STAGE_DIR/bin/"
+          cp LICENSE "$STAGE_DIR/"
           cp -r contrib "$STAGE_DIR/contrib"
           cp target/release/completions/* "$STAGE_DIR/completions/"
           cp target/release/man/leaf.1 target/release/man/leafctl.1 "$STAGE_DIR/man/man1/"

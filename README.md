@@ -325,4 +325,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and PR expecta
 
 ## License
 
-MIT
+[MIT-0 (MIT No Attribution)](LICENSE)

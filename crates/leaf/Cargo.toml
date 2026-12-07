@@ -34,6 +34,7 @@ wayland-protocols-wlr.workspace = true
 name = "leaf"
 maintainer = "jtdubs <jtdubs@gmail.com>"
 copyright = "2026, leaf contributors"
+license-file = ["../../LICENSE", "0"]
 section = "x11"
 priority = "optional"
 extended-description = """\

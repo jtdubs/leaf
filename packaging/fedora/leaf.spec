@@ -3,7 +3,7 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay
 
-License:        MIT
+License:        MIT-0
 URL:            https://github.com/jtdubs/leaf
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 
@@ -66,6 +66,7 @@ install -Dm644 target/release/man/leafctl.1 %{buildroot}%{_mandir}/man1/leafctl.
 install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 
 %files
+%license LICENSE
 %doc README.md CHANGELOG.md
 %config(noreplace) %{_sysconfdir}/leaf/config.kdl
 %{_bindir}/leaf

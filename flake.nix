@@ -74,7 +74,7 @@
           meta = with pkgs.lib; {
             description = "A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay";
             homepage = "https://github.com/jtdubs/leaf";
-            license = licenses.mit;
+            license = licenses.mit0;
             mainProgram = "leaf";
             platforms = platforms.linux;
           };
