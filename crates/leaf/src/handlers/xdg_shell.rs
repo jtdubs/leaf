@@ -134,6 +134,7 @@ impl XdgShellHandler for LeafState {
             .seat
             .get_pointer()
             .and_then(|p| p.current_focus())
+            .and_then(|f| f.wl_surface())
             .is_some_and(|s| s == root || (root_client.is_some() && s.client() == root_client));
         if !kb_matches && !ptr_matches {
             surface.send_popup_done();

@@ -2,27 +2,37 @@
 
 use std::borrow::Cow;
 use std::os::unix::io::OwnedFd;
+use std::sync::Arc;
 
 use smithay::backend::input::{InputTime, KeyState};
-use smithay::input::dnd::DndGrabHandler;
+use smithay::input::dnd::{
+    DnDGrab, DndFocus, DndGrabHandler, DndTarget, GrabType, OfferData, Source,
+};
 use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
-use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, PointerTarget, RelativeMotionEvent,
+};
 use smithay::input::tablet::TabletSeatHandler;
 use smithay::input::{Seat, SeatHandler, SeatState};
-use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Serial};
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::utils::{IsAlive, Logical, Point, Serial};
+use smithay::wayland::compositor::{self, SurfaceAttributes};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
-    self, DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
+    self, DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, WlOfferData,
 };
 use smithay::wayland::selection::{
     SelectionHandler, SelectionSource, SelectionTarget, primary_selection,
 };
-use tracing::warn;
+use smithay::xwayland::xwm::XwmOfferData;
+use tracing::{debug, warn};
 
 use crate::input::pointer;
-use crate::state::{KeyboardFocusTarget, LeafState};
+use crate::state::{DndIcon, KeyboardFocusTarget, LeafState, PointerFocusTarget};
 
 impl IsAlive for KeyboardFocusTarget {
     fn alive(&self) -> bool {
@@ -100,9 +110,331 @@ impl KeyboardTarget<LeafState> for KeyboardFocusTarget {
     }
 }
 
+impl IsAlive for PointerFocusTarget {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Wayland(surface) => surface.alive(),
+            Self::X11(x11) => x11.alive(),
+        }
+    }
+}
+
+impl WaylandFocus for PointerFocusTarget {
+    fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+        match self {
+            Self::Wayland(surface) => Some(Cow::Borrowed(surface)),
+            Self::X11(x11) => x11.wl_surface().map(Cow::Owned),
+        }
+    }
+
+    fn same_client_as(&self, object_id: &ObjectId) -> bool {
+        match self {
+            Self::Wayland(surface) => surface.same_client_as(object_id),
+            Self::X11(x11) => x11.same_client_as(object_id),
+        }
+    }
+}
+
+impl PointerTarget<LeafState> for PointerFocusTarget {
+    fn enter(&self, seat: &Seat<LeafState>, data: &mut LeafState, event: &MotionEvent) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::enter(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::enter(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn motion(&self, seat: &Seat<LeafState>, data: &mut LeafState, event: &MotionEvent) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::motion(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::motion(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn relative_motion(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &RelativeMotionEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::relative_motion(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::relative_motion(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn button(&self, seat: &Seat<LeafState>, data: &mut LeafState, event: &ButtonEvent) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::button(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::button(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn axis(&self, seat: &Seat<LeafState>, data: &mut LeafState, frame: AxisFrame) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::axis(surface, seat, data, frame),
+            Self::X11(x11) => PointerTarget::axis(x11.as_ref(), seat, data, frame),
+        }
+    }
+
+    fn frame(&self, seat: &Seat<LeafState>, data: &mut LeafState) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::frame(surface, seat, data),
+            Self::X11(x11) => PointerTarget::frame(x11.as_ref(), seat, data),
+        }
+    }
+
+    fn gesture_swipe_begin(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                PointerTarget::gesture_swipe_begin(surface, seat, data, event);
+            }
+            Self::X11(x11) => PointerTarget::gesture_swipe_begin(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_update(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                PointerTarget::gesture_swipe_update(surface, seat, data, event);
+            }
+            Self::X11(x11) => PointerTarget::gesture_swipe_update(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_end(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GestureSwipeEndEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::gesture_swipe_end(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::gesture_swipe_end(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_begin(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GesturePinchBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                PointerTarget::gesture_pinch_begin(surface, seat, data, event);
+            }
+            Self::X11(x11) => PointerTarget::gesture_pinch_begin(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_update(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                PointerTarget::gesture_pinch_update(surface, seat, data, event);
+            }
+            Self::X11(x11) => PointerTarget::gesture_pinch_update(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_end(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GesturePinchEndEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::gesture_pinch_end(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::gesture_pinch_end(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_hold_begin(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GestureHoldBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                PointerTarget::gesture_hold_begin(surface, seat, data, event);
+            }
+            Self::X11(x11) => PointerTarget::gesture_hold_begin(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn gesture_hold_end(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        event: &GestureHoldEndEvent,
+    ) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::gesture_hold_end(surface, seat, data, event),
+            Self::X11(x11) => PointerTarget::gesture_hold_end(x11.as_ref(), seat, data, event),
+        }
+    }
+
+    fn leave(&self, seat: &Seat<LeafState>, data: &mut LeafState, serial: Serial, time: InputTime) {
+        match self {
+            Self::Wayland(surface) => PointerTarget::leave(surface, seat, data, serial, time),
+            Self::X11(x11) => PointerTarget::leave(x11.as_ref(), seat, data, serial, time),
+        }
+    }
+}
+
+/// Unified DnD offer data wrapping native Wayland (`WlOfferData`) and XWayland (`XwmOfferData`).
+#[derive(Debug)]
+pub enum PointerDndOfferData<S: Source> {
+    Wayland(WlOfferData<S>),
+    X11(XwmOfferData<S>),
+}
+
+impl<S: Source> OfferData for PointerDndOfferData<S> {
+    fn disable(&self) {
+        match self {
+            Self::Wayland(data) => data.disable(),
+            Self::X11(data) => data.disable(),
+        }
+    }
+
+    fn drop(&self) {
+        match self {
+            Self::Wayland(data) => data.drop(),
+            Self::X11(data) => data.drop(),
+        }
+    }
+
+    fn validated(&self) -> bool {
+        match self {
+            Self::Wayland(data) => data.validated(),
+            Self::X11(data) => data.validated(),
+        }
+    }
+}
+
+impl DndFocus<LeafState> for PointerFocusTarget {
+    type OfferData<S: Source> = PointerDndOfferData<S>;
+
+    fn enter<S: Source>(
+        &self,
+        data: &mut LeafState,
+        dh: &DisplayHandle,
+        source: Arc<S>,
+        seat: &Seat<LeafState>,
+        location: Point<f64, Logical>,
+        serial: &Serial,
+    ) -> Option<Self::OfferData<S>> {
+        match self {
+            Self::Wayland(surface) => {
+                DndFocus::enter(surface, data, dh, source, seat, location, serial)
+                    .map(PointerDndOfferData::Wayland)
+            }
+            Self::X11(x11) => {
+                DndFocus::enter(x11.as_ref(), data, dh, source, seat, location, serial)
+                    .map(PointerDndOfferData::X11)
+            }
+        }
+    }
+
+    fn motion<S: Source>(
+        &self,
+        data: &mut LeafState,
+        offer: Option<&mut Self::OfferData<S>>,
+        seat: &Seat<LeafState>,
+        location: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::Wayland(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::X11(_)) => return,
+                };
+                DndFocus::motion(surface, data, offer, seat, location, time);
+            }
+            Self::X11(x11) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::X11(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::Wayland(_)) => return,
+                };
+                DndFocus::motion(x11.as_ref(), data, offer, seat, location, time);
+            }
+        }
+    }
+
+    fn leave<S: Source>(
+        &self,
+        data: &mut LeafState,
+        offer: Option<&mut Self::OfferData<S>>,
+        seat: &Seat<LeafState>,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::Wayland(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::X11(_)) => return,
+                };
+                DndFocus::leave(surface, data, offer, seat);
+            }
+            Self::X11(x11) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::X11(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::Wayland(_)) => return,
+                };
+                DndFocus::leave(x11.as_ref(), data, offer, seat);
+            }
+        }
+    }
+
+    fn drop<S: Source>(
+        &self,
+        data: &mut LeafState,
+        offer: Option<&mut Self::OfferData<S>>,
+        seat: &Seat<LeafState>,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::Wayland(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::X11(_)) => return,
+                };
+                DndFocus::drop(surface, data, offer, seat);
+            }
+            Self::X11(x11) => {
+                let offer = match offer {
+                    Some(PointerDndOfferData::X11(offer)) => Some(offer),
+                    None => None,
+                    Some(PointerDndOfferData::Wayland(_)) => return,
+                };
+                DndFocus::drop(x11.as_ref(), data, offer, seat);
+            }
+        }
+    }
+}
+
 impl SeatHandler for LeafState {
     type KeyboardFocus = KeyboardFocusTarget;
-    type PointerFocus = WlSurface;
+    type PointerFocus = PointerFocusTarget;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
@@ -173,6 +505,83 @@ impl DataDeviceHandler for LeafState {
     }
 }
 
-impl WaylandDndGrabHandler for LeafState {}
+impl WaylandDndGrabHandler for LeafState {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        if self.is_session_locked() {
+            debug!("rejecting wl_data_device.start_drag while session is locked");
+            source.cancel();
+            return;
+        }
 
-impl DndGrabHandler for LeafState {}
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+
+                pointer.set_grab(
+                    self,
+                    DnDGrab::new_pointer(&self.display_handle, start_data, source, seat),
+                    serial,
+                    Focus::Keep,
+                );
+
+                self.dnd_icon = icon.map(|surface| {
+                    let mut offset = Point::from((0, 0));
+                    compositor::with_states(&surface, |states| {
+                        if let Some(delta) = states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .buffer_delta
+                            .take()
+                        {
+                            offset += delta;
+                        }
+                    });
+                    let mid = pointer::monitor_at(self, self.pointer.location)
+                        .or(self.pointer.last_cursor_monitor);
+                    self.sync_surface_output(&surface, mid);
+                    DndIcon { surface, offset }
+                });
+                self.request_cursor_redraw();
+            }
+            GrabType::Touch => {
+                debug!("rejecting touch DnD grab (touch input not yet enabled)");
+                source.cancel();
+            }
+        }
+    }
+}
+
+impl DndGrabHandler for LeafState {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+        if self.dnd_icon.take().is_some() {
+            self.request_cursor_redraw();
+        }
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        if self.dnd_icon.take().is_some() {
+            self.request_cursor_redraw();
+        }
+    }
+}

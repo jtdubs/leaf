@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 
 use leaf_core::MonitorId;
+use smithay::backend::input::InputTime;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
@@ -32,9 +34,18 @@ impl SessionLockHandler for LeafState {
 
         info!("locking session via ext-session-lock-v1");
 
-        // Cancel any active compositor pointer grab, deactivate pointer constraints and keyboard
-        // shortcuts inhibitors, and clear all non-lock focus tiers.
+        // Cancel any active compositor pointer grab and Smithay seat pointer grab (e.g. DnD),
+        // deactivate pointer constraints and keyboard shortcuts inhibitors, and clear all
+        // non-lock focus tiers.
         pointer::cancel_active_grab(self);
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.unset_grab(
+                self,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::from_millis(0),
+            );
+        }
+        self.dnd_icon = None;
         pointer_constraints::deactivate_active_constraint(self, false);
         shortcuts_inhibit::deactivate_active_inhibitor(self);
         self.dismiss_popup_grabs_without_reevaluate();

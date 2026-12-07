@@ -42,7 +42,7 @@ use smithay::reexports::wayland_server::backend::{
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Clock, Monotonic, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -90,7 +90,16 @@ use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
 use crate::render::{SolidElementCache, geometry};
 
-pub use self::focus::{GrabbedPopup, KeyboardFocusTarget, ShellFocusArbiter, root_surface_of};
+pub use self::focus::{
+    GrabbedPopup, KeyboardFocusTarget, PointerFocusTarget, ShellFocusArbiter, root_surface_of,
+};
+
+/// Active drag-and-drop icon surface and accumulated `wl_surface.offset` delta.
+#[derive(Debug, Clone)]
+pub struct DndIcon {
+    pub surface: WlSurface,
+    pub offset: Point<i32, Logical>,
+}
 
 /// Maximum number of recent client input serials retained for `xdg_popup.grab` validation.
 const MAX_RECENT_INPUT_SERIALS: usize = 16;
@@ -366,6 +375,7 @@ pub struct LeafState {
     pub last_ext_workspace_focus: Option<WorkspaceId>,
     pub cursor_status: CursorImageStatus,
     pub client_cursor_status: CursorImageStatus,
+    pub dnd_icon: Option<DndIcon>,
     pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
     pub ipc_events: Vec<IpcEvent>,
@@ -580,6 +590,7 @@ impl LeafState {
             last_ext_workspace_focus: None,
             cursor_status: CursorImageStatus::default_named(),
             client_cursor_status: CursorImageStatus::default_named(),
+            dnd_icon: None,
             solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),
@@ -746,6 +757,14 @@ impl LeafState {
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
             input::pointer::cancel_active_grab(self);
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.unset_grab(
+                    self,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::from_millis(0),
+                );
+            }
+            self.dnd_icon = None;
             pointer_constraints::deactivate_active_constraint(self, false);
             self.clear_pointer_focus();
             self.reevaluate_focus();
@@ -914,10 +933,13 @@ impl LeafState {
 
     /// Schedule a cursor redraw using a pre-resolved monitor under the pointer.
     pub fn request_cursor_redraw_on(&mut self, current: Option<MonitorId>) {
-        if current != self.pointer.last_cursor_monitor
-            && let CursorImageStatus::Surface(ref surface) = self.client_cursor_status
-        {
-            self.sync_surface_output(surface, current);
+        if current != self.pointer.last_cursor_monitor {
+            if let CursorImageStatus::Surface(ref surface) = self.client_cursor_status {
+                self.sync_surface_output(surface, current);
+            }
+            if let Some(ref dnd_icon) = self.dnd_icon {
+                self.sync_surface_output(&dnd_icon.surface, current);
+            }
         }
         if let Some(prev) = self.pointer.last_cursor_monitor
             && Some(prev) != current

@@ -7428,3 +7428,719 @@ fn wlr_gamma_control_emits_failed_on_output_removal_and_zero_gamma_size() {
     assert_eq!(comp.state().output_gamma_lut(mid_dp), None);
     assert!(!comp.state().is_gamma_dirty(mid_dp));
 }
+
+#[derive(Default)]
+struct DndClientData {
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    wm_base: Option<XdgWmBase>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    data_device_manager: Option<WlDataDeviceManager>,
+    session_lock_manager: Option<ExtSessionLockManagerV1>,
+    outputs: Vec<WlOutput>,
+    last_configure_serial: Option<u32>,
+    last_button_serial: Option<u32>,
+    surface_entered_outputs: HashMap<wayland_client::backend::ObjectId, usize>,
+    // Target-side DnD events
+    offered_mimes: Vec<String>,
+    offered_source_actions: Option<wayland_client::protocol::wl_data_device_manager::DndAction>,
+    active_offer: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
+    dnd_enter_serial: Option<u32>,
+    dnd_motion_count: u32,
+    dnd_drop_count: u32,
+    dnd_leave_count: u32,
+    // Source-side DnD events
+    source_payload: Vec<u8>,
+    source_target_mimes: Vec<Option<String>>,
+    source_chosen_actions: Vec<wayland_client::protocol::wl_data_device_manager::DndAction>,
+    source_drop_performed: bool,
+    source_finished: bool,
+    source_cancelled: bool,
+}
+
+impl Dispatch<WlRegistry, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_seat" => {
+                    state.seat = Some(registry.bind(name, version.min(9), qh, ()));
+                }
+                "wl_data_device_manager" => {
+                    state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "ext_session_lock_manager_v1" => {
+                    state.session_lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    state
+                        .outputs
+                        .push(registry.bind(name, version.min(4), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            state.last_button_serial = Some(serial);
+        }
+    }
+}
+
+impl Dispatch<WlSurface, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        surface: &WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { .. } = event {
+            *state
+                .surface_entered_outputs
+                .entry(surface.id())
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for DndClientData {
+    fn event(
+        _: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.last_configure_serial = Some(serial);
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<wayland_client::protocol::wl_data_device::WlDataDevice, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        event: wayland_client::protocol::wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_data_device::Event;
+        match event {
+            Event::DataOffer { id } => {
+                state.active_offer = Some(id);
+            }
+            Event::Enter { serial, id, .. } => {
+                state.dnd_enter_serial = Some(serial);
+                if let Some(offer) = id {
+                    state.active_offer = Some(offer);
+                }
+            }
+            Event::Motion { .. } => {
+                state.dnd_motion_count += 1;
+            }
+            Event::Drop => {
+                state.dnd_drop_count += 1;
+            }
+            Event::Leave => {
+                state.dnd_leave_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        DndClientData,
+        wayland_client::protocol::wl_data_device::WlDataDevice,
+        [
+            wayland_client::protocol::wl_data_device::EVT_DATA_OFFER_OPCODE => (
+                wayland_client::protocol::wl_data_offer::WlDataOffer,
+                ()
+            )
+        ]
+    );
+}
+
+impl Dispatch<wayland_client::protocol::wl_data_offer::WlDataOffer, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_data_offer::WlDataOffer,
+        event: wayland_client::protocol::wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_data_offer::Event;
+        match event {
+            Event::Offer { mime_type } => {
+                state.offered_mimes.push(mime_type);
+            }
+            Event::SourceActions {
+                source_actions: WEnum::Value(actions),
+            } => {
+                state.offered_source_actions = Some(actions);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wayland_client::protocol::wl_data_source::WlDataSource, ()> for DndClientData {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_data_source::WlDataSource,
+        event: wayland_client::protocol::wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_data_source::Event;
+        match event {
+            Event::Target { mime_type } => {
+                state.source_target_mimes.push(mime_type);
+            }
+            Event::Send { fd, .. } => {
+                let mut file = File::from(fd);
+                let _ = file.write_all(&state.source_payload);
+            }
+            Event::Cancelled => {
+                state.source_cancelled = true;
+            }
+            Event::DndDropPerformed => {
+                state.source_drop_performed = true;
+            }
+            Event::DndFinished => {
+                state.source_finished = true;
+            }
+            Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                state.source_chosen_actions.push(action);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for DndClientData {
+    fn event(
+        _: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure { serial, .. } = event {
+            lock_surface.ack_configure(serial);
+        }
+    }
+}
+
+delegate_noop!(DndClientData: ignore WlCompositor);
+delegate_noop!(DndClientData: ignore WlShm);
+delegate_noop!(DndClientData: ignore WlShmPool);
+delegate_noop!(DndClientData: ignore WlBuffer);
+delegate_noop!(DndClientData: ignore WlOutput);
+delegate_noop!(DndClientData: ignore WlDataDeviceManager);
+delegate_noop!(DndClientData: ignore ExtSessionLockManagerV1);
+delegate_noop!(DndClientData: ignore ExtSessionLockV1);
+delegate_noop!(DndClientData: ignore XdgToplevel);
+
+struct DndTestClient {
+    conn: Connection,
+    queue: EventQueue<DndClientData>,
+    qh: QueueHandle<DndClientData>,
+    data: DndClientData,
+}
+
+impl DndTestClient {
+    fn connect(comp: &mut HeadlessCompositor) -> Self {
+        let stream = comp.connect_client().expect("DndTestClient socket failed");
+        let conn = Connection::from_socket(stream).expect("DndTestClient connect failed");
+        let queue = conn.new_event_queue::<DndClientData>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = Self {
+            conn,
+            queue,
+            qh,
+            data: DndClientData::default(),
+        };
+        client.roundtrip(comp);
+        client.roundtrip(comp);
+        client
+    }
+
+    fn roundtrip(&mut self, comp: &mut HeadlessCompositor) {
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, comp, 4);
+    }
+
+    fn map_window(
+        &mut self,
+        comp: &mut HeadlessCompositor,
+        width: i32,
+        height: i32,
+    ) -> (WlSurface, XdgSurface, XdgToplevel, WlShmPool, WlBuffer) {
+        let wl_comp = self.data.compositor.as_ref().unwrap().clone();
+        let wm_base = self.data.wm_base.as_ref().unwrap().clone();
+        let shm = self.data.shm.as_ref().unwrap().clone();
+        let surface = wl_comp.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let toplevel = xdg_surface.get_toplevel(&self.qh, ());
+        surface.commit();
+        self.roundtrip(comp);
+
+        let (pool, buf) = create_shm_buffer(&shm, &self.qh, width, height);
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+        self.roundtrip(comp);
+
+        (surface, xdg_surface, toplevel, pool, buf)
+    }
+}
+
+#[test]
+fn dnd_wayland_lifecycle_icon_motion_negotiation_and_drop() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1000, 600), 1.0, (0, 0));
+
+    let mut src_client = DndTestClient::connect(&mut comp);
+    let mut dst_client = DndTestClient::connect(&mut comp);
+    src_client.data.source_payload = b"hello dnd payload".to_vec();
+
+    let src_mgr = src_client.data.data_device_manager.clone().unwrap();
+    let src_seat = src_client.data.seat.clone().unwrap();
+    let src_dev = src_mgr.get_data_device(&src_seat, &src_client.qh, ());
+
+    let dst_mgr = dst_client.data.data_device_manager.clone().unwrap();
+    let dst_seat = dst_client.data.seat.clone().unwrap();
+    let _dst_dev = dst_mgr.get_data_device(&dst_seat, &dst_client.qh, ());
+
+    // Map two tiled windows side-by-side: src on left (0..500), dst on right (500..1000).
+    let (src_surf, _sx, _st, _sp, _sb) = src_client.map_window(&mut comp, 480, 580);
+    let (_dst_surf, _dx, _dt, _dp, _db) = dst_client.map_window(&mut comp, 480, 580);
+    src_client.roundtrip(&mut comp);
+    dst_client.roundtrip(&mut comp);
+
+    // Move pointer onto source window and press BTN_LEFT to obtain a valid drag serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((250.0, 300.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    src_client.roundtrip(&mut comp);
+    let press_serial = src_client
+        .data
+        .last_button_serial
+        .expect("source client must receive pointer button press serial");
+
+    // Create data source + drag icon surface with offset (10, 12) and initiate drag.
+    let data_source = src_mgr.create_data_source(&src_client.qh, ());
+    data_source.offer("text/plain".to_string());
+    data_source.set_actions(DndAction::Copy | DndAction::Move);
+
+    let wl_comp = src_client.data.compositor.as_ref().unwrap().clone();
+    let shm = src_client.data.shm.as_ref().unwrap().clone();
+    let icon_surf = wl_comp.create_surface(&src_client.qh, ());
+    let (_icon_pool, icon_buf) = create_shm_buffer(&shm, &src_client.qh, 24, 24);
+    icon_surf.attach(Some(&icon_buf), 0, 0);
+    icon_surf.offset(10, 12);
+    icon_surf.damage_buffer(0, 0, 24, 24);
+    icon_surf.commit();
+
+    src_dev.start_drag(
+        Some(&data_source),
+        &src_surf,
+        Some(&icon_surf),
+        press_serial,
+    );
+    src_client.roundtrip(&mut comp);
+
+    let active_icon = comp
+        .state()
+        .dnd_icon
+        .as_ref()
+        .expect("dnd_icon must be tracked during active drag");
+    assert_eq!(active_icon.offset, Point::from((10, 12)));
+    assert!(
+        src_client
+            .data
+            .surface_entered_outputs
+            .get(&icon_surf.id())
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "drag-icon surface must receive wl_output enter"
+    );
+
+    // An offset-only commit (no new buffer, no frame callback) must accumulate `dnd_icon.offset`
+    // and schedule a redraw.
+    comp.state_mut().redraw_requested.clear();
+    icon_surf.offset(-3, 5);
+    icon_surf.commit();
+    src_client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().dnd_icon.as_ref().unwrap().offset,
+        Point::from((7, 17)),
+        "offset-only commit on active drag-icon must accumulate buffer_delta"
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "offset-only commit on active drag-icon must request output redraw"
+    );
+
+    // Move pointer over target window -> target receives data_offer + enter.
+    comp.state_mut().redraw_requested.clear();
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((750.0, 300.0)),
+        InputTime::from_millis(20),
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "pointer motion during drag must request output redraw"
+    );
+    dst_client.roundtrip(&mut comp);
+
+    let enter_serial = dst_client
+        .data
+        .dnd_enter_serial
+        .expect("target client must receive wl_data_device.enter");
+    assert!(
+        dst_client
+            .data
+            .offered_mimes
+            .iter()
+            .any(|m| m == "text/plain"),
+        "target must receive offered MIME type, got {:?}",
+        dst_client.data.offered_mimes
+    );
+    assert_eq!(
+        dst_client.data.offered_source_actions,
+        Some(DndAction::Copy | DndAction::Move)
+    );
+
+    // Target accepts MIME type and chooses Copy action.
+    let offer = dst_client
+        .data
+        .active_offer
+        .clone()
+        .expect("target must have active wl_data_offer");
+    offer.accept(enter_serial, Some("text/plain".to_string()));
+    offer.set_actions(DndAction::Copy, DndAction::Copy);
+    dst_client.roundtrip(&mut comp);
+    src_client.roundtrip(&mut comp);
+
+    assert!(
+        src_client
+            .data
+            .source_chosen_actions
+            .contains(&DndAction::Copy)
+    );
+
+    // Motion inside target delivers wl_data_device.motion.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((760.0, 310.0)),
+        InputTime::from_millis(30),
+    );
+    dst_client.roundtrip(&mut comp);
+    assert!(
+        dst_client.data.dnd_motion_count >= 1,
+        "target must receive wl_data_device.motion"
+    );
+
+    // Release BTN_LEFT -> drop performed and dnd_icon cleared.
+    comp.state_mut().redraw_requested.clear();
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(40),
+    );
+    assert!(
+        comp.state().dnd_icon.is_none(),
+        "dnd_icon must be cleared on drop"
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "clearing dnd_icon on drop must request redraw"
+    );
+
+    dst_client.roundtrip(&mut comp);
+    src_client.roundtrip(&mut comp);
+    assert_eq!(dst_client.data.dnd_drop_count, 1);
+    assert_eq!(dst_client.data.dnd_leave_count, 1);
+    assert!(src_client.data.source_drop_performed);
+
+    // Transfer payload over pipe and finish drop.
+    let (mut read_end, write_end) = UnixStream::pair().expect("UnixStream::pair failed");
+    offer.receive("text/plain".to_string(), write_end.as_fd());
+    drop(write_end);
+    dst_client.roundtrip(&mut comp);
+    src_client.roundtrip(&mut comp);
+
+    let mut received = String::new();
+    read_end
+        .read_to_string(&mut received)
+        .expect("reading DnD payload failed");
+    assert_eq!(received, "hello dnd payload");
+
+    offer.finish();
+    dst_client.roundtrip(&mut comp);
+    src_client.roundtrip(&mut comp);
+    assert!(src_client.data.source_finished);
+}
+
+#[test]
+fn dnd_session_lock_cancels_active_grab_clears_icon_and_blocks_new_drag() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1000, 600), 1.0, (0, 0));
+
+    let mut src_client = DndTestClient::connect(&mut comp);
+    let mut dst_client = DndTestClient::connect(&mut comp);
+    let mut lock_client = DndTestClient::connect(&mut comp);
+
+    let src_mgr = src_client.data.data_device_manager.clone().unwrap();
+    let src_seat = src_client.data.seat.clone().unwrap();
+    let src_dev = src_mgr.get_data_device(&src_seat, &src_client.qh, ());
+
+    let dst_mgr = dst_client.data.data_device_manager.clone().unwrap();
+    let dst_seat = dst_client.data.seat.clone().unwrap();
+    let _dst_dev = dst_mgr.get_data_device(&dst_seat, &dst_client.qh, ());
+
+    let (src_surf, _sx, _st, _sp, _sb) = src_client.map_window(&mut comp, 480, 580);
+    let (_dst_surf, _dx, _dt, _dp, _db) = dst_client.map_window(&mut comp, 480, 580);
+    src_client.roundtrip(&mut comp);
+    dst_client.roundtrip(&mut comp);
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((250.0, 300.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    src_client.roundtrip(&mut comp);
+    let press_serial = src_client.data.last_button_serial.unwrap();
+
+    let data_source = src_mgr.create_data_source(&src_client.qh, ());
+    data_source.offer("text/plain".to_string());
+    data_source.set_actions(DndAction::Copy);
+
+    let wl_comp = src_client.data.compositor.as_ref().unwrap().clone();
+    let shm = src_client.data.shm.as_ref().unwrap().clone();
+    let icon_surf = wl_comp.create_surface(&src_client.qh, ());
+    let (_icon_pool, icon_buf) = create_shm_buffer(&shm, &src_client.qh, 16, 16);
+    icon_surf.attach(Some(&icon_buf), 0, 0);
+    icon_surf.damage_buffer(0, 0, 16, 16);
+    icon_surf.commit();
+
+    src_dev.start_drag(
+        Some(&data_source),
+        &src_surf,
+        Some(&icon_surf),
+        press_serial,
+    );
+    src_client.roundtrip(&mut comp);
+    assert!(comp.state().dnd_icon.is_some());
+
+    // Enter target surface so target holds an active offer.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((750.0, 300.0)),
+        InputTime::from_millis(20),
+    );
+    dst_client.roundtrip(&mut comp);
+    assert!(dst_client.data.dnd_enter_serial.is_some());
+
+    // Lock the session mid-drag via ext-session-lock-v1.
+    let lock_mgr = lock_client.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    src_client.roundtrip(&mut comp);
+    dst_client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().dnd_icon.is_none(),
+        "session lock must cancel active DnD grab and clear dnd_icon"
+    );
+    assert!(
+        !comp.state().seat.get_pointer().unwrap().is_grabbed(),
+        "session lock must unset active Smithay pointer DnD grab"
+    );
+    assert!(
+        src_client.data.source_cancelled,
+        "session lock must cancel active wl_data_source"
+    );
+    assert_eq!(
+        dst_client.data.dnd_leave_count, 1,
+        "session lock must send wl_data_device.leave to DnD target"
+    );
+
+    // Attempting a new start_drag while locked (even with a valid pointer serial on the lock
+    // surface) must be rejected by WaylandDndGrabHandler::dnd_requested and keep dnd_icon None.
+    let lock_wl_comp = lock_client.data.compositor.as_ref().unwrap().clone();
+    let lock_shm = lock_client.data.shm.as_ref().unwrap().clone();
+    let lock_out = lock_client.data.outputs[0].clone();
+    let lock_surf = lock_wl_comp.create_surface(&lock_client.qh, ());
+    let _lock_surface = lock.get_lock_surface(&lock_surf, &lock_out, &lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lp, lock_buf) = create_shm_buffer(&lock_shm, &lock_client.qh, 1000, 600);
+    lock_surf.attach(Some(&lock_buf), 0, 0);
+    lock_surf.damage_buffer(0, 0, 1000, 600);
+    lock_surf.commit();
+    lock_client.roundtrip(&mut comp);
+
+    let lock_dd_mgr = lock_client.data.data_device_manager.clone().unwrap();
+    let lock_seat = lock_client.data.seat.clone().unwrap();
+    let lock_dev = lock_dd_mgr.get_data_device(&lock_seat, &lock_client.qh, ());
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 300.0)),
+        InputTime::from_millis(30),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(31),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(32),
+    );
+    lock_client.roundtrip(&mut comp);
+    let locked_serial = lock_client
+        .data
+        .last_button_serial
+        .expect("lock surface must receive pointer button serial");
+
+    let locked_source = lock_dd_mgr.create_data_source(&lock_client.qh, ());
+    locked_source.offer("text/plain".to_string());
+    locked_source.set_actions(DndAction::Copy);
+    let locked_icon = lock_wl_comp.create_surface(&lock_client.qh, ());
+    let (_lip, locked_icon_buf) = create_shm_buffer(&lock_shm, &lock_client.qh, 16, 16);
+    locked_icon.attach(Some(&locked_icon_buf), 0, 0);
+    locked_icon.damage_buffer(0, 0, 16, 16);
+    locked_icon.commit();
+
+    lock_dev.start_drag(
+        Some(&locked_source),
+        &lock_surf,
+        Some(&locked_icon),
+        locked_serial,
+    );
+    lock_client.roundtrip(&mut comp);
+    assert!(
+        lock_client.data.source_cancelled,
+        "start_drag while session-locked must cancel the data source"
+    );
+    assert!(
+        comp.state().dnd_icon.is_none(),
+        "start_drag while session-locked must not set dnd_icon"
+    );
+
+    // Cleanly unlock.
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    assert!(!comp.state().is_session_locked());
+}

@@ -187,6 +187,10 @@ fn push_output_elements<R>(
         return;
     }
 
+    // Active drag-and-drop icon renders above all desktop surfaces/layers and below the cursor,
+    // strictly suppressed while session-locked (early return above).
+    cursor::push_dnd_icon_elements(renderer, state, monitor_id, elements);
+
     let Some(monitor) = state.core.monitors.get(monitor_id) else {
         return;
     };

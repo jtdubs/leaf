@@ -144,7 +144,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 3: Bare-Metal TTY Hardware Gate` (Tier 1 & 2 headless `wayland-client` tests green + independent `/review` + hardware checklist).
   - **Suggested Worktree Name**: `.worktrees/phase5-gamma-control`
 
-- [ ] **Batch 6: Drag-and-Drop (DnD) Drag-Icon Rendering & Wayland ↔ XWayland DnD Bridge**
+- [x] **Batch 6: Drag-and-Drop (DnD) Drag-Icon Rendering & Wayland ↔ XWayland DnD Bridge**
   - **Scope & Primary Files**:
     - `crates/leaf/src/state/mod.rs`, `crates/leaf/src/handlers/seat.rs`, `crates/leaf/src/handlers/session_lock.rs`, `crates/leaf/src/handlers/desktop_protocols.rs`, `crates/leaf/src/handlers/xdg_shell.rs`, `crates/leaf/src/handlers/pointer_constraints.rs`, `crates/leaf/src/input/pointer/hit_test.rs`, `crates/leaf/src/input/pointer/mod.rs`:
       - Introduce `PointerFocusTarget` (`Wayland(WlSurface)` | `X11(Box<X11Surface>)` — boxed to match `KeyboardFocusTarget` and avoid `clippy::large_enum_variant`) and a `PointerDndOfferData<S>` wrapper enum implementing `smithay::input::dnd::OfferData`, implementing `PointerTarget<LeafState>`, `DndFocus<LeafState>`, `IsAlive`, and `WaylandFocus` (updating `SeatHandler::PointerFocus` and all pointer focus consumers in lockstep with zero compatibility shims).

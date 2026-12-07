@@ -239,12 +239,12 @@ fn handle_pointer_motion_inner(
     // Enforce active `zwp_pointer_constraints_v1` lock or confinement.
     if let Some(active) = pointer_constraints::active_constraint(state, location) {
         match active {
-            ActiveConstraint::Locked { surface, origin } => {
+            ActiveConstraint::Locked { target, origin } => {
                 // Pointer stays pinned at `state.pointer.location`; deliver relative motion only.
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.relative_motion(
                         state,
-                        Some((surface, origin)),
+                        Some((target, origin)),
                         &RelativeMotionEvent {
                             delta,
                             delta_unaccel,
@@ -256,7 +256,7 @@ fn handle_pointer_motion_inner(
                 return;
             }
             ActiveConstraint::Confined {
-                surface,
+                target,
                 origin,
                 clamped_local,
             } => {
@@ -271,7 +271,7 @@ fn handle_pointer_motion_inner(
                     let serial = SERIAL_COUNTER.next_serial();
                     pointer.motion(
                         state,
-                        Some((surface.clone(), origin)),
+                        Some((target.clone(), origin)),
                         &MotionEvent {
                             location: clamped_global,
                             serial,
@@ -280,7 +280,7 @@ fn handle_pointer_motion_inner(
                     );
                     pointer.relative_motion(
                         state,
-                        Some((surface, origin)),
+                        Some((target, origin)),
                         &RelativeMotionEvent {
                             delta,
                             delta_unaccel,
@@ -567,7 +567,10 @@ pub fn handle_pointer_button_raw(
     // Forward button event to the focused Wayland client pointer surface.
     if let Some(pointer) = state.seat.get_pointer() {
         let serial = SERIAL_COUNTER.next_serial();
-        let target_client = pointer.current_focus().and_then(|s| s.client());
+        let target_client = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface())
+            .and_then(|s| s.client());
         state.record_input_serial(target_client, serial);
         pointer.button(
             state,

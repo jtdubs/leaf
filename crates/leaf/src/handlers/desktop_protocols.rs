@@ -70,6 +70,7 @@ impl XdgActivationHandler for LeafState {
             .seat
             .get_pointer()
             .and_then(|p| p.current_focus())
+            .and_then(|f| f.wl_surface())
             .is_some_and(|s| s == *surface || (req_client.is_some() && s.client() == req_client));
         if !kb_matches && !ptr_matches {
             debug!("rejecting xdg_activation_v1 token from unfocused client without serial");

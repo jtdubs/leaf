@@ -8,7 +8,7 @@ use leaf::handlers::xwayland::{
     X11MetaInput, build_x11_window_meta, map_x11_window_type,
     x11_configure_request_to_local_floating_rect,
 };
-use leaf::{HeadlessCompositor, ManagedWindow};
+use leaf::{HeadlessCompositor, ManagedWindow, PointerFocusTarget};
 use leaf_config::parse_and_validate;
 use leaf_core::{CoreAction, CoreEvent, NodeSelector, Rect, State, WindowType, compute_layout};
 use smithay::wayland::compositor::CompositorHandler;
@@ -633,15 +633,124 @@ fn xwayland_override_redirect_position_and_hit_test() {
     let hit_moved = pointer::hit_test(compositor.state(), Point::from((750.0, 320.0)))
         .expect("hit_test inside moved OR popup");
     assert!(hit_moved.is_popup);
-    assert_eq!(
-        hit_moved.surface.expect("moved OR hit surface").1,
-        Point::from((740.0, 310.0))
+    let (or_target, or_origin) = hit_moved.surface.expect("moved OR hit surface");
+    assert!(
+        matches!(or_target, PointerFocusTarget::X11(_)),
+        "X11 override-redirect hit must resolve to PointerFocusTarget::X11"
     );
+    assert_eq!(or_origin, Point::from((740.0, 310.0)));
 
     let hit_old = pointer::hit_test(compositor.state(), Point::from((530.0, 240.0)));
     assert!(
         hit_old.is_none_or(|h| !h.is_popup),
         "OR popup must no longer be hit at its previous coordinates"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_pointer_focus_target_routes_managed_x11_window() {
+    use leaf::input::pointer;
+    use smithay::backend::input::InputTime;
+    use smithay::utils::Point;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+    use x11rb::rust_connection::RustConnection;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_pointer_focus_target_routes_managed_x11_window: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland spawn failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if compositor.state().xwm.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        compositor.state().xwm.is_some(),
+        "X11Wm did not become ready within 5s"
+    );
+
+    let display_name = format!(":{display_num}");
+    let (x11_conn, screen_num) =
+        RustConnection::connect(Some(&display_name)).expect("connect to XWayland display");
+    let screen = &x11_conn.setup().roots[screen_num];
+    let xid = x11_conn.generate_id().expect("generate X11 window id");
+    x11_conn
+        .create_window(
+            screen.root_depth,
+            xid,
+            screen.root,
+            0,
+            0,
+            640,
+            480,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new(),
+        )
+        .expect("create managed X11 window");
+    x11_conn.map_window(xid).expect("map managed X11 window");
+    x11_conn.flush().expect("flush X11 map");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(&wid) = compositor.state().x11_window_to_window.get(&xid)
+            && compositor
+                .state()
+                .mapped_windows
+                .get(&wid)
+                .and_then(ManagedWindow::wl_surface)
+                .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let wid = *compositor
+        .state()
+        .x11_window_to_window
+        .get(&xid)
+        .expect("managed X11 window must be registered");
+
+    let hit = pointer::hit_test(compositor.state(), Point::from((320.0, 240.0)))
+        .expect("hit_test inside managed X11 window");
+    assert_eq!(hit.window_id, Some(wid));
+    assert!(
+        matches!(hit.surface, Some((PointerFocusTarget::X11(_), _))),
+        "managed X11 window hit must resolve to PointerFocusTarget::X11 for DndFocus/XWmDnd"
+    );
+
+    pointer::handle_pointer_motion_at(
+        compositor.state_mut(),
+        Point::from((320.0, 240.0)),
+        InputTime::from_millis(10),
+    );
+    let focus = compositor
+        .state()
+        .seat
+        .get_pointer()
+        .and_then(|p| p.current_focus());
+    assert!(
+        matches!(focus, Some(PointerFocusTarget::X11(ref x11)) if x11.window_id() == xid),
+        "seat pointer focus must hold PointerFocusTarget::X11 for managed X11 window"
     );
 
     compositor.state_mut().xwayland_enabled = false;

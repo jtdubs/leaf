@@ -794,6 +794,63 @@ pub fn push_cursor_elements<R>(
     }
 }
 
+/// Push active drag-and-drop icon surface elements anchored at `state.pointer.location`
+/// (honoring accumulated `wl_surface.offset` deltas and output scale).
+///
+/// Strictly suppressed while `state.is_session_locked()`, when the pointer is outside
+/// `monitor_id`, or when no alive `dnd_icon` is active.
+pub fn push_dnd_icon_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    monitor_id: MonitorId,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    if state.is_session_locked() {
+        return;
+    }
+    let Some(ref dnd_icon) = state.dnd_icon else {
+        return;
+    };
+    if !dnd_icon.surface.alive() {
+        return;
+    }
+    let Some(monitor) = state.core.monitors.get(monitor_id) else {
+        return;
+    };
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return;
+    };
+
+    let pointer_loc = state.pointer.location;
+    if !pointer_in_monitor(monitor.geometry, pointer_loc) {
+        return;
+    }
+
+    let scale = sanitize_scale(output.current_scale().fractional_scale());
+    let output_origin = (monitor.geometry.x, monitor.geometry.y);
+    let rel_x = pointer_loc.x - f64::from(output_origin.0) + f64::from(dnd_icon.offset.x);
+    let rel_y = pointer_loc.y - f64::from(output_origin.1) + f64::from(dnd_icon.offset.y);
+    let phys_loc = Point::<i32, Physical>::from((
+        (rel_x * scale).round() as i32,
+        (rel_y * scale).round() as i32,
+    ));
+
+    let elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        renderer,
+        &dnd_icon.surface,
+        phys_loc,
+        Scale::from(scale),
+        1.0,
+        Kind::Unspecified,
+    );
+    for elem in elements {
+        out.push(LeafRenderElement::Surface(elem));
+    }
+}
+
 fn push_named_cursor<R>(
     renderer: &mut R,
     cursor_cache: &mut CursorThemeCache,

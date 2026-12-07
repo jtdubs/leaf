@@ -21,7 +21,7 @@ use smithay::wayland::pointer_constraints::{
 use tracing::debug;
 
 use crate::input::pointer;
-use crate::state::{LeafState, root_surface_of};
+use crate::state::{LeafState, PointerFocusTarget, root_surface_of};
 
 /// One `wl_fixed_t` quantum (`1 / 256` logical px) used to keep clamped coordinates strictly
 /// inside half-open `[min, max)` bounds without rounding up to `max` during Wayland serialization.
@@ -32,13 +32,13 @@ const WL_FIXED_EPSILON: f64 = 1.0 / 256.0;
 pub enum ActiveConstraint {
     /// Pointer is locked in place; logical position stays pinned while relative motion flows.
     Locked {
-        surface: WlSurface,
+        target: PointerFocusTarget,
         origin: Point<f64, Logical>,
     },
     /// Pointer is confined; `clamped_local` is already clamped inside the surface's active
     /// constraint region without cloning `RegionAttributes`.
     Confined {
-        surface: WlSurface,
+        target: PointerFocusTarget,
         origin: Point<f64, Logical>,
         clamped_local: Point<f64, Logical>,
     },
@@ -60,7 +60,12 @@ impl PointerConstraintsHandler for LeafState {
                 let Some(pointer) = state.seat.get_pointer() else {
                     return;
                 };
-                if pointer.current_focus().as_ref() != Some(surface) {
+                if pointer
+                    .current_focus()
+                    .and_then(|f| f.wl_surface())
+                    .as_ref()
+                    != Some(surface)
+                {
                     return;
                 }
                 if !with_pointer_constraint(surface, &pointer, |c| c.is_some()) {
@@ -115,7 +120,8 @@ pub fn active_constraint(
     candidate_location: Point<f64, Logical>,
 ) -> Option<ActiveConstraint> {
     let pointer = state.seat.get_pointer()?;
-    let surface = pointer.current_focus()?;
+    let target = pointer.current_focus()?;
+    let surface = target.wl_surface()?;
 
     // Fast path: skip eligibility checks and layout lookup when no active constraint exists.
     if !with_pointer_constraint(&surface, &pointer, |c| c.is_some_and(|c| c.is_active())) {
@@ -139,7 +145,7 @@ pub fn active_constraint(
         if let Some((origin, bounds)) = geo {
             match &*constraint {
                 PointerConstraint::Locked(_) => Some(ActiveConstraint::Locked {
-                    surface: surface.clone(),
+                    target: target.clone(),
                     origin,
                 }),
                 PointerConstraint::Confined(confined) => {
@@ -152,7 +158,7 @@ pub fn active_constraint(
                     let clamped_local =
                         clamp_confined_position(cand_local, prev_local, bounds, confined.region());
                     Some(ActiveConstraint::Confined {
-                        surface: surface.clone(),
+                        target: target.clone(),
                         origin,
                         clamped_local,
                     })
@@ -182,7 +188,10 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
-    let Some(surface) = pointer.current_focus() else {
+    let Some(target) = pointer.current_focus() else {
+        return;
+    };
+    let Some(surface) = target.wl_surface() else {
         return;
     };
 
@@ -244,15 +253,15 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
     });
 
     if let Some((origin, clamped_local)) = pending_reclamp {
-        let target = Point::from((origin.x + clamped_local.x, origin.y + clamped_local.y));
-        let clamped_global = pointer::clamp_pointer_to_outputs(state, target);
+        let target_pos = Point::from((origin.x + clamped_local.x, origin.y + clamped_local.y));
+        let clamped_global = pointer::clamp_pointer_to_outputs(state, target_pos);
         state.pointer.location = clamped_global;
         state.pointer.last_absolute_location = None;
         state.request_cursor_redraw();
         let serial = SERIAL_COUNTER.next_serial();
         pointer.motion(
             state,
-            Some((surface.clone(), origin)),
+            Some((target, origin)),
             &MotionEvent {
                 location: clamped_global,
                 serial,
@@ -275,7 +284,7 @@ pub fn deactivate_active_constraint(state: &mut LeafState, apply_hint: bool) {
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
-    let Some(surface) = pointer.current_focus() else {
+    let Some(surface) = pointer.current_focus().and_then(|f| f.wl_surface()) else {
         return;
     };
 
@@ -303,7 +312,7 @@ pub fn deactivate_constraint_for_surface(state: &mut LeafState, root_surface: &W
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
-    let Some(focused) = pointer.current_focus() else {
+    let Some(focused) = pointer.current_focus().and_then(|f| f.wl_surface()) else {
         return;
     };
 
@@ -328,7 +337,12 @@ fn maybe_activate_constraint(
     surface: &WlSurface,
     pointer: &PointerHandle<LeafState>,
 ) {
-    if pointer.current_focus().as_ref() != Some(surface) {
+    if pointer
+        .current_focus()
+        .and_then(|f| f.wl_surface())
+        .as_ref()
+        != Some(surface)
+    {
         return;
     }
     if !is_constraint_eligible(state, surface) {
@@ -391,17 +405,19 @@ fn apply_cursor_position_hint(
     };
 
     let clamped_hint = clamp_point_to_rect(hint, bounds);
-    let target = Point::from((origin.x + clamped_hint.x, origin.y + clamped_hint.y));
-    let warped = pointer::clamp_pointer_to_outputs(state, target);
+    let target_pos = Point::from((origin.x + clamped_hint.x, origin.y + clamped_hint.y));
+    let warped = pointer::clamp_pointer_to_outputs(state, target_pos);
     state.pointer.location = warped;
     state.pointer.last_absolute_location = None;
     state.request_cursor_redraw();
 
-    if pointer_handle.current_focus().as_ref() == Some(surface) {
+    if let Some(target) = pointer_handle.current_focus()
+        && target.wl_surface().as_ref() == Some(surface)
+    {
         let serial = SERIAL_COUNTER.next_serial();
         pointer_handle.motion(
             state,
-            Some((surface.clone(), origin)),
+            Some((target, origin)),
             &MotionEvent {
                 location: warped,
                 serial,

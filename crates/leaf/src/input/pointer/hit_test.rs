@@ -11,7 +11,7 @@ use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 
 use crate::render;
-use crate::state::{LeafState, ManagedWindow};
+use crate::state::{LeafState, ManagedWindow, PointerFocusTarget};
 
 use super::clamp::rect_contains_f64;
 
@@ -24,7 +24,7 @@ const DIVIDER_HIT_HALF_WIDTH: i32 = 4;
 pub struct HitTestResult {
     pub monitor_id: MonitorId,
     pub window_id: Option<WindowId>,
-    pub surface: Option<(WlSurface, Point<f64, Logical>)>,
+    pub surface: Option<(PointerFocusTarget, Point<f64, Logical>)>,
     pub is_popup: bool,
     /// When the hit landed on a `wlr-layer-shell` surface (or its popup), the root layer
     /// surface, its layer tier, and its committed `KeyboardInteractivity`.
@@ -127,9 +127,12 @@ pub(super) fn hit_test_and_layout_on_monitor(
                     output_origin.x + f64::from(hit_loc.x),
                     output_origin.y + f64::from(hit_loc.y),
                 ));
-                Some((hit_surface, origin))
+                Some((PointerFocusTarget::Wayland(hit_surface), origin))
             } else if rect_contains_f64(monitor.geometry, pos) {
-                Some((ls.wl_surface().clone(), output_origin))
+                Some((
+                    PointerFocusTarget::Wayland(ls.wl_surface().clone()),
+                    output_origin,
+                ))
             } else {
                 None
             }
@@ -384,7 +387,7 @@ fn hit_test_layer(
                 return Some(HitTestResult {
                     monitor_id,
                     window_id: None,
-                    surface: Some((hit_surface, origin)),
+                    surface: Some((PointerFocusTarget::Wayland(hit_surface), origin)),
                     is_popup: true,
                     layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
                 });
@@ -415,7 +418,7 @@ fn hit_test_layer(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
-                surface: Some((hit_surface, origin)),
+                surface: Some((PointerFocusTarget::Wayland(hit_surface), origin)),
                 is_popup: false,
                 layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
             });
@@ -443,7 +446,7 @@ fn hit_test_override_redirect(
         let geo = x11.last_configure();
         let origin = Point::<f64, Logical>::from((f64::from(geo.loc.x), f64::from(geo.loc.y)));
         let rel = pos - origin;
-        if let Some((hit_surface, hit_loc)) =
+        if let Some((_hit_surface, hit_loc)) =
             utils::under_from_surface_tree(&surface, rel, (0, 0), WindowSurfaceType::ALL)
         {
             let hit_origin = Point::from((
@@ -453,7 +456,7 @@ fn hit_test_override_redirect(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
-                surface: Some((hit_surface, hit_origin)),
+                surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), hit_origin)),
                 is_popup: true,
                 layer_surface: None,
             });
@@ -463,7 +466,7 @@ fn hit_test_override_redirect(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
-                surface: Some((surface, origin)),
+                surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), origin)),
                 is_popup: true,
                 layer_surface: None,
             });
@@ -479,7 +482,7 @@ fn hit_test_window_surface(
     window_id: WindowId,
     content_rect: Rect,
     pos: Point<f64, Logical>,
-) -> Option<(WlSurface, Point<f64, Logical>)> {
+) -> Option<(PointerFocusTarget, Point<f64, Logical>)> {
     if !rect_contains_f64(content_rect, pos) {
         return None;
     }
@@ -487,6 +490,10 @@ fn hit_test_window_surface(
     let surface = window.wl_surface()?;
     let (surface_origin, _geo_loc) = window_surface_origin(window, &surface, content_rect);
     let rel = pos - surface_origin;
+    let target_for = |s: WlSurface| match window {
+        ManagedWindow::Wayland(_) => PointerFocusTarget::Wayland(s),
+        ManagedWindow::X11(x11) => PointerFocusTarget::X11(x11.clone()),
+    };
     if let Some((hit_surface, hit_loc)) =
         utils::under_from_surface_tree(&surface, rel, (0, 0), WindowSurfaceType::ALL)
     {
@@ -494,11 +501,11 @@ fn hit_test_window_surface(
             surface_origin.x + f64::from(hit_loc.x),
             surface_origin.y + f64::from(hit_loc.y),
         ));
-        return Some((hit_surface, origin));
+        return Some((target_for(hit_surface), origin));
     }
     // Fallback to the root surface when inside `content_rect` (e.g. headless tests
     // where a minimal buffer or input region is committed).
-    Some((surface, surface_origin))
+    Some((target_for(surface), surface_origin))
 }
 
 /// Hit-test a single unclipped `xdg_popup`.
@@ -507,7 +514,7 @@ fn hit_test_single_popup(
     popup_rel_loc: Point<i32, Logical>,
     parent_content_rect: Rect,
     pos: Point<f64, Logical>,
-) -> Option<(WlSurface, Point<f64, Logical>)> {
+) -> Option<(PointerFocusTarget, Point<f64, Logical>)> {
     let popup_surface = popup.wl_surface();
     let popup_geo = popup.geometry();
     let popup_origin = Point::<f64, Logical>::from((
@@ -522,7 +529,7 @@ fn hit_test_single_popup(
             popup_origin.x + f64::from(hit_loc.x),
             popup_origin.y + f64::from(hit_loc.y),
         ));
-        return Some((hit_surface, origin));
+        return Some((PointerFocusTarget::Wayland(hit_surface), origin));
     }
     // Check popup geometry rect directly if surface input region wasn't populated.
     let popup_global = Rect::new(
@@ -532,7 +539,10 @@ fn hit_test_single_popup(
         popup_geo.size.h.max(1),
     );
     if rect_contains_f64(popup_global, pos) {
-        return Some((popup_surface.clone(), popup_origin));
+        return Some((
+            PointerFocusTarget::Wayland(popup_surface.clone()),
+            popup_origin,
+        ));
     }
     None
 }
@@ -543,7 +553,7 @@ fn hit_test_window_popups(
     window_id: WindowId,
     parent_content_rect: Rect,
     pos: Point<f64, Logical>,
-) -> Option<(WlSurface, Point<f64, Logical>)> {
+) -> Option<(PointerFocusTarget, Point<f64, Logical>)> {
     let ManagedWindow::Wayland(toplevel) = state.mapped_windows.get(&window_id)? else {
         return None;
     };

@@ -27,7 +27,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::egl::context::EGLContext;
 use smithay::backend::egl::display::EGLDisplay;
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
@@ -37,6 +37,12 @@ use std::time::Duration;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device_manager::{
+    DndAction as ClientDndAction, WlDataDeviceManager,
+};
+use wayland_client::protocol::wl_data_offer::WlDataOffer;
+use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -94,10 +100,12 @@ struct ClientData {
     layer_shell: Option<ZwlrLayerShellV1>,
     session_lock_manager: Option<ExtSessionLockManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
+    data_device_manager: Option<WlDataDeviceManager>,
     outputs: Vec<WlOutput>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     pointer_enter_serial: Option<u32>,
+    pointer_button_serial: Option<u32>,
     last_configure: ConfigureState,
     lock_locked: bool,
     frame_done_count: u32,
@@ -142,6 +150,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "wl_data_device_manager" => {
+                    state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -254,8 +265,18 @@ impl Dispatch<WlPointer, ()> for ClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Enter { serial, .. } = event {
-            state.pointer_enter_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                state.pointer_enter_serial = Some(serial);
+            }
+            wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                state.pointer_button_serial = Some(serial);
+            }
+            _ => {}
         }
     }
 }
@@ -354,12 +375,35 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<WlDataDevice, ()> for ClientData {
+    fn event(
+        _: &mut Self,
+        _: &WlDataDevice,
+        _: wayland_client::protocol::wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(
+        ClientData,
+        WlDataDevice,
+        [
+            wayland_client::protocol::wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ())
+        ]
+    );
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
 delegate_noop!(ClientData: ignore WlSurface);
 delegate_noop!(ClientData: ignore WlOutput);
+delegate_noop!(ClientData: ignore WlDataDeviceManager);
+delegate_noop!(ClientData: ignore WlDataSource);
+delegate_noop!(ClientData: ignore WlDataOffer);
 delegate_noop!(ClientData: ignore XdgPositioner);
 delegate_noop!(ClientData: ignore ZwlrLayerShellV1);
 delegate_noop!(ClientData: ignore ExtSessionLockManagerV1);
@@ -3326,4 +3370,156 @@ fn offscreen_fullscreen_frame_callbacks_skip_non_overlay_layers() {
     assert_eq!(bg_client.data.frame_done_count, 1);
     assert_eq!(bottom_client.data.frame_done_count, 1);
     assert_eq!(top_client.data.frame_done_count, 1);
+}
+
+#[test]
+fn offscreen_dnd_icon_renders_at_pointer_moves_and_clears_on_drop_and_lock() {
+    let mut renderer = create_offscreen_renderer();
+    let mut config = Config::default();
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let dp1 = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let mut lock_client = TestClient::connect(&mut comp);
+
+    let bg_color = [20, 30, 140, 255];
+    let bg_rgb = [20, 30, 140];
+    let win = client.map_solid_window(&mut comp, bg_color);
+
+    let mgr = client.data.data_device_manager.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+    let data_device = mgr.get_data_device(&seat, &client.qh, ());
+    client.roundtrip(&mut comp);
+
+    // Move pointer into window and press BTN_LEFT to obtain a valid drag serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    client.roundtrip(&mut comp);
+    let serial = client
+        .data
+        .pointer_button_serial
+        .expect("client must receive pointer button serial");
+
+    // Start drag with a 24x24 bright-red drag icon offset by (+8, +6) -> (108..132, 106..130).
+    let icon_color = [240, 20, 20, 255];
+    let icon_rgb = [240, 20, 20];
+    let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+    let icon_surf = wl_comp.create_surface(&client.qh, ());
+    let (_icon_pool, icon_buf) = client.create_shm_buffer_fn(24, 24, |_, _| icon_color);
+    icon_surf.attach(Some(&icon_buf), 0, 0);
+    icon_surf.offset(8, 6);
+    icon_surf.damage_buffer(0, 0, 24, 24);
+    icon_surf.commit();
+
+    let source = mgr.create_data_source(&client.qh, ());
+    source.offer("text/plain".to_string());
+    source.set_actions(ClientDndAction::Copy);
+    data_device.start_drag(Some(&source), &win.surface, Some(&icon_surf), serial);
+    client.roundtrip(&mut comp);
+    assert!(comp.state().dnd_icon.is_some());
+
+    // 1. Render at initial pointer location (100, 100): icon covers (108..132, 106..130).
+    let img1 = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img1.pixel(120, 118),
+        icon_rgb,
+        2,
+        "drag-icon pixels must appear at pointer + offset",
+    );
+    assert_rgb_near(
+        img1.pixel(102, 102),
+        bg_rgb,
+        2,
+        "pixels outside drag-icon offset must show underlying window",
+    );
+
+    // 2. Move pointer to (240, 160): icon moves to (248..272, 166..190) and leaves no trails.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((240.0, 160.0)),
+        InputTime::from_millis(20),
+    );
+    client.roundtrip(&mut comp);
+    let img2 = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img2.pixel(260, 178),
+        icon_rgb,
+        2,
+        "drag-icon pixels must follow pointer motion",
+    );
+    assert_rgb_near(
+        img2.pixel(120, 118),
+        bg_rgb,
+        2,
+        "previous drag-icon location must restore to window pixels (no trails)",
+    );
+
+    // 3. Release BTN_LEFT (drop): drag-icon disappears completely.
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(30),
+    );
+    client.roundtrip(&mut comp);
+    assert!(comp.state().dnd_icon.is_none());
+    let img3 = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img3.pixel(260, 178),
+        bg_rgb,
+        2,
+        "drag-icon pixels must disappear after drop",
+    );
+
+    // 4. Start a second drag and lock the session mid-drag: icon is cancelled and suppressed.
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(40),
+    );
+    client.roundtrip(&mut comp);
+    let serial2 = client.data.pointer_button_serial.unwrap();
+
+    let green_icon_color = [20, 230, 40, 255];
+    let icon_surf2 = wl_comp.create_surface(&client.qh, ());
+    let (_icon_pool2, icon_buf2) = client.create_shm_buffer_fn(24, 24, |_, _| green_icon_color);
+    icon_surf2.attach(Some(&icon_buf2), 0, 0);
+    icon_surf2.damage_buffer(0, 0, 24, 24);
+    icon_surf2.commit();
+
+    let source2 = mgr.create_data_source(&client.qh, ());
+    source2.offer("text/plain".to_string());
+    source2.set_actions(ClientDndAction::Copy);
+    data_device.start_drag(Some(&source2), &win.surface, Some(&icon_surf2), serial2);
+    client.roundtrip(&mut comp);
+    assert!(comp.state().dnd_icon.is_some());
+
+    let lock_mgr = lock_client.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    assert!(comp.state().dnd_icon.is_none());
+
+    let img_locked = render_output_to_rgba(&mut renderer, &mut comp, dp1);
+    assert_rgb_near(
+        img_locked.pixel(250, 170),
+        [0, 0, 0],
+        1,
+        "session lock must suppress drag-icon and render opaque black",
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
 }

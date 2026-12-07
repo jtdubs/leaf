@@ -44,6 +44,40 @@ impl KeyboardFocusTarget {
     }
 }
 
+/// Unified pointer focus target bridging native Wayland surfaces and XWayland windows.
+///
+/// Routing X11 windows through `PointerFocusTarget::X11` ensures Smithay invokes
+/// `PointerTarget<LeafState>` and `DndFocus<LeafState>` for `X11Surface`, enabling
+/// bidirectional Wayland <-> XWayland drag-and-drop via Smithay's `XWmDnd`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointerFocusTarget {
+    Wayland(WlSurface),
+    X11(Box<X11Surface>),
+}
+
+impl PointerFocusTarget {
+    /// Return the underlying `WlSurface`, if currently associated.
+    #[must_use]
+    pub fn wl_surface(&self) -> Option<WlSurface> {
+        match self {
+            Self::Wayland(surface) => Some(surface.clone()),
+            Self::X11(x11) => x11.wl_surface(),
+        }
+    }
+}
+
+impl From<WlSurface> for PointerFocusTarget {
+    fn from(surface: WlSurface) -> Self {
+        Self::Wayland(surface)
+    }
+}
+
+impl From<X11Surface> for PointerFocusTarget {
+    fn from(surface: X11Surface) -> Self {
+        Self::X11(Box::new(surface))
+    }
+}
+
 /// Shell-level Wayland keyboard focus arbiter.
 ///
 /// Priority order (highest first, matching `docs/architecture.md` Section 4):

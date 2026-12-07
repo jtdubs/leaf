@@ -98,8 +98,9 @@ impl CompositorHandler for LeafState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        // Detect whether a new non-null buffer, a buffer removal, or a `wl_surface.frame`
-        // callback is being committed before `on_commit_buffer_handler` consumes `SurfaceAttributes`.
+        // Detect whether a new non-null buffer, a buffer removal, a `wl_surface.offset` delta,
+        // or a `wl_surface.frame` callback is being committed before `on_commit_buffer_handler`
+        // consumes `SurfaceAttributes`.
         let (buffer_commit, needs_redraw) = compositor::with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let current = attrs.current();
@@ -108,7 +109,9 @@ impl CompositorHandler for LeafState {
                 Some(BufferAssignment::Removed) => xdg_shell::BufferCommit::Removed,
                 None => xdg_shell::BufferCommit::None,
             };
-            let redraw = current.buffer.is_some() || !current.frame_callbacks.is_empty();
+            let redraw = current.buffer.is_some()
+                || current.buffer_delta.is_some()
+                || !current.frame_callbacks.is_empty();
             (commit, redraw)
         });
 
@@ -192,6 +195,25 @@ impl CompositorHandler for LeafState {
                     self.request_layer_redraw_by_id(&popup_root_id);
                 }
             } else {
+                let is_dnd_icon = self
+                    .dnd_icon
+                    .as_ref()
+                    .is_some_and(|icon| &icon.surface == surface || icon.surface == root);
+                if let Some(ref mut dnd_icon) = self.dnd_icon
+                    && &dnd_icon.surface == surface
+                {
+                    compositor::with_states(surface, |states| {
+                        if let Some(delta) = states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .buffer_delta
+                            .take()
+                        {
+                            dnd_icon.offset += delta;
+                        }
+                    });
+                }
                 let is_cursor_surface = matches!(
                     &self.cursor_status,
                     CursorImageStatus::Surface(s) if s == surface || s == &root
@@ -199,7 +221,7 @@ impl CompositorHandler for LeafState {
                     &self.client_cursor_status,
                     CursorImageStatus::Surface(s) if s == surface || s == &root
                 );
-                if is_cursor_surface {
+                if is_cursor_surface || is_dnd_icon {
                     self.request_cursor_redraw();
                 } else {
                     // X11 override-redirect or untracked surface: request redraw on all connected outputs.

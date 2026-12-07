@@ -359,6 +359,11 @@ impl LeafState {
             {
                 self.sync_surface_output(cursor_surface, Some(monitor_id));
             }
+            if let Some(ref dnd_icon) = self.dnd_icon
+                && pointer::monitor_at(self, self.pointer.location) == Some(monitor_id)
+            {
+                self.sync_surface_output(&dnd_icon.surface, Some(monitor_id));
+            }
         }
 
         self.reevaluate_focus();
@@ -448,14 +453,17 @@ impl LeafState {
                 return Some(mid);
             }
         }
-        let is_cursor_surface = matches!(
+        let is_cursor_or_dnd_surface = matches!(
             &self.client_cursor_status,
             CursorImageStatus::Surface(s) if s == surface || s == &root
         ) || matches!(
             &self.cursor_status,
             CursorImageStatus::Surface(s) if s == surface || s == &root
-        );
-        if is_cursor_surface {
+        ) || self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| &icon.surface == surface || icon.surface == root);
+        if is_cursor_or_dnd_surface {
             return pointer::monitor_at(self, self.pointer.location)
                 .or(self.pointer.last_cursor_monitor);
         }

@@ -303,6 +303,20 @@ pub fn send_output_frame_callbacks(
             |_, _| Some(output.clone()),
         );
     }
+
+    if let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+        && let Some(monitor) = state.core.monitors.get(monitor_id)
+        && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
+    {
+        send_frames_surface_tree(
+            &dnd_icon.surface,
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
 }
 
 /// Fallback frame callback delivery (1 Hz) for occluded windows, unviewed workspaces, or
