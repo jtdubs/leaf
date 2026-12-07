@@ -19,6 +19,17 @@ presubmit: fmt-check clippy test
 run-nested config="contrib/config.kdl":
     cargo run --bin leaf -- --config {{config}} --nested-mod alt 2>&1 | tee leaf.log
 
+# Record hermetic, privacy-safe interaction-model demo clips into `target/demos/`.
+record-demos out_dir="target/demos" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -x target/release/leaf && ! -x target/debug/leaf ]]; then
+        cargo build --bin leaf --bin leafctl
+    elif [[ ! -x target/release/leafctl && ! -x target/debug/leafctl ]]; then
+        cargo build --bin leafctl
+    fi
+    python3 scripts/record-demos.py --out-dir "{{out_dir}}" {{args}}
+
 run:
     RUST_LOG=info cargo run --bin leaf -- --backend drm 2>&1 | tee leaf.log
 
