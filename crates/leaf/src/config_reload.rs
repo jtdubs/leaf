@@ -144,7 +144,12 @@ pub fn export_session_environment(state: &LeafState) {
     let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
 
     let mut cmd = Command::new("dbus-update-activation-environment");
-    let mut vars = vec!["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XCURSOR_SIZE"];
+    let mut vars = vec![
+        "WAYLAND_DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XCURSOR_SIZE",
+    ];
     if cursor_theme.is_some() {
         vars.push("XCURSOR_THEME");
     }
@@ -154,6 +159,7 @@ pub fn export_session_environment(state: &LeafState) {
     cmd.arg("--systemd").args(&vars);
     cmd.env("WAYLAND_DISPLAY", wayland_display)
         .env("XDG_CURRENT_DESKTOP", "leaf")
+        .env("XDG_SESSION_TYPE", "wayland")
         .env("XCURSOR_SIZE", cursor_size.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -171,7 +177,8 @@ pub fn export_session_environment(state: &LeafState) {
             info!(
                 "exported session environment via dbus-update-activation-environment \
                  (WAYLAND_DISPLAY={wayland_display}, XDG_CURRENT_DESKTOP=leaf, \
-                 DISPLAY={x11_display:?}, XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
+                 XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
+                 XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
             );
             let _ = thread::Builder::new()
                 .name("leaf-env-sync".into())
