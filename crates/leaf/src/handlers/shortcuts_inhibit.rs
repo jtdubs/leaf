@@ -42,7 +42,8 @@ impl KeyboardShortcutsInhibitHandler for LeafState {
     }
 }
 
-/// Immediately inactivate the currently active keyboard shortcuts inhibitor, if any.
+/// Immediately inactivate the currently active keyboard shortcuts inhibitor, if any,
+/// clearing tracking so unlock or subsequent focus reconciliation can re-activate it.
 ///
 /// Called on session-lock transitions so lock-screen security is never bypassed.
 pub fn deactivate_active_inhibitor(state: &mut LeafState) {
@@ -50,6 +51,21 @@ pub fn deactivate_active_inhibitor(state: &mut LeafState) {
         && old.is_active()
     {
         old.inactivate();
+    }
+}
+
+/// Inactivate the currently active keyboard shortcuts inhibitor via the uninhibitable
+/// compositor escape chord (`Super+Shift+Escape`).
+///
+/// Unlike [`deactivate_active_inhibitor`], the inhibitor remains tracked in an inactive state
+/// so it will not auto-reactivate on `reevaluate_focus()` while focus stays on the same
+/// surface; focus must leave and re-enter (or the client must recreate the inhibitor) to
+/// activate again.
+pub fn escape_active_inhibitor(state: &mut LeafState) {
+    if let Some(ref active) = state.active_shortcuts_inhibitor
+        && active.is_active()
+    {
+        active.inactivate();
     }
 }
 
@@ -72,11 +88,6 @@ pub fn sync_shortcuts_inhibitor(state: &mut LeafState) {
     };
 
     if state.active_shortcuts_inhibitor.as_ref() == desired.as_ref() {
-        if let Some(ref inh) = desired
-            && !inh.is_active()
-        {
-            inh.activate();
-        }
         return;
     }
 
@@ -91,6 +102,9 @@ pub fn sync_shortcuts_inhibitor(state: &mut LeafState) {
             new_inh.activate();
         }
         state.active_shortcuts_inhibitor = Some(new_inh);
+        if state.keybinds.is_modal_active() {
+            state.reset_interaction_mode();
+        }
     }
 }
 

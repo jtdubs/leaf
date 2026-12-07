@@ -4396,3 +4396,254 @@ fn tablet_v2_output_mapping_and_session_lock_suppression() {
     c2.roundtrip(&mut comp);
     assert_eq!(c2.data.tablet_proximity_ins.len(), 1);
 }
+
+#[test]
+fn shortcuts_inhibit_resets_modal_state_gates_pointer_gestures_and_honors_escape_chord() {
+    let mut cfg = Config::default();
+    cfg.general.quasi_modifier = Some(Modifier::Super);
+    cfg.general.quasi_mode = "layout".to_string();
+    cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![Keybind {
+                chord: KeyChord {
+                    modifiers: vec![Modifier::Super],
+                    key: "x".to_string(),
+                    raw: "Mod4+x".to_string(),
+                },
+                action: ShellAction::Core(CoreAction::Close { target: None }),
+                allow_when_locked: false,
+            }],
+        },
+    );
+    cfg.modes.insert(
+        "layout".to_string(),
+        ModeConfig {
+            name: "layout".to_string(),
+            one_shot: false,
+            binds: vec![],
+        },
+    );
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surf, _xs, _tl, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    // Latch into `layout` mode before the client activates a shortcuts inhibitor.
+    comp.state_mut().set_keybind_mode("layout".to_string());
+    assert!(comp.state().keybinds.is_modal_active());
+
+    let manager = client
+        .data
+        .shortcuts_inhibit_manager
+        .as_ref()
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1");
+    let seat = client.data.seat.as_ref().expect("wl_seat");
+    let _inhibitor = manager.inhibit_shortcuts(&surf, seat, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.shortcuts_inhibit_active_events, 1);
+
+    // Activating an inhibitor must reset latched modal state back to `"default"`.
+    assert!(
+        !comp.state().keybinds.is_modal_active(),
+        "activating shortcuts inhibitor must reset latched modal state"
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+
+    // While inhibited, `Mod4 + click` must NOT be intercepted as a WM pointer gesture.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+    client.data.pointer_buttons.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(15),
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(20));
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(25));
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pointer.grab.is_none(),
+        "Mod4+click must not start a WM grab while shortcuts are inhibited"
+    );
+    assert_eq!(
+        client.data.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "pointer click must forward to the inhibiting client even while Mod4 is held"
+    );
+
+    // Press the uninhibitable compositor escape chord (`Super+Shift+Escape`).
+    // `KEY_LEFTMETA` is already held from above; add `Shift` then `Escape`.
+    client.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Pressed,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ESC),
+        KeyState::Pressed,
+        ts(35),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ESC),
+        KeyState::Released,
+        ts(40),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Released,
+        ts(45),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(50),
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        client.data.shortcuts_inhibit_inactive_events, 1,
+        "Super+Shift+Escape must deactivate the active shortcuts inhibitor"
+    );
+    assert!(
+        !leaf::handlers::shortcuts_inhibit::is_shortcuts_inhibited(comp.state()),
+        "shortcuts must no longer be inhibited after escape chord"
+    );
+    assert!(
+        !client
+            .data
+            .received_keys
+            .iter()
+            .any(|&(k, _)| k == KEY_ESC - 8),
+        "Escape key of compositor escape chord must not leak to the client"
+    );
+
+    // Calling `reevaluate_focus()` while focus remains on the same surface must NOT re-activate
+    // the escaped inhibitor.
+    comp.state_mut().reevaluate_focus();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.shortcuts_inhibit_active_events, 1,
+        "escaped inhibitor must stay inactive until focus leaves and re-enters"
+    );
+    assert!(!leaf::handlers::shortcuts_inhibit::is_shortcuts_inhibited(
+        comp.state()
+    ));
+
+    // Verify `--nested-mod alt` remaps the escape chord to `Alt+Shift+Escape`.
+    comp.state_mut().nested_mod = Some(Modifier::Alt);
+    // Destroy & recreate inhibitor so it activates again on the focused surface.
+    _inhibitor.destroy();
+    client.roundtrip(&mut comp);
+    let manager = client
+        .data
+        .shortcuts_inhibit_manager
+        .as_ref()
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1");
+    let seat = client.data.seat.as_ref().expect("wl_seat");
+    let _inhibitor2 = manager.inhibit_shortcuts(&surf, seat, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(leaf::handlers::shortcuts_inhibit::is_shortcuts_inhibited(
+        comp.state()
+    ));
+
+    press_chord(&mut comp, &[KEY_LEFTALT, KEY_LEFTSHIFT], KEY_ESC, 100);
+    client.roundtrip(&mut comp);
+    assert!(
+        !leaf::handlers::shortcuts_inhibit::is_shortcuts_inhibited(comp.state()),
+        "Alt+Shift+Escape must escape shortcuts inhibitor when --nested-mod alt is active"
+    );
+}
+
+#[test]
+fn non_grab_button_release_during_active_grab_forwards_to_client() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("HEADLESS-1", (1280, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surface, _xdg, _top, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    let win_id = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("focused window");
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .expect("toggle floating");
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(200, 150, 400, 300),
+        })
+        .expect("set floating rect");
+    client.roundtrip(&mut comp);
+
+    handle_pointer_motion_at(comp.state_mut(), Point::from((350.0, 250.0)), ts(10));
+    client.roundtrip(&mut comp);
+    client.data.pointer_buttons.clear();
+
+    // Press `BTN_RIGHT` BEFORE any compositor grab starts: forwarded to client.
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Pressed, ts(20));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_buttons,
+        vec![(BTN_RIGHT, wl_pointer::ButtonState::Pressed)]
+    );
+    client.data.pointer_buttons.clear();
+
+    // Now start a `Mod4 + BTN_LEFT` MoveFloating grab while `BTN_RIGHT` is still held.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(25),
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(30));
+    assert!(matches!(
+        comp.state().pointer.grab,
+        Some(leaf::input::pointer::ActivePointerGrab {
+            button: BTN_LEFT,
+            kind: leaf::input::pointer::PointerGrab::MoveFloating { .. },
+        })
+    ));
+
+    // Releasing `BTN_RIGHT` (pressed before grab, not suppressed) must forward to client
+    // while keeping the `BTN_LEFT` grab active.
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Released, ts(35));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_buttons,
+        vec![(BTN_RIGHT, wl_pointer::ButtonState::Released)],
+        "non-grab button pressed before grab must receive its Released event"
+    );
+    assert!(
+        comp.state().pointer.grab.is_some(),
+        "releasing non-grab button must not terminate the active BTN_LEFT grab"
+    );
+
+    // Clean up grab.
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(40));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(45),
+    );
+    assert!(comp.state().pointer.grab.is_none());
+}

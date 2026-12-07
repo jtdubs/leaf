@@ -17,15 +17,17 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, RegistrationToken};
 use leaf_config::Config;
 use smithay::backend::drm::{DrmEvent, DrmEventMetadata, DrmNode, NodeType};
-use smithay::backend::input::InputEvent;
+use smithay::backend::input::{InputEvent, InputTime};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, primary_gpu};
+use smithay::input::keyboard::KeyboardSource;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::input as libinput;
 use smithay::reexports::wayland_server::Display;
+use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, error, info, warn};
 
 use crate::backend;
@@ -237,10 +239,26 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     fallback_topology_dirty = true;
                     libinput_context.suspend();
                     drm_manager.pause();
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        keyboard.release_source(&mut state, KeyboardSource::MAIN);
+                    }
                     state.keybinds.clear_suppressed();
                     state.reset_interaction_mode();
+                    state.gestures.reset();
                     leaf_input::pointer::cancel_active_grab(&mut state);
+                    if let Some(pointer) = state.seat.get_pointer() {
+                        pointer.unset_grab(
+                            &mut state,
+                            SERIAL_COUNTER.next_serial(),
+                            InputTime::from_millis(0),
+                        );
+                    }
+                    if let Some(touch) = state.seat.get_touch() {
+                        touch.cancel(&mut state);
+                        touch.unset_grab(&mut state);
+                    }
                     leaf_input::tablet::cancel_all_tools(&mut state);
+                    state.dnd_icon = None;
                     pointer_constraints::deactivate_active_constraint(&mut state, false);
                     state.pointer.suppressed_buttons.clear();
                     state.pointer.pressed_buttons.clear();

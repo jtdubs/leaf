@@ -25,6 +25,7 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
 use crate::handlers::pointer_constraints::{self, ActiveConstraint};
+use crate::handlers::shortcuts_inhibit;
 use crate::input::keybinds;
 use crate::state::LeafState;
 
@@ -239,12 +240,12 @@ fn handle_pointer_motion_inner(
     // Enforce active `zwp_pointer_constraints_v1` lock or confinement.
     if let Some(active) = pointer_constraints::active_constraint(state, location) {
         match active {
-            ActiveConstraint::Locked { target, origin } => {
+            ActiveConstraint::Locked { target } => {
                 // Pointer stays pinned at `state.pointer.location`; deliver relative motion only.
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.relative_motion(
                         state,
-                        Some((target, origin)),
+                        Some((target, Point::from((0.0, 0.0)))),
                         &RelativeMotionEvent {
                             delta,
                             delta_unaccel,
@@ -306,22 +307,32 @@ fn handle_pointer_motion_inner(
         Some((hit, layout)) => (Some(hit), layout),
         None => (None, None),
     };
-    update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
 
-    if state.config.general.focus_follows_mouse
-        && let Some(ref hit) = hit
-        && let Some(wid) = hit.window_id
-        && state.pointer.last_hovered_window != Some(wid)
-    {
-        state.pointer.last_hovered_window = Some(wid);
-        if state.core.derived_focused_window() != Some(wid) {
-            state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-        } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
-            state.focus_arbiter.on_demand_layer_surface = None;
-            state.reevaluate_focus();
+    let seat_pointer_grabbed = state
+        .seat
+        .get_pointer()
+        .is_some_and(|pointer| pointer.is_grabbed());
+
+    if !seat_pointer_grabbed {
+        update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
+
+        if state.config.general.focus_follows_mouse
+            && let Some(ref hit) = hit
+            && let Some(wid) = hit.window_id
+            && state.pointer.last_hovered_window != Some(wid)
+        {
+            state.pointer.last_hovered_window = Some(wid);
+            if state.core.derived_focused_window() != Some(wid) {
+                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+            } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
+                state.focus_arbiter.on_demand_layer_surface = None;
+                state.reevaluate_focus();
+            }
+        } else if let Some(ref hit) = hit {
+            state.pointer.last_hovered_window = hit.window_id;
         }
-    } else if let Some(ref hit) = hit {
-        state.pointer.last_hovered_window = hit.window_id;
+    } else if state.pointer.compositor_cursor_override {
+        clear_compositor_cursor(state);
     }
 
     if let Some(pointer) = state.seat.get_pointer() {
@@ -405,10 +416,10 @@ pub fn handle_pointer_button_raw(
 
     if button_state == ButtonState::Released {
         let was_suppressed = state.pointer.suppressed_buttons.remove(&button);
-        if let Some(active) = &state.pointer.grab {
-            if button == active.button {
-                finish_active_grab(state);
-            }
+        if let Some(active) = &state.pointer.grab
+            && button == active.button
+        {
+            finish_active_grab(state);
             return;
         }
         if was_suppressed {
@@ -478,6 +489,7 @@ pub fn handle_pointer_button_raw(
                         kind: PointerGrab::MarqueeSelect {
                             monitor_id,
                             start_pos: pos,
+                            last_drag_rect: drag_rect,
                             target,
                             preview_rect,
                         },
@@ -603,23 +615,42 @@ pub fn handle_pointer_scroll(state: &mut LeafState, vertical_amount: f64) -> boo
 /// Handle a pointer scroll/axis event from a backend.
 pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
     let source = event.source();
-    let device = event.device();
-    let scroll_factor = state
-        .pointer
-        .device_scroll_factors
-        .get(&device.id())
-        .copied()
-        .unwrap_or_else(|| {
+    let input_cfg = &state.config.input;
+    let tp_factor = input_cfg.touchpad.scroll_factor.unwrap_or(1.0);
+    let ptr_factor = input_cfg.pointer.scroll_factor.unwrap_or(1.0);
+    let trk_factor = input_cfg.trackpoint.scroll_factor.unwrap_or(1.0);
+
+    let scroll_factor = if input_cfg.devices.is_empty()
+        && tp_factor.to_bits() == ptr_factor.to_bits()
+        && trk_factor.to_bits() == ptr_factor.to_bits()
+    {
+        // Fast path: all devices share a uniform scroll factor (default 1.0);
+        // avoid per-tick `Device::id()` / `Device::name()` `String` allocations.
+        ptr_factor
+    } else if input_cfg.devices.is_empty() && state.pointer.device_scroll_factors.is_empty() {
+        // No per-device overrides and no libinput cache (e.g. winit/virtual):
+        // infer directly from `AxisSource` without allocating device ID/name `String`s.
+        match source {
+            AxisSource::Finger => tp_factor,
+            _ => ptr_factor,
+        }
+    } else {
+        let device = event.device();
+        let dev_id = device.id();
+        if let Some(&factor) = state.pointer.device_scroll_factors.get(&dev_id) {
+            factor
+        } else {
             let fallback_type = match source {
                 AxisSource::Finger => InputDeviceType::Touchpad,
                 _ => InputDeviceType::Pointer,
             };
-            state
-                .config
-                .input
+            let factor = input_cfg
                 .resolve_device(&device.name(), fallback_type)
-                .scroll_factor
-        });
+                .scroll_factor;
+            state.pointer.device_scroll_factors.insert(dev_id, factor);
+            factor
+        }
+    };
 
     handle_pointer_axis_raw(
         state,
@@ -714,9 +745,10 @@ fn is_floating_modifier_held(state: &LeafState) -> bool {
 }
 
 /// Returns `true` when unified WM pointer gestures are active (`floating_modifier` held,
-/// Quasi-Normal active, or any latched non-default mode).
+/// Quasi-Normal active, or any latched non-default mode) and shortcuts are not inhibited.
 fn is_interaction_mode_active(state: &LeafState) -> bool {
-    is_floating_modifier_held(state) || state.keybinds.is_modal_active()
+    !shortcuts_inhibit::is_shortcuts_inhibited(state)
+        && (is_floating_modifier_held(state) || state.keybinds.is_modal_active())
 }
 
 /// Check if `Shift` is currently held on the seat keyboard.
@@ -790,7 +822,12 @@ fn focus_tiled_leaf_at(
 
 /// Update `state.cursor_status` when hovering over (or leaving) a split divider.
 pub(super) fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical>) {
-    if state.is_session_locked() {
+    if state.is_session_locked()
+        || state
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.is_grabbed())
+    {
         if state.pointer.compositor_cursor_override {
             clear_compositor_cursor(state);
         }

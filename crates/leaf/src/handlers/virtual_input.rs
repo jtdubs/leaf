@@ -6,10 +6,14 @@
 //! devices, while implementing Smithay's IME grab loop guard and restoring the seat
 //! keymap when custom-keymap virtual keyboards disconnect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 
 use leaf_core::Rect;
-use smithay::backend::input::{AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent};
+use smithay::backend::input::{
+    AbsolutePositionEvent, ButtonState, Event, InputEvent, InputTime, KeyboardKeyEvent,
+    PointerButtonEvent,
+};
 use smithay::input::keyboard::{KeymapFile, Layout};
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Point, SERIAL_COUNTER};
@@ -18,7 +22,9 @@ use smithay::wayland::virtual_keyboard::{
     VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardHandler,
     VirtualKeyboardSpecialEvent,
 };
-use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler};
+use smithay::wayland::virtual_pointer::{
+    VirtualPointerBackend, VirtualPointerDevice, VirtualPointerHandler,
+};
 use tracing::{debug, warn};
 
 use crate::input::{keybinds, pointer};
@@ -39,6 +45,13 @@ pub struct VirtualKeyboardState {
     /// `zwp_virtual_keyboard_v1.modifiers` by `no_keymap` virtual keyboards so those
     /// bits can be reconciled cleanly on `DeviceRemoved`.
     no_keymap_modifiers: HashMap<VirtualKeyboardDevice, (u32, u32, u32)>,
+}
+
+/// Bookkeeping for active `zwlr_virtual_pointer_v1` devices so any buttons held down
+/// when a virtual pointer disconnects are synthesized as released.
+#[derive(Debug, Default)]
+pub struct VirtualPointerState {
+    pressed_buttons: HashMap<VirtualPointerDevice, HashSet<u32>>,
 }
 
 impl VirtualKeyboardState {
@@ -82,7 +95,7 @@ pub fn restore_seat_keymap_if_virtual(state: &mut LeafState) {
     if saved_layout.0 != 0 {
         keyboard.with_xkb_state(state, |mut xkb_ctx| {
             let num_layouts = {
-                let xkb = xkb_ctx.xkb().lock().unwrap();
+                let xkb = xkb_ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
                 xkb.layouts().count() as u32
             };
             if saved_layout.0 < num_layouts {
@@ -99,6 +112,9 @@ fn ensure_virtual_keymap_active(
     device: &VirtualKeyboardDevice,
     force_reload: bool,
 ) {
+    if state.is_session_locked() {
+        return;
+    }
     let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
@@ -109,16 +125,25 @@ fn ensure_virtual_keymap_active(
             if already_active {
                 return;
             }
-            if state.virtual_keyboard.saved_seat_keymap.is_none() {
+            let pending_saved = if state.virtual_keyboard.saved_seat_keymap.is_none() {
                 let seat_keymap = keyboard.keymap_file();
                 let active_layout = keyboard.with_xkb_state(state, |xkb_ctx| {
-                    xkb_ctx.xkb().lock().unwrap().active_layout()
+                    xkb_ctx
+                        .xkb()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .active_layout()
                 });
-                state.virtual_keyboard.saved_seat_keymap = Some((seat_keymap, active_layout));
-            }
+                Some((seat_keymap, active_layout))
+            } else {
+                None
+            };
             if let Err(err) = keyboard.set_keymap_from_keymap_file(state, keymap_file) {
                 warn!("failed to activate virtual keyboard keymap: {err}");
                 return;
+            }
+            if let Some(saved) = pending_saved {
+                state.virtual_keyboard.saved_seat_keymap = Some(saved);
             }
             state.virtual_keyboard.active_custom_keymap_device = Some(device.clone());
         }
@@ -170,7 +195,8 @@ impl VirtualKeyboardHandler for LeafState {
         match event {
             InputEvent::DeviceAdded { device } => {
                 debug!("virtual keyboard added: {:?}", device.keymap().is_some());
-                if device.keymap().is_some() {
+                self.reconcile_session_lock();
+                if !self.is_session_locked() && device.keymap().is_some() {
                     ensure_virtual_keymap_active(self, &device, true);
                 }
             }
@@ -236,10 +262,13 @@ impl VirtualKeyboardHandler for LeafState {
                     "virtual keyboard keymap changed: custom={}",
                     device.keymap().is_some()
                 );
+                self.reconcile_session_lock();
                 if device.keymap().is_some() {
                     self.virtual_keyboard.no_keymap_modifiers.remove(&device);
                 }
-                ensure_virtual_keymap_active(self, &device, true);
+                if !self.is_session_locked() {
+                    ensure_virtual_keymap_active(self, &device, true);
+                }
             }
             InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
                 device,
@@ -249,6 +278,9 @@ impl VirtualKeyboardHandler for LeafState {
                 group,
             }) => {
                 self.reconcile_session_lock();
+                if self.is_session_locked() {
+                    return;
+                }
                 self.notify_idle_activity();
                 ensure_virtual_keymap_active(self, &device, false);
 
@@ -305,8 +337,19 @@ impl VirtualPointerHandler for LeafState {
             InputEvent::DeviceAdded { .. } => {
                 debug!("virtual pointer added");
             }
-            InputEvent::DeviceRemoved { .. } => {
+            InputEvent::DeviceRemoved { device } => {
                 debug!("virtual pointer removed");
+                if let Some(buttons) = self.virtual_pointer.pressed_buttons.remove(&device) {
+                    let time = InputTime::from_millis(0);
+                    for button in buttons {
+                        pointer::handle_pointer_button_raw(
+                            self,
+                            button,
+                            ButtonState::Released,
+                            time,
+                        );
+                    }
+                }
             }
             InputEvent::PointerMotion { event } => {
                 pointer::handle_pointer_motion::<VirtualPointerBackend>(self, event);
@@ -335,7 +378,28 @@ impl VirtualPointerHandler for LeafState {
                 pointer::handle_pointer_motion_at(self, clamped, event.time());
             }
             InputEvent::PointerButton { event } => {
-                pointer::handle_pointer_button::<VirtualPointerBackend>(self, event);
+                let device = event.device();
+                let button = event.button_code();
+                let button_state = event.state();
+                match button_state {
+                    ButtonState::Pressed => {
+                        self.virtual_pointer
+                            .pressed_buttons
+                            .entry(device)
+                            .or_default()
+                            .insert(button);
+                    }
+                    ButtonState::Released => {
+                        if let Some(buttons) = self.virtual_pointer.pressed_buttons.get_mut(&device)
+                        {
+                            buttons.remove(&button);
+                            if buttons.is_empty() {
+                                self.virtual_pointer.pressed_buttons.remove(&device);
+                            }
+                        }
+                    }
+                }
+                pointer::handle_pointer_button_raw(self, button, button_state, event.time());
             }
             InputEvent::PointerAxis { event } => {
                 pointer::handle_pointer_axis::<VirtualPointerBackend>(self, event);

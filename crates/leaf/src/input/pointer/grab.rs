@@ -87,6 +87,7 @@ pub enum PointerGrab {
     MarqueeSelect {
         monitor_id: MonitorId,
         start_pos: Point<f64, Logical>,
+        last_drag_rect: Rect,
         target: Option<FocusTarget>,
         preview_rect: Option<Rect>,
     },
@@ -715,26 +716,32 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
         PointerGrab::MarqueeSelect {
             monitor_id,
             start_pos,
+            last_drag_rect,
             target: prev_target,
             preview_rect: prev_rect,
         } => {
             let drag_rect = normalized_drag_rect(start_pos, pos);
+            if drag_rect == last_drag_rect {
+                return;
+            }
             let (new_target, new_rect) = compute_marquee_preview(state, monitor_id, drag_rect);
             if new_target != prev_target || new_rect != prev_rect {
                 state.redraw_requested.insert(monitor_id);
-                if let Some(ActivePointerGrab {
-                    kind:
-                        PointerGrab::MarqueeSelect {
-                            target,
-                            preview_rect,
-                            ..
-                        },
-                    ..
-                }) = state.pointer.grab.as_mut()
-                {
-                    *target = new_target;
-                    *preview_rect = new_rect;
-                }
+            }
+            if let Some(ActivePointerGrab {
+                kind:
+                    PointerGrab::MarqueeSelect {
+                        last_drag_rect: rect_ref,
+                        target,
+                        preview_rect,
+                        ..
+                    },
+                ..
+            }) = state.pointer.grab.as_mut()
+            {
+                *rect_ref = drag_rect;
+                *target = new_target;
+                *preview_rect = new_rect;
             }
         }
     }

@@ -47,7 +47,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/audit-b2-ipc-config`
 
-- [ ] **Batch 3: Input, Grabs, Virtual Input & IME Hardening**
+- [x] **Batch 3: Input, Grabs, Virtual Input & IME Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/mod.rs`, `crates/leaf/src/backend/udev/input.rs`, `crates/leaf/src/backend/winit.rs`
     - `crates/leaf/src/input/keybinds.rs`, `crates/leaf/src/input/pointer/mod.rs`, `crates/leaf/src/input/pointer/grab.rs`, `crates/leaf/src/input/pointer/hit_test.rs`, `crates/leaf/src/input/tablet.rs`

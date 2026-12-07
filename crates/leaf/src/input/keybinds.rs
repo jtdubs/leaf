@@ -2,6 +2,7 @@
 //! `one-shot=#true` leaders, `--nested-mod` remapping, and XKB configuration.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::PoisonError;
 
 use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
 use leaf_ipc::{InputsSnapshot, KeyboardInputSnapshot, ShellAction, XkbLayoutTarget};
@@ -218,6 +219,9 @@ enum KeybindDecision {
     ExitQuasiMode,
     /// Request a virtual terminal switch (`XF86Switch_VT_1..12` -> VT `1..=12`).
     SwitchVt(i32),
+    /// Uninhibitable compositor escape chord (`Super+Shift+Escape`): deactivate shortcuts
+    /// inhibitor and reset modal state.
+    EscapeShortcutsInhibit,
     /// Unmatched non-modifier key in a `one-shot` mode: cancel back to `"default"`.
     CancelToDefault,
     /// Key was consumed (e.g. unmatched key in a persistent mode or suppressed release).
@@ -253,7 +257,7 @@ pub fn switch_xkb_layout(state: &mut LeafState, target: XkbLayoutTarget) -> Resu
     };
     keyboard.with_xkb_state(state, |mut xkb_ctx| {
         let num_layouts = {
-            let xkb = xkb_ctx.xkb().lock().unwrap();
+            let xkb = xkb_ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
             xkb.layouts().count() as u32
         };
         if num_layouts == 0 {
@@ -288,7 +292,7 @@ pub fn snapshot_inputs(state: &mut LeafState) -> InputsSnapshot {
         return InputsSnapshot::default();
     };
     let keyboard_snap = keyboard.with_xkb_state(state, |xkb_ctx| {
-        let xkb = xkb_ctx.xkb().lock().unwrap();
+        let xkb = xkb_ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
         let active = xkb.active_layout();
         let layouts: Vec<String> = xkb
             .layouts()
@@ -519,6 +523,23 @@ pub fn handle_key_event_from_source(
 
             let is_locked = state.is_session_locked();
 
+            // Uninhibitable compositor escape chord (`Super+Shift+Escape`, remapped via
+            // `--nested-mod` in nested mode): deactivates any active shortcuts inhibitor and
+            // resets modal state so a client can never trap the user.
+            if !is_locked {
+                let raw_mask = modifiers_state_mask(modifiers);
+                let escape_mask = apply_nested_mod(MOD_SUPER | MOD_SHIFT, nested_mod);
+                let escape_sym = Keysym::from(keysyms::KEY_Escape);
+                if raw_mask == escape_mask
+                    && (modified_sym == escape_sym || handle.raw_syms().contains(&escape_sym))
+                    && (shortcuts_inhibit::is_shortcuts_inhibited(state)
+                        || state.keybinds.is_modal_active())
+                {
+                    state.keybinds.suppressed_keycodes.insert(keycode);
+                    return FilterResult::Intercept(KeybindDecision::EscapeShortcutsInhibit);
+                }
+            }
+
             // When keyboard focus is on a surface with an active `zwp_keyboard_shortcuts_inhibit_v1`
             // inhibitor (and the session is unlocked), bypass compositor keybinds and quasi-mode
             // interception so all keys forward directly to the focused client.
@@ -673,6 +694,13 @@ pub fn handle_key_event_from_source(
                 debug!("VT switch requested: VT {vt}");
                 state.reset_interaction_mode();
                 state.pending_vt_switch = Some(vt);
+            }
+            KeybindDecision::EscapeShortcutsInhibit => {
+                debug!(
+                    "uninhibitable escape chord triggered; deactivating shortcuts inhibitor and resetting modal state"
+                );
+                shortcuts_inhibit::escape_active_inhibitor(state);
+                state.reset_interaction_mode();
             }
             KeybindDecision::CancelToDefault => {
                 debug!("unmatched key in one-shot mode; returning to default mode");

@@ -1127,3 +1127,145 @@ fn virtual_input_globals_hidden_from_sandboxed_clients() {
         "sandboxed client must NOT see zwlr_virtual_pointer_manager_v1"
     );
 }
+
+#[test]
+fn virtual_pointer_disconnect_releases_held_buttons() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut desktop = ClientHarness::connect(&mut comp);
+    let _win = desktop.map_toplevel(&mut comp, 1000, 800);
+    desktop.data.pointer_buttons.clear();
+
+    // Connect a virtual pointer client, move over the window, and press BTN_LEFT without releasing.
+    {
+        let mut vp_client = ClientHarness::connect(&mut comp);
+        let vp_mgr = vp_client.data.virtual_pointer_manager.clone().unwrap();
+        let seat = vp_client.data.seat.clone().unwrap();
+        let vp = vp_mgr.create_virtual_pointer(Some(&seat), &vp_client.qh(), ());
+        vp.motion_absolute(10, 500, 400, 1000, 800);
+        vp.button(20, 0x110, wl_pointer::ButtonState::Pressed);
+        vp.frame();
+        vp_client.roundtrip(&mut comp);
+        desktop.roundtrip(&mut comp);
+
+        assert!(
+            comp.state().pointer.pressed_buttons.contains(&0x110),
+            "BTN_LEFT must be tracked as pressed"
+        );
+        assert_eq!(
+            desktop.data.pointer_buttons,
+            vec![(0x110, wl_pointer::ButtonState::Pressed)]
+        );
+        desktop.data.pointer_buttons.clear();
+
+        // Destroy the virtual pointer while BTN_LEFT is still held.
+        vp.destroy();
+        vp_client.roundtrip(&mut comp);
+    }
+    desktop.roundtrip(&mut comp);
+
+    assert!(
+        !comp.state().pointer.pressed_buttons.contains(&0x110),
+        "disconnecting virtual pointer must clear held button from pressed_buttons"
+    );
+    assert_eq!(
+        desktop.data.pointer_buttons,
+        vec![(0x110, wl_pointer::ButtonState::Released)],
+        "disconnecting virtual pointer must synthesize Released event to client"
+    );
+}
+
+#[test]
+fn virtual_keyboard_session_lock_gates_custom_keymap_and_raw_modifiers() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut desktop = ClientHarness::connect(&mut comp);
+    let _win = desktop.map_toplevel(&mut comp, 800, 600);
+
+    // Lock the session and map a lock surface.
+    let mut locker = ClientHarness::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&locker.qh(), ());
+    let lock_wl_surface = locker
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&locker.qh(), ());
+    let dp1 = locker.output_by_name("DP-1");
+    let _lock_surface = lock.get_lock_surface(&lock_wl_surface, &dp1, &locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    let (_lpool, lbuf) =
+        create_shm_buffer(locker.data.shm.as_ref().unwrap(), &locker.qh(), 1920, 1080);
+    lock_wl_surface.attach(Some(&lbuf), 0, 0);
+    lock_wl_surface.commit();
+    locker.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    let mods_before = comp
+        .state()
+        .seat
+        .get_keyboard()
+        .expect("seat keyboard")
+        .modifier_state()
+        .serialized;
+
+    // Compile a valid custom XKB keymap (German layout).
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let custom_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "de",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile de XKB keymap");
+    let keymap_str = custom_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut keymap_bytes = keymap_str.into_bytes();
+    keymap_bytes.push(0);
+    let keymap_file = temp_mem_file("vk-locked-de", &keymap_bytes);
+
+    let mut vk_client = ClientHarness::connect(&mut comp);
+    let vk_mgr = vk_client.data.virtual_keyboard_manager.clone().unwrap();
+    let seat = vk_client.data.seat.clone().unwrap();
+    let vkbd = vk_mgr.create_virtual_keyboard(&seat, &vk_client.qh(), ());
+    vkbd.keymap(
+        KeymapFormat::XkbV1 as u32,
+        keymap_file.as_fd(),
+        keymap_bytes.len() as u32,
+    );
+    // Attempt to override raw modifier mask while session-locked.
+    vkbd.modifiers(0x01, 0x02, 0x04, 0);
+    vk_client.roundtrip(&mut comp);
+
+    assert!(
+        !comp.state().virtual_keyboard.has_active_custom_keymap(),
+        "virtual keyboard must NOT activate a custom keymap while session is locked"
+    );
+    let mods_after = comp
+        .state()
+        .seat
+        .get_keyboard()
+        .expect("seat keyboard")
+        .modifier_state()
+        .serialized;
+    assert_eq!(
+        (
+            mods_after.depressed,
+            mods_after.latched,
+            mods_after.locked,
+            mods_after.layout_effective,
+        ),
+        (
+            mods_before.depressed,
+            mods_before.latched,
+            mods_before.locked,
+            mods_before.layout_effective,
+        ),
+        "virtual keyboard raw Modifiers must be ignored while session is locked"
+    );
+}

@@ -20,6 +20,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
+use crate::handlers::pointer_constraints;
 use crate::input::pointer;
 use crate::state::LeafState;
 
@@ -240,6 +241,10 @@ pub fn handle_tablet_tool_proximity_raw(
                 .get_tool(tool_desc)
                 .unwrap_or_else(|| tablet_seat.add_wp_tool(state, &dh, tool_desc));
 
+            pointer_constraints::deactivate_active_constraint(state, false);
+            if state.pointer.grab.is_some() {
+                pointer::cancel_active_grab(state);
+            }
             state.pointer.location = location;
             state.request_cursor_redraw();
 
@@ -340,6 +345,10 @@ pub fn handle_tablet_tool_tip_raw(
         return;
     }
 
+    pointer_constraints::deactivate_active_constraint(state, false);
+    if state.pointer.grab.is_some() {
+        pointer::cancel_active_grab(state);
+    }
     state.pointer.location = location;
     state.request_cursor_redraw();
 

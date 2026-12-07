@@ -5,13 +5,32 @@ use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
-use smithay::wayland::compositor;
+use smithay::wayland::compositor::{self, SubsurfaceCachedState};
 use smithay::wayland::input_method::{InputMethodHandler, PopupSurface as ImePopupSurface};
 use smithay::wayland::text_input::TextInputActivation;
 use tracing::debug;
 
 use crate::render;
 use crate::state::{LeafState, root_surface_of};
+
+/// Walk up subsurface parents to find the root `WlSurface` and accumulate
+/// `SubsurfaceCachedState::location` offsets from `surface` up to the root.
+fn root_and_subsurface_offset(surface: &WlSurface) -> (WlSurface, Point<i32, Logical>) {
+    let mut offset = Point::<i32, Logical>::from((0, 0));
+    let mut cur = surface.clone();
+    while let Some(parent) = compositor::get_parent(&cur) {
+        let loc = compositor::with_states(&cur, |states| {
+            states
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .current()
+                .location
+        });
+        offset += loc;
+        cur = parent;
+    }
+    (cur, offset)
+}
 
 impl TextInputActivation for LeafState {}
 
@@ -67,7 +86,7 @@ impl InputMethodHandler for LeafState {
     }
 
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
-        let root = root_surface_of(parent);
+        let (root, sub_offset) = root_and_subsurface_offset(parent);
         let Some((_monitor_geo, content_rect)) = self.monitor_and_window_rect_for_surface(&root)
         else {
             return Rectangle::default();
@@ -79,8 +98,8 @@ impl InputMethodHandler for LeafState {
         };
         Rectangle::new(
             Point::from((
-                content_rect.x - win_geo_loc.x,
-                content_rect.y - win_geo_loc.y,
+                content_rect.x - win_geo_loc.x + sub_offset.x,
+                content_rect.y - win_geo_loc.y + sub_offset.y,
             )),
             (content_rect.width, content_rect.height).into(),
         )
@@ -162,7 +181,7 @@ pub fn resolve_ime_popup_placement(
         return None;
     }
 
-    let root = root_surface_of(&parent.surface);
+    let (root, sub_offset) = root_and_subsurface_offset(&parent.surface);
     let (monitor_geo, parent_origin) =
         if let Some((mon_geo, content_rect)) = state.monitor_and_window_rect_for_surface(&root) {
             let win_geo_loc = if state.surface_to_window.contains_key(&root.id()) {
@@ -173,8 +192,8 @@ pub fn resolve_ime_popup_placement(
             (
                 mon_geo,
                 (
-                    content_rect.x - win_geo_loc.x,
-                    content_rect.y - win_geo_loc.y,
+                    content_rect.x - win_geo_loc.x + sub_offset.x,
+                    content_rect.y - win_geo_loc.y + sub_offset.y,
                 ),
             )
         } else {

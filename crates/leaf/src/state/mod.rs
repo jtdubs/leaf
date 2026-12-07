@@ -107,7 +107,7 @@ use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::tearing::TearingControlManagerState;
-use crate::handlers::virtual_input::VirtualKeyboardState;
+use crate::handlers::virtual_input::{VirtualKeyboardState, VirtualPointerState};
 use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
 use crate::input::gestures::GestureState;
@@ -446,6 +446,7 @@ pub struct LeafState {
     // Input, keybinding modes, pointer & gesture tracking
     pub keybinds: KeybindEngine,
     pub virtual_keyboard: VirtualKeyboardState,
+    pub virtual_pointer: VirtualPointerState,
     pub pointer: PointerState,
     pub gestures: GestureState,
     /// Bounded ring of recent `(client_id, serial)` pairs delivered via pointer button or
@@ -750,6 +751,7 @@ impl LeafState {
             pending_output_configs: Vec::new(),
             keybinds,
             virtual_keyboard: VirtualKeyboardState::default(),
+            virtual_pointer: VirtualPointerState::default(),
             pointer: PointerState::default(),
             gestures: GestureState::default(),
             recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),

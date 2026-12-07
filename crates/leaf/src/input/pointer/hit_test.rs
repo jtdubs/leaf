@@ -10,6 +10,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 
+use crate::handlers::input_method;
 use crate::render;
 use crate::state::{LeafState, ManagedWindow, PointerFocusTarget};
 
@@ -164,6 +165,12 @@ fn hit_test_with_layout(
 
     // 0. `Overlay` layer sits above everything (including fullscreen & transients).
     if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Overlay, pos) {
+        return hit;
+    }
+
+    // 0.25 IME candidate popups (`zwp_input_popup_surface_v2`) sit above workspace windows
+    // without stealing tiling focus (`window_id: None, is_popup: true`).
+    if let Some(hit) = hit_test_ime_popups(state, monitor_id, pos) {
         return hit;
     }
 
@@ -425,6 +432,45 @@ fn hit_test_layer(
         }
     }
 
+    None
+}
+
+/// Hit-test active `zwp_input_popup_surface_v2` IME candidate popups on `monitor_id`
+/// (front-to-back), returning `window_id: None` and `is_popup: true` so clicks reach
+/// the IME surface without stealing tiling focus.
+fn hit_test_ime_popups(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    pos: Point<f64, Logical>,
+) -> Option<HitTestResult> {
+    if state.ime_popups.is_empty() {
+        return None;
+    }
+    for popup in state.ime_popups.iter().rev() {
+        let Some(global_loc) = input_method::resolve_ime_popup_placement(state, popup, monitor_id)
+        else {
+            continue;
+        };
+        let popup_surface = popup.wl_surface();
+        let origin =
+            Point::<f64, Logical>::from((f64::from(global_loc.x), f64::from(global_loc.y)));
+        let rel = pos - origin;
+        if let Some((hit_surface, hit_loc)) =
+            utils::under_from_surface_tree(popup_surface, rel, (0, 0), WindowSurfaceType::ALL)
+        {
+            let hit_origin = Point::from((
+                origin.x + f64::from(hit_loc.x),
+                origin.y + f64::from(hit_loc.y),
+            ));
+            return Some(HitTestResult {
+                monitor_id,
+                window_id: None,
+                surface: Some((PointerFocusTarget::Wayland(hit_surface), hit_origin)),
+                is_popup: true,
+                layer_surface: None,
+            });
+        }
+    }
     None
 }
 

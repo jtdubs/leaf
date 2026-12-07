@@ -9605,3 +9605,143 @@ fn ime_session_lock_suppresses_text_input_and_unsets_keyboard_grab() {
         "app must regain text_input focus after session unlock"
     );
 }
+
+#[test]
+fn ime_popup_hit_test_routes_to_ime_without_stealing_focus_and_accumulates_subsurface_offset() {
+    use smithay::wayland::input_method::InputMethodHandler;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    // Mock IME client binds zwp_input_method_manager_v2.
+    let mut ime = TestClient::connect(&mut comp);
+    let ime_mgr = ime
+        .data
+        .input_method_manager
+        .clone()
+        .expect("zwp_input_method_manager_v2 must be advertised");
+    let ime_seat = ime.data.seat.clone().unwrap();
+    let input_method = ime_mgr.get_input_method(&ime_seat, &ime.qh(), ());
+    ime.roundtrip(&mut comp);
+
+    // Text client maps a toplevel with a subsurface positioned at (30, 45).
+    let mut app = TestClient::connect(&mut comp);
+    let (app_surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        app.create_mapped_toplevel(&mut comp, "org.example.SubEditor", "SubEditor");
+    let app_win_id = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("app window focused");
+    let app_comp = app.data.compositor.clone().unwrap();
+    let app_subcomp = app.data.subcompositor.clone().unwrap();
+    let app_shm = app.data.shm.clone().unwrap();
+    let sub_surf = app_comp.create_surface(&app.qh(), ());
+    let sub = app_subcomp.get_subsurface(&sub_surf, &app_surf, &app.qh(), ());
+    sub.set_position(30, 45);
+    let (_sub_pool, sub_buf) = create_shm_buffer(&app_shm, &app.qh(), 200, 100);
+    sub_surf.attach(Some(&sub_buf), 0, 0);
+    sub_surf.commit();
+    app_surf.commit();
+    app.roundtrip(&mut comp);
+
+    // Verify `parent_geometry` accumulates subsurface offset (30, 45) relative to root surface.
+    let root_wl = comp
+        .state()
+        .mapped_windows
+        .get(&app_win_id)
+        .and_then(leaf::state::ManagedWindow::wl_surface)
+        .expect("root wl_surface");
+    let root_geo = comp.state().parent_geometry(&root_wl);
+    let mut found_sub = None;
+    smithay::wayland::compositor::with_surface_tree_downward(
+        &root_wl,
+        (),
+        |s, _, ()| {
+            if *s != root_wl && found_sub.is_none() {
+                found_sub = Some(s.clone());
+            }
+            smithay::wayland::compositor::TraversalAction::DoChildren(())
+        },
+        |_, _, ()| {},
+        |_, _, ()| true,
+    );
+    let sub_server_surface = found_sub.expect("child subsurface must exist in surface tree");
+    let sub_geo = comp.state().parent_geometry(&sub_server_surface);
+    assert_eq!(
+        (
+            sub_geo.loc.x - root_geo.loc.x,
+            sub_geo.loc.y - root_geo.loc.y
+        ),
+        (30, 45),
+        "parent_geometry must accumulate SubsurfaceCachedState::location"
+    );
+
+    // Enable text input and create an IME candidate popup surface.
+    let ti_mgr = app.data.text_input_manager.clone().unwrap();
+    let app_seat = app.data.seat.clone().unwrap();
+    let text_input = ti_mgr.get_text_input(&app_seat, &app.qh(), ());
+    app.roundtrip(&mut comp);
+    text_input.enable();
+    text_input.set_cursor_rectangle(40, 30, 2, 18);
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    let ime_comp = ime.data.compositor.clone().unwrap();
+    let ime_shm = ime.data.shm.clone().unwrap();
+    let popup_surf = ime_comp.create_surface(&ime.qh(), ());
+    let _ime_popup = input_method.get_input_popup_surface(&popup_surf, &ime.qh(), ());
+    let (_popup_pool, popup_buf) = create_shm_buffer(&ime_shm, &ime.qh(), 120, 40);
+    popup_surf.attach(Some(&popup_buf), 0, 0);
+    popup_surf.damage_buffer(0, 0, 120, 40);
+    popup_surf.commit();
+    ime.roundtrip(&mut comp);
+
+    let popup_loc = leaf::handlers::input_method::resolve_ime_popup_placement(
+        comp.state(),
+        &comp.state().ime_popups[0],
+        mid,
+    )
+    .expect("IME popup must resolve placement on DP-1");
+
+    // Hit-testing inside the IME popup must return `window_id: None`, `is_popup: true`, and
+    // target the IME popup's surface (not the app window underneath).
+    let click_pos =
+        smithay::utils::Point::from((f64::from(popup_loc.x) + 20.0, f64::from(popup_loc.y) + 15.0));
+    let hit = pointer::hit_test(comp.state(), click_pos).expect("hit inside IME popup");
+    assert!(hit.is_popup, "IME popup hit must have is_popup = true");
+    assert_eq!(
+        hit.window_id, None,
+        "IME popup hit must have window_id = None so it does not steal tiling focus"
+    );
+    let hit_surface = hit
+        .surface
+        .and_then(|(t, _)| t.wl_surface())
+        .expect("IME popup hit must resolve to a WlSurface");
+    assert_eq!(
+        hit_surface,
+        *comp.state().ime_popups[0].wl_surface(),
+        "IME popup hit must resolve to the IME popup surface"
+    );
+
+    // Moving and clicking on the IME popup must keep tiling focus on `app_win_id`.
+    pointer::handle_pointer_motion_at(comp.state_mut(), click_pos, InputTime::from_millis(10));
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        smithay::backend::input::ButtonState::Pressed,
+        InputTime::from_millis(20),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        smithay::backend::input::ButtonState::Released,
+        InputTime::from_millis(30),
+    );
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(app_win_id),
+        "clicking IME candidate popup must not steal tiling focus from the editor"
+    );
+}

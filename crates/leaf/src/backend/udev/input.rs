@@ -113,9 +113,10 @@ fn is_trackpoint(device: &libinput::Device) -> bool {
 pub fn apply_device_settings(device: &mut libinput::Device, cfg: &EffectiveDeviceConfig) {
     let has_tap = device.config_tap_finger_count() > 0;
     if has_tap {
-        if let Some(tap) = cfg.tap
-            && let Err(err) = device.config_tap_set_enabled(tap)
-        {
+        let tap = cfg
+            .tap
+            .unwrap_or_else(|| device.config_tap_default_enabled());
+        if let Err(err) = device.config_tap_set_enabled(tap) {
             warn!("failed to set tap={tap} on '{}': {err:?}", device.name());
         }
 
