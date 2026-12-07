@@ -1,10 +1,13 @@
 //! `leaf` Wayland compositor binary.
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
+use clap_mangen::Man;
 use leaf::backend::{udev, winit};
 use leaf::config_reload::{self, ConfigSource};
 use leaf::logging;
@@ -80,6 +83,19 @@ struct Cli {
     /// intercept `Mod4` (`alt` or `super`).
     #[arg(long, value_enum)]
     nested_mod: Option<NestedMod>,
+
+    /// Generate the `leaf(1)` man page into `OUT_DIR` and exit without initializing logging,
+    /// configuration, or graphics hardware.
+    #[arg(long, value_name = "OUT_DIR")]
+    generate_man: Option<PathBuf>,
+}
+
+fn generate_man_page(out_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let man = Man::new(Cli::command());
+    let mut buffer = Vec::new();
+    man.render(&mut buffer)?;
+    fs::write(out_dir.join("leaf.1"), buffer)
 }
 
 fn load_startup_config(
@@ -94,6 +110,21 @@ fn load_startup_config(
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if let Some(out_dir) = cli.generate_man {
+        return match generate_man_page(&out_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!(
+                    "error: failed to generate man page in '{}': {err}",
+                    out_dir.display()
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     // Mask SIGCHLD before any driver/backend threads (EGL, Mesa, libseat, XWayland) spawn so
     // every thread inherits the mask and `calloop::signals::Signals` receives all SIGCHLD events.
     leaf::state::mask_sigchld_for_process();
@@ -102,7 +133,6 @@ fn main() -> ExitCode {
         info!("logging initialized (file: {})", path.display());
     }
 
-    let cli = Cli::parse();
     let (config, config_source) = match load_startup_config(cli.config) {
         Ok(res) => res,
         Err(report) => {

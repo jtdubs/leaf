@@ -71,13 +71,15 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binaries and shell completions
+      - name: Build release binaries, shell completions, and man pages
         run: |
           cargo build --release --bin leaf --bin leafctl
-          mkdir -p target/release/completions
+          mkdir -p target/release/completions target/release/man
           target/release/leafctl completions bash > target/release/completions/leafctl.bash
           target/release/leafctl completions zsh > target/release/completions/_leafctl
           target/release/leafctl completions fish > target/release/completions/leafctl.fish
+          target/release/leaf --generate-man target/release/man
+          target/release/leafctl man target/release/man
 
       - name: Build and verify .deb package
         run: |
@@ -94,10 +96,12 @@ jobs:
           cp target/debian/leaf_*.deb dist/
 
           STAGE_DIR="dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
-          mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions"
+          mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions" "$STAGE_DIR/man/man1" "$STAGE_DIR/man/man5"
           cp target/release/leaf target/release/leafctl "$STAGE_DIR/bin/"
           cp -r contrib "$STAGE_DIR/contrib"
           cp target/release/completions/* "$STAGE_DIR/completions/"
+          cp target/release/man/leaf.1 target/release/man/leafctl.1 "$STAGE_DIR/man/man1/"
+          cp docs/man/leaf-config.5 "$STAGE_DIR/man/man5/"
           tar -C dist -czf "dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
             "leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
           rm -rf "$STAGE_DIR"

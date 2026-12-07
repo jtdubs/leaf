@@ -123,12 +123,18 @@ output "DP-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
-    vrr "on-demand" // "off", "on", or "on-demand"
+    vrr "on-demand"         // "off", "on", or "on-demand"
+    allow-tearing #false    // Opt-in tearing for unoccluded fullscreen async clients
 }
 
 output "HDMI-A-1" {
     mode "1920x1080@60"
     mirror "eDP-1"  // Mirror/clone eDP-1 (letterboxed/pillarboxed; falls back if eDP-1 disconnects)
+}
+
+// Integrated XWayland HiDPI scaling ("auto", "integer", or positive finite factor)
+xwayland {
+    scale "auto"
 }
 
 // Workspace monitor affinity (optional hints, not hard ownership)
@@ -311,10 +317,13 @@ leafctl reload
 leafctl exit
 leafctl subscribe <event-types...>   # Streams NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)
 
-# Offline config validation & shell completions (zero-Smithay, no running compositor needed)
+# Offline config validation, shell completions & man pages (zero-Smithay, no running compositor needed)
 leafctl validate [--config <path>]
 leafctl completions <bash|zsh|fish>
+leafctl man <out-dir>
 ```
+
+Man pages are also shipped as `leaf(1)`, `leafctl(1)`, and `leaf-config(5)` (`docs/man/leaf-config.5`).
 
 ### Event Stream (for `waybar` & Scripting)
 Events emitted on subscription:

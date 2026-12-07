@@ -1,0 +1,107 @@
+{
+  description = "leaf — a selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+
+  outputs = { self, nixpkgs, flake-utils }:
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+
+        runtimeLibs = with pkgs; [
+          libGL
+          libdrm
+          libinput
+          libxkbcommon
+          mesa
+          seatd
+          systemd
+          wayland
+        ];
+
+        nativeBuildInputs = with pkgs; [
+          installShellFiles
+          pkg-config
+        ];
+
+        buildInputs = runtimeLibs;
+
+        leafPackage = pkgs.rustPlatform.buildRustPackage {
+          pname = "leaf";
+          version = "0.1.0";
+          src = self;
+
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+
+          inherit nativeBuildInputs buildInputs;
+
+          cargoBuildFlags = [ "--bin" "leaf" "--bin" "leafctl" ];
+          # Headless Wayland / GLES tests run in CI; skip during sandboxed Nix build.
+          doCheck = false;
+
+          postInstall = ''
+            install -Dm644 contrib/leaf.desktop \
+              "$out/share/wayland-sessions/leaf.desktop"
+            install -Dm644 contrib/leaf-portals.conf \
+              "$out/share/xdg-desktop-portal/leaf-portals.conf"
+            install -Dm644 contrib/systemd/leaf-session.target \
+              "$out/lib/systemd/user/leaf-session.target"
+            install -Dm644 contrib/config.kdl \
+              "$out/etc/leaf/config.kdl"
+
+            installShellCompletion --cmd leafctl \
+              --bash <("$out/bin/leafctl" completions bash) \
+              --zsh  <("$out/bin/leafctl" completions zsh) \
+              --fish <("$out/bin/leafctl" completions fish)
+
+            man_dir="$(mktemp -d)"
+            "$out/bin/leaf" --generate-man "$man_dir"
+            "$out/bin/leafctl" man "$man_dir"
+            installManPage "$man_dir/leaf.1" "$man_dir/leafctl.1" docs/man/leaf-config.5
+            rm -rf "$man_dir"
+          '';
+
+          postFixup = ''
+            patchelf --add-rpath "${pkgs.lib.makeLibraryPath runtimeLibs}" "$out/bin/leaf"
+          '';
+
+          meta = with pkgs.lib; {
+            description = "A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay";
+            homepage = "https://github.com/jtdubs/leaf";
+            license = licenses.mit;
+            mainProgram = "leaf";
+            platforms = platforms.linux;
+          };
+        };
+      in
+      {
+        packages = {
+          default = leafPackage;
+          leaf = leafPackage;
+        };
+
+        apps.default = flake-utils.lib.mkApp {
+          drv = leafPackage;
+        };
+
+        devShells.default = pkgs.mkShell {
+          nativeBuildInputs = nativeBuildInputs ++ (with pkgs; [
+            cargo
+            clippy
+            just
+            rustc
+            rustfmt
+          ]);
+          buildInputs = buildInputs ++ (with pkgs; [
+            xwayland
+          ]);
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+        };
+      });
+}

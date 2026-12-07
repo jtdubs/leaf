@@ -21,6 +21,7 @@ The `.deb` installs:
 - `/usr/lib/systemd/user/leaf-session.target` (optional `systemd --user` session target)
 - `/etc/leaf/config.kdl` (system-wide starter config, marked as a `conffile`)
 - Shell completions for `bash`, `zsh`, and `fish`
+- Man pages: `leaf(1)`, `leafctl(1)`, and `leaf-config(5)`
 
 Recommended companion packages on Debian/Ubuntu:
 
@@ -28,7 +29,20 @@ Recommended companion packages on Debian/Ubuntu:
 sudo apt install xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
 ```
 
-### Option B: Build and Install from Source
+### Option B: Arch Linux (AUR), Nix Flake, or Fedora (Copr / RPM)
+
+- **Arch Linux:** Build and install using [`packaging/aur/PKGBUILD`](../packaging/aur/PKGBUILD):
+  ```bash
+  cd packaging/aur && makepkg -si
+  ```
+- **Nix / NixOS:** Build or enter a dev shell via [`flake.nix`](../flake.nix):
+  ```bash
+  nix build       # builds leaf + leafctl + session files + completions + man pages
+  nix develop     # dev shell with Rust toolchain and native Wayland/DRM deps
+  ```
+- **Fedora (Copr / RPM):** Build from [`packaging/fedora/leaf.spec`](../packaging/fedora/leaf.spec) using `rpmbuild` or Fedora Copr.
+
+### Option C: Build and Install from Source
 
 #### Prerequisites
 
@@ -48,9 +62,9 @@ sudo apt install xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
 just install
 ```
 
-`just install` builds release binaries and installs `leaf`, `leafctl`, `leaf.desktop`, `leaf-portals.conf`, `leaf-session.target`, `/etc/leaf/config.kdl`, and shell completions (`PREFIX` defaults to `/usr/local`; `DESTDIR` is supported for staging).
+`just install` builds release binaries and installs `leaf`, `leafctl`, `leaf.desktop`, `leaf-portals.conf`, `leaf-session.target`, `/etc/leaf/config.kdl`, shell completions, and man pages (`leaf(1)`, `leafctl(1)`, `leaf-config(5)`) (`PREFIX` defaults to `/usr/local`; `DESTDIR` is supported for staging).
 
-### Option C: Try `leaf` Nested Inside Your Current Session
+### Option D: Try `leaf` Nested Inside Your Current Session
 
 If `WAYLAND_DISPLAY` or `DISPLAY` is set, `leaf` automatically starts inside a nested `winit` window. Pass `--nested-mod alt` so your host compositor does not intercept `Mod4`:
 

@@ -96,13 +96,15 @@ jobs:
       - name: Install cargo-deb
         uses: taiki-e/install-action@cargo-deb
 
-      - name: Build release binaries and shell completions
+      - name: Build release binaries, shell completions, and man pages
         run: |
           cargo build --release --bin leaf --bin leafctl
-          mkdir -p target/release/completions
+          mkdir -p target/release/completions target/release/man
           target/release/leafctl completions bash > target/release/completions/leafctl.bash
           target/release/leafctl completions zsh > target/release/completions/_leafctl
           target/release/leafctl completions fish > target/release/completions/leafctl.fish
+          target/release/leaf --generate-man target/release/man
+          target/release/leafctl man target/release/man
 
       - name: Build .deb package
         run: cargo deb -p leaf --no-build
@@ -125,7 +127,10 @@ jobs:
             "./etc/leaf/config.kdl" \
             "./usr/share/bash-completion/completions/leafctl" \
             "./usr/share/zsh/vendor-completions/_leafctl" \
-            "./usr/share/fish/vendor_completions.d/leafctl.fish"
+            "./usr/share/fish/vendor_completions.d/leafctl.fish" \
+            "./usr/share/man/man1/leaf.1" \
+            "./usr/share/man/man1/leafctl.1" \
+            "./usr/share/man/man5/leaf-config.5"
           do
             if ! grep -Fq "$expected" <<< "$CONTENTS"; then
               echo "error: missing expected file in .deb: $expected" >&2

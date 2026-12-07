@@ -1,0 +1,531 @@
+.TH LEAF-CONFIG 5 "2026" "leaf" "File Formats Manual"
+.SH NAME
+leaf\-config \- declarative KDL configuration file format for the
+.BR leaf (1)
+Wayland compositor
+.SH SYNOPSIS
+.I $XDG_CONFIG_HOME/leaf/config.kdl
+.br
+.I ~/.config/leaf/config.kdl
+.br
+.I /etc/leaf/config.kdl
+.SH DESCRIPTION
+.BR leaf (1)
+is configured using a declarative KDL (https://kdl.dev/) document.
+Configuration reloads are atomic: the root file and all
+.B include
+files are parsed and semantically validated before any live compositor state is mutated.
+If validation fails, the running session remains untouched and structured diagnostics are logged and returned to
+.BR leafctl (1).
+.PP
+You can validate a configuration file offline at any time without a running compositor:
+.PP
+.EX
+leafctl validate --config ~/.config/leaf/config.kdl
+.EE
+.SH CONFIGURATION LOOKUP & RELOAD
+When
+.BR leaf (1)
+is launched without
+.BR \-\-config ,
+it resolves configuration in the following order:
+.IP 1. 4
+.I $XDG_CONFIG_HOME/leaf/config.kdl
+(falling back to
+.IR ~/.config/leaf/config.kdl )
+.IP 2. 4
+.I /etc/leaf/config.kdl
+.IP 3. 4
+Built\-in safe fallback configuration providing
+.B Mod4
+quasi\-mode, terminal launch, directional focus, window close, workspaces 1\-10, config reload, and exit.
+.PP
+On live reload
+.RB ( "leafctl reload"
+or the
+.B reload\-config
+action),
+.BR general ,
+.BR theme ,
+.BR cursor ,
+.BR input ,
+.BR gestures ,
+.BR output ,
+.BR xwayland ,
+.BR switches ,
+and
+.BR binds / mode
+settings take effect immediately (with active keybinding mode reset to
+.IR default ).
+.B workspace
+blocks update affinity hints only,
+.B window\-rule
+blocks apply to newly mapped windows, and
+.B spawn\-at\-startup
+commands are never re\-executed on reload.
+.SH TOP\-LEVEL BLOCKS
+.SS include
+Include another KDL file into the configuration:
+.PP
+.EX
+include "theme.kdl"
+include "outputs.kdl"
+include "local.kdl" optional=#true
+.EE
+.PP
+Paths resolve relative to the including file's directory and support
+.B ~/
+expansion.
+Cycle detection and a maximum include depth of 16 are enforced.
+Setting
+.B optional=#true
+silently skips missing files.
+.SS general
+General tiling and compositor behavior:
+.TP
+.B focus\-follows\-mouse \fI#true|#false\fR
+Focus windows as the pointer enters them (default:
+.BR #false ).
+.TP
+.B floating\-modifier \fI"Mod4"|"Alt"|"Ctrl"|"Shift"\fR
+Modifier used for mouse drag/resize of floating windows (default:
+.BR "Mod4" ).
+.TP
+.B quasi\-modifier \fI"Mod4"|"Alt"|"Ctrl"|"Shift"|"none"\fR
+Modifier that activates
+.B quasi\-mode
+while held, or
+.B "none"
+to disable quasi\-mode (default: disabled unless set;
+.B "Mod4"
+in the starter and fallback configs).
+.TP
+.B quasi\-mode \fI"<name>"\fR
+Named mode entered while
+.B quasi\-modifier
+is held (default:
+.BR "layout" ).
+.TP
+.B automatic\-scheme \fI"longest\-side"|"spiral"\fR
+Automatic split direction heuristic for new tiled windows (default:
+.BR "longest\-side" ).
+.TP
+.B smart\-borders \fI#true|#false\fR
+Hide borders in Passthrough when a workspace shows only a single window (default:
+.BR #true ).
+.TP
+.B smart\-gaps \fI#true|#false\fR
+Hide gaps when a workspace shows only a single window (default:
+.BR #true ).
+.TP
+.B inner\-gap \fI<px>\fR
+Logical pixel gap between adjacent tiled windows (default:
+.BR 0 ).
+.TP
+.B outer\-gap \fI<px>\fR
+Logical pixel gap between tiled windows and monitor workarea edges (default:
+.BR 0 ).
+.TP
+.B background \fI"#RRGGBB"|"#RRGGBBAA"\fR
+Solid root background color (default:
+.BR "#161920" ).
+.TP
+.B default\-floating\-size width=\fI<px>\fB height=\fI<px>\fR
+Default logical size for newly floated windows without a client size hint (default: 800x600).
+.SS theme
+Minimalist border, preselection, and modal indicator colors (all colors accept
+.B "#RRGGBB"
+or
+.BR "#RRGGBBAA" ):
+.TP
+.B border\-width \fI<px>\fR
+Logical border thickness, snapped to an integer physical pixel count per output (default:
+.BR 2 ).
+.TP
+.B focused\-border \fI<color>\fR
+Border color of the focused window in Passthrough.
+.TP
+.B focused\-inactive\-border \fI<color>\fR
+Border color of the active window on an unfocused monitor.
+.TP
+.B unfocused\-border \fI<color>\fR
+Border color of unfocused windows in Passthrough.
+.TP
+.B preselect\-color \fI<color>\fR
+Translucent fill color for preselection and selection overlays.
+.TP
+.B mark\-border \fI<color>\fR
+High\-contrast border color for the persistent Mark (visible even in Passthrough).
+.TP
+.B resize\-edge\-color \fI<color>\fR
+Highlight color for the grabbed edge in Resize mode.
+.TP
+.B mode\-layout\-border \fI<color>\fR
+Accent border color while Layout / Quasi\-Layout mode is active.
+.TP
+.B mode\-visual\-border \fI<color>\fR
+Accent border color while Visual slice mode is active.
+.TP
+.B mode\-resize\-border \fI<color>\fR
+Accent border color while Resize mode is active.
+.TP
+.B mode\-unfocused\-border \fI<color>\fR
+Visible border color for unfocused windows and receptacles while in any interaction mode.
+.TP
+.B urgent\-border \fI<color>\fR
+Border color for unfocused windows with an active urgency hint.
+.SS cursor
+Cursor theme and base logical size (exported via
+.B XCURSOR_THEME
+and
+.BR XCURSOR_SIZE ):
+.TP
+.B theme \fI"<name>"\fR
+XCursor theme name (e.g.,
+.BR "Adwaita" ).
+.TP
+.B size \fI<px>\fR
+Positive logical cursor size in pixels (e.g.,
+.BR 24 ).
+.SS input
+Configure keyboard, touchpad, pointer, trackpoint, graphics tablet, and per\-device overrides:
+.TP
+.B keyboard { ... }
+Supports
+.BR xkb\-layout ,
+.BR xkb\-variant ,
+.BR xkb\-model ,
+.BR xkb\-options ,
+.B numlock
+(bool),
+.B repeat\-delay
+(ms), and
+.B repeat\-rate
+(Hz).
+.TP
+.B touchpad { ... }
+Supports
+.BR tap ,
+.BR dwt
+(disable\-while\-typing),
+.BR disable\-while\-trackpointing ,
+.B click\-method
+.RB ( "button\-areas"
+|
+.BR "clickfinger" ),
+.B tap\-button\-map
+.RB ( "lrm"
+|
+.BR "lmr" ),
+.BR drag ,
+.BR drag\-lock ,
+.B accel\-profile
+.RB ( "flat"
+|
+.BR "adaptive" ),
+.B accel\-speed
+.RB ( \-1.0..=1.0 ),
+.BR natural\-scroll ,
+.BR left\-handed ,
+.BR middle\-emulation ,
+.B scroll\-method
+.RB ( "two\-finger"
+|
+.B "edge"
+|
+.B "on\-button\-down"
+|
+.BR "no\-scroll" ),
+.B scroll\-button
+(evdev button code), and
+.B scroll\-factor
+.RB ( > 0.0 ).
+.TP
+.B pointer { ... } / trackpoint { ... }
+Supports
+.BR accel\-profile ,
+.BR accel\-speed ,
+.BR natural\-scroll ,
+.BR left\-handed ,
+.BR middle\-emulation ,
+.BR scroll\-method ,
+.BR scroll\-button ,
+and
+.BR scroll\-factor .
+.TP
+.B tablet { output \fI"<connector>"\fB }
+Maps
+.B zwp_tablet_v2
+stylus coordinates onto the specified output connector.
+.TP
+.B device { match name=\fI"<regex>"\fB type=\fI"<type>"\fB; ... }
+Per\-device override block matching libinput device name (regex) and/or type
+.RB ( "pointer" ,
+.BR "touchpad" ,
+.BR "trackpoint" ,
+.BR "tablet" )
+and applying any pointer/touchpad settings above.
+.SS gestures
+Configure multi\-finger touchpad swipe bindings
+.RB ( zwp_pointer_gestures_v1 ):
+.TP
+.B swipe\-threshold \fI<px>\fR
+Accumulated dominant\-axis logical pixel delta required to trigger a swipe binding (default:
+.BR 120 ).
+.TP
+.B swipe fingers=\fI<n>\fB direction=\fI"left"|"right"|"up"|"down"\fB { \fI<action>\fB }
+Binds an
+.IR n \-finger
+(>= 3) swipe in the given direction to a single action.
+.SS output "<connector>"
+Configure a physical output connector (e.g.,
+.BR "eDP\-1" ,
+.BR "DP\-1" ,
+.BR "HDMI\-A\-1" ):
+.TP
+.B mode \fI"<width>x<height>[@<refresh_hz>]"\fR
+Display mode (e.g.,
+.B "3840x2160@60"
+or
+.BR "2256x1504@59.999" ).
+.TP
+.B position x=\fI<px>\fB y=\fI<px>\fR
+Logical position in the global output coordinate space.
+.TP
+.B scale \fI<factor>\fR
+Positive scale factor (e.g.,
+.BR 1.0 ,
+.BR 1.5 ,
+.BR 2.0 ).
+.TP
+.B enabled \fI#true|#false\fR
+Enable or disable the output (default:
+.BR #true ).
+.TP
+.B transform \fI"normal"|"90"|"180"|"270"|"flipped"|"flipped\-90"|"flipped\-180"|"flipped\-270"\fR
+Output rotation/reflection transform (default:
+.BR "normal" ).
+.TP
+.B vrr \fI"off"|"on"|"on\-demand"\fR
+Variable Refresh Rate (Adaptive Sync) policy (default:
+.BR "off" ).
+.TP
+.B allow\-tearing \fI#true|#false\fR
+Opt\-in flag permitting tearing (asynchronous page flips) for unoccluded fullscreen windows that request
+.B wp_tearing_control_v1
+async presentation (default:
+.BR #false ).
+.TP
+.B mirror \fI"<source\-connector>"\fR
+Mirror/clone another output onto this output with aspect\-ratio\-preserving letterboxing/pillarboxing.
+If the source disconnects or is disabled, the output falls back to an independent monitor.
+.SS workspace "<name>" output="<connector>"
+Declares an optional preferred output affinity hint for a workspace in the global workspace pool.
+Workspaces remain freely movable between monitors.
+.SS xwayland
+Configure integrated XWayland HiDPI scaling:
+.TP
+.B scale \fI"auto"|"integer"|<factor>\fR
+Controls the XWayland client scale factor and synchronized X11 DPI hints
+.RB ( Xft/DPI ,
+.BR Gdk/WindowScalingFactor ,
+.BR Gdk/UnscaledDPI ,
+and root\-window
+.BR RESOURCE_MANAGER ).
+.B "auto"
+(default) resolves to the maximum active output scale (clamped to >= 1.0);
+.B "integer"
+resolves to
+.IR ceil(max_scale) ;
+a positive finite number (e.g.,
+.BR 1.0 ,
+.BR 1.5 ,
+.BR 2.0 )
+sets an explicit fixed scale.
+.SS spawn\-at\-startup "<program>" ["<arg>" ...]
+Spawns a command once during compositor startup (never re\-run on reload).
+.SS switches
+Hardware switch event handlers:
+.TP
+.B lid\-close { \fI<action>\fB }
+Action executed when a laptop lid closes (e.g.,
+.BR "output\-disable \"eDP\-1\"" ).
+.TP
+.B lid\-open { \fI<action>\fB }
+Action executed when a laptop lid opens (e.g.,
+.BR "output\-enable \"eDP\-1\"" ).
+.SS window\-rule
+Static rules evaluated once when a window is first placed:
+.TP
+.B match ...
+Criteria properties (all specified criteria must match):
+.B app\-id
+(regex),
+.B title
+(regex),
+.B class
+(X11 WM_CLASS class regex),
+.B instance
+(X11 WM_CLASS instance regex),
+.B role
+(X11 WM_WINDOW_ROLE regex),
+.B window\-type
+.RB ( "normal" ,
+.BR "dialog" ,
+.BR "utility" ,
+.BR "popup" ,
+.BR "splash" ,
+.BR "toolbar" ),
+and
+.B is\-xwayland
+(bool).
+.TP
+Rule directives:
+.B floating \fI#true|#false\fR,
+.B fullscreen \fI#true|#false\fR,
+.B workspace \fI"<name>"\fR,
+.B scratchpad \fI#true|#false\fR,
+.B size width=\fI<px>\fB height=\fI<px>\fR,
+and
+.B focus \fI#true|#false\fR.
+.SS binds / mode "<name>" [one\-shot=#true]
+.B binds { ... }
+declares bindings in the
+.I default
+(Passthrough) mode.
+.B mode "<name>" [one\-shot=#true] { ... }
+declares a named modal keymap (such as
+.IR layout ,
+.IR visual ,
+.IR resize ,
+or a one\-shot leader mode).
+Each child node is a key chord (modifiers
+.BR Shift ,
+.BR Ctrl / Control ,
+.BR Alt / Mod1 ,
+.BR Super / Mod4 / Logo
+joined by
+.B +
+with an XKB keysym) containing a single action block.
+Adding
+.B allow\-when\-locked=#true
+allows the binding to run while
+.B ext\-session\-lock\-v1
+is active.
+.SH ACTIONS
+Actions usable inside
+.BR binds ,
+.BR mode ,
+.BR switches ,
+and
+.B gestures
+blocks:
+.TP
+.B Session & Shell
+.BR "spawn \"prog\" \"arg\" ..." ,
+.BR reload\-config ,
+.BR exit ,
+.BR "enter\-mode \"<name>\"" ,
+.BR latch\-normal ,
+.BR step\-back\-mode ,
+.BR "output\-enable \"<name>\"" ,
+.BR "output\-disable \"<name>\"" ,
+.BR "output\-mirror \"<out>\" \"<source|off>\"" ,
+.BR "switch\-xkb\-layout \"next\"|\"prev\"|<index>" .
+.TP
+.B Focus & Tree Navigation
+.BR "focus\-direction \"west\"|\"south\"|\"north\"|\"east\"" ,
+.BR "focus \"west\"|\"south\"|\"north\"|\"east\"|\"next\"|\"prev\"|\"parent\"|\"child\"|\"tiled\"|\"floating\"|\"toggle\-layer\"" ,
+.BR focus\-parent ,
+.BR focus\-child ,
+.BR focus\-mru ,
+.BR focus\-layer\-toggle ,
+.BR collapse\-to\-leaf ,
+.BR "focus\-monitor \"west\"|\"south\"|\"north\"|\"east\"|\"next\"|\"prev\"|\"<name>\"" .
+.TP
+.B Selection, Visual Mode & Mark
+.BR "select\-extend \"<dir>\"" ,
+.BR select\-shrink ,
+.BR visual\-start ,
+.BR "visual\-move \"<dir>\"" ,
+.BR visual\-exit ,
+.BR toggle\-mark ,
+.BR clear\-mark ,
+.BR swap\-mark ,
+.BR move\-mark .
+.TP
+.B Preselection & Receptacles
+.BR "preselect \"<dir>\" [ratio=<f>]" ,
+.BR preselect\-cancel ,
+.BR insert\-receptacle ,
+.BR "open\-receptacle \"<dir>\"" ,
+.BR kill\-receptacles .
+.TP
+.B Tree Manipulation & Resize
+.BR "swap \"<dir>\"|\"biggest\"|\"last\"" ,
+.BR "move \"<dir>\"" ,
+.BR "rotate 90|180|270" ,
+.BR "flip \"horizontal\"|\"vertical\"" ,
+.BR balance ,
+.BR equalize ,
+.BR "resize \"<dir>\" <delta\-px>" ,
+.BR "resize\-select\-edge \"<dir>\"" ,
+.BR "resize\-push\-edge \"<dir>\" <delta\-px>" ,
+.BR resize\-auto\-edge ,
+.BR resize\-exit .
+.TP
+.B Window, Layout, Workspace & Scratchpad
+.BR close\-window ,
+.BR toggle\-fullscreen ,
+.BR toggle\-floating ,
+.BR toggle\-monocle ,
+.BR "set\-layout \"tiled\"|\"monocle\"|\"toggle\"" ,
+.BR "workspace \"<name>\"" ,
+.BR "move\-to\-workspace \"<name>\"" ,
+.BR workspace\-next ,
+.BR workspace\-prev ,
+.BR scratchpad\-move ,
+.BR scratchpad\-toggle ,
+.BR "scratchpad\-show [<index>]" .
+.SH EXAMPLES
+.EX
+general {
+    quasi-modifier "Mod4"
+    quasi-mode "layout"
+    smart-borders #true
+    smart-gaps #true
+}
+
+output "DP-1" {
+    mode "3840x2160@144"
+    scale 2.0
+    vrr "on-demand"
+    allow-tearing #true
+}
+
+xwayland {
+    scale "auto"
+}
+
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+
+binds {
+    XF86AudioMute allow-when-locked=#true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle" }
+}
+.EE
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/leaf/config.kdl
+User configuration file.
+.TP
+.I /etc/leaf/config.kdl
+System\-wide default configuration file.
+.TP
+.I $XDG_RUNTIME_DIR/leaf.log
+Structured runtime and panic log file.
+.SH SEE ALSO
+.BR leaf (1),
+.BR leafctl (1)

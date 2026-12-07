@@ -1093,3 +1093,35 @@ fn workspace_next_and_prev_cli_commands() {
         Request::Action(ShellAction::Core(CoreAction::FocusWorkspacePrev))
     );
 }
+
+#[test]
+fn leafctl_man_generates_valid_roff_in_empty_env() {
+    let dir = temp_dir("man-gen");
+    let _guard = TempDirGuard(dir.clone());
+    let out_dir = dir.join("nested").join("man");
+
+    let output = leafctl_cmd()
+        .env_clear()
+        .args(["man", out_dir.to_str().expect("utf8 path")])
+        .output()
+        .expect("failed to execute leafctl man");
+
+    assert!(
+        output.status.success(),
+        "leafctl man failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let man_path = out_dir.join("leafctl.1");
+    let content = fs::read_to_string(&man_path).expect("leafctl.1 should be generated");
+    assert!(!content.trim().is_empty(), "leafctl.1 must be non-empty");
+    assert!(
+        content.contains(".TH leafctl 1"),
+        "leafctl.1 must contain valid .TH header; got:\n{}",
+        &content[..content.len().min(300)]
+    );
+    assert!(content.contains(".SH NAME"));
+    assert!(content.contains(".SH SYNOPSIS"));
+    assert!(content.contains("validate"));
+    assert!(content.contains("completions"));
+}

@@ -54,6 +54,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Generate shell completion scripts for bash, zsh, or fish.
     Completions(CompletionsArgs),
+    /// Generate the `leafctl(1)` man page into an output directory.
+    Man(ManArgs),
 }
 
 #[derive(Debug, Args)]
@@ -426,6 +428,13 @@ pub struct CompletionsArgs {
     /// Target shell to generate completions for.
     #[arg(value_enum)]
     pub shell: CompletionShell,
+}
+
+#[derive(Debug, Args)]
+pub struct ManArgs {
+    /// Output directory where generated man pages will be written.
+    #[arg(value_name = "OUT_DIR")]
+    pub out_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

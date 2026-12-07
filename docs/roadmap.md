@@ -125,22 +125,22 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 7: Gaming, Capture, Remote Desktop & Hardware Diversity — **Planned**
+## Phase 7: Gaming, Capture, Remote Desktop & Hardware Diversity — **Complete**
 **Goal:** Harden `leaf` across diverse GPU topologies, HiDPI X11 apps, high-FPS screen capture, and gaming/remote-desktop tooling.
 
 ### Multi-GPU & Hardware Matrix
-- [ ] **Hybrid & Multi-GPU rendering:** Complete `MultiRenderer` cross-GPU buffer import/copy paths for hybrid laptops (Intel/AMD iGPU + NVIDIA dGPU with dGPU-wired outputs, USB-C/DisplayLink docks) and validate across `amdgpu`, `i915`/`xe`, and NVIDIA drivers.
+- [x] **Hybrid & Multi-GPU rendering:** Complete `MultiRenderer` cross-GPU buffer import/copy paths for hybrid laptops (Intel/AMD iGPU + NVIDIA dGPU with dGPU-wired outputs, USB-C/DisplayLink docks) and validate across `amdgpu`, `i915`/`xe`, and NVIDIA drivers.
 
 ### HiDPI XWayland Scaling
-- [ ] **Crisp HiDPI X11 apps:** Eliminate 1.0x upscaling blur on fractional/2x displays via `Xft.dpi` + unscaled XWayland surface scaling (or `xwayland-satellite`-style integration).
+- [x] **Crisp HiDPI X11 apps:** Eliminate 1.0x upscaling blur on fractional/2x displays via `Xft.dpi` + unscaled XWayland surface scaling (`xwayland { scale ... }`, `CompositorClientState::set_client_scale`, `XSettings`, and off-thread `RESOURCE_MANAGER` sync).
 
 ### Zero-Copy Capture & Gaming Protocols
-- [ ] **GPU-accelerated screen capture:** Implement `wlr-export-dmabuf-v1` and `ext-image-copy-capture-v1` to avoid CPU readback overhead during 4K OBS/WebRTC screen sharing.
-- [ ] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`.
+- [x] **GPU-accelerated screen capture:** Implement `wlr-export-dmabuf-v1` and `ext-image-copy-capture-v1` to avoid CPU readback overhead during 4K OBS/WebRTC screen sharing.
+- [x] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`. *(Note: DRM `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip support beyond pinned rev `cb93115`; protocol negotiation, config gating, fullscreen eligibility, and capability probing are complete and safely fall back to VSync/VRR scanout.)*
 
 ### Remote Desktop, Automation & Expanded Packaging
-- [ ] **Virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`):** Enable `wayvnc`, `wtype`, `espanso`, and `deskflow`/`input-leap` KVM sharing.
-- [ ] **Expanded distro packaging & man pages:** AUR `PKGBUILD`, Nix `flake.nix`, Fedora Copr spec, and generated `leaf(1)` / `leafctl(1)` / `leaf-config(5)` man pages.
+- [x] **Virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`):** Enable `wayvnc`, `wtype`, `espanso`, and `deskflow`/`input-leap` KVM sharing.
+- [x] **Expanded distro packaging & man pages:** AUR `PKGBUILD`, Nix `flake.nix`, Fedora Copr spec, and generated `leaf(1)` / `leafctl(1)` / `leaf-config(5)` man pages.
 
 **Exit criteria:** Verified reliability across multi-GPU hardware, crisp HiDPI XWayland, low-overhead 4K capture, and remote-desktop/gaming workflows.
 

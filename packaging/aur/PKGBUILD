@@ -1,0 +1,80 @@
+# Maintainer: jtdubs <jtdubs@gmail.com>
+pkgname=leaf
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jtdubs/leaf"
+license=('MIT')
+depends=(
+    'gcc-libs'
+    'glibc'
+    'libdrm'
+    'libglvnd'
+    'libinput'
+    'libxkbcommon'
+    'mesa'
+    'seatd'
+    'systemd-libs'
+    'wayland'
+)
+makedepends=(
+    'cargo'
+    'pkgconf'
+)
+optdepends=(
+    'xorg-xwayland: X11 application support via integrated XWayland'
+    'xdg-desktop-portal-wlr: screen sharing and screenshots via xdg-desktop-portal'
+    'xdg-desktop-portal-gtk: file pickers and settings via xdg-desktop-portal'
+    'alacritty: default terminal in starter config'
+    'waybar: native ext-workspace-v1 status bar'
+    'swaylock: ext-session-lock-v1 screen locker'
+    'mako: Wayland notification daemon'
+    'wl-clipboard: Wayland clipboard utilities'
+)
+backup=('etc/leaf/config.kdl')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --bin leaf --bin leafctl
+
+    mkdir -p target/release/completions target/release/man
+    target/release/leafctl completions bash > target/release/completions/leafctl.bash
+    target/release/leafctl completions zsh > target/release/completions/_leafctl
+    target/release/leafctl completions fish > target/release/completions/leafctl.fish
+    target/release/leaf --generate-man target/release/man
+    target/release/leafctl man target/release/man
+}
+
+package() {
+    cd "${pkgname}-${pkgver}"
+    install -Dm755 target/release/leaf "${pkgdir}/usr/bin/leaf"
+    install -Dm755 target/release/leafctl "${pkgdir}/usr/bin/leafctl"
+
+    install -Dm644 contrib/leaf.desktop "${pkgdir}/usr/share/wayland-sessions/leaf.desktop"
+    install -Dm644 contrib/leaf-portals.conf "${pkgdir}/usr/share/xdg-desktop-portal/leaf-portals.conf"
+    install -Dm644 contrib/systemd/leaf-session.target "${pkgdir}/usr/lib/systemd/user/leaf-session.target"
+    install -Dm644 contrib/config.kdl "${pkgdir}/etc/leaf/config.kdl"
+
+    install -Dm644 target/release/completions/leafctl.bash "${pkgdir}/usr/share/bash-completion/completions/leafctl"
+    install -Dm644 target/release/completions/_leafctl "${pkgdir}/usr/share/zsh/site-functions/_leafctl"
+    install -Dm644 target/release/completions/leafctl.fish "${pkgdir}/usr/share/fish/vendor_completions.d/leafctl.fish"
+
+    install -Dm644 target/release/man/leaf.1 "${pkgdir}/usr/share/man/man1/leaf.1"
+    install -Dm644 target/release/man/leafctl.1 "${pkgdir}/usr/share/man/man1/leafctl.1"
+    install -Dm644 docs/man/leaf-config.5 "${pkgdir}/usr/share/man/man5/leaf-config.5"
+
+    if [[ -f LICENSE ]]; then
+        install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    fi
+}

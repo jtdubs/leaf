@@ -26,7 +26,7 @@ PREFIX := env("PREFIX", "/usr/local")
 DESTDIR := env("DESTDIR", "")
 
 # Build release binaries and install `leaf`, `leafctl`, session integration files,
-# default config, and shell completions. Respects `PREFIX` (default: `/usr/local`)
+# default config, shell completions, and man pages. Respects `PREFIX` (default: `/usr/local`)
 # and `DESTDIR` (default: empty).
 install:
     #!/usr/bin/env bash
@@ -47,14 +47,20 @@ install:
     $SUDO install -Dm644 contrib/systemd/leaf-session.target "${DESTDIR}/usr/lib/systemd/user/leaf-session.target"
     $SUDO install -Dm644 contrib/config.kdl "${DESTDIR}/etc/leaf/config.kdl"
 
-    COMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$COMP_DIR"' EXIT
-    target/release/leafctl completions bash > "${COMP_DIR}/leafctl.bash"
-    target/release/leafctl completions zsh > "${COMP_DIR}/_leafctl"
-    target/release/leafctl completions fish > "${COMP_DIR}/leafctl.fish"
-    $SUDO install -Dm644 "${COMP_DIR}/leafctl.bash" "${DESTDIR}${PREFIX}/share/bash-completion/completions/leafctl"
-    $SUDO install -Dm644 "${COMP_DIR}/_leafctl" "${DESTDIR}${PREFIX}/share/zsh/site-functions/_leafctl"
-    $SUDO install -Dm644 "${COMP_DIR}/leafctl.fish" "${DESTDIR}${PREFIX}/share/fish/vendor_completions.d/leafctl.fish"
+    STAGE_DIR="$(mktemp -d)"
+    trap 'rm -rf "$STAGE_DIR"' EXIT
+    target/release/leafctl completions bash > "${STAGE_DIR}/leafctl.bash"
+    target/release/leafctl completions zsh > "${STAGE_DIR}/_leafctl"
+    target/release/leafctl completions fish > "${STAGE_DIR}/leafctl.fish"
+    $SUDO install -Dm644 "${STAGE_DIR}/leafctl.bash" "${DESTDIR}${PREFIX}/share/bash-completion/completions/leafctl"
+    $SUDO install -Dm644 "${STAGE_DIR}/_leafctl" "${DESTDIR}${PREFIX}/share/zsh/site-functions/_leafctl"
+    $SUDO install -Dm644 "${STAGE_DIR}/leafctl.fish" "${DESTDIR}${PREFIX}/share/fish/vendor_completions.d/leafctl.fish"
+
+    target/release/leaf --generate-man "${STAGE_DIR}/man"
+    target/release/leafctl man "${STAGE_DIR}/man"
+    $SUDO install -Dm644 "${STAGE_DIR}/man/leaf.1" "${DESTDIR}${PREFIX}/share/man/man1/leaf.1"
+    $SUDO install -Dm644 "${STAGE_DIR}/man/leafctl.1" "${DESTDIR}${PREFIX}/share/man/man1/leafctl.1"
+    $SUDO install -Dm644 docs/man/leaf-config.5 "${DESTDIR}${PREFIX}/share/man/man5/leaf-config.5"
 
 # Generate shell completions for `leafctl` into `target/release/completions/` (or a custom directory).
 completions out_dir="target/release/completions":
@@ -68,10 +74,23 @@ completions out_dir="target/release/completions":
     target/release/leafctl completions zsh > "{{out_dir}}/_leafctl"
     target/release/leafctl completions fish > "{{out_dir}}/leafctl.fish"
 
-# Build release binaries, generate shell completions, and package a Debian/Ubuntu `.deb` via `cargo-deb`.
+# Generate `leaf(1)`, `leafctl(1)`, and copy `leaf-config(5)` man pages into `target/release/man/` (or a custom directory).
+manpages out_dir="target/release/man":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -x target/release/leaf || ! -x target/release/leafctl ]]; then
+        cargo build --release --bin leaf --bin leafctl
+    fi
+    mkdir -p "{{out_dir}}"
+    target/release/leaf --generate-man "{{out_dir}}"
+    target/release/leafctl man "{{out_dir}}"
+    cp docs/man/leaf-config.5 "{{out_dir}}/leaf-config.5"
+
+# Build release binaries, generate shell completions & man pages, and package a Debian/Ubuntu `.deb` via `cargo-deb`.
 package-deb:
     cargo build --release --bin leaf --bin leafctl
     just completions
+    just manpages
     cargo deb -p leaf --no-build
 
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.

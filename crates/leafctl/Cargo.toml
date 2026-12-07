@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
+clap_mangen.workspace = true
 leaf-config.workspace = true
 leaf-core.workspace = true
 leaf-ipc.workspace = true

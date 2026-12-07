@@ -1,0 +1,85 @@
+Name:           leaf
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay
+
+License:        MIT
+URL:            https://github.com/jtdubs/leaf
+Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
+
+ExclusiveArch:  x86_64 aarch64
+
+BuildRequires:  cargo >= 1.85
+BuildRequires:  rust >= 1.85
+BuildRequires:  pkgconfig(egl)
+BuildRequires:  pkgconfig(gbm)
+BuildRequires:  pkgconfig(glesv2)
+BuildRequires:  pkgconfig(libdrm)
+BuildRequires:  pkgconfig(libinput)
+BuildRequires:  pkgconfig(libseat)
+BuildRequires:  pkgconfig(libudev)
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(wayland-server)
+BuildRequires:  pkgconfig(xkbcommon)
+
+Requires:       mesa-libEGL
+Requires:       mesa-libGLES
+Recommends:     xorg-x11-server-Xwayland
+Recommends:     xdg-desktop-portal-wlr
+Recommends:     xdg-desktop-portal-gtk
+
+%description
+leaf is a Wayland tiling compositor built in Rust on top of Smithay,
+combining bspwm-style binary space partitioning (preselection, receptacles,
+monocle mode) with a declarative KDL configuration, a global workspace pool,
+and the leafctl IPC CLI.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+export CARGO_TARGET_DIR=target
+cargo build --release --locked --bin leaf --bin leafctl
+
+mkdir -p target/release/completions target/release/man
+target/release/leafctl completions bash > target/release/completions/leafctl.bash
+target/release/leafctl completions zsh > target/release/completions/_leafctl
+target/release/leafctl completions fish > target/release/completions/leafctl.fish
+target/release/leaf --generate-man target/release/man
+target/release/leafctl man target/release/man
+
+%install
+install -Dm755 target/release/leaf %{buildroot}%{_bindir}/leaf
+install -Dm755 target/release/leafctl %{buildroot}%{_bindir}/leafctl
+
+install -Dm644 contrib/leaf.desktop %{buildroot}%{_datadir}/wayland-sessions/leaf.desktop
+install -Dm644 contrib/leaf-portals.conf %{buildroot}%{_datadir}/xdg-desktop-portal/leaf-portals.conf
+install -Dm644 contrib/systemd/leaf-session.target %{buildroot}%{_userunitdir}/leaf-session.target
+install -Dm644 contrib/config.kdl %{buildroot}%{_sysconfdir}/leaf/config.kdl
+
+install -Dm644 target/release/completions/leafctl.bash %{buildroot}%{_datadir}/bash-completion/completions/leafctl
+install -Dm644 target/release/completions/_leafctl %{buildroot}%{_datadir}/zsh/site-functions/_leafctl
+install -Dm644 target/release/completions/leafctl.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/leafctl.fish
+
+install -Dm644 target/release/man/leaf.1 %{buildroot}%{_mandir}/man1/leaf.1
+install -Dm644 target/release/man/leafctl.1 %{buildroot}%{_mandir}/man1/leafctl.1
+install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
+
+%files
+%doc README.md CHANGELOG.md
+%config(noreplace) %{_sysconfdir}/leaf/config.kdl
+%{_bindir}/leaf
+%{_bindir}/leafctl
+%{_datadir}/wayland-sessions/leaf.desktop
+%{_datadir}/xdg-desktop-portal/leaf-portals.conf
+%{_userunitdir}/leaf-session.target
+%{_datadir}/bash-completion/completions/leafctl
+%{_datadir}/zsh/site-functions/_leafctl
+%{_datadir}/fish/vendor_completions.d/leafctl.fish
+%{_mandir}/man1/leaf.1*
+%{_mandir}/man1/leafctl.1*
+%{_mandir}/man5/leaf-config.5*
+
+%changelog
+* Mon Dec 07 2026 jtdubs <jtdubs@gmail.com> - 0.1.0-1
+- Initial Fedora Copr RPM packaging for leaf and leafctl with session files, completions, and man pages.

@@ -29,8 +29,8 @@ leaf/
 leaf-core      (100% pure Rust + serde; zero Wayland/Smithay/IO)
 leaf-ipc       (depends on leaf-core, serde/serde_json)
 leaf-config    (depends on leaf-core, leaf-ipc, kdl, miette)
-leafctl        (depends on leaf-ipc, leaf-config, clap, clap_complete; zero Smithay)
-leaf           (depends on leaf-core, leaf-ipc, leaf-config, smithay, calloop, clap)
+leafctl        (depends on leaf-ipc, leaf-config, clap, clap_complete, clap_mangen; zero Smithay)
+leaf           (depends on leaf-core, leaf-ipc, leaf-config, smithay, calloop, clap, clap_mangen)
 ```
 
 Letting `leaf-ipc` and `leaf-config` depend on pure `leaf-core` avoids duplicating core domain types (`CoreAction`, `WindowRule`, `WindowMeta`, `Direction`, `LayoutMode`, `Rect`). `leaf-ipc` defines `ShellAction` wrapping `Core(CoreAction)` alongside shell-level actions (`Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `LatchNormal`, `StepBackMode`, `OutputEnable`, `OutputDisable`, `SwitchXkbLayout`).
@@ -160,8 +160,23 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
     - `zwp_tablet_v2` / `zwp_tablet_tool_v2` (`input/tablet.rs`, `TabletSeatHandler`): `libinput` `DeviceCapability::TabletTool` registration, configurable output mapping (`input { tablet { output } }`), stylus proximity/axis/pressure/tilt/tip/button forwarding, and session-lock suppression (`zwp_tablet_pad_v2` deferred pending upstream Smithay support).
   - **Output mirroring / cloning**:
     - Mirrored outputs are tracked as explicit `OutputSurfaceRole::Mirror { source_name }` CRTCs in `DrmManager` (never added to `leaf-core`'s `Monitor` table, preserving the monitor-to-workspace bijection and avoiding phantom pointer space).
-    - Source monitor damage propagates redraws to all mirror CRTCs; each mirror CRTC renders the source monitor's scene into an offscreen `GlesTexture` and composites a single `LeafRenderElement::Texture` (`TextureRenderElement`) scaled with aspect-ratio-preserving letterboxing/pillarboxing (opaque black bars) and full session-lock parity.
+    - Source monitor damage propagates redraws to all mirror CRTCs; each mirror CRTC renders the source monitor's scene into an offscreen `Dmabuf` (on the primary GPU, imported into `MultiRenderer` via `ImportDma::import_dmabuf` for cross-GPU compatibility, with an `Offscreen<GlesTexture>` path for `GlesRenderer`-only tests) and composites a single `LeafRenderElement::Texture` (`TextureRenderElement`) scaled with aspect-ratio-preserving letterboxing/pillarboxing (opaque black bars) and full session-lock parity.
     - If a mirror's source output disconnects or is disabled, `output_config::reconcile_outputs` automatically promotes the mirror back to an independent monitor and cleanly re-attaches it if the source reconnects.
+- **Gaming, Capture, Remote Desktop & Multi-GPU (Phase 7)**:
+  - **Hybrid & Multi-GPU rendering (`backend/udev/drm/`, `backend/udev/surface.rs`)**:
+    - Single-GPU systems stay on the zero-copy `single_renderer` fast path.
+    - Render-capable secondary GPUs (`gpu.render_node == Some(target_rn)` with `target_rn != primary_rn`) acquire `GpuManager::renderer(&primary_rn, &target_rn, Fourcc::Abgr8888)` (`MultiRenderer`) for cross-GPU dmabuf import/copy.
+    - Render-less secondary DRM devices (`gpu.render_node == None`, e.g. DisplayLink/USB-C docks) composite on `primary_rn` and scan out via `GbmFramebufferExporter::new(secondary.gbm.clone(), Some(primary_rn))` PRIME dmabuf export.
+    - Client `Dmabuf`s are validated against primary and secondary render nodes; per-surface `zwp_linux_dmabuf_v1` feedback tranches strictly use `render_node.dev_id()` (never mismatched `cardN` dev IDs) and cleanly refresh + re-elect `primary_gpu` on GPU hotplug.
+  - **Zero-copy GPU screen capture (`handlers/image_capture.rs`, `handlers/export_dmabuf.rs`)**:
+    - `ext_image_copy_capture_v1` (`ext_output_image_capture_source_manager_v1` + `ext_foreign_toplevel_image_capture_source_manager_v1`) supporting both zero-copy DMABUF target buffers (`Bind<Dmabuf>`) and SHM fallback buffers for output and per-toplevel capture.
+    - `zwlr_export_dmabuf_manager_v1` rendering outputs directly into GPU GBM `Dmabuf`s with zero CPU readback.
+    - All capture globals are hidden from `wp_security_context_v1` sandboxed clients and strictly suppress desktop pixels while session-locked.
+  - **Gaming & frame pacing (`handlers/tearing.rs`, `render/frame_callbacks.rs`)**:
+    - `wp_fifo_v1` (`FifoManagerState`) and `wp_commit_timing_v1` (`CommitTimingManagerState`): signaled across full surface trees (toplevels + subsurfaces) on both output vblank and the occluded/unviewed fallback timer, invoking `blocker_cleared` so blocked commits resume without deadlocking hidden windows.
+    - `wp_tearing_control_v1`: strictly opt-in (`output { allow-tearing #true }` + unoccluded fullscreen + client `PresentationHint::Async` + `!is_session_locked()`). Actual DRM `PAGE_FLIP_ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip flags beyond pinned rev `cb93115`, safely falling back to VSync/VRR scanout.
+  - **Virtual input (`handlers/virtual_input.rs`)**:
+    - `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` (filtered out of `wp_security_context_v1` sandboxed clients) routing through `leaf`'s standard keyboard/pointer pipelines, session-lock focus arbiter, and keybind filter, with custom keymap/cleanup handling and Smithay's IME grab loop guard (`input_forward_bypassing_grab`).
 
 ---
 
@@ -177,7 +192,7 @@ XWayland is integrated as a clean surface adapter alongside native `xdg-shell` u
   - `window_type: WindowType` (`Normal`, `Dialog`, `Utility`, `Popup`, `Splash`, `Toolbar`) — for native Wayland, the shell synthesizes `WindowType::Dialog` when `xdg_toplevel.parent().is_some()` or when `min_size == max_size` (and non-zero); for X11, mapped directly from `_NET_WM_WINDOW_TYPE`.
   - `transient_for: Option<WindowId>`
   - `is_xwayland: bool`
-- **Logical scale 1.0**: X11 clients operate in `leaf`'s logical coordinate space (`client_scale = 1.0`), ensuring consistent geometry across integer and fractionally scaled monitors.
+- **Crisp HiDPI XWayland scaling**: Configured via `xwayland { scale "auto" | "integer" | <factor> }` (default `"auto"` = max active output scale, clamped to `>= 1.0`). Applies `CompositorClientState::set_client_scale(scale)` to the XWayland client, pushes `Xft/DPI`, `Gdk/WindowScalingFactor`, and `Gdk/UnscaledDPI` via `X11Wm::set_xsettings`, updates the X11 root window `RESOURCE_MANAGER` property (`Xft.dpi`) on a dedicated background worker thread (never blocking `calloop`), and keeps `X11Wm::set_randr_primary_output` synchronized while `leaf-core` remains 100% in logical coordinates.
 - **Override-redirect tracking**: Override-redirect X11 windows (menus, tooltips, dropdowns) bypass `leaf-core` tiling, are tracked separately in `LeafState`, and are rendered monitor-culled above managed windows.
 - **Selection & DnD sync**: Clipboard, primary selection, and drag-and-drop synchronize bidirectionally between Wayland and X11 via `XwmHandler` and `PointerFocusTarget` (`DndFocus`), gated on `!is_session_locked()`.
 - **Crash-respawn policy**: `XWaylandStatus` (`Stopped | Starting | Running | RespawnScheduled`) manages clean teardown of orphaned X11 windows on unexpected `Xwayland` exit and schedules delayed respawn with a bounded consecutive-crash cap (`MAX_XWAYLAND_RESPAWN_ATTEMPTS`).

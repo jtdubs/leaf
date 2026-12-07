@@ -11,6 +11,7 @@ use std::{env, fs};
 
 use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
+use clap_mangen::Man;
 use leaf_core::{CoreAction, LayoutTemplate};
 use leaf_ipc::{Query, Request, ShellAction};
 use miette::Report;
@@ -62,6 +63,27 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
             clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
+            Ok(())
+        }
+        Command::Man(args) => {
+            fs::create_dir_all(&args.out_dir).map_err(|err| {
+                AppError::Message(format!(
+                    "failed to create man output directory '{}': {err}",
+                    args.out_dir.display()
+                ))
+            })?;
+            let man = Man::new(Cli::command());
+            let mut buffer = Vec::new();
+            man.render(&mut buffer).map_err(|err| {
+                AppError::Message(format!("failed to render leafctl man page: {err}"))
+            })?;
+            let out_path = args.out_dir.join("leafctl.1");
+            fs::write(&out_path, buffer).map_err(|err| {
+                AppError::Message(format!(
+                    "failed to write man page '{}': {err}",
+                    out_path.display()
+                ))
+            })?;
             Ok(())
         }
         Command::Subscribe(args) => {
