@@ -143,7 +143,7 @@ pub fn take_output_presentation_feedback(
             if !x11.alive() || !x11.is_mapped() {
                 continue;
             }
-            let geo = x11.geometry();
+            let geo = x11.last_configure();
             let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
             if !rects_intersect(x11_rect, monitor_geometry) {
                 continue;
@@ -260,7 +260,7 @@ pub fn send_output_frame_callbacks(
             if !x11.alive() || !x11.is_mapped() {
                 continue;
             }
-            let geo = x11.geometry();
+            let geo = x11.last_configure();
             let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
             if !rects_intersect(x11_rect, monitor_geometry) {
                 continue;

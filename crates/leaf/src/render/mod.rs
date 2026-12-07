@@ -917,7 +917,7 @@ fn push_override_redirect_elements<R>(
         if !x11.alive() || !x11.is_mapped() {
             continue;
         }
-        let geo = x11.geometry();
+        let geo = x11.last_configure();
         let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
         if !rects_intersect(x11_rect, monitor_geometry) {
             continue;

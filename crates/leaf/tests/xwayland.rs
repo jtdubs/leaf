@@ -455,3 +455,194 @@ fn floating_x11_configure_request_roundtrip_stability() {
         .unwrap();
     assert_eq!(fl_after.content_rect, Rect::new(2022, 114, 800, 500));
 }
+
+#[test]
+fn xwayland_override_redirect_position_and_hit_test() {
+    use leaf::input::pointer;
+    use leaf::render::{self, LeafRenderElement};
+    use smithay::backend::egl::EGLDevice;
+    use smithay::backend::egl::context::EGLContext;
+    use smithay::backend::egl::display::EGLDisplay;
+    use smithay::backend::renderer::element::Element;
+    use smithay::backend::renderer::gles::GlesRenderer;
+    use smithay::utils::{Point, Scale};
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+    use x11rb::connection::Connection as X11Connection;
+    use x11rb::protocol::xproto::{
+        ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, Rectangle as X11Rect,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_override_redirect_position_and_hit_test: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    let mid = compositor.add_output("HEADLESS-1", (3840, 2160), 1.5, (100, 50));
+
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        compositor.state().xwm.is_some(),
+        "X11Wm must become ready on DISPLAY=:{display_num}"
+    );
+
+    let (x11_conn, screen_num) = RustConnection::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 client to XWayland");
+    let screen = &x11_conn.setup().roots[screen_num];
+
+    let xid = x11_conn.generate_id().expect("allocate X11 window ID");
+    let gc = x11_conn.generate_id().expect("allocate X11 GC ID");
+    x11_conn
+        .create_window(
+            COPY_DEPTH_FROM_PARENT,
+            xid,
+            screen.root,
+            520,
+            230,
+            200,
+            160,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(screen.white_pixel)
+                .override_redirect(1),
+        )
+        .expect("create override-redirect window");
+    x11_conn
+        .create_gc(gc, xid, &CreateGCAux::new().foreground(screen.black_pixel))
+        .expect("create GC");
+    x11_conn.map_window(xid).expect("map OR window");
+    x11_conn
+        .poly_fill_rectangle(
+            xid,
+            gc,
+            &[X11Rect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 160,
+            }],
+        )
+        .expect("draw into OR window");
+    x11_conn.flush().expect("flush X11 requests");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        let ready = compositor
+            .state()
+            .override_redirect_windows
+            .iter()
+            .any(|w| w.window_id() == xid && w.is_mapped() && w.wl_surface().is_some());
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let or_win = compositor
+        .state()
+        .override_redirect_windows
+        .iter()
+        .find(|w| w.window_id() == xid)
+        .cloned()
+        .expect("override-redirect window must be tracked");
+    assert!(or_win.is_mapped());
+    assert!(
+        or_win.wl_surface().is_some(),
+        "override-redirect window must have an associated wl_surface"
+    );
+
+    let cfg_geo = or_win.last_configure();
+    assert_eq!(cfg_geo.loc, Point::from((520, 230)));
+    assert_eq!(cfg_geo.size, (200, 160).into());
+
+    // Hit-testing at the popup's global coordinates must hit it; monitor top-left must NOT.
+    let hit_inside = pointer::hit_test(compositor.state(), Point::from((530.0, 240.0)))
+        .expect("hit_test inside OR popup");
+    assert!(hit_inside.is_popup);
+    assert_eq!(
+        hit_inside.surface.expect("OR hit surface").1,
+        Point::from((520.0, 230.0))
+    );
+
+    let hit_top_left = pointer::hit_test(compositor.state(), Point::from((110.0, 60.0)));
+    assert!(
+        hit_top_left.is_none_or(|h| !h.is_popup),
+        "OR popup must not be hit-tested at monitor top-left"
+    );
+
+    // If offscreen EGL/GLES is available, verify render element placement at 1.5x scale:
+    // physical origin = ((520 - 100) * 1.5, (230 - 50) * 1.5) = (630, 270).
+    let egl_renderer = EGLDevice::enumerate().ok().and_then(|mut devs| {
+        devs.find_map(|dev| {
+            let display = unsafe { EGLDisplay::new(dev).ok()? };
+            let context = EGLContext::new(&display).ok()?;
+            unsafe { GlesRenderer::new(context).ok() }
+        })
+    });
+    if let Some(mut renderer) = egl_renderer {
+        let layout = compute_layout(&compositor.state().core, mid).unwrap();
+        let elements = render::assemble_output_elements(
+            &mut renderer,
+            compositor.state_mut(),
+            mid,
+            Some(&layout),
+        );
+        let or_elem_loc = elements.iter().find_map(|elem| match elem {
+            LeafRenderElement::Surface(surf) => Some(surf.geometry(Scale::from(1.5)).loc),
+            _ => None,
+        });
+        assert_eq!(
+            or_elem_loc,
+            Some(Point::from((630, 270))),
+            "OR popup must render at output-relative scaled position (630, 270), not top-left (0, 0)"
+        );
+    }
+
+    // Reposition the override-redirect popup and verify hit-testing follows the new coordinates.
+    x11_conn
+        .configure_window(xid, &ConfigureWindowAux::new().x(740).y(310))
+        .expect("move OR window");
+    x11_conn.flush().expect("flush X11 configure");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if or_win.last_configure().loc == Point::from((740, 310)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(or_win.last_configure().loc, Point::from((740, 310)));
+
+    let hit_moved = pointer::hit_test(compositor.state(), Point::from((750.0, 320.0)))
+        .expect("hit_test inside moved OR popup");
+    assert!(hit_moved.is_popup);
+    assert_eq!(
+        hit_moved.surface.expect("moved OR hit surface").1,
+        Point::from((740.0, 310.0))
+    );
+
+    let hit_old = pointer::hit_test(compositor.state(), Point::from((530.0, 240.0)));
+    assert!(
+        hit_old.is_none_or(|h| !h.is_popup),
+        "OR popup must no longer be hit at its previous coordinates"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}

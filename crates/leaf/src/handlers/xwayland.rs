@@ -349,7 +349,7 @@ impl XWaylandShellHandler for LeafState {
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
         if surface.is_override_redirect() {
-            let geo = surface.geometry();
+            let geo = surface.last_configure();
             let mon = pointer::monitor_at(
                 self,
                 Point::from((f64::from(geo.loc.x), f64::from(geo.loc.y))),
@@ -459,7 +459,7 @@ impl XwmHandler for LeafState {
             self.override_redirect_windows.push(window.clone());
         }
         if let Some(wl_surface) = window.wl_surface() {
-            let geo = window.geometry();
+            let geo = window.last_configure();
             let mon = pointer::monitor_at(
                 self,
                 Point::from((f64::from(geo.loc.x), f64::from(geo.loc.y))),
@@ -518,7 +518,7 @@ impl XwmHandler for LeafState {
                     .get(win_id)
                     .map(|win| win.floating_rect)
                     .unwrap_or_else(|| {
-                        let g = window.geometry();
+                        let g = window.last_configure();
                         Rect::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1))
                     });
                 let workarea = self
@@ -589,7 +589,7 @@ impl XwmHandler for LeafState {
         &mut self,
         _xwm: XwmId,
         window: X11Surface,
-        _geometry: Rectangle<i32, Logical>,
+        geometry: Rectangle<i32, Logical>,
         above: Option<u32>,
     ) {
         if window.is_override_redirect() {
@@ -615,6 +615,13 @@ impl XwmHandler for LeafState {
                         }
                     }
                 }
+            }
+            if let Some(wl_surface) = window.wl_surface() {
+                let mon = pointer::monitor_at(
+                    self,
+                    Point::from((f64::from(geometry.loc.x), f64::from(geometry.loc.y))),
+                );
+                self.sync_surface_output(&wl_surface, mon);
             }
             request_redraw_all(self);
         }

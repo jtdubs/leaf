@@ -262,7 +262,7 @@ impl OutputScanoutState {
             if !x11.alive() || !x11.is_mapped() || x11.wl_surface().is_none() {
                 return false;
             }
-            let geo = x11.geometry();
+            let geo = x11.last_configure();
             let r = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
             rects_intersect(r, monitor_rect)
         });

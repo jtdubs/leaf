@@ -440,7 +440,7 @@ fn hit_test_override_redirect(
         let Some(surface) = x11.wl_surface() else {
             continue;
         };
-        let geo = x11.geometry();
+        let geo = x11.last_configure();
         let origin = Point::<f64, Logical>::from((f64::from(geo.loc.x), f64::from(geo.loc.y)));
         let rel = pos - origin;
         if let Some((hit_surface, hit_loc)) =
