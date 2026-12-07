@@ -10,7 +10,7 @@ use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::shell::xdg::Configure;
 use tracing::warn;
 
-use crate::handlers::{ext_workspace, xdg_shell};
+use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
 use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 
 impl LeafState {
@@ -60,6 +60,7 @@ impl LeafState {
     /// Translate synchronous `leaf-core` [`Effect`]s into Smithay protocol operations.
     pub fn execute_effects(&mut self, effects: Vec<Effect>) {
         let mut sync_workspaces = false;
+        let mut sync_toplevels = false;
         for effect in effects {
             match effect {
                 Effect::ConfigureWindow {
@@ -70,6 +71,7 @@ impl LeafState {
                     activated,
                 } => {
                     self.configure_window(id, rect, tiled, fullscreen, activated);
+                    sync_toplevels = true;
                 }
                 Effect::CloseWindow { id } => {
                     if let Some(window) = self.mapped_windows.get(&id) {
@@ -85,14 +87,18 @@ impl LeafState {
                         CoreIpcEvent::WorkspaceChanged { .. }
                         | CoreIpcEvent::MonitorChanged { .. } => {
                             sync_workspaces = true;
+                            sync_toplevels = true;
                         }
-                        CoreIpcEvent::FocusChanged { workspace_id, .. }
-                            if self.last_ext_workspace_focus != *workspace_id =>
-                        {
-                            self.last_ext_workspace_focus = *workspace_id;
-                            sync_workspaces = true;
+                        CoreIpcEvent::WindowChanged { .. } => {
+                            sync_toplevels = true;
                         }
-                        _ => {}
+                        CoreIpcEvent::FocusChanged { workspace_id, .. } => {
+                            sync_toplevels = true;
+                            if self.last_ext_workspace_focus != *workspace_id {
+                                self.last_ext_workspace_focus = *workspace_id;
+                                sync_workspaces = true;
+                            }
+                        }
                     }
                     self.ipc_events.push(IpcEvent::from(event));
                 }
@@ -103,6 +109,9 @@ impl LeafState {
         }
         if sync_workspaces {
             ext_workspace::sync_ext_workspaces(self);
+        }
+        if sync_toplevels {
+            foreign_toplevel::sync_foreign_toplevels(self);
         }
     }
 

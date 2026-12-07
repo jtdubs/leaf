@@ -93,7 +93,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 3: Bare-Metal TTY Hardware Gate` (Tier 1 & 2 tests green + independent `/review` + hardware checklist).
   - **Suggested Worktree Name**: `.worktrees/phase5-libinput-xkb-switching`
 
-- [ ] **Batch 4: `zwp_keyboard_shortcuts_inhibit_v1` & Foreign Toplevel Protocols (`zwlr_foreign_toplevel_management_v1` + `ext_foreign_toplevel_list_v1`)**
+- [x] **Batch 4: `zwp_keyboard_shortcuts_inhibit_v1` & Foreign Toplevel Protocols (`zwlr_foreign_toplevel_management_v1` + `ext_foreign_toplevel_list_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/desktop_protocols.rs` (or new `crates/leaf/src/handlers/shortcuts_inhibit.rs`):
       - Wire Smithay's `KeyboardShortcutsInhibitState` + `KeyboardShortcutsInhibitHandler` (uses `Dispatch2`/`GlobalDispatch2`, already dispatched by `smithay::delegate_dispatch2!(LeafState)` in `crates/leaf/src/handlers/mod.rs` — no separate `delegate_*` macro needed).

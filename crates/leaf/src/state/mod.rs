@@ -47,9 +47,13 @@ use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
+use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::keyboard_shortcuts_inhibit::{
+    KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::presentation::PresentationState;
@@ -73,6 +77,7 @@ use tracing::{debug, info, warn};
 use crate::backend::output_config::RuntimeOutputOverride;
 use crate::config_reload::ConfigSource;
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
+use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
 use crate::handlers::output_management::{OutputManagementState, PendingOutputConfig};
 use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
@@ -278,6 +283,10 @@ pub struct LeafState {
     pub xdg_activation_state: XdgActivationState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notifier_state: IdleNotifierState<Self>,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    pub active_shortcuts_inhibitor: Option<KeyboardShortcutsInhibitor>,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
+    pub wlr_foreign_toplevel_state: WlrForeignToplevelManagerState,
     pub screencopy_manager_state: ScreencopyManagerState,
     pub ext_workspace_state: ExtWorkspaceManagerState,
     pub output_management_state: OutputManagementState,
@@ -444,6 +453,10 @@ impl LeafState {
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&display_handle);
         let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle.clone());
+        let keyboard_shortcuts_inhibit_state =
+            KeyboardShortcutsInhibitState::new::<Self>(&display_handle);
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&display_handle);
+        let wlr_foreign_toplevel_state = WlrForeignToplevelManagerState::new(&display_handle);
         let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
         let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
         let output_management_state = OutputManagementState::new(&display_handle);
@@ -508,6 +521,10 @@ impl LeafState {
             xdg_activation_state,
             idle_inhibit_manager_state,
             idle_notifier_state,
+            keyboard_shortcuts_inhibit_state,
+            active_shortcuts_inhibitor: None,
+            foreign_toplevel_list_state,
+            wlr_foreign_toplevel_state,
             screencopy_manager_state,
             ext_workspace_state,
             output_management_state,

@@ -41,6 +41,10 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{
+    self, ZwpKeyboardShortcutsInhibitorV1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
     self, ZwpConfinedPointerV1,
 };
@@ -63,6 +67,8 @@ const KEY_ESC: u32 = 1 + 8;
 const KEY_R: u32 = 19 + 8;
 const KEY_T: u32 = 20 + 8;
 const KEY_P: u32 = 25 + 8;
+const KEY_ENTER: u32 = 28 + 8;
+const KEY_LEFTCTRL: u32 = 29 + 8;
 const KEY_A: u32 = 30 + 8;
 const KEY_H: u32 = 35 + 8;
 const KEY_LEFTSHIFT: u32 = 42 + 8;
@@ -70,6 +76,7 @@ const KEY_Z: u32 = 44 + 8;
 const KEY_X: u32 = 45 + 8;
 const KEY_LEFTALT: u32 = 56 + 8;
 const KEY_SPACE: u32 = 57 + 8;
+const KEY_F1: u32 = 59 + 8;
 const KEY_LEFTMETA: u32 = 125 + 8;
 
 fn ts(ms: u32) -> InputTime {
@@ -93,11 +100,13 @@ struct InputClientData {
     wm_base: Option<XdgWmBase>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     session_lock_manager: Option<ExtSessionLockManagerV1>,
 
     pending_width: i32,
     pending_height: i32,
     configures: Vec<ToplevelConfigure>,
+    toplevel_close_count: usize,
     received_keys: Vec<(u32, wl_keyboard::KeyState)>,
     received_modifier_groups: Vec<u32>,
     pointer_enter_coords: Vec<(f64, f64)>,
@@ -110,6 +119,8 @@ struct InputClientData {
     unlocked_events: usize,
     confined_events: usize,
     unconfined_events: usize,
+    shortcuts_inhibit_active_events: usize,
+    shortcuts_inhibit_inactive_events: usize,
     session_locked: bool,
 }
 
@@ -146,6 +157,10 @@ impl Dispatch<WlRegistry, ()> for InputClientData {
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     state.relative_pointer_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    state.shortcuts_inhibit_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "ext_session_lock_manager_v1" => {
@@ -297,9 +312,15 @@ impl Dispatch<XdgToplevel, ()> for InputClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
-            state.pending_width = width;
-            state.pending_height = height;
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                state.pending_width = width;
+                state.pending_height = height;
+            }
+            xdg_toplevel::Event::Close => {
+                state.toplevel_close_count += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -362,6 +383,27 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for InputClientData {
     }
 }
 
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
+                state.shortcuts_inhibit_active_events += 1;
+            }
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
+                state.shortcuts_inhibit_inactive_events += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<ExtSessionLockV1, ()> for InputClientData {
     fn event(
         state: &mut Self,
@@ -387,6 +429,7 @@ delegate_noop!(InputClientData: ignore WlShmPool);
 delegate_noop!(InputClientData: ignore WlBuffer);
 delegate_noop!(InputClientData: ignore ZwpPointerConstraintsV1);
 delegate_noop!(InputClientData: ignore ZwpRelativePointerManagerV1);
+delegate_noop!(InputClientData: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(InputClientData: ignore ExtSessionLockManagerV1);
 
 struct TestClient {
@@ -2862,4 +2905,431 @@ fn pointer_scroll_factor_scales_continuous_and_discrete_axis_events() {
     );
     assert!((client.data.pointer_axes[1].1 - (-5.0)).abs() < 1e-3);
     assert!(client.data.pointer_axis_v120.is_empty());
+}
+
+#[test]
+fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and_session_lock() {
+    let mut cfg = Config::default();
+    cfg.general.quasi_modifier = Some(Modifier::Super);
+    cfg.general.quasi_mode = "layout".to_string();
+    cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![
+                Keybind {
+                    chord: KeyChord {
+                        modifiers: vec![Modifier::Super],
+                        key: "Return".to_string(),
+                        raw: "Mod4+Return".to_string(),
+                    },
+                    action: ShellAction::Core(CoreAction::ToggleFullscreen { target: None }),
+                    allow_when_locked: false,
+                },
+                Keybind {
+                    chord: KeyChord {
+                        modifiers: vec![Modifier::Super],
+                        key: "x".to_string(),
+                        raw: "Mod4+x".to_string(),
+                    },
+                    action: ShellAction::Core(CoreAction::Close { target: None }),
+                    allow_when_locked: false,
+                },
+            ],
+        },
+    );
+    cfg.modes.insert(
+        "layout".to_string(),
+        ModeConfig {
+            name: "layout".to_string(),
+            one_shot: false,
+            binds: vec![
+                Keybind {
+                    chord: KeyChord {
+                        modifiers: vec![],
+                        key: "x".to_string(),
+                        raw: "x".to_string(),
+                    },
+                    action: ShellAction::Core(CoreAction::Close { target: None }),
+                    allow_when_locked: false,
+                },
+                Keybind {
+                    chord: KeyChord {
+                        modifiers: vec![],
+                        key: "Return".to_string(),
+                        raw: "Return".to_string(),
+                    },
+                    action: ShellAction::Core(CoreAction::ToggleFullscreen { target: None }),
+                    allow_when_locked: false,
+                },
+            ],
+        },
+    );
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+
+    let (surf_a, _xs_a, _tl_a, _pool_a, _buf_a) = client_a.spawn_mapped_window(&mut comp, None);
+    let (_surf_b, _xs_b, _tl_b, _pool_b, _buf_b) = client_b.spawn_mapped_window(&mut comp, None);
+    let win_ids: Vec<WindowId> = comp.state().core.windows.keys().collect();
+    assert_eq!(win_ids.len(), 2);
+
+    // Focus client_a's window.
+    let win_a = win_ids[0];
+    let win_b = win_ids[1];
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: win_a });
+    comp.state_mut().reevaluate_focus();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    // 1. Client A creates a shortcuts inhibitor on its focused surface -> immediately active.
+    let manager = client_a
+        .data
+        .shortcuts_inhibit_manager
+        .as_ref()
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1 not advertised");
+    let seat = client_a.data.seat.as_ref().expect("wl_seat");
+    let inhibitor = manager.inhibit_shortcuts(&surf_a, seat, &client_a.qh, ());
+    client_a.roundtrip(&mut comp);
+    assert_eq!(client_a.data.shortcuts_inhibit_active_events, 1);
+    assert_eq!(client_a.data.shortcuts_inhibit_inactive_events, 0);
+
+    // 2. Compositor-bound keys (`Mod4+Return`, `Mod4+x`) forward directly to client_a;
+    //    no quasi-mode entry, no fullscreen toggle, no close.
+    client_a.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    assert!(
+        !comp.state().keybinds.quasi_active,
+        "quasi-mode must not activate while shortcuts are inhibited"
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ENTER),
+        KeyState::Pressed,
+        ts(20),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ENTER),
+        KeyState::Released,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Pressed,
+        ts(40),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Released,
+        ts(50),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(60),
+    );
+    client_a.roundtrip(&mut comp);
+
+    assert_eq!(
+        client_a.data.toplevel_close_count, 0,
+        "Mod4+x must not close client_a while shortcuts are inhibited"
+    );
+    let ws_a = comp.state().core.windows[win_a].workspace;
+    assert_eq!(
+        comp.state().core.workspaces[ws_a].fullscreen,
+        None,
+        "Mod4+Return must not fullscreen client_a while shortcuts are inhibited"
+    );
+    assert!(
+        client_a
+            .data
+            .received_keys
+            .contains(&(KEY_ENTER - 8, wl_keyboard::KeyState::Pressed)),
+        "Return press must forward to inhibiting client"
+    );
+    assert!(
+        client_a
+            .data
+            .received_keys
+            .contains(&(KEY_X - 8, wl_keyboard::KeyState::Pressed)),
+        "x press must forward to inhibiting client"
+    );
+
+    // 3. DRM VT switch (`Ctrl+Alt+F1`) is ALWAYS preserved even while shortcuts are inhibited.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTCTRL),
+        KeyState::Pressed,
+        ts(70),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTALT),
+        KeyState::Pressed,
+        ts(75),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F1),
+        KeyState::Pressed,
+        ts(80),
+    );
+    assert_eq!(
+        comp.state().pending_vt_switch,
+        Some(1),
+        "Ctrl+Alt+F1 VT switch must remain active even when shortcuts are inhibited"
+    );
+    comp.state_mut().pending_vt_switch = None;
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_F1),
+        KeyState::Released,
+        ts(85),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTALT),
+        KeyState::Released,
+        ts(90),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTCTRL),
+        KeyState::Released,
+        ts(95),
+    );
+
+    // 4. Focusing non-inhibiting client_b inactivates client_a's inhibitor and restores
+    //    compositor binds on client_b.
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: win_b });
+    comp.state_mut().reevaluate_focus();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert_eq!(client_a.data.shortcuts_inhibit_inactive_events, 1);
+
+    client_b.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(100),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Pressed,
+        ts(110),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Released,
+        ts(120),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(130),
+    );
+    client_b.roundtrip(&mut comp);
+    assert_eq!(
+        client_b.data.toplevel_close_count, 1,
+        "Mod4+x must trigger compositor Close on non-inhibiting client_b"
+    );
+    assert!(
+        !client_b
+            .data
+            .received_keys
+            .iter()
+            .any(|&(k, _)| k == KEY_X - 8),
+        "intercepted x key must not leak to non-inhibiting client_b"
+    );
+
+    // 5. Re-focusing client_a re-activates its inhibitor.
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: win_a });
+    comp.state_mut().reevaluate_focus();
+    client_a.roundtrip(&mut comp);
+    assert_eq!(client_a.data.shortcuts_inhibit_active_events, 2);
+
+    // 6. Session lock ALWAYS overrides inhibition: locking sends `inactive`, unlocking
+    //    re-activates the inhibitor because client_a retains focus.
+    let lock_mgr = client_b
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&client_b.qh, ());
+    client_b.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+    assert!(client_b.data.session_locked);
+    assert_eq!(
+        client_a.data.shortcuts_inhibit_inactive_events, 2,
+        "session lock must inactivate active shortcuts inhibitor"
+    );
+
+    lock.unlock_and_destroy();
+    client_b.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.shortcuts_inhibit_active_events, 3,
+        "session unlock must re-activate shortcuts inhibitor when inhibiting surface retains focus"
+    );
+
+    // 7. Destroying the inhibitor restores compositor binds immediately.
+    inhibitor.destroy();
+    client_a.roundtrip(&mut comp);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(200),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Pressed,
+        ts(210),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_X),
+        KeyState::Released,
+        ts(220),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(230),
+    );
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.toplevel_close_count, 1,
+        "destroying inhibitor must restore compositor Mod4+x bind"
+    );
+}
+
+#[test]
+fn keyboard_shortcuts_inhibit_mid_chord_drains_suppressed_releases_and_exits_quasi_mode() {
+    let mut cfg = Config::default();
+    cfg.general.quasi_modifier = Some(Modifier::Super);
+    cfg.general.quasi_mode = "layout".to_string();
+    cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![],
+        },
+    );
+    cfg.modes.insert(
+        "layout".to_string(),
+        ModeConfig {
+            name: "layout".to_string(),
+            one_shot: false,
+            binds: vec![Keybind {
+                chord: KeyChord {
+                    modifiers: vec![],
+                    key: "x".to_string(),
+                    raw: "x".to_string(),
+                },
+                action: ShellAction::Core(CoreAction::Close { target: None }),
+                allow_when_locked: false,
+            }],
+        },
+    );
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surf, _xs, _tl, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    // Enter quasi-mode by holding Mod4, then press `r` (swallowed in layout mode -> suppressed).
+    client.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    assert!(comp.state().keybinds.quasi_active);
+    assert_eq!(comp.state().keybinds.current_mode(), "layout");
+
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Pressed,
+        ts(20),
+    );
+    client.roundtrip(&mut comp);
+    assert!(
+        !client
+            .data
+            .received_keys
+            .iter()
+            .any(|&(k, _)| k == KEY_R - 8),
+        "r press should have been swallowed by layout mode"
+    );
+
+    // Activate shortcuts inhibitor mid-chord while Mod4 and `r` are still held.
+    let manager = client
+        .data
+        .shortcuts_inhibit_manager
+        .as_ref()
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1");
+    let seat = client.data.seat.as_ref().expect("wl_seat");
+    let _inhibitor = manager.inhibit_shortcuts(&surf, seat, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.shortcuts_inhibit_active_events, 1);
+
+    // Releasing `r` must still be swallowed (draining suppressed_keycodes, no stray release).
+    client.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Released,
+        ts(30),
+    );
+    client.roundtrip(&mut comp);
+    assert!(
+        !client
+            .data
+            .received_keys
+            .iter()
+            .any(|&(k, _)| k == KEY_R - 8),
+        "releasing an already-suppressed key after inhibitor activation must not leak release"
+    );
+
+    // Releasing Mod4 must still exit quasi_active and return to default mode.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(40),
+    );
+    assert!(
+        !comp.state().keybinds.quasi_active,
+        "releasing quasi_modifier after inhibitor activation must exit quasi_active"
+    );
+    assert_eq!(comp.state().keybinds.current_mode(), "default");
 }

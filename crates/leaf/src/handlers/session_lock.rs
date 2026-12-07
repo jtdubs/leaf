@@ -12,7 +12,7 @@ use smithay::wayland::session_lock::{
 };
 use tracing::{debug, info, warn};
 
-use crate::handlers::pointer_constraints;
+use crate::handlers::{pointer_constraints, shortcuts_inhibit};
 use crate::input::pointer;
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
@@ -32,10 +32,11 @@ impl SessionLockHandler for LeafState {
 
         info!("locking session via ext-session-lock-v1");
 
-        // Cancel any active compositor pointer grab, deactivate pointer constraints, and clear
-        // all non-lock focus tiers.
+        // Cancel any active compositor pointer grab, deactivate pointer constraints and keyboard
+        // shortcuts inhibitors, and clear all non-lock focus tiers.
         pointer::cancel_active_grab(self);
         pointer_constraints::deactivate_active_constraint(self, false);
+        shortcuts_inhibit::deactivate_active_inhibitor(self);
         self.dismiss_popup_grabs_without_reevaluate();
         self.focus_arbiter.exclusive_layer_surface = None;
         self.focus_arbiter.on_demand_layer_surface = None;

@@ -147,6 +147,18 @@ use wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1
 use wayland_protocols_wlr::output_management::v1::client::zwlr_output_mode_v1::{
     self, ZwlrOutputModeV1,
 };
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    self, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    self, ExtForeignToplevelListV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
+    self, State as WlrForeignState, ZwlrForeignToplevelHandleV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
+    self, ZwlrForeignToplevelManagerV1,
+};
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{
     self, Mode as ClientPowerMode, ZwlrOutputPowerV1,
@@ -178,6 +190,29 @@ struct XdgOutputInfo {
     logical_size: Option<(i32, i32)>,
 }
 
+#[derive(Debug, Clone)]
+struct ExtForeignToplevelRecord {
+    handle: ExtForeignToplevelHandleV1,
+    identifier: String,
+    title: String,
+    app_id: String,
+    done_count: usize,
+    closed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WlrForeignToplevelRecord {
+    handle: ZwlrForeignToplevelHandleV1,
+    title: String,
+    app_id: String,
+    states: Vec<WlrForeignState>,
+    outputs: HashSet<u32>,
+    output_enter_count: usize,
+    output_leave_count: usize,
+    done_count: usize,
+    closed: bool,
+}
+
 #[derive(Default)]
 struct ClientData {
     globals: HashSet<String>,
@@ -202,6 +237,8 @@ struct ClientData {
     idle_notifier: Option<ExtIdleNotifierV1>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
+    ext_foreign_toplevel_list: Option<ExtForeignToplevelListV1>,
+    wlr_foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     presentation: Option<WpPresentation>,
@@ -217,6 +254,11 @@ struct ClientData {
     wm_capabilities: Vec<xdg_toplevel::WmCapabilities>,
     last_toplevel_configure: ToplevelConfigure,
     toplevel_configures: Vec<ToplevelConfigure>,
+    toplevel_close_count: usize,
+    ext_foreign_toplevels: HashMap<u32, ExtForeignToplevelRecord>,
+    ext_foreign_toplevel_finished: bool,
+    wlr_foreign_toplevels: HashMap<u32, WlrForeignToplevelRecord>,
+    wlr_foreign_toplevel_finished: bool,
     last_popup_configure: PopupConfigure,
     popup_configures: Vec<PopupConfigure>,
     popup_done_count: usize,
@@ -338,6 +380,14 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "ext_workspace_manager_v1" => {
                     state.ext_workspace_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_foreign_toplevel_list_v1" => {
+                    state.ext_foreign_toplevel_list =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_foreign_toplevel_manager_v1" => {
+                    state.wlr_foreign_toplevel_manager =
+                        Some(registry.bind(name, version.min(3), qh, ()));
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -593,6 +643,9 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
                         xdg_toplevel::WmCapabilities::try_from(raw).ok()
                     })
                     .collect();
+            }
+            xdg_toplevel::Event::Close => {
+                state.toplevel_close_count += 1;
             }
             _ => {}
         }
@@ -6402,4 +6455,588 @@ fn fallback_frame_callbacks_throttle_occluded_at_1hz() {
         client_a.data.frame_done_count, 2,
         "occluded window must receive fallback frame callback once 1 Hz interval elapses"
     );
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } => {
+                let id = toplevel.id().protocol_id();
+                state.ext_foreign_toplevels.insert(
+                    id,
+                    ExtForeignToplevelRecord {
+                        handle: toplevel,
+                        identifier: String::new(),
+                        title: String::new(),
+                        app_id: String::new(),
+                        done_count: 0,
+                        closed: false,
+                    },
+                );
+            }
+            ext_foreign_toplevel_list_v1::Event::Finished => {
+                state.ext_foreign_toplevel_finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let entry =
+            state
+                .ext_foreign_toplevels
+                .entry(id)
+                .or_insert_with(|| ExtForeignToplevelRecord {
+                    handle: proxy.clone(),
+                    identifier: String::new(),
+                    title: String::new(),
+                    app_id: String::new(),
+                    done_count: 0,
+                    closed: false,
+                });
+        match event {
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                entry.identifier = identifier;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                entry.title = title;
+            }
+            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                entry.app_id = app_id;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Done => {
+                entry.done_count += 1;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Closed => {
+                entry.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                let id = toplevel.id().protocol_id();
+                state.wlr_foreign_toplevels.insert(
+                    id,
+                    WlrForeignToplevelRecord {
+                        handle: toplevel,
+                        title: String::new(),
+                        app_id: String::new(),
+                        states: Vec::new(),
+                        outputs: HashSet::new(),
+                        output_enter_count: 0,
+                        output_leave_count: 0,
+                        done_count: 0,
+                        closed: false,
+                    },
+                );
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                state.wlr_foreign_toplevel_finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientData, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let entry =
+            state
+                .wlr_foreign_toplevels
+                .entry(id)
+                .or_insert_with(|| WlrForeignToplevelRecord {
+                    handle: proxy.clone(),
+                    title: String::new(),
+                    app_id: String::new(),
+                    states: Vec::new(),
+                    outputs: HashSet::new(),
+                    output_enter_count: 0,
+                    output_leave_count: 0,
+                    done_count: 0,
+                    closed: false,
+                });
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                entry.title = title;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                entry.app_id = app_id;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                entry.outputs.insert(output.id().protocol_id());
+                entry.output_enter_count += 1;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                entry.outputs.remove(&output.id().protocol_id());
+                entry.output_leave_count += 1;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
+                entry.states = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&chunk| {
+                        let code = u32::from_ne_bytes(chunk);
+                        WlrForeignState::try_from(code).ok()
+                    })
+                    .collect();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                entry.done_count += 1;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                entry.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn ext_foreign_toplevel_list_lifecycle_updates_and_late_binding() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut observer = TestClient::connect(&mut comp);
+    assert!(
+        observer.data.ext_foreign_toplevel_list.is_some(),
+        "ext_foreign_toplevel_list_v1 global must be advertised"
+    );
+    assert!(observer.data.ext_foreign_toplevels.is_empty());
+
+    // 1. A pending (unmapped) toplevel after initial empty commit must NOT be announced.
+    let mut app = TestClient::connect(&mut comp);
+    let qh = app.qh();
+    let pending_surf = app
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let pending_xs = app
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&pending_surf, &qh, false);
+    let pending_tl = pending_xs.get_toplevel(&qh, ());
+    pending_tl.set_app_id("pending.app".to_string());
+    pending_tl.set_title("Pending Window".to_string());
+    pending_surf.commit();
+    app.roundtrip(&mut comp);
+    observer.roundtrip(&mut comp);
+    assert!(
+        observer.data.ext_foreign_toplevels.is_empty(),
+        "pending (unmapped) toplevel must not leak to ext_foreign_toplevel_list_v1"
+    );
+
+    // 2. Map a real window -> announced with identifier, title, app_id, done.
+    let (surf_a, xs_a, tl_a, dec_a, _file_a, _pool_a, _buf_a) =
+        app.create_mapped_toplevel(&mut comp, "org.leaf.term", "Initial Title");
+    observer.roundtrip(&mut comp);
+    assert_eq!(observer.data.ext_foreign_toplevels.len(), 1);
+    let rec_id = *observer.data.ext_foreign_toplevels.keys().next().unwrap();
+    {
+        let rec = &observer.data.ext_foreign_toplevels[&rec_id];
+        assert!(!rec.identifier.is_empty());
+        assert_eq!(rec.title, "Initial Title");
+        assert_eq!(rec.app_id, "org.leaf.term");
+        assert_eq!(rec.done_count, 1);
+        assert!(!rec.closed);
+    }
+
+    // 3. Updating title and app_id propagates + sends done.
+    tl_a.set_title("Updated Title".to_string());
+    tl_a.set_app_id("org.leaf.term.v2".to_string());
+    surf_a.commit();
+    app.roundtrip(&mut comp);
+    observer.roundtrip(&mut comp);
+    {
+        let rec = &observer.data.ext_foreign_toplevels[&rec_id];
+        assert_eq!(rec.title, "Updated Title");
+        assert_eq!(rec.app_id, "org.leaf.term.v2");
+        assert!(rec.done_count >= 2);
+    }
+
+    // 4. Late-binding client receives the active window (and NOT the pending toplevel).
+    let late_observer = TestClient::connect(&mut comp);
+    assert_eq!(
+        late_observer.data.ext_foreign_toplevels.len(),
+        1,
+        "late-binding ext_foreign_toplevel_list_v1 client must receive only active windows"
+    );
+    let late_rec = late_observer
+        .data
+        .ext_foreign_toplevels
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(late_rec.title, "Updated Title");
+    assert_eq!(late_rec.app_id, "org.leaf.term.v2");
+    assert!(!late_rec.identifier.is_empty());
+    assert_eq!(late_rec.done_count, 1);
+
+    // 5. Destroying the mapped window emits `closed` and removes it cleanly.
+    dec_a.destroy();
+    tl_a.destroy();
+    xs_a.destroy();
+    surf_a.destroy();
+    app.roundtrip(&mut comp);
+    observer.roundtrip(&mut comp);
+    assert!(
+        observer.data.ext_foreign_toplevels[&rec_id].closed,
+        "destroying mapped window must emit closed on ext_foreign_toplevel_handle_v1"
+    );
+    observer.data.ext_foreign_toplevels[&rec_id]
+        .handle
+        .destroy();
+
+    // A subsequent late-binding client sees 0 active windows (no dangling handles).
+    let after_close_observer = TestClient::connect(&mut comp);
+    assert!(
+        after_close_observer.data.ext_foreign_toplevels.is_empty(),
+        "unmapped window must not leave dangling ext_foreign_toplevel handles"
+    );
+
+    // Clean up pending toplevel and stop list.
+    pending_tl.destroy();
+    pending_xs.destroy();
+    pending_surf.destroy();
+    observer
+        .data
+        .ext_foreign_toplevel_list
+        .as_ref()
+        .unwrap()
+        .stop();
+    observer.roundtrip(&mut comp);
+    assert!(observer.data.ext_foreign_toplevel_finished);
+}
+
+#[test]
+fn wlr_foreign_toplevel_management_lifecycle_outputs_actions_and_session_lock() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    let mut bar = TestClient::connect(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevel_manager.is_some(),
+        "zwlr_foreign_toplevel_manager_v1 global must be advertised"
+    );
+    assert_eq!(bar.data.outputs.len(), 2);
+
+    // 1. Pending (unmapped) toplevel must NOT be announced.
+    let mut app_a = TestClient::connect(&mut comp);
+    let qh_a = app_a.qh();
+    let pending_surf = app_a
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_a, ());
+    let pending_xs =
+        app_a
+            .data
+            .wm_base
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&pending_surf, &qh_a, false);
+    let pending_tl = pending_xs.get_toplevel(&qh_a, ());
+    pending_tl.set_title("Pending".to_string());
+    pending_surf.commit();
+    app_a.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevels.is_empty(),
+        "pending toplevel must not leak to zwlr_foreign_toplevel_management_v1"
+    );
+
+    // 2. Map window A on DP-1 (workspace 1).
+    let (surf_a, xs_a, tl_a, dec_a, _file_a, _pool_a, _buf_a) =
+        app_a.create_mapped_toplevel(&mut comp, "app.alpha", "Alpha");
+    bar.roundtrip(&mut comp);
+    assert_eq!(bar.data.wlr_foreign_toplevels.len(), 1);
+    let handle_a_id = *bar.data.wlr_foreign_toplevels.keys().next().unwrap();
+    {
+        let rec = &bar.data.wlr_foreign_toplevels[&handle_a_id];
+        assert_eq!(rec.title, "Alpha");
+        assert_eq!(rec.app_id, "app.alpha");
+        assert!(rec.states.contains(&WlrForeignState::Activated));
+        assert!(!rec.states.contains(&WlrForeignState::Fullscreen));
+        assert!(!rec.states.contains(&WlrForeignState::Maximized));
+        assert_eq!(rec.outputs.len(), 1);
+        assert_eq!(rec.output_enter_count, 1);
+        assert_eq!(rec.done_count, 1);
+    }
+
+    // 3. Title/app_id updates & monocle -> Maximized state.
+    tl_a.set_title("Alpha Renamed".to_string());
+    surf_a.commit();
+    app_a.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert_eq!(
+        bar.data.wlr_foreign_toplevels[&handle_a_id].title,
+        "Alpha Renamed"
+    );
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Maximized),
+        "monocle layout must advertise State::Maximized on tiled toplevel"
+    );
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Tiled,
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert!(
+        !bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Maximized)
+    );
+
+    // 4. set_fullscreen / unset_fullscreen actions + graceful no-op requests.
+    let handle_a = bar.data.wlr_foreign_toplevels[&handle_a_id].handle.clone();
+    handle_a.set_maximized();
+    handle_a.unset_maximized();
+    handle_a.set_minimized();
+    handle_a.unset_minimized();
+    let bar_surf = bar
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&bar.qh(), ());
+    handle_a.set_rectangle(&bar_surf, 0, 0, 100, 24);
+    handle_a.set_fullscreen(None);
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Fullscreen),
+        "set_fullscreen must set State::Fullscreen"
+    );
+
+    handle_a.unset_fullscreen();
+    bar.roundtrip(&mut comp);
+    assert!(
+        !bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Fullscreen),
+        "unset_fullscreen must clear State::Fullscreen"
+    );
+
+    // 5. Switch DP-1 away to workspace "3" -> window A leaves its output (`output_leave`),
+    //    then map window B on workspace "3" so window B is active and window A is unviewed.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "3".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    {
+        let rec_a = &bar.data.wlr_foreign_toplevels[&handle_a_id];
+        assert!(
+            rec_a.outputs.is_empty(),
+            "switching workspace away must emit output_leave for unviewed window"
+        );
+        assert!(rec_a.output_leave_count >= 1);
+    }
+
+    let mut app_b = TestClient::connect(&mut comp);
+    let (surf_b, _xs_b, tl_b, _dec_b, _file_b, _pool_b, _buf_b) =
+        app_b.create_mapped_toplevel(&mut comp, "app.beta", "Beta");
+    bar.roundtrip(&mut comp);
+    assert_eq!(bar.data.wlr_foreign_toplevels.len(), 2);
+    let handle_b_id = *bar
+        .data
+        .wlr_foreign_toplevels
+        .keys()
+        .find(|&&id| id != handle_a_id)
+        .unwrap();
+    assert!(
+        bar.data.wlr_foreign_toplevels[&handle_b_id]
+            .states
+            .contains(&WlrForeignState::Activated)
+    );
+    assert!(
+        !bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Activated)
+    );
+
+    // 6. Late-binding wlr client receives both active windows (and not pending_tl).
+    let late_bar = TestClient::connect(&mut comp);
+    assert_eq!(
+        late_bar.data.wlr_foreign_toplevels.len(),
+        2,
+        "late-binding zwlr_foreign_toplevel_manager_v1 client must receive all active windows"
+    );
+
+    // 7. `activate` on unviewed window A brings its workspace back into view, re-emits
+    //    `output_enter`, and focuses window A.
+    let seat = bar.data.seat.as_ref().unwrap().clone();
+    handle_a.activate(&seat);
+    bar.roundtrip(&mut comp);
+    {
+        let rec_a = &bar.data.wlr_foreign_toplevels[&handle_a_id];
+        assert!(
+            rec_a.states.contains(&WlrForeignState::Activated),
+            "activate must focus target window"
+        );
+        assert_eq!(
+            rec_a.outputs.len(),
+            1,
+            "activate on unviewed window must bring workspace into view and emit output_enter"
+        );
+    }
+
+    // 8. Session-lock security invariant: while locked, mutating requests (`activate`,
+    //    `set_fullscreen`, `close`) are ignored.
+    let mut locker = TestClient::connect(&mut comp);
+    let lock = locker
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let handle_b = bar.data.wlr_foreign_toplevels[&handle_b_id].handle.clone();
+    handle_b.activate(&seat);
+    handle_a.set_fullscreen(None);
+    handle_a.close();
+    bar.roundtrip(&mut comp);
+    app_a.roundtrip(&mut comp);
+    assert_eq!(
+        app_a.data.toplevel_close_count, 0,
+        "close must be ignored while session is locked"
+    );
+    assert!(
+        !comp
+            .state()
+            .core
+            .workspaces
+            .values()
+            .any(|ws| ws.fullscreen.is_some()),
+        "set_fullscreen must be ignored while session is locked"
+    );
+
+    // Unlock session and verify `close` now delivers `xdg_toplevel.close`.
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevels[&handle_a_id]
+            .states
+            .contains(&WlrForeignState::Activated),
+        "activate while locked must not have changed focused window"
+    );
+
+    handle_a.close();
+    bar.roundtrip(&mut comp);
+    app_a.roundtrip(&mut comp);
+    assert_eq!(
+        app_a.data.toplevel_close_count, 1,
+        "close request must send xdg_toplevel.close once unlocked"
+    );
+
+    // 9. Client destroying a handle for a still-mapped window must NOT re-announce it on
+    //    subsequent syncs (title update / focus change).
+    let handles_before_destroy = bar.data.wlr_foreign_toplevels.len();
+    handle_b.destroy();
+    bar.roundtrip(&mut comp);
+    tl_b.set_title("Beta Still Mapped".to_string());
+    surf_b.commit();
+    app_b.roundtrip(&mut comp);
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "3".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert_eq!(
+        bar.data.wlr_foreign_toplevels.len(),
+        handles_before_destroy,
+        "client-destroyed zwlr_foreign_toplevel_handle_v1 must not be re-announced on subsequent syncs"
+    );
+
+    // 10. Destroy window A -> `closed` emitted; `stop()` -> `finished` emitted.
+    dec_a.destroy();
+    tl_a.destroy();
+    xs_a.destroy();
+    surf_a.destroy();
+    app_a.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.wlr_foreign_toplevels[&handle_a_id].closed,
+        "destroying window A must emit closed on zwlr_foreign_toplevel_handle_v1"
+    );
+
+    pending_tl.destroy();
+    pending_xs.destroy();
+    pending_surf.destroy();
+    bar_surf.destroy();
+    bar.data
+        .wlr_foreign_toplevel_manager
+        .as_ref()
+        .unwrap()
+        .stop();
+    bar.roundtrip(&mut comp);
+    assert!(bar.data.wlr_foreign_toplevel_finished);
 }

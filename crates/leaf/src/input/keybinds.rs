@@ -13,6 +13,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, warn};
 
+use crate::handlers::shortcuts_inhibit;
 use crate::input;
 use crate::state::LeafState;
 
@@ -488,6 +489,13 @@ pub fn handle_key_event(
             }
 
             let is_locked = state.is_session_locked();
+
+            // When keyboard focus is on a surface with an active `zwp_keyboard_shortcuts_inhibit_v1`
+            // inhibitor (and the session is unlocked), bypass compositor keybinds and quasi-mode
+            // interception so all keys forward directly to the focused client.
+            if !is_locked && shortcuts_inhibit::is_shortcuts_inhibited(state) {
+                return FilterResult::Forward;
+            }
 
             // Entering Quasi-Normal when the configured `quasi_modifier` is pressed in default mode.
             if !is_locked

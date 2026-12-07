@@ -12,7 +12,7 @@ use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::xwayland::X11Surface;
 use tracing::debug;
 
-use crate::handlers::pointer_constraints;
+use crate::handlers::{foreign_toplevel, pointer_constraints, shortcuts_inhibit};
 use crate::state::{LeafState, ManagedWindow};
 
 /// An active `xdg_popup` grab entry stored in [`ShellFocusArbiter::popup_grab_stack`].
@@ -197,6 +197,8 @@ impl LeafState {
         }
 
         pointer_constraints::sync_pointer_constraint(self);
+        shortcuts_inhibit::sync_shortcuts_inhibitor(self);
+        foreign_toplevel::sync_foreign_toplevels(self);
     }
 
     /// Notify `ext_idle_notifier_v1` listeners that user input activity occurred on the seat.
