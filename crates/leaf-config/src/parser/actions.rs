@@ -132,6 +132,8 @@ fn parse_zero_arg_action(name: &str) -> Option<ShellAction> {
         "resize-exit" => ShellAction::Core(CoreAction::ResizeExit),
         "latch-normal" => ShellAction::LatchNormal,
         "step-back-mode" => ShellAction::StepBackMode,
+        "scratchpad-move" => ShellAction::Core(CoreAction::ScratchpadMove { target: None }),
+        "scratchpad-toggle" => ShellAction::Core(CoreAction::ScratchpadToggle),
         _ => return None,
     };
     Some(action)
@@ -544,6 +546,40 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                         "invalid XKB layout target",
                         entry.span(),
                         "expected \"next\", \"prev\", or a non-negative 0-based layout index (e.g. 0, 1)",
+                    );
+                    None
+                }
+            }
+        }
+        "scratchpad-show" => {
+            let pos = positional_entries(node, ctx);
+            match pos.as_slice() {
+                [] => Some(ShellAction::Core(CoreAction::ScratchpadShow {
+                    index: None,
+                })),
+                [entry] => match entry
+                    .value()
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    Some(index) => Some(ShellAction::Core(CoreAction::ScratchpadShow {
+                        index: Some(index),
+                    })),
+                    None => {
+                        ctx.error_with_help(
+                            "invalid scratchpad-show index",
+                            "expected non-negative integer index",
+                            entry.span(),
+                            "pass a 0-based scratchpad index (e.g. 0, 1) or omit the argument",
+                        );
+                        None
+                    }
+                },
+                _ => {
+                    ctx.error(
+                        "`scratchpad-show` expects at most 1 optional index argument",
+                        "too many arguments",
+                        node.span(),
                     );
                     None
                 }

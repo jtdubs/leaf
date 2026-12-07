@@ -2,11 +2,11 @@
 //! monitor hotplug, 0-monitor fallback, ad-hoc workspace GC, rules, and layout edge cases.
 
 use leaf_core::{
-    AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, Direction, DropPlacement,
-    Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection, MIN_RATIO,
-    NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
-    SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle, WindowMeta, WindowRule,
-    WindowType, compute_layout,
+    AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, CoreIpcEvent, Direction,
+    DropPlacement, Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection,
+    MIN_RATIO, NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, RuleAction,
+    RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle,
+    WindowMeta, WindowRule, WindowType, compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -110,8 +110,8 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
             target: None,
         })
         .unwrap();
-    assert_eq!(state.windows[w1].workspace, ws_id);
-    assert_eq!(state.windows[w2].workspace, ws_id);
+    assert_eq!(state.windows[w1].workspace, Some(ws_id));
+    assert_eq!(state.windows[w2].workspace, Some(ws_id));
     assert!(!state.windows[w2].floating);
     assert_eq!(state.workspaces[ws_id].fullscreen, None);
 
@@ -262,10 +262,7 @@ fn monitor_hotplug_bijection_swap_and_zero_monitor_fallback() {
     // 0-monitor fallback: map a window before any monitor connects.
     let w0 = map_active_window(&mut state, "headless-app");
     assert_eq!(state.focused_monitor, None);
-    assert_eq!(
-        state.windows[w0].workspace,
-        state.workspace_by_name("1").unwrap()
-    );
+    assert_eq!(state.windows[w0].workspace, state.workspace_by_name("1"));
     state.check_invariants().unwrap();
 
     // Configure workspace "2" preferred_output = "eDP-1".
@@ -951,5 +948,266 @@ fn layout_generation_is_monotonic_across_all_layout_affecting_transitions() {
 
     // Verify monitor layout matches fresh compute_layout.
     assert!(compute_layout(&state, mid).is_some());
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn scratchpad_move_toggle_cycle_fullscreen_exit_and_adhoc_ws_pruning() {
+    let mut state = State::new(CoreConfig::default());
+    state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1040),
+    );
+
+    // Create two windows on ad-hoc workspace "scratch-src".
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "scratch-src".to_string(),
+        })
+        .unwrap();
+    let w1 = map_active_window(&mut state, "term-1");
+    let w2 = map_active_window(&mut state, "term-2");
+
+    // Fullscreen w2, then move it to scratchpad -> exits fullscreen and hides in scratchpad.
+    state
+        .apply(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let src_ws = state.workspace_by_name("scratch-src").unwrap();
+    assert_eq!(state.workspaces[src_ws].fullscreen, Some(w2));
+
+    let eff = state
+        .apply(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    assert_eq!(state.workspaces[src_ws].fullscreen, None);
+    assert_eq!(state.windows[w2].workspace, None);
+    assert!(state.windows[w2].scratchpad_tagged);
+    assert_eq!(state.scratchpad, vec![w2]);
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            fullscreen: false,
+            activated: false,
+            ..
+        } if *id == w2
+    )));
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // Move w1 into scratchpad as well -> ad-hoc workspace "scratch-src" is now empty.
+    state
+        .apply(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    assert_eq!(state.scratchpad, vec![w2, w1]);
+    assert_eq!(state.windows[w1].workspace, None);
+    assert_eq!(state.derived_focused_window(), None);
+
+    // Switch away to workspace "1" -> empty ad-hoc workspace "scratch-src" is pruned cleanly
+    // while both windows remain in scratchpad with workspace == None (no dangling WorkspaceId!).
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    assert!(state.workspace_by_name("scratch-src").is_none());
+    assert_eq!(state.scratchpad, vec![w2, w1]);
+    state.check_invariants().unwrap();
+
+    // ScratchpadToggle shows w2 (FIFO front) onto workspace "1" as centered floating and focused.
+    let ws1 = state.workspace_by_name("1").unwrap();
+    state.apply(CoreAction::ScratchpadToggle).unwrap();
+    assert_eq!(state.windows[w2].workspace, Some(ws1));
+    assert!(state.windows[w2].floating);
+    assert!(state.windows[w2].scratchpad_tagged);
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    assert_eq!(state.scratchpad, vec![w1]);
+    // Centered within workarea (1920x1040).
+    let r = state.windows[w2].floating_rect;
+    assert!(r.x >= 0 && r.y >= 0 && r.x + r.width <= 1920 && r.y + r.height <= 1040);
+
+    // ScratchpadToggle while w2 is focused hides w2 to the back of scratchpad -> [w1, w2].
+    state.apply(CoreAction::ScratchpadToggle).unwrap();
+    assert_eq!(state.windows[w2].workspace, None);
+    assert_eq!(state.scratchpad, vec![w1, w2]);
+
+    // Next ScratchpadToggle cycles to w1!
+    state.apply(CoreAction::ScratchpadToggle).unwrap();
+    assert_eq!(state.windows[w1].workspace, Some(ws1));
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert_eq!(state.scratchpad, vec![w2]);
+
+    // ScratchpadShow with explicit index 0 pops w2 onto ws1 as well.
+    state
+        .apply(CoreAction::ScratchpadShow { index: Some(0) })
+        .unwrap();
+    assert_eq!(state.windows[w2].workspace, Some(ws1));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    assert!(state.scratchpad.is_empty());
+
+    // Move w2 back to scratchpad and unmap it while hidden -> cleanly removed without corrupting focus.
+    state
+        .apply(CoreAction::ScratchpadMove {
+            target: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    assert_eq!(state.scratchpad, vec![w2]);
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    state.apply_event(CoreEvent::WindowUnmapped { window_id: w2 });
+    assert!(!state.windows.contains_key(w2));
+    assert!(state.scratchpad.is_empty());
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn scratchpad_window_rule_starts_hidden_in_drawer_and_toggles_cleanly() {
+    let mut state = State::new(CoreConfig::default());
+    state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let main_win = map_active_window(&mut state, "editor");
+
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: CoreConfig::default(),
+        static_rules: vec![WindowRule {
+            matcher: RuleMatcher {
+                app_id: Some("^dropdown-term$".to_string()),
+                ..Default::default()
+            },
+            action: RuleAction {
+                scratchpad: Some(true),
+                ..Default::default()
+            },
+            one_shot: false,
+        }],
+    });
+
+    let (sp_win, pending_eff) = state.on_window_pending(WindowMeta {
+        app_id: Some("dropdown-term".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(state.windows[sp_win].workspace, None);
+    assert!(state.windows[sp_win].scratchpad_tagged);
+    assert_eq!(state.scratchpad, vec![sp_win]);
+    assert!(pending_eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            tiled: false,
+            activated: false,
+            ..
+        } if *id == sp_win
+    )));
+
+    // First buffer commit activates the window while keeping it hidden in scratchpad.
+    state.apply_event(CoreEvent::WindowActivated { window_id: sp_win });
+    assert!(state.windows[sp_win].is_active());
+    assert_eq!(state.windows[sp_win].workspace, None);
+    assert_eq!(state.derived_focused_window(), Some(main_win));
+
+    // Toggling scratchpad brings it onto workspace "1" and focuses it.
+    state.apply(CoreAction::ScratchpadToggle).unwrap();
+    assert_eq!(
+        state.windows[sp_win].workspace,
+        state.workspace_by_name("1")
+    );
+    assert_eq!(state.derived_focused_window(), Some(sp_win));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn urgency_hints_ignore_focused_window_and_autoclear_on_focus_and_workspace_switch() {
+    let mut state = State::new(CoreConfig::default());
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let ws1 = state.workspace_by_name("1").unwrap();
+    let w1 = map_active_window(&mut state, "app-1");
+    let w2 = map_active_window(&mut state, "app-2");
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Marking the currently focused window urgent is a strict no-op.
+    let eff = state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: w2,
+        urgent: true,
+    });
+    assert!(eff.is_empty());
+    assert!(!state.windows[w2].urgent);
+    assert!(!state.workspace_has_urgent(ws1));
+
+    // Marking unfocused window w1 urgent sets urgent, updates workspace_has_urgent, and emits events.
+    let eff = state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: w1,
+        urgent: true,
+    });
+    assert!(state.windows[w1].urgent);
+    assert!(state.workspace_has_urgent(ws1));
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: w1
+        }))
+    );
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: ws1
+        }))
+    );
+    assert!(eff.contains(&Effect::RequestRedraw { monitor_id: mid }));
+
+    // Focusing w1 via PointerFocusWindow auto-clears urgency and emits WindowChanged + WorkspaceChanged + RequestRedraw.
+    let eff = state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert!(!state.windows[w1].urgent);
+    assert!(!state.workspace_has_urgent(ws1));
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: w1
+        }))
+    );
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: ws1
+        }))
+    );
+    assert!(eff.contains(&Effect::RequestRedraw { monitor_id: mid }));
+
+    // Switch to workspace "2", mark w1 on unviewed ws1 urgent, then switch back to "1".
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let _w3 = map_active_window(&mut state, "app-3");
+    let eff = state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: w1,
+        urgent: true,
+    });
+    assert!(state.windows[w1].urgent);
+    assert!(state.workspace_has_urgent(ws1));
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: ws1
+        }))
+    );
+
+    // Switching back to "1" derives focus on w1 and auto-clears urgency.
+    let eff = state
+        .apply(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert!(!state.windows[w1].urgent);
+    assert!(!state.workspace_has_urgent(ws1));
+    assert!(
+        eff.contains(&Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: w1
+        }))
+    );
     state.check_invariants().unwrap();
 }

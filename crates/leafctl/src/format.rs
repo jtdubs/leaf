@@ -115,6 +115,9 @@ fn format_workspaces(workspaces: &[WorkspaceSnapshot]) -> String {
         if ws.persistent {
             out.push_str(" [persistent]");
         }
+        if ws.urgent {
+            out.push_str(" [urgent]");
+        }
         if let Some(pref) = &ws.preferred_output {
             let _ = write!(out, " preferred={pref}");
         }
@@ -136,14 +139,20 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
         }
         let marker = if win.focused { '*' } else { ' ' };
         let layer = if win.floating { "floating" } else { "tiled" };
+        let ws_name = win.workspace_name.as_deref().unwrap_or("scratchpad");
         let app_id = win.meta.app_id.as_deref().unwrap_or("-");
         let title = win.meta.title.as_deref().unwrap_or("");
         let _ = write!(
             out,
-            "{marker} id={} ws={} [{layer}]",
+            "{marker} id={} ws={ws_name} [{layer}]",
             win.id.to_ffi(),
-            win.workspace_name,
         );
+        if win.in_scratchpad {
+            out.push_str(" [scratchpad]");
+        }
+        if win.urgent {
+            out.push_str(" [urgent]");
+        }
         if win.fullscreen {
             out.push_str(" [fullscreen]");
         }
@@ -434,6 +443,9 @@ fn format_rule(rule: &WindowRule) -> String {
     if let Some(v) = rule.action.focus {
         action_parts.push(format!("focus={v}"));
     }
+    if let Some(v) = rule.action.scratchpad {
+        action_parts.push(format!("scratchpad={v}"));
+    }
     if let Some(ws) = &rule.action.workspace {
         action_parts.push(format!("workspace={ws}"));
     }
@@ -516,6 +528,7 @@ mod tests {
             Query::Windows {
                 workspace: None,
                 floating_only: false,
+                scratchpad_only: false,
             },
             Query::Tree { workspace: None },
             Query::Focused,

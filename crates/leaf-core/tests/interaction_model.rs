@@ -315,11 +315,8 @@ fn swap_with_mark_mru_tab_and_cross_workspace() {
     assert_eq!(state.derived_focused_window(), Some(e));
     state.apply(CoreAction::SwapWithMark).unwrap();
     assert_eq!(state.mark, None);
-    assert_eq!(
-        state.windows[b].workspace,
-        state.workspace_by_name("2").unwrap()
-    );
-    assert_eq!(state.windows[e].workspace, ws1);
+    assert_eq!(state.windows[b].workspace, state.workspace_by_name("2"));
+    assert_eq!(state.windows[e].workspace, Some(ws1));
 }
 
 #[test]

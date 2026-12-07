@@ -279,7 +279,9 @@ pub(super) fn try_start_mod_drag(
     };
     let is_floating = win.floating;
     let start_floating_rect = win.floating_rect;
-    let ws_id = win.workspace;
+    let Some(ws_id) = win.workspace else {
+        return false;
+    };
 
     if is_floating {
         if button == BTN_LEFT {

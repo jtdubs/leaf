@@ -882,7 +882,9 @@ impl LeafState {
         let Some(win) = self.core.windows.get(wid) else {
             return;
         };
-        let ws_id = win.workspace;
+        let Some(ws_id) = win.workspace else {
+            return;
+        };
         let Some(mid) = self.core.monitor_for_workspace(ws_id) else {
             return;
         };

@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use leaf_core::{CoreAction, CoreConfig, CoreEvent, Direction, Rect, Size, State, WindowMeta};
+use leaf_core::{
+    CoreAction, CoreConfig, CoreEvent, Direction, NodeSelector, Rect, Size, State, WindowMeta,
+};
 use leaf_ipc::{
-    EventKind, IpcEvent, Request, Response, ResponseData, ShellAction, decode_line, encode_line,
-    execute_query,
+    EventKind, IpcEvent, Query, Request, Response, ResponseData, ShellAction, decode_line,
+    encode_line, execute_query,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -969,5 +971,100 @@ fn validate_succeeds_on_contrib_default_config() {
         output.status.success(),
         "contrib/config.kdl failed validation: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn scratchpad_subcommands_and_urgency_query_formatting() {
+    let dir = temp_dir("scratchpad-urgency");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let mut state = populated_state();
+    let all_ids: Vec<_> = state.windows.keys().collect();
+    let focused = state.derived_focused_window().unwrap();
+    let other = all_ids.into_iter().find(|&id| id != focused).unwrap();
+    // Mark `other` urgent, and move `focused` to scratchpad? Wait: if we move `focused`, `other` gets focus.
+    // Instead, add a 3rd window so `focused` is window 3, `other` stays unfocused & urgent, and window 1 goes to scratchpad.
+    let (w3, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("notes".to_string()),
+        title: Some("Notes".to_string()),
+        ..Default::default()
+    });
+    state
+        .apply(CoreEvent::WindowActivated { window_id: w3 })
+        .unwrap();
+    state
+        .apply(CoreAction::ScratchpadMove {
+            target: Some(NodeSelector::Window(focused)),
+        })
+        .unwrap();
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: other,
+        urgent: true,
+    });
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, state, 7);
+
+    // 1. leafctl query windows --scratchpad (human)
+    let out = run_leafctl_with_socket(&socket, &["query", "windows", "--scratchpad"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ws=scratchpad"), "stdout: {stdout}");
+    assert!(stdout.contains("[scratchpad]"), "stdout: {stdout}");
+
+    // 2. leafctl query windows (shows [urgent] on urgent window)
+    let out = run_leafctl_with_socket(&socket, &["query", "windows"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[urgent]"), "stdout: {stdout}");
+
+    // 3. leafctl query workspaces (shows [urgent] on workspace with urgent window)
+    let out = run_leafctl_with_socket(&socket, &["query", "workspaces"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[urgent]"), "stdout: {stdout}");
+
+    // 4. leafctl scratchpad move / toggle / show / show --index 1
+    let out = run_leafctl_with_socket(&socket, &["scratchpad", "move"]);
+    assert!(out.status.success());
+    let out = run_leafctl_with_socket(&socket, &["scratchpad", "toggle"]);
+    assert!(out.status.success());
+    let out = run_leafctl_with_socket(&socket, &["scratchpad", "show"]);
+    assert!(out.status.success());
+    let out = run_leafctl_with_socket(&socket, &["scratchpad", "show", "--index", "1"]);
+    assert!(out.status.success());
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        reqs[0],
+        Request::Query(Query::Windows {
+            workspace: None,
+            floating_only: false,
+            scratchpad_only: true,
+        })
+    );
+    assert_eq!(
+        reqs[3],
+        Request::Action(ShellAction::Core(CoreAction::ScratchpadMove {
+            target: None
+        }))
+    );
+    assert_eq!(
+        reqs[4],
+        Request::Action(ShellAction::Core(CoreAction::ScratchpadToggle))
+    );
+    assert_eq!(
+        reqs[5],
+        Request::Action(ShellAction::Core(CoreAction::ScratchpadShow {
+            index: None
+        }))
+    );
+    assert_eq!(
+        reqs[6],
+        Request::Action(ShellAction::Core(CoreAction::ScratchpadShow {
+            index: Some(1)
+        }))
     );
 }

@@ -159,7 +159,7 @@ fn x11_window_rules_match_instance_role_and_is_xwayland() {
     });
     let (dialog_id, _) = core.on_window_pending(dialog_meta);
     assert!(core.windows[dialog_id].floating);
-    let dialog_ws = core.windows[dialog_id].workspace;
+    let dialog_ws = core.windows[dialog_id].workspace.unwrap();
     assert_eq!(core.workspaces[dialog_ws].name, "2");
 
     let steam_meta = build_x11_window_meta(&X11MetaInput {
@@ -174,7 +174,7 @@ fn x11_window_rules_match_instance_role_and_is_xwayland() {
     });
     let (steam_id, _) = core.on_window_pending(steam_meta);
     assert!(!core.windows[steam_id].floating);
-    let steam_ws = core.windows[steam_id].workspace;
+    let steam_ws = core.windows[steam_id].workspace.unwrap();
     assert_eq!(core.workspaces[steam_ws].name, "5");
 }
 

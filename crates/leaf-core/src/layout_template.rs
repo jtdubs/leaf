@@ -732,10 +732,10 @@ mod tests {
         assert!(fresh.one_shot_rules().is_empty());
 
         let ws2 = fresh.workspace_by_name("2").unwrap();
-        assert_eq!(fresh.windows[nw1].workspace, ws2);
-        assert_eq!(fresh.windows[nw2].workspace, ws2);
-        assert_eq!(fresh.windows[nw3].workspace, ws2);
-        assert_eq!(fresh.windows[nw4].workspace, ws2);
+        assert_eq!(fresh.windows[nw1].workspace, Some(ws2));
+        assert_eq!(fresh.windows[nw2].workspace, Some(ws2));
+        assert_eq!(fresh.windows[nw3].workspace, Some(ws2));
+        assert_eq!(fresh.windows[nw4].workspace, Some(ws2));
         assert!(fresh.windows[nw4].floating);
         assert_eq!(
             fresh.windows[nw4].floating_rect,

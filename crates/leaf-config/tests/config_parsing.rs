@@ -1216,3 +1216,74 @@ fn rejects_invalid_libinput_and_switch_xkb_layout_values() {
             .any(|m| m.contains("`switch-xkb-layout` expects a single target"))
     );
 }
+
+#[test]
+fn parses_scratchpad_actions_window_rule_and_urgent_border() {
+    let default_cfg = parse_and_validate("<default>", "").unwrap();
+    assert_eq!(
+        default_cfg.theme.urgent_border,
+        Color::from_rgba(0xBF, 0x61, 0x6A, 0xFF)
+    );
+
+    let kdl = r##"
+        theme {
+            urgent-border "#FF5555"
+        }
+        window-rule {
+            match app-id="^dropdown$"
+            scratchpad #true
+        }
+        binds {
+            Mod4+Shift+minus { scratchpad-move }
+            Mod4+minus { scratchpad-toggle }
+            Mod4+Control+minus { scratchpad-show }
+            Mod4+Alt+1 { scratchpad-show 1 }
+        }
+    "##;
+
+    let cfg = parse_and_validate("<test>", kdl).unwrap();
+    assert_eq!(
+        cfg.theme.urgent_border,
+        Color::from_rgba(0xFF, 0x55, 0x55, 0xFF)
+    );
+    assert_eq!(cfg.window_rules.len(), 1);
+    assert_eq!(cfg.window_rules[0].action.scratchpad, Some(true));
+
+    let binds = &cfg.modes["default"].binds;
+    assert_eq!(binds.len(), 4);
+    assert_eq!(
+        binds[0].action,
+        ShellAction::Core(CoreAction::ScratchpadMove { target: None })
+    );
+    assert_eq!(
+        binds[1].action,
+        ShellAction::Core(CoreAction::ScratchpadToggle)
+    );
+    assert_eq!(
+        binds[2].action,
+        ShellAction::Core(CoreAction::ScratchpadShow { index: None })
+    );
+    assert_eq!(
+        binds[3].action,
+        ShellAction::Core(CoreAction::ScratchpadShow { index: Some(1) })
+    );
+
+    let err_msgs = expect_validation_errors(
+        r#"
+        binds {
+            Mod4+a { scratchpad-show -1 }
+            Mod4+b { scratchpad-show 0 1 }
+        }
+        "#,
+    );
+    assert!(
+        err_msgs
+            .iter()
+            .any(|m| m.contains("invalid scratchpad-show index"))
+    );
+    assert!(
+        err_msgs
+            .iter()
+            .any(|m| m.contains("`scratchpad-show` expects at most 1 optional index argument"))
+    );
+}

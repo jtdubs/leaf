@@ -11,7 +11,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 1: Scratchpad & Urgency Hints — Pure Core, IPC, Config & CLI**
+- [x] **Batch 1: Scratchpad & Urgency Hints — Pure Core, IPC, Config & CLI**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/window.rs`, `state.rs`, `action.rs`, `effect.rs`, `layers.rs`, `invariants.rs`, `rules.rs`, `focus.rs`
     - `crates/leaf-ipc/src/protocol.rs`, `snapshot.rs`

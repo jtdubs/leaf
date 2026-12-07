@@ -130,11 +130,15 @@ fn collect_toplevel_snapshots(state: &LeafState) -> HashMap<WindowId, ToplevelSn
         if !win.is_active() || !state.mapped_windows.contains_key(&win_id) {
             continue;
         }
-        let ws = state.core.workspaces.get(win.workspace);
+        let ws = win
+            .workspace
+            .and_then(|ws_id| state.core.workspaces.get(ws_id));
         let fullscreen = ws.is_some_and(|w| w.fullscreen == Some(win_id));
         let maximized =
             !fullscreen && !win.floating && ws.is_some_and(|w| w.layout == LayoutMode::Monocle);
-        let output = state.core.monitor_for_workspace(win.workspace);
+        let output = win
+            .workspace
+            .and_then(|ws_id| state.core.monitor_for_workspace(ws_id));
         snapshots.insert(
             win_id,
             ToplevelSnapshot {
@@ -451,7 +455,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                     .windows
                     .get(win_id)
                     .filter(|w| w.is_active())
-                    .map(|w| w.workspace)
+                    .and_then(|w| w.workspace)
                 else {
                     return;
                 };
@@ -493,7 +497,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                     .windows
                     .get(win_id)
                     .filter(|w| w.is_active())
-                    .map(|w| w.workspace)
+                    .and_then(|w| w.workspace)
                 else {
                     return;
                 };
@@ -523,7 +527,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                     .core
                     .windows
                     .get(win_id)
-                    .and_then(|w| state.core.workspaces.get(w.workspace))
+                    .and_then(|w| w.workspace)
+                    .and_then(|ws| state.core.workspaces.get(ws))
                     .is_some_and(|ws| ws.fullscreen == Some(win_id));
                 if !already_fs {
                     let _ = state.apply_core_action(CoreAction::ToggleFullscreen {
@@ -543,7 +548,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                     .windows
                     .get(win_id)
                     .filter(|w| w.is_active())
-                    .and_then(|w| state.core.workspaces.get(w.workspace))
+                    .and_then(|w| w.workspace)
+                    .and_then(|ws| state.core.workspaces.get(ws))
                     .is_some_and(|ws| ws.fullscreen == Some(win_id));
                 if is_fs {
                     let _ = state.apply_core_action(CoreAction::ToggleFullscreen {

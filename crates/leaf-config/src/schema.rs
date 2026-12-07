@@ -236,6 +236,8 @@ pub struct ThemeConfig {
     /// Visible border color for unfocused windows and receptacles while in any interaction mode
     /// (`layout`, `visual`, `resize`).
     pub mode_unfocused_border: Color,
+    /// Border color for unfocused windows with an active urgency hint.
+    pub urgent_border: Color,
 }
 
 impl Default for ThemeConfig {
@@ -252,6 +254,7 @@ impl Default for ThemeConfig {
             mode_visual_border: Color::from_rgba(0xB4, 0x8E, 0xAD, 0xFF),
             mode_resize_border: Color::from_rgba(0xD0, 0x87, 0x70, 0xFF),
             mode_unfocused_border: Color::from_rgba(0x4C, 0x56, 0x6A, 0xFF),
+            urgent_border: Color::from_rgba(0xBF, 0x61, 0x6A, 0xFF),
         }
     }
 }

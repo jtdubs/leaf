@@ -155,7 +155,8 @@ impl LeafState {
             .core
             .windows
             .get(id)
-            .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+            .and_then(|w| w.workspace)
+            .and_then(|ws| self.core.monitor_for_workspace(ws));
         let bounds = host_monitor
             .and_then(|mid| self.core.monitors.get(mid))
             .map(|m| m.workarea.clamp_min_one());

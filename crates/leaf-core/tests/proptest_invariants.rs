@@ -128,6 +128,7 @@ enum Op {
     AddOneShotRule {
         floating: Option<bool>,
         focus: Option<bool>,
+        scratchpad: Option<bool>,
         ws_idx: Option<u8>,
         target_receptacle_idx: Option<usize>,
     },
@@ -155,6 +156,17 @@ enum Op {
         y: i32,
         w: i32,
         h: i32,
+    },
+    ScratchpadMove {
+        target: TargetChoice,
+    },
+    ScratchpadToggle,
+    ScratchpadShow {
+        index: Option<usize>,
+    },
+    WindowUrgencyChanged {
+        idx: usize,
+        urgent: bool,
     },
 }
 
@@ -261,8 +273,22 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (0u8..6, arb_target_choice()).prop_map(|(name_idx, target)| Op::MoveToWorkspace { name_idx, target }),
         2 => arb_layout_selection().prop_map(Op::SetLayout),
         2 => (0u8..6).prop_map(|idx| Op::FocusMonitor { idx }),
-        2 => (option::of(any::<bool>()), option::of(any::<bool>()), option::of(0u8..5), option::of(0usize..16))
-            .prop_map(|(floating, focus, ws_idx, target_receptacle_idx)| Op::AddOneShotRule { floating, focus, ws_idx, target_receptacle_idx }),
+        2 => (
+            option::of(any::<bool>()),
+            option::of(any::<bool>()),
+            option::of(any::<bool>()),
+            option::of(0u8..5),
+            option::of(0usize..16),
+        )
+            .prop_map(|(floating, focus, scratchpad, ws_idx, target_receptacle_idx)| {
+                Op::AddOneShotRule {
+                    floating,
+                    focus,
+                    scratchpad,
+                    ws_idx,
+                    target_receptacle_idx,
+                }
+            }),
         1 => Just(Op::ClearOneShotRules),
         1 => Just(Op::ToggleScheme),
         3 => Just(Op::ToggleMark),
@@ -281,6 +307,10 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => Just(Op::ResizeExit),
         2 => (0i32..1600, 0i32..900, 10i32..800, 10i32..600)
             .prop_map(|(x, y, w, h)| Op::SelectMarquee { x, y, w, h }),
+        3 => arb_target_choice().prop_map(|target| Op::ScratchpadMove { target }),
+        3 => Just(Op::ScratchpadToggle),
+        2 => option::of(0usize..6).prop_map(|index| Op::ScratchpadShow { index }),
+        4 => (0usize..12, any::<bool>()).prop_map(|(idx, urgent)| Op::WindowUrgencyChanged { idx, urgent }),
     ]
 }
 
@@ -553,6 +583,7 @@ fn apply_op(state: &mut State, op: Op) {
         Op::AddOneShotRule {
             floating,
             focus,
+            scratchpad,
             ws_idx,
             target_receptacle_idx,
         } => {
@@ -576,6 +607,7 @@ fn apply_op(state: &mut State, op: Op) {
                     action: RuleAction {
                         floating,
                         focus,
+                        scratchpad,
                         workspace: ws_idx.map(ws_name),
                         target_receptacle,
                         ..Default::default()
@@ -649,6 +681,26 @@ fn apply_op(state: &mut State, op: Op) {
                 && let Some(target) = state.select_marquee(mid, Rect::new(x, y, w, h))
             {
                 let _ = state.apply_action(CoreAction::SetFocusTarget { target });
+            }
+        }
+        Op::ScratchpadMove { target } => {
+            let _ = state.apply_action(CoreAction::ScratchpadMove {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
+        }
+        Op::ScratchpadToggle => {
+            let _ = state.apply_action(CoreAction::ScratchpadToggle);
+        }
+        Op::ScratchpadShow { index } => {
+            let _ = state.apply_action(CoreAction::ScratchpadShow { index });
+        }
+        Op::WindowUrgencyChanged { idx, urgent } => {
+            if !window_ids.is_empty() {
+                let wid = window_ids[idx % window_ids.len()];
+                state.apply_event(CoreEvent::WindowUrgencyChanged {
+                    window_id: wid,
+                    urgent,
+                });
             }
         }
     }

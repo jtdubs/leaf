@@ -367,7 +367,8 @@ impl XWaylandShellHandler for LeafState {
                 .core
                 .windows
                 .get(win_id)
-                .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+                .and_then(|w| w.workspace)
+                .and_then(|ws| self.core.monitor_for_workspace(ws));
             self.sync_surface_output(&wl_surface, host_monitor);
             self.reevaluate_focus();
 
@@ -439,7 +440,8 @@ impl XwmHandler for LeafState {
                 .core
                 .windows
                 .get(win_id)
-                .and_then(|w| self.core.workspaces.get(w.workspace))
+                .and_then(|w| w.workspace)
+                .and_then(|ws| self.core.workspaces.get(ws))
                 .is_some_and(|ws| ws.fullscreen == Some(win_id));
             if !already_fs {
                 let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
@@ -525,7 +527,8 @@ impl XwmHandler for LeafState {
                     .core
                     .windows
                     .get(win_id)
-                    .and_then(|win| self.core.monitor_for_workspace(win.workspace))
+                    .and_then(|win| win.workspace)
+                    .and_then(|ws| self.core.monitor_for_workspace(ws))
                     .and_then(|mid| self.core.monitors.get(mid))
                     .map(|m| m.workarea);
                 let border = self.core.config.border_width.max(0);
@@ -658,7 +661,8 @@ impl XwmHandler for LeafState {
             .core
             .windows
             .get(win_id)
-            .and_then(|w| self.core.workspaces.get(w.workspace))
+            .and_then(|w| w.workspace)
+            .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
         if !already_fs {
             let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
@@ -675,7 +679,8 @@ impl XwmHandler for LeafState {
             .core
             .windows
             .get(win_id)
-            .and_then(|w| self.core.workspaces.get(w.workspace))
+            .and_then(|w| w.workspace)
+            .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
         if is_fs {
             let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
@@ -900,7 +905,7 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
         return false;
     };
 
-    let Some(ws_id) = state.core.windows.get(win_id).map(|w| w.workspace) else {
+    let Some(ws_id) = state.core.windows.get(win_id).and_then(|w| w.workspace) else {
         return false;
     };
 
@@ -1076,7 +1081,14 @@ mod tests {
         comp.state_mut().session_lock = SessionLockState::Unlocked;
         assert!(activate_x11_window_by_xid(comp.state_mut(), xid));
         assert_eq!(comp.state().core.derived_focused_window(), Some(w1));
-        let ws1 = comp.state().core.windows.get(w1).unwrap().workspace;
+        let ws1 = comp
+            .state()
+            .core
+            .windows
+            .get(w1)
+            .unwrap()
+            .workspace
+            .unwrap();
         assert!(
             comp.state().core.monitor_for_workspace(ws1).is_some(),
             "activating X11 window on unviewed workspace must switch to its workspace"

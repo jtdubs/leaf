@@ -31,6 +31,8 @@ pub enum Query {
         workspace: Option<String>,
         #[serde(default)]
         floating_only: bool,
+        #[serde(default)]
+        scratchpad_only: bool,
     },
     Tree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +227,7 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
         Query::Windows {
             workspace,
             floating_only,
+            scratchpad_only,
         } => {
             if let Some(ws_name) = workspace
                 && state.workspace_by_name(ws_name).is_none()
@@ -235,6 +238,7 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
                 state,
                 workspace.as_deref(),
                 *floating_only,
+                *scratchpad_only,
             )))
         }
         Query::Tree { workspace } => match snapshot::snapshot_tree(state, workspace.as_deref()) {

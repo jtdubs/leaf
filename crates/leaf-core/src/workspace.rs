@@ -193,7 +193,7 @@ impl State {
     ) -> Option<(WorkspaceId, WorkspaceId)> {
         let (src_ws, is_floating, is_active) = {
             let win = self.windows.get(win_id)?;
-            (win.workspace, win.floating, win.is_active())
+            (win.workspace?, win.floating, win.is_active())
         };
         let dst_ws = self.get_or_create_workspace(target_ws_name);
         if src_ws == dst_ws {
@@ -209,7 +209,7 @@ impl State {
 
         // Update window's workspace pointer.
         if let Some(win) = self.windows.get_mut(win_id) {
-            win.workspace = dst_ws;
+            win.workspace = Some(dst_ws);
         }
 
         // Insert into destination workspace.

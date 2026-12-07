@@ -32,6 +32,8 @@ pub enum Command {
     Node(NodeArgs),
     /// Manage workspaces and layouts.
     Workspace(WorkspaceArgs),
+    /// Manage the hidden scratchpad drawer.
+    Scratchpad(ScratchpadArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
     /// Manage input devices and XKB keyboard layouts.
@@ -76,6 +78,9 @@ pub enum QueryCommand {
         /// Only include floating windows.
         #[arg(long)]
         floating: bool,
+        /// Only include windows currently hidden in the scratchpad drawer.
+        #[arg(long)]
+        scratchpad: bool,
     },
     /// Inspect the BSP tree of a workspace (defaults to the active workspace).
     Tree {
@@ -215,6 +220,29 @@ pub enum WorkspaceCommand {
 }
 
 #[derive(Debug, Args)]
+pub struct ScratchpadArgs {
+    #[command(subcommand)]
+    pub command: ScratchpadCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScratchpadCommand {
+    /// Move the focused (or explicitly targeted) window into the hidden scratchpad drawer.
+    Move {
+        #[command(flatten)]
+        target: TargetOverride,
+    },
+    /// Hide the focused scratchpad window back into the drawer, or show the next scratchpad window.
+    Toggle,
+    /// Show the next scratchpad window (or the one at `--index`) on the focused workspace.
+    Show {
+        /// Optional 0-based index into the scratchpad drawer.
+        #[arg(long, value_name = "INDEX")]
+        index: Option<usize>,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct MonitorArgs {
     #[command(subcommand)]
     pub command: MonitorCommand,
@@ -293,6 +321,9 @@ pub struct RuleAddArgs {
     /// Fullscreen the matched window.
     #[arg(long)]
     pub fullscreen: bool,
+    /// Start the matched window directly in the hidden scratchpad drawer.
+    #[arg(long)]
+    pub scratchpad: bool,
     /// Control whether the matched window receives focus (`true` or `false`).
     #[arg(long, value_name = "BOOL")]
     pub focus: Option<bool>,
@@ -628,9 +659,11 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
         QueryCommand::Windows {
             workspace,
             floating,
+            scratchpad,
         } => Query::Windows {
             workspace,
             floating_only: floating,
+            scratchpad_only: scratchpad,
         },
         QueryCommand::Tree { workspace } => Query::Tree { workspace },
         QueryCommand::Focused => Query::Focused,
@@ -793,6 +826,19 @@ pub fn request_from_workspace(cmd: WorkspaceCommand) -> Request {
     Request::Action(ShellAction::Core(core))
 }
 
+/// Convert a [`ScratchpadCommand`] into a wire [`Request`].
+#[must_use]
+pub fn request_from_scratchpad(cmd: ScratchpadCommand) -> Request {
+    let core = match cmd {
+        ScratchpadCommand::Move { target } => CoreAction::ScratchpadMove {
+            target: target.to_selector(),
+        },
+        ScratchpadCommand::Toggle => CoreAction::ScratchpadToggle,
+        ScratchpadCommand::Show { index } => CoreAction::ScratchpadShow { index },
+    };
+    Request::Action(ShellAction::Core(core))
+}
+
 /// Convert a [`MonitorCommand`] into a wire [`Request`].
 #[must_use]
 pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
@@ -853,6 +899,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
             workspace: args.workspace,
             focus: args.focus,
             fullscreen: args.fullscreen.then_some(true),
+            scratchpad: args.scratchpad.then_some(true),
             size: args.size,
             floating_rect: None,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),

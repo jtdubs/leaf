@@ -342,7 +342,7 @@ impl LeafState {
                 .mapped_windows
                 .iter()
                 .filter_map(|(&wid, win)| {
-                    let ws = self.core.windows.get(wid)?.workspace;
+                    let ws = self.core.windows.get(wid)?.workspace?;
                     (self.core.monitor_for_workspace(ws) == Some(monitor_id))
                         .then(|| win.wl_surface().map(|s| (wid, s)))
                         .flatten()
@@ -427,7 +427,8 @@ impl LeafState {
                 .core
                 .windows
                 .get(wid)
-                .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+                .and_then(|w| w.workspace)
+                .and_then(|ws| self.core.monitor_for_workspace(ws));
         }
         if let Some(mid) = self.monitor_for_lock_surface(&root) {
             return Some(mid);
@@ -444,7 +445,8 @@ impl LeafState {
                     .core
                     .windows
                     .get(wid)
-                    .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+                    .and_then(|w| w.workspace)
+                    .and_then(|ws| self.core.monitor_for_workspace(ws));
             }
             if let Some(mid) = self.monitor_for_layer_surface(&popup_root) {
                 return Some(mid);

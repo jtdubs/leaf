@@ -152,7 +152,7 @@ impl State {
         for wid in windows {
             let is_active = self.windows.get(wid).is_some_and(|w| w.is_active());
             if let Some(win) = self.windows.get_mut(wid) {
-                win.workspace = to_ws;
+                win.workspace = Some(to_ws);
             }
             if let Some(ws) = self.workspaces.get_mut(from_ws) {
                 ws.focus_history.retain(|&id| id != wid);

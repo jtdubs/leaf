@@ -158,6 +158,16 @@ pub enum CoreAction {
     SetFocusTarget {
         target: FocusTarget,
     },
+    /// Move the target window (or focused window) into the hidden scratchpad drawer.
+    ScratchpadMove {
+        target: Option<NodeSelector>,
+    },
+    /// Hide the focused scratchpad-tagged window back into the scratchpad, or show the next scratchpad window.
+    ScratchpadToggle,
+    /// Show the scratchpad window at `index` (or the next scratchpad window if `None`) on the focused workspace.
+    ScratchpadShow {
+        index: Option<usize>,
+    },
 }
 
 /// Shell-to-core lifecycle and environment events.
@@ -188,6 +198,10 @@ pub enum CoreEvent {
     WindowMetaUpdated {
         window_id: WindowId,
         meta: WindowMeta,
+    },
+    WindowUrgencyChanged {
+        window_id: WindowId,
+        urgent: bool,
     },
     PointerFocusWindow {
         window_id: WindowId,

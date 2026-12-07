@@ -36,6 +36,7 @@ pub struct WorkspaceSnapshot {
     pub tiled_count: usize,
     pub floating_count: usize,
     pub fullscreen: Option<WindowId>,
+    pub urgent: bool,
     pub navigation_depth: Option<usize>,
     pub resize_edge: Option<Direction>,
     pub visual_active: bool,
@@ -45,13 +46,15 @@ pub struct WorkspaceSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowSnapshot {
     pub id: WindowId,
-    pub workspace_id: WorkspaceId,
-    pub workspace_name: String,
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_name: Option<String>,
     pub node_id: Option<NodeId>,
     pub lifecycle: WindowLifecycle,
     pub floating: bool,
     pub fullscreen: bool,
     pub focused: bool,
+    pub urgent: bool,
+    pub in_scratchpad: bool,
     pub rect: Option<Rect>,
     pub meta: WindowMeta,
 }
@@ -206,6 +209,7 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
                 tiled_count,
                 floating_count,
                 fullscreen: ws.fullscreen,
+                urgent: state.workspace_has_urgent(ws_id),
                 navigation_depth: ws.navigation_depth,
                 resize_edge: ws.resize_edge,
                 visual_active: ws.visual_anchor.is_some(),
@@ -214,12 +218,14 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
         .collect()
 }
 
-/// Build a snapshot of managed windows, optionally filtered by workspace name and/or floating status.
+/// Build a snapshot of managed windows, optionally filtered by workspace name, floating status,
+/// and/or scratchpad membership.
 #[must_use]
 pub fn snapshot_windows(
     state: &State,
     workspace: Option<&str>,
     floating_only: bool,
+    scratchpad_only: bool,
 ) -> Vec<WindowSnapshot> {
     let target_ws_id = match workspace {
         Some(name) => match state.workspace_by_name(name) {
@@ -228,6 +234,17 @@ pub fn snapshot_windows(
         },
         None => None,
     };
+
+    if scratchpad_only {
+        if target_ws_id.is_some() {
+            return Vec::new();
+        }
+        return state
+            .scratchpad
+            .iter()
+            .filter_map(|&wid| build_scratchpad_window_snapshot(state, wid))
+            .collect();
+    }
 
     let focused_window = state.derived_focused_window();
     let window_rects = match target_ws_id {
@@ -286,6 +303,15 @@ pub fn snapshot_windows(
             }
         }
     }
+
+    if target_ws_id.is_none() {
+        for &wid in &state.scratchpad {
+            if let Some(snap) = build_scratchpad_window_snapshot(state, wid) {
+                out.push(snap);
+            }
+        }
+    }
+
     out
 }
 
@@ -449,14 +475,34 @@ fn build_window_snapshot(
     let win = state.windows.get(wid)?;
     Some(WindowSnapshot {
         id: wid,
-        workspace_id,
-        workspace_name: workspace_name.to_string(),
+        workspace_id: Some(workspace_id),
+        workspace_name: Some(workspace_name.to_string()),
         node_id,
         lifecycle: win.lifecycle,
         floating: win.floating,
         fullscreen: ws_fullscreen == Some(wid),
         focused: focused_window == Some(wid),
+        urgent: win.urgent,
+        in_scratchpad: false,
         rect: window_rects.get(&wid).copied(),
+        meta: win.meta.clone(),
+    })
+}
+
+fn build_scratchpad_window_snapshot(state: &State, wid: WindowId) -> Option<WindowSnapshot> {
+    let win = state.windows.get(wid)?;
+    Some(WindowSnapshot {
+        id: wid,
+        workspace_id: None,
+        workspace_name: None,
+        node_id: None,
+        lifecycle: win.lifecycle,
+        floating: win.floating,
+        fullscreen: false,
+        focused: false,
+        urgent: win.urgent,
+        in_scratchpad: true,
+        rect: None,
         meta: win.meta.clone(),
     })
 }

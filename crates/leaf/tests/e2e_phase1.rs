@@ -237,6 +237,7 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
         &Request::Query(Query::Windows {
             workspace: None,
             floating_only: false,
+            scratchpad_only: false,
         }),
     );
     match q_win.data {

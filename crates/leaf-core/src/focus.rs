@@ -186,7 +186,7 @@ impl State {
         let Some(win) = self.windows.get(wid) else {
             return false;
         };
-        if win.workspace != ws_id {
+        if win.workspace != Some(ws_id) {
             return false;
         }
         let is_floating = win.floating;
@@ -289,7 +289,7 @@ impl State {
         let mut chosen: Option<FocusTarget> = None;
         for &wid in ws.focus_history.iter().rev() {
             if let Some(win) = self.windows.get(wid)
-                && win.workspace == ws_id
+                && win.workspace == Some(ws_id)
             {
                 if win.floating {
                     if ws.floating.contains(&wid) {

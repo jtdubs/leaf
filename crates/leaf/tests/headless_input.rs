@@ -3049,7 +3049,7 @@ fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and
         client_a.data.toplevel_close_count, 0,
         "Mod4+x must not close client_a while shortcuts are inhibited"
     );
-    let ws_a = comp.state().core.windows[win_a].workspace;
+    let ws_a = comp.state().core.windows[win_a].workspace.unwrap();
     assert_eq!(
         comp.state().core.workspaces[ws_a].fullscreen,
         None,

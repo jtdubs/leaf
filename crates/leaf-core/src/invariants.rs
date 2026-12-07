@@ -82,10 +82,32 @@ impl State {
             }
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum WindowLocation {
+            Workspace { ws_id: WorkspaceId, floating: bool },
+            Scratchpad,
+        }
+
         // Invariant 1 & 2: Canonical N-ary tree validity and window exclusivity.
         let mut visited_nodes = HashSet::new();
-        let mut window_locations: HashMap<WindowId, (WorkspaceId, bool)> = HashMap::new();
+        let mut window_locations: HashMap<WindowId, WindowLocation> = HashMap::new();
         let mut tiled_window_nodes: HashMap<WindowId, NodeId> = HashMap::new();
+
+        for &wid in &self.scratchpad {
+            if !self.windows.contains_key(wid) {
+                return Err(format!(
+                    "Invariant 2 violated: scratchpad references unknown window {wid:?}"
+                ));
+            }
+            if window_locations
+                .insert(wid, WindowLocation::Scratchpad)
+                .is_some()
+            {
+                return Err(format!(
+                    "Invariant 2 violated: duplicate window {wid:?} in scratchpad"
+                ));
+            }
+        }
 
         for (ws_id, ws) in &self.workspaces {
             if let Some(root) = ws.root {
@@ -137,7 +159,16 @@ impl State {
                                     "Invariant 2 violated: leaf {nid:?} references unknown window {wid:?}"
                                 ));
                             }
-                            if window_locations.insert(*wid, (ws_id, false)).is_some() {
+                            if window_locations
+                                .insert(
+                                    *wid,
+                                    WindowLocation::Workspace {
+                                        ws_id,
+                                        floating: false,
+                                    },
+                                )
+                                .is_some()
+                            {
                                 return Err(format!(
                                     "Invariant 2 violated: window {wid:?} appears more than once"
                                 ));
@@ -156,7 +187,16 @@ impl State {
                         "Invariant 2 violated: floating list on {ws_id:?} references unknown window {wid:?}"
                     ));
                 }
-                if window_locations.insert(wid, (ws_id, true)).is_some() {
+                if window_locations
+                    .insert(
+                        wid,
+                        WindowLocation::Workspace {
+                            ws_id,
+                            floating: true,
+                        },
+                    )
+                    .is_some()
+                {
                     return Err(format!(
                         "Invariant 2 violated: window {wid:?} appears more than once"
                     ));
@@ -264,7 +304,7 @@ impl State {
 
             if let Some(fs_wid) = ws.fullscreen {
                 match window_locations.get(&fs_wid) {
-                    Some(&(w_ws, _)) if w_ws == ws_id => {}
+                    Some(&WindowLocation::Workspace { ws_id: w_ws, .. }) if w_ws == ws_id => {}
                     _ => {
                         return Err(format!(
                             "Invariant 6 violated: fullscreen window {fs_wid:?} does not belong to {ws_id:?}"
@@ -281,7 +321,7 @@ impl State {
                     ));
                 }
                 match window_locations.get(&wid) {
-                    Some(&(w_ws, _)) if w_ws == ws_id => {}
+                    Some(&WindowLocation::Workspace { ws_id: w_ws, .. }) if w_ws == ws_id => {}
                     _ => {
                         return Err(format!(
                             "Invariant 6 violated: focus_history window {wid:?} does not belong to {ws_id:?}"
@@ -330,15 +370,46 @@ impl State {
             ));
         }
         for (wid, win) in &self.windows {
-            let &(loc_ws, loc_float) = window_locations
+            let loc = *window_locations
                 .get(&wid)
                 .ok_or_else(|| format!("Invariant 2 violated: window {wid:?} unplaced"))?;
-            if win.workspace != loc_ws || win.floating != loc_float {
+            let in_scratchpad = self.scratchpad.contains(&wid);
+            if win.workspace.is_none() != in_scratchpad {
                 return Err(format!(
-                    "Invariant 2 violated: window {wid:?} metadata (ws={:?}, floating={}) disagrees with placement (ws={loc_ws:?}, floating={loc_float})",
-                    win.workspace, win.floating
+                    "Invariant 2 violated: window {wid:?} workspace.is_none() ({}) != scratchpad.contains ({in_scratchpad})",
+                    win.workspace.is_none()
                 ));
             }
+            match loc {
+                WindowLocation::Workspace {
+                    ws_id: loc_ws,
+                    floating: loc_float,
+                } => {
+                    if win.workspace != Some(loc_ws) || win.floating != loc_float {
+                        return Err(format!(
+                            "Invariant 2 violated: window {wid:?} metadata (ws={:?}, floating={}) disagrees with placement (ws={loc_ws:?}, floating={loc_float})",
+                            win.workspace, win.floating
+                        ));
+                    }
+                }
+                WindowLocation::Scratchpad => {
+                    if win.workspace.is_some() {
+                        return Err(format!(
+                            "Invariant 2 violated: scratchpad window {wid:?} has non-None workspace {:?}",
+                            win.workspace
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Urgency invariant: the derived focused window must never be marked urgent.
+        if let Some(focused_wid) = self.derived_focused_window()
+            && self.windows.get(focused_wid).is_some_and(|w| w.urgent)
+        {
+            return Err(format!(
+                "Urgency invariant violated: derived focused window {focused_wid:?} is marked urgent"
+            ));
         }
 
         // Check O(1) window_nodes reverse index matches every tiled window leaf.

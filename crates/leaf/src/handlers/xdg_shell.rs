@@ -244,7 +244,8 @@ impl XdgShellHandler for LeafState {
             .core
             .windows
             .get(win_id)
-            .and_then(|w| self.core.workspaces.get(w.workspace))
+            .and_then(|w| w.workspace)
+            .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
         if !already_fs {
             let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
@@ -265,7 +266,8 @@ impl XdgShellHandler for LeafState {
             .core
             .windows
             .get(win_id)
-            .and_then(|w| self.core.workspaces.get(w.workspace))
+            .and_then(|w| w.workspace)
+            .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
         if is_fs {
             let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
@@ -493,7 +495,8 @@ pub fn handle_surface_commit(
                     .core
                     .windows
                     .get(win_id)
-                    .and_then(|w| state.core.workspaces.get(w.workspace))
+                    .and_then(|w| w.workspace)
+                    .and_then(|ws| state.core.workspaces.get(ws))
                     .is_some_and(|ws| ws.fullscreen == Some(win_id));
                 if !already_fs
                     && let Ok(fs_effects) = state.core.apply(CoreAction::ToggleFullscreen {

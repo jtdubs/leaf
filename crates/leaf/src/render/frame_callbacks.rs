@@ -70,7 +70,9 @@ pub fn has_occluded_or_unviewed_windows(
         let Some(win) = state.core.windows.get(wid) else {
             continue;
         };
-        let ws_id = win.workspace;
+        let Some(ws_id) = win.workspace else {
+            return true;
+        };
         let active_mon = state
             .core
             .monitors

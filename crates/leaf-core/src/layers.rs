@@ -9,7 +9,7 @@ impl State {
     /// Toggle a concrete window between tiled and floating layers.
     /// Exits fullscreen first if the window was fullscreen.
     pub(crate) fn toggle_window_floating(&mut self, wid: WindowId) -> bool {
-        let Some((ws_id, was_floating, is_active)) = self
+        let Some((Some(ws_id), was_floating, is_active)) = self
             .windows
             .get(wid)
             .map(|w| (w.workspace, w.floating, w.is_active()))
@@ -65,7 +65,7 @@ impl State {
 
     /// Toggle per-workspace fullscreen for a concrete window.
     pub(crate) fn toggle_window_fullscreen(&mut self, wid: WindowId) -> bool {
-        let Some(ws_id) = self.windows.get(wid).map(|w| w.workspace) else {
+        let Some(ws_id) = self.windows.get(wid).and_then(|w| w.workspace) else {
             return false;
         };
         let Some(ws) = self.workspaces.get_mut(ws_id) else {
@@ -159,6 +159,44 @@ impl State {
             .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
         let w = size.width.max(1).min(workarea.width.max(1));
         let h = size.height.max(1).min(workarea.height.max(1));
+        let x = (workarea.width - w).max(0) / 2;
+        let y = (workarea.height - h).max(0) / 2;
+        Rect::new(x, y, w, h)
+    }
+
+    /// Compute a workspace-local floating rect for a scratchpad window shown onto `ws_id`:
+    /// preserves the window's saved floating size (when valid) while clamping and centering
+    /// within the hosting monitor's `workarea`.
+    #[must_use]
+    pub(crate) fn centered_scratchpad_rect_for_workspace(
+        &self,
+        ws_id: WorkspaceId,
+        wid: WindowId,
+    ) -> Rect {
+        let workarea = self
+            .monitor_for_workspace(ws_id)
+            .and_then(|mid| self.monitors.get(mid))
+            .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
+        let (pref_w, pref_h) = self
+            .windows
+            .get(wid)
+            .map(|w| {
+                let r = w.last_floating_rect.unwrap_or(w.floating_rect);
+                if r.width > 1 && r.height > 1 {
+                    (r.width, r.height)
+                } else {
+                    let s = w
+                        .requested_size
+                        .unwrap_or(self.config.default_floating_size);
+                    (s.width, s.height)
+                }
+            })
+            .unwrap_or((
+                self.config.default_floating_size.width,
+                self.config.default_floating_size.height,
+            ));
+        let w = pref_w.max(1).min(workarea.width.max(1));
+        let h = pref_h.max(1).min(workarea.height.max(1));
         let x = (workarea.width - w).max(0) / 2;
         let y = (workarea.height - h).max(0) / 2;
         Rect::new(x, y, w, h)

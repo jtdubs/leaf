@@ -105,7 +105,7 @@ impl XdgActivationHandler for LeafState {
             return;
         };
 
-        let Some(ws_id) = self.core.windows.get(window_id).map(|w| w.workspace) else {
+        let Some(ws_id) = self.core.windows.get(window_id).and_then(|w| w.workspace) else {
             return;
         };
 

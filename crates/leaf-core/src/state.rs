@@ -27,6 +27,8 @@ pub struct State {
     pub windows: SlotMap<WindowId, Window>,
     /// O(1) reverse index from tiled `WindowId` to its `NodeKind::Leaf(LeafContent::Window)` node.
     pub window_nodes: SecondaryMap<WindowId, NodeId>,
+    /// Ordered FIFO drawer of hidden scratchpad windows (`win.workspace == None`).
+    pub scratchpad: Vec<WindowId>,
     pub focused_monitor: Option<MonitorId>,
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
     /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
@@ -61,6 +63,7 @@ impl State {
             nodes: SlotMap::with_key(),
             windows: SlotMap::with_key(),
             window_nodes: SecondaryMap::new(),
+            scratchpad: Vec::new(),
             focused_monitor: None,
             last_workspace_by_output: HashMap::new(),
             mark: None,
@@ -73,6 +76,14 @@ impl State {
         };
         state.create_workspace("1".to_string(), true, None);
         state
+    }
+
+    /// Returns `true` if any non-scratchpad window on `ws_id` currently has `urgent == true`.
+    #[must_use]
+    pub fn workspace_has_urgent(&self, ws_id: WorkspaceId) -> bool {
+        self.windows
+            .values()
+            .any(|w| w.workspace == Some(ws_id) && w.urgent)
     }
 
     /// Monotonic generation counter for viewed-monitor layout invalidation.
@@ -173,6 +184,7 @@ impl State {
         let mid = self.add_monitor(output_name, geometry, workarea);
         let ws_id = self.monitors[mid].active_workspace;
         let mut effects = Vec::new();
+        self.clear_urgency_on_derived_focused(&mut effects);
         self.emit_workspace_configures(ws_id, &mut effects);
         effects.push(Effect::ReevaluateFocus);
         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
@@ -186,7 +198,8 @@ impl State {
     }
 
     /// Stage 1 of the two-stage `xdg_toplevel` lifecycle: register a `Pending` window,
-    /// evaluate window rules once, place it into its target workspace, and emit its initial
+    /// evaluate window rules once, place it into its target workspace (or directly into
+    /// `self.scratchpad` when matched by a `scratchpad #true` rule), and emit its initial
     /// `ConfigureWindow` without stealing focus.
     pub fn on_window_pending(&mut self, meta: WindowMeta) -> (WindowId, Vec<Effect>) {
         let resolved = evaluate_compiled_rules(
@@ -197,6 +210,47 @@ impl State {
             &self.compiled_static_rules,
         );
 
+        let start_in_scratchpad = resolved.scratchpad == Some(true);
+        let focus_on_activate = resolved.focus.unwrap_or(true);
+        let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
+
+        if start_in_scratchpad {
+            let ref_ws = self.active_or_fallback_workspace();
+            let win_id = self.windows.insert_with_key(|id| Window {
+                id,
+                meta,
+                workspace: None,
+                lifecycle: WindowLifecycle::Pending,
+                floating: true,
+                scratchpad_tagged: true,
+                urgent: false,
+                floating_rect: Rect::new(0, 0, 1, 1),
+                last_floating_rect: None,
+                requested_size: resolved.size,
+                focus_on_activate,
+                fullscreen_on_activate: false,
+            });
+            let float_rect = resolved
+                .floating_rect
+                .map(Rect::clamp_min_one)
+                .unwrap_or_else(|| self.default_floating_rect_for_workspace(ref_ws, win_id));
+            if let Some(win) = self.windows.get_mut(win_id) {
+                win.floating_rect = float_rect;
+            }
+            self.scratchpad.push(win_id);
+
+            let effects = vec![Effect::ConfigureWindow {
+                id: win_id,
+                rect: float_rect.clamp_min_one(),
+                tiled: false,
+                fullscreen: false,
+                activated: false,
+            }];
+            self.bump_layout_generation();
+            self.assert_invariants();
+            return (win_id, effects);
+        }
+
         let target_ws = match resolved.workspace {
             Some(ref name) => self.get_or_create_workspace(name),
             None => self.active_or_fallback_workspace(),
@@ -206,15 +260,15 @@ impl State {
             meta.window_type,
             WindowType::Dialog | WindowType::Utility
         ));
-        let focus_on_activate = resolved.focus.unwrap_or(true);
-        let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
 
         let win_id = self.windows.insert_with_key(|id| Window {
             id,
             meta,
-            workspace: target_ws,
+            workspace: Some(target_ws),
             lifecycle: WindowLifecycle::Pending,
             floating: is_floating,
+            scratchpad_tagged: false,
+            urgent: false,
             floating_rect: Rect::new(0, 0, 1, 1),
             last_floating_rect: None,
             requested_size: resolved.size,
@@ -315,11 +369,20 @@ impl State {
                     return effects;
                 }
                 win.lifecycle = WindowLifecycle::Active;
-                let (ws_id, focus_on_activate, fullscreen_on_activate) = (
+                let (ws_opt, focus_on_activate, fullscreen_on_activate) = (
                     win.workspace,
                     win.focus_on_activate,
                     win.fullscreen_on_activate,
                 );
+
+                let Some(ws_id) = ws_opt else {
+                    // Window is hidden in the scratchpad drawer; remain hidden until toggled.
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    self.bump_layout_generation();
+                    return effects;
+                };
 
                 if focus_on_activate {
                     self.focus_window_in_workspace(ws_id, window_id);
@@ -352,28 +415,35 @@ impl State {
                 let Some(win) = self.windows.remove(window_id) else {
                     return effects;
                 };
-                let ws_id = win.workspace;
-                if win.floating {
-                    self.detach_floating_window(ws_id, window_id);
-                } else if let Some(nid) = self.window_node(window_id) {
-                    self.remove_tiled_leaf(ws_id, nid);
-                }
-                self.window_nodes.remove(window_id);
-                self.gc_workspace_if_eligible(ws_id);
-                if self.workspaces.contains_key(ws_id) {
-                    self.emit_workspace_configures(ws_id, &mut effects);
-                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
-                        workspace_id: ws_id,
-                    }));
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if let Some(ws_id) = win.workspace {
+                    if win.floating {
+                        self.detach_floating_window(ws_id, window_id);
+                    } else if let Some(nid) = self.window_node(window_id) {
+                        self.remove_tiled_leaf(ws_id, nid);
                     }
+                    self.window_nodes.remove(window_id);
+                    self.gc_workspace_if_eligible(ws_id);
+                    if self.workspaces.contains_key(ws_id) {
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                            workspace_id: ws_id,
+                        }));
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    effects.push(self.focus_changed_event());
+                } else {
+                    self.scratchpad.retain(|&id| id != window_id);
+                    self.window_nodes.remove(window_id);
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
                 }
-                effects.push(Effect::ReevaluateFocus);
-                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
-                    window_id,
-                }));
-                effects.push(self.focus_changed_event());
             }
             CoreEvent::WindowMetaUpdated { window_id, meta } => {
                 if let Some(win) = self.windows.get_mut(window_id) {
@@ -383,8 +453,38 @@ impl State {
                     }));
                 }
             }
+            CoreEvent::WindowUrgencyChanged { window_id, urgent } => {
+                if urgent && self.derived_focused_window() == Some(window_id) {
+                    return effects;
+                }
+                let Some((ws_opt, prev_urgent)) =
+                    self.windows.get(window_id).map(|w| (w.workspace, w.urgent))
+                else {
+                    return effects;
+                };
+                if prev_urgent == urgent {
+                    return effects;
+                }
+                let was_ws_urgent = ws_opt.is_some_and(|ws_id| self.workspace_has_urgent(ws_id));
+                if let Some(win) = self.windows.get_mut(window_id) {
+                    win.urgent = urgent;
+                }
+                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                    window_id,
+                }));
+                if let Some(ws_id) = ws_opt {
+                    if self.workspace_has_urgent(ws_id) != was_ws_urgent {
+                        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                            workspace_id: ws_id,
+                        }));
+                    }
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
             CoreEvent::PointerFocusWindow { window_id } => {
-                let Some(ws_id) = self.windows.get(window_id).map(|w| w.workspace) else {
+                let Some(ws_id) = self.windows.get(window_id).and_then(|w| w.workspace) else {
                     return effects;
                 };
                 let prev_mon = self.focused_monitor;
@@ -440,6 +540,7 @@ impl State {
                 }
             }
         }
+        self.clear_urgency_on_derived_focused(&mut effects);
         if !effects.is_empty() || is_config_update {
             self.bump_layout_generation();
         }
@@ -661,24 +762,27 @@ impl State {
                 effects.push(self.focus_changed_event());
             }
             CoreAction::MoveFloating { window_id, dx, dy } => {
-                let ws_id = self
+                let ws_opt = self
                     .windows
                     .get(window_id)
                     .map(|w| w.workspace)
                     .ok_or(CoreError::UnknownWindow(window_id))?;
-                if self.move_floating_window(window_id, dx, dy)
+                if let Some(ws_id) = ws_opt
+                    && self.move_floating_window(window_id, dx, dy)
                     && let Some(mid) = self.monitor_for_workspace(ws_id)
                 {
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
                 }
             }
             CoreAction::SetFloatingRect { window_id, rect } => {
-                let ws_id = self
+                let ws_opt = self
                     .windows
                     .get(window_id)
                     .map(|w| w.workspace)
                     .ok_or(CoreError::UnknownWindow(window_id))?;
-                if self.set_floating_rect(window_id, rect) {
+                if let Some(ws_id) = ws_opt
+                    && self.set_floating_rect(window_id, rect)
+                {
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -1030,11 +1134,167 @@ impl State {
                     }
                 }
             }
+            CoreAction::ScratchpadMove { target } => {
+                if let Some((_, wid)) = self.resolve_concrete_window(target)? {
+                    self.move_window_to_scratchpad(wid, &mut effects);
+                }
+            }
+            CoreAction::ScratchpadToggle => {
+                if let Some((_, wid)) = self.resolve_concrete_window(None)?
+                    && self.windows.get(wid).is_some_and(|w| w.scratchpad_tagged)
+                {
+                    self.move_window_to_scratchpad(wid, &mut effects);
+                } else {
+                    self.show_scratchpad_window(0, &mut effects);
+                }
+            }
+            CoreAction::ScratchpadShow { index } => {
+                self.show_scratchpad_window(index.unwrap_or(0), &mut effects);
+            }
         }
+        self.clear_urgency_on_derived_focused(&mut effects);
         if !effects.is_empty() {
             self.bump_layout_generation();
         }
         Ok(effects)
+    }
+
+    /// Detach `wid` from its current workspace and hide it in `self.scratchpad`.
+    fn move_window_to_scratchpad(&mut self, wid: WindowId, effects: &mut Vec<Effect>) {
+        let Some((src_ws, was_floating)) = self
+            .windows
+            .get(wid)
+            .and_then(|w| w.workspace.map(|ws| (ws, w.floating)))
+        else {
+            return;
+        };
+
+        if let Some(ws) = self.workspaces.get_mut(src_ws)
+            && ws.fullscreen == Some(wid)
+        {
+            ws.fullscreen = None;
+        }
+
+        if was_floating {
+            self.detach_floating_window(src_ws, wid);
+        } else if let Some(nid) = self.window_node(wid) {
+            self.remove_tiled_leaf(src_ws, nid);
+        }
+
+        let rect = if let Some(win) = self.windows.get_mut(wid) {
+            if was_floating {
+                win.last_floating_rect = Some(win.floating_rect);
+            }
+            win.workspace = None;
+            win.floating = true;
+            win.scratchpad_tagged = true;
+            win.floating_rect.clamp_min_one()
+        } else {
+            return;
+        };
+
+        self.scratchpad.push(wid);
+        self.gc_workspace_if_eligible(src_ws);
+
+        if self.workspaces.contains_key(src_ws) {
+            self.emit_workspace_configures(src_ws, effects);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                workspace_id: src_ws,
+            }));
+            if let Some(mid) = self.monitor_for_workspace(src_ws) {
+                effects.push(Effect::RequestRedraw { monitor_id: mid });
+            }
+        }
+        effects.push(Effect::ConfigureWindow {
+            id: wid,
+            rect,
+            tiled: false,
+            fullscreen: false,
+            activated: false,
+        });
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: wid,
+        }));
+        effects.push(self.focus_changed_event());
+    }
+
+    /// Pop the scratchpad window at `index` onto the active workspace as a centered floating window
+    /// and focus it.
+    fn show_scratchpad_window(&mut self, index: usize, effects: &mut Vec<Effect>) {
+        if index >= self.scratchpad.len() {
+            return;
+        }
+        let wid = self.scratchpad.remove(index);
+        let ws_id = self.active_or_fallback_workspace();
+        let centered_rect = self.centered_scratchpad_rect_for_workspace(ws_id, wid);
+
+        if let Some(win) = self.windows.get_mut(wid) {
+            win.workspace = Some(ws_id);
+            win.floating = true;
+            win.scratchpad_tagged = true;
+            win.floating_rect = centered_rect;
+        } else {
+            return;
+        }
+
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.floating.push(wid);
+        }
+        self.focus_window_in_workspace(ws_id, wid);
+
+        self.emit_workspace_configures(ws_id, effects);
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: wid,
+        }));
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: ws_id,
+        }));
+        effects.push(self.focus_changed_event());
+        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+            effects.push(Effect::RequestRedraw { monitor_id: mid });
+        }
+    }
+
+    /// Auto-clear urgency on the currently derived focused window, emitting `WindowChanged`,
+    /// `WorkspaceChanged` (when the workspace's aggregate urgency clears), and `RequestRedraw`.
+    fn clear_urgency_on_derived_focused(&mut self, effects: &mut Vec<Effect>) {
+        let Some(focused_wid) = self.derived_focused_window() else {
+            return;
+        };
+        let Some((ws_opt, true)) = self
+            .windows
+            .get(focused_wid)
+            .map(|w| (w.workspace, w.urgent))
+        else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(focused_wid) {
+            win.urgent = false;
+        }
+        let win_ev = Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: focused_wid,
+        });
+        if !effects.contains(&win_ev) {
+            effects.push(win_ev);
+        }
+        if let Some(ws_id) = ws_opt {
+            if !self.workspace_has_urgent(ws_id) {
+                let ws_ev = Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                    workspace_id: ws_id,
+                });
+                if !effects.contains(&ws_ev) {
+                    effects.push(ws_ev);
+                }
+            }
+            if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                let redraw = Effect::RequestRedraw { monitor_id: mid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        }
     }
 
     fn resolve_target(
@@ -1058,7 +1318,9 @@ impl State {
             }
             Some(NodeSelector::Window(wid)) => {
                 let win = self.windows.get(wid).ok_or(CoreError::UnknownWindow(wid))?;
-                let ws_id = win.workspace;
+                let Some(ws_id) = win.workspace else {
+                    return Ok(None);
+                };
                 if win.floating {
                     Ok(Some((ws_id, FocusTarget::Floating(wid))))
                 } else {

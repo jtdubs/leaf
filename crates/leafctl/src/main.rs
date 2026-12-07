@@ -150,6 +150,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let req = cli::request_from_workspace(args.command);
             execute_action_request(cli.socket.as_deref(), &req)
         }
+        Command::Scratchpad(args) => {
+            let req = cli::request_from_scratchpad(args.command);
+            execute_action_request(cli.socket.as_deref(), &req)
+        }
         Command::Monitor(args) => {
             let req = cli::request_from_monitor(args.command);
             execute_action_request(cli.socket.as_deref(), &req)

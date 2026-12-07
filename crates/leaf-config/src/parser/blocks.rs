@@ -154,6 +154,7 @@ pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut Par
             "mode-visual-border" => &mut theme.mode_visual_border,
             "mode-resize-border" => &mut theme.mode_resize_border,
             "mode-unfocused-border" => &mut theme.mode_unfocused_border,
+            "urgent-border" => &mut theme.urgent_border,
             other => {
                 ctx.error(
                     format!("unknown option '{other}' in `theme` block"),
@@ -939,6 +940,11 @@ pub(super) fn parse_window_rule(
                 "focus" => {
                     if let Some(v) = expect_single_bool(child, ctx) {
                         action.focus = Some(v);
+                    }
+                }
+                "scratchpad" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        action.scratchpad = Some(v);
                     }
                 }
                 "workspace" => {

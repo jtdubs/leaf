@@ -21,9 +21,14 @@ pub enum WindowLifecycle {
 pub struct Window {
     pub id: WindowId,
     pub meta: WindowMeta,
-    pub workspace: WorkspaceId,
+    /// Owning workspace when placed on a workspace, or `None` while hidden in `State.scratchpad`.
+    pub workspace: Option<WorkspaceId>,
     pub lifecycle: WindowLifecycle,
     pub floating: bool,
+    /// True once moved to or spawned in the scratchpad drawer so toggling while focused hides it back.
+    pub scratchpad_tagged: bool,
+    /// True when the window has an active urgency hint (always `false` on the derived focused window).
+    pub urgent: bool,
     /// Workspace-local floating rect relative to the hosting monitor's `workarea` origin.
     pub floating_rect: Rect,
     /// Saved floating rect when toggled to tiled and back.

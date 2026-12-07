@@ -258,6 +258,7 @@ mod tests {
             &Query::Windows {
                 workspace: Some("1".to_string()),
                 floating_only: false,
+                scratchpad_only: false,
             },
         );
         let Some(ResponseData::Windows(windows)) = win_resp.data else {
@@ -367,6 +368,7 @@ mod tests {
             &Query::Windows {
                 workspace: None,
                 floating_only: false,
+                scratchpad_only: false,
             },
         );
         let Some(ResponseData::Windows(all_wins)) = all.data else {
@@ -379,6 +381,7 @@ mod tests {
             &Query::Windows {
                 workspace: Some("1".to_string()),
                 floating_only: true,
+                scratchpad_only: false,
             },
         );
         let Some(ResponseData::Windows(float_wins)) = floating.data else {
@@ -392,11 +395,12 @@ mod tests {
             &Query::Windows {
                 workspace: Some("ghost-ws".to_string()),
                 floating_only: false,
+                scratchpad_only: false,
             },
         );
         assert!(!unknown.is_ok());
         assert!(unknown.error.unwrap().contains("ghost-ws"));
-        assert!(snapshot_windows(&state, Some("ghost-ws"), false).is_empty());
+        assert!(snapshot_windows(&state, Some("ghost-ws"), false, false).is_empty());
     }
 
     #[test]
@@ -545,5 +549,70 @@ mod tests {
             assert_eq!(val["event"], expected_tag);
             assert_eq!(decode_line::<IpcEvent>(&line).unwrap(), ipc_ev);
         }
+    }
+
+    #[test]
+    fn scratchpad_and_urgency_snapshots_and_queries() {
+        let mut state = populated_state();
+        let all_ids: Vec<_> = state.windows.keys().collect();
+        let focused = state.derived_focused_window().unwrap();
+        let other = all_ids.into_iter().find(|&id| id != focused).unwrap();
+
+        // Mark unfocused window urgent.
+        state.apply_event(CoreEvent::WindowUrgencyChanged {
+            window_id: other,
+            urgent: true,
+        });
+
+        let ws_resp = execute_query(&state, &Query::Workspaces);
+        let Some(ResponseData::Workspaces(workspaces)) = ws_resp.data else {
+            panic!("expected workspaces");
+        };
+        assert!(workspaces[0].urgent);
+
+        // Move the focused window into scratchpad.
+        state
+            .apply(CoreAction::ScratchpadMove { target: None })
+            .unwrap();
+        // Now `other` became focused, so its urgency auto-cleared!
+        let ws_resp = execute_query(&state, &Query::Workspaces);
+        let Some(ResponseData::Workspaces(workspaces)) = ws_resp.data else {
+            panic!("expected workspaces");
+        };
+        assert!(!workspaces[0].urgent);
+
+        // Query only scratchpad windows.
+        let sp_resp = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: None,
+                floating_only: false,
+                scratchpad_only: true,
+            },
+        );
+        let Some(ResponseData::Windows(sp_wins)) = sp_resp.data else {
+            panic!("expected windows");
+        };
+        assert_eq!(sp_wins.len(), 1);
+        assert_eq!(sp_wins[0].id, focused);
+        assert!(sp_wins[0].in_scratchpad);
+        assert_eq!(sp_wins[0].workspace_id, None);
+        assert_eq!(sp_wins[0].workspace_name, None);
+        assert!(!sp_wins[0].focused);
+
+        // Query all windows includes both workspace and scratchpad windows.
+        let all_resp = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: None,
+                floating_only: false,
+                scratchpad_only: false,
+            },
+        );
+        let Some(ResponseData::Windows(all_wins)) = all_resp.data else {
+            panic!("expected windows");
+        };
+        assert_eq!(all_wins.len(), 2);
+        assert_eq!(all_wins.iter().filter(|w| w.in_scratchpad).count(), 1);
     }
 }

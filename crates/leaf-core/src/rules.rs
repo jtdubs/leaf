@@ -48,6 +48,8 @@ pub struct RuleAction {
     pub workspace: Option<String>,
     pub focus: Option<bool>,
     pub fullscreen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad: Option<bool>,
     pub size: Option<Size>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_rect: Option<Rect>,
@@ -68,6 +70,9 @@ impl RuleAction {
         }
         if self.fullscreen.is_none() {
             self.fullscreen = other.fullscreen;
+        }
+        if self.scratchpad.is_none() {
+            self.scratchpad = other.scratchpad;
         }
         if self.size.is_none() {
             self.size = other.size;
@@ -357,12 +362,18 @@ mod tests {
         assert!(state.one_shot_rules().is_empty());
         assert!(state.windows[win1].floating);
         assert!(!state.windows[win1].focus_on_activate);
-        assert_eq!(state.workspaces[state.windows[win1].workspace].name, "code");
+        assert_eq!(
+            state.workspaces[state.windows[win1].workspace.unwrap()].name,
+            "code"
+        );
 
         // Second matching window uses only the compiled static rule.
         let (win2, _) = state.on_window_pending(matching_meta);
         assert!(!state.windows[win2].floating);
         assert!(!state.windows[win2].focus_on_activate);
-        assert_eq!(state.workspaces[state.windows[win2].workspace].name, "code");
+        assert_eq!(
+            state.workspaces[state.windows[win2].workspace.unwrap()].name,
+            "code"
+        );
     }
 }
