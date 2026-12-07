@@ -179,6 +179,7 @@ pub struct SpanTable {
     pub pointer_scroll_factor: Option<LocatedSpan>,
     pub trackpoint_accel_speed: Option<LocatedSpan>,
     pub trackpoint_scroll_factor: Option<LocatedSpan>,
+    pub tablet_output: Option<LocatedSpan>,
     pub input_devices: Vec<DeviceInputSpans>,
     pub gesture_swipe_threshold: Option<LocatedSpan>,
     pub gesture_swipes: Vec<GestureSwipeSpans>,
@@ -391,6 +392,16 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         spans.trackpoint_scroll_factor.unwrap_or(fallback_span),
         &mut issues,
     );
+    if let Some(ref output) = config.input.tablet.output
+        && output.trim().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            "input.tablet output name cannot be empty",
+            "empty output name",
+            spans.tablet_output.unwrap_or(fallback_span),
+            Some("specify an output connector name such as \"DP-1\" or omit `output`".to_string()),
+        ));
+    }
 
     for (idx, rule) in config.input.devices.iter().enumerate() {
         let dev_spans = spans.input_devices.get(idx);

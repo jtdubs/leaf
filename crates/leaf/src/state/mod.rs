@@ -77,6 +77,7 @@ use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
@@ -361,6 +362,7 @@ pub struct LeafState {
     pub xwayland_shell_state: XWaylandShellState,
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
+    pub tablet_manager_state: TabletManagerState,
     pub popups: PopupManager,
     /// Active tracked `xdg_popup` surface IDs for O(1) popup short-circuiting.
     pub tracked_popups: HashSet<ObjectId>,
@@ -564,6 +566,7 @@ impl LeafState {
             InputMethodManagerState::new::<Self, _>(&display_handle, |client| {
                 !ClientState::is_client_sandboxed(client)
             });
+        let tablet_manager_state = TabletManagerState::new::<Self>(&display_handle);
 
         let (session_lock_ping, ping_source) =
             ping::make_ping().expect("failed to create session-lock disconnect ping");
@@ -643,6 +646,7 @@ impl LeafState {
             xwayland_shell_state,
             text_input_manager_state,
             input_method_manager_state,
+            tablet_manager_state,
             popups: PopupManager::default(),
             tracked_popups: HashSet::new(),
             ime_popups: Vec::new(),

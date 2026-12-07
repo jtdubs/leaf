@@ -4,6 +4,7 @@
 pub mod gestures;
 pub mod keybinds;
 pub mod pointer;
+pub mod tablet;
 pub mod touch;
 
 use std::path::Path;
@@ -242,6 +243,18 @@ pub fn handle_input_event<B: InputBackend>(
         }
         InputEvent::GestureHoldEnd { event } => {
             gestures::handle_gesture_hold_end::<B>(state, event);
+        }
+        InputEvent::TabletToolProximity { event } => {
+            tablet::handle_tablet_tool_proximity::<B>(state, event, output_monitor);
+        }
+        InputEvent::TabletToolAxis { event } => {
+            tablet::handle_tablet_tool_axis::<B>(state, event, output_monitor);
+        }
+        InputEvent::TabletToolTip { event } => {
+            tablet::handle_tablet_tool_tip::<B>(state, event, output_monitor);
+        }
+        InputEvent::TabletToolButton { event } => {
+            tablet::handle_tablet_tool_button::<B>(state, event);
         }
         InputEvent::SwitchToggle { event } => {
             if let Some(switch) = event.switch() {

@@ -19,6 +19,10 @@ use leaf::input::pointer::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_axis_raw, handle_pointer_button_raw,
     handle_pointer_motion_at, handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
 };
+use leaf::input::tablet::{
+    handle_tablet_tool_axis_raw, handle_tablet_tool_button_raw, handle_tablet_tool_proximity_raw,
+    handle_tablet_tool_tip_raw, map_tablet_normalized, resolve_tablet_monitor,
+};
 use leaf::input::touch::{
     handle_touch_cancel, handle_touch_down_raw, handle_touch_frame, handle_touch_motion_raw,
     handle_touch_up_raw,
@@ -32,10 +36,13 @@ use leaf_core::{
 };
 use leaf_ipc::{IpcEvent, Query, Request, ResponseData, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{
-    AxisSource, ButtonState, InputTime, KeyState, Switch, SwitchState, TouchSlot,
+    AxisSource, ButtonState, InputTime, KeyState, ProximityState, Switch, SwitchState,
+    TabletToolCapabilities, TabletToolDescriptor, TabletToolTipState, TabletToolType, TouchSlot,
 };
 use smithay::input::keyboard::{Keycode, keysyms};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::input::tablet::tool::AxisFrame as TabletAxisFrame;
+use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::utils::{Logical, Point};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -84,6 +91,10 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_m
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::{self, ZwpTabletSeatV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::{self, ZwpTabletToolV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::{self, ZwpTabletV2};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -129,6 +140,10 @@ struct InputClientData {
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pointer_gestures: Option<ZwpPointerGesturesV1>,
     relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    tablet_manager: Option<ZwpTabletManagerV2>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
+    tablets: Vec<ZwpTabletV2>,
+    tablet_tools: Vec<ZwpTabletToolV2>,
     shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     session_lock_manager: Option<ExtSessionLockManagerV1>,
 
@@ -157,6 +172,22 @@ struct InputClientData {
     pinch_ends: Vec<bool>,
     hold_begins: Vec<u32>,
     hold_ends: Vec<bool>,
+    tablet_names: Vec<String>,
+    tablet_done_count: usize,
+    tablet_removed_count: usize,
+    tablet_proximity_ins: Vec<u32>,
+    tablet_proximity_outs: usize,
+    tablet_motions: Vec<(f64, f64)>,
+    tablet_pressures: Vec<u32>,
+    tablet_distances: Vec<u32>,
+    tablet_tilts: Vec<(f64, f64)>,
+    tablet_rotations: Vec<f64>,
+    tablet_sliders: Vec<i32>,
+    tablet_wheels: Vec<(f64, i32)>,
+    tablet_downs: Vec<u32>,
+    tablet_ups: usize,
+    tablet_buttons: Vec<(u32, zwp_tablet_tool_v2::ButtonState)>,
+    tablet_frames: usize,
     locked_events: usize,
     unlocked_events: usize,
     confined_events: usize,
@@ -209,6 +240,9 @@ impl Dispatch<WlRegistry, ()> for InputClientData {
                 "zwp_relative_pointer_manager_v1" => {
                     state.relative_pointer_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_tablet_manager_v2" => {
+                    state.tablet_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     state.shortcuts_inhibit_manager =
@@ -601,6 +635,108 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for InputClientData {
     }
 }
 
+impl Dispatch<ZwpTabletSeatV2, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { id } => {
+                state.tablets.push(id);
+            }
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => {
+                state.tablet_tools.push(id);
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(InputClientData, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletV2, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTabletV2,
+        event: zwp_tablet_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_v2::Event::Name { name } => state.tablet_names.push(name),
+            zwp_tablet_v2::Event::Done => state.tablet_done_count += 1,
+            zwp_tablet_v2::Event::Removed => state.tablet_removed_count += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletToolV2, ()> for InputClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_tool_v2::Event::ProximityIn { serial, .. } => {
+                state.tablet_proximity_ins.push(serial);
+            }
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                state.tablet_proximity_outs += 1;
+            }
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                state.tablet_motions.push((x, y));
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                state.tablet_pressures.push(pressure);
+            }
+            zwp_tablet_tool_v2::Event::Distance { distance } => {
+                state.tablet_distances.push(distance);
+            }
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                state.tablet_tilts.push((tilt_x, tilt_y));
+            }
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                state.tablet_rotations.push(degrees);
+            }
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                state.tablet_sliders.push(position);
+            }
+            zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
+                state.tablet_wheels.push((degrees, clicks));
+            }
+            zwp_tablet_tool_v2::Event::Down { serial } => {
+                state.tablet_downs.push(serial);
+            }
+            zwp_tablet_tool_v2::Event::Up => {
+                state.tablet_ups += 1;
+            }
+            zwp_tablet_tool_v2::Event::Button {
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                state.tablet_buttons.push((button, btn_state));
+            }
+            zwp_tablet_tool_v2::Event::Frame { .. } => {
+                state.tablet_frames += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(InputClientData: ignore WlCompositor);
 delegate_noop!(InputClientData: ignore WlOutput);
 delegate_noop!(InputClientData: ignore WlRegion);
@@ -611,6 +747,7 @@ delegate_noop!(InputClientData: ignore WlBuffer);
 delegate_noop!(InputClientData: ignore ZwpPointerConstraintsV1);
 delegate_noop!(InputClientData: ignore ZwpPointerGesturesV1);
 delegate_noop!(InputClientData: ignore ZwpRelativePointerManagerV1);
+delegate_noop!(InputClientData: ignore ZwpTabletManagerV2);
 delegate_noop!(InputClientData: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(InputClientData: ignore ExtSessionLockManagerV1);
 
@@ -3869,4 +4006,393 @@ fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_deliver
 
     lock.unlock_and_destroy();
     client.roundtrip(&mut comp);
+}
+
+fn sample_tablet_descriptor() -> TabletDescriptor {
+    TabletDescriptor {
+        name: "Wacom Intuos Pro".to_string(),
+        usb_id: Some((0x056a, 0x0357)),
+        syspath: Some(PathBuf::from("/sys/devices/virtual/input/input99")),
+    }
+}
+
+fn sample_stylus_descriptor() -> TabletToolDescriptor {
+    TabletToolDescriptor {
+        tool_type: TabletToolType::Pen,
+        hardware_serial: 0x1234_5678,
+        hardware_id_wacom: 0x0822,
+        capabilities: TabletToolCapabilities::PRESSURE
+            | TabletToolCapabilities::DISTANCE
+            | TabletToolCapabilities::TILT
+            | TabletToolCapabilities::ROTATION
+            | TabletToolCapabilities::SLIDER
+            | TabletToolCapabilities::WHEEL,
+    }
+}
+
+#[test]
+fn tablet_v2_proximity_motion_pressure_tilt_tip_button_and_cursor_image() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let _w1 = c1.spawn_mapped_window(&mut comp, Some((12, 16)));
+    let mut c2 = TestClient::connect(&mut comp);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+
+    let win1_id = comp.state().core.windows.keys().next().unwrap();
+    let win2_id = comp.state().core.windows.keys().nth(1).unwrap();
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win2_id));
+
+    let layout = compute_layout(&comp.state().core, mid).unwrap();
+    let r1 = layout
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(win1_id))
+        .unwrap()
+        .content_rect;
+
+    // Bind `zwp_tablet_manager_v2` -> `zwp_tablet_seat_v2` on c1.
+    let tablet_mgr = c1
+        .data
+        .tablet_manager
+        .as_ref()
+        .expect("zwp_tablet_manager_v2 global must be advertised")
+        .clone();
+    let seat = c1.data.seat.as_ref().expect("wl_seat").clone();
+    c1.data.tablet_seat = Some(tablet_mgr.get_tablet_seat(&seat, &c1.qh, ()));
+    c1.roundtrip(&mut comp);
+
+    // Register tablet device on the seat and verify client receives `tablet_added` + metadata.
+    let tablet_desc = sample_tablet_descriptor();
+    let tool_desc = sample_stylus_descriptor();
+    let dh = comp.state().display_handle.clone();
+    comp.state()
+        .seat
+        .tablet_seat()
+        .add_wp_tablet(&dh, &tablet_desc);
+    c1.roundtrip(&mut comp);
+    assert_eq!(c1.data.tablet_names, vec!["Wacom Intuos Pro"]);
+    assert_eq!(c1.data.tablet_done_count, 1);
+
+    // 1. ProximityIn over win1 at (r1.x + 20, r1.y + 30) with CSD offset (12, 16) -> local (32, 46).
+    let p_in = Point::<f64, Logical>::from((f64::from(r1.x + 20), f64::from(r1.y + 30)));
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::In,
+        p_in,
+        Some(TabletAxisFrame::new().pressure(0.25).tilt(10.0, -5.0)),
+        ts(100),
+    );
+    c1.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().pointer.location, p_in);
+    assert_eq!(c1.data.tablet_tools.len(), 1);
+    assert_eq!(c1.data.tablet_proximity_ins.len(), 1);
+    assert_eq!(c1.data.tablet_motions.last().copied(), Some((32.0, 46.0)));
+    assert_eq!(c1.data.tablet_tilts.last().copied(), Some((10.0, -5.0)));
+    assert!(
+        c1.data
+            .tablet_pressures
+            .last()
+            .is_some_and(|&p| (16380..=16390).contains(&p)),
+        "expected ~0.25 * 65535 pressure, got {:?}",
+        c1.data.tablet_pressures
+    );
+    assert!(c1.data.tablet_frames >= 1);
+
+    // 2. Client sets a custom cursor surface on the tablet tool -> `TabletSeatHandler::tablet_tool_image`.
+    let prox_serial = c1.data.tablet_proximity_ins[0];
+    let cursor_surface = c1
+        .data
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&c1.qh, ());
+    let (_cursor_pool, cursor_buf) = c1.create_shm_buffer(16, 16);
+    cursor_surface.attach(Some(&cursor_buf), 0, 0);
+    cursor_surface.commit();
+    comp.state_mut().redraw_requested.clear();
+    c1.data.tablet_tools[0].set_cursor(prox_serial, Some(&cursor_surface), 4, 6);
+    c1.roundtrip(&mut comp);
+    assert!(
+        matches!(comp.state().cursor_status, CursorImageStatus::Surface(_)),
+        "tablet_tool_image must update cursor_status to Surface, got {:?}",
+        comp.state().cursor_status
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&mid),
+        "tablet_tool_image must request cursor redraw on active monitor"
+    );
+
+    // 3. Axis update with all axes (pressure, distance, tilt, rotation, slider, wheel).
+    let p_move = Point::<f64, Logical>::from((f64::from(r1.x + 50), f64::from(r1.y + 60)));
+    handle_tablet_tool_axis_raw(
+        comp.state_mut(),
+        &tool_desc,
+        p_move,
+        Some(
+            TabletAxisFrame::new()
+                .pressure(0.5)
+                .distance(0.1)
+                .tilt(15.0, 20.0)
+                .rotation(45.0)
+                .slider(0.25)
+                .wheel(15.0, 1),
+        ),
+        ts(110),
+    );
+    c1.roundtrip(&mut comp);
+    assert_eq!(c1.data.tablet_motions.last().copied(), Some((62.0, 76.0)));
+    assert!(
+        c1.data
+            .tablet_pressures
+            .last()
+            .is_some_and(|&p| (32765..=32770).contains(&p)),
+        "expected ~0.5 * 65535 pressure, got {:?}",
+        c1.data.tablet_pressures
+    );
+    assert!(
+        c1.data
+            .tablet_distances
+            .last()
+            .is_some_and(|&d| (6550..=6560).contains(&d)),
+        "expected ~0.1 * 65535 distance, got {:?}",
+        c1.data.tablet_distances
+    );
+    assert_eq!(c1.data.tablet_tilts.last().copied(), Some((15.0, 20.0)));
+    assert_eq!(c1.data.tablet_rotations.last().copied(), Some(45.0));
+    assert!(
+        c1.data
+            .tablet_sliders
+            .last()
+            .is_some_and(|&s| (16380..=16390).contains(&s)),
+        "expected ~0.25 * 65535 slider, got {:?}",
+        c1.data.tablet_sliders
+    );
+    assert_eq!(c1.data.tablet_wheels.last().copied(), Some((15.0, 1)));
+
+    // 4. TipDown focuses win1 and delivers `down`.
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win2_id));
+    handle_tablet_tool_tip_raw(
+        comp.state_mut(),
+        &tool_desc,
+        TabletToolTipState::Down,
+        p_move,
+        Some(TabletAxisFrame::new().pressure(0.75)),
+        ts(120),
+    );
+    c1.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(win1_id),
+        "stylus TipDown must focus the target window"
+    );
+    assert_eq!(c1.data.tablet_downs.len(), 1);
+
+    // 5. Stylus button press + release (`BTN_STYLUS = 0x14b`).
+    const BTN_STYLUS: u32 = 0x14b;
+    handle_tablet_tool_button_raw(
+        comp.state_mut(),
+        &tool_desc,
+        BTN_STYLUS,
+        ButtonState::Pressed,
+        ts(130),
+    );
+    handle_tablet_tool_button_raw(
+        comp.state_mut(),
+        &tool_desc,
+        BTN_STYLUS,
+        ButtonState::Released,
+        ts(140),
+    );
+    c1.roundtrip(&mut comp);
+    assert_eq!(
+        c1.data.tablet_buttons,
+        vec![
+            (BTN_STYLUS, zwp_tablet_tool_v2::ButtonState::Pressed),
+            (BTN_STYLUS, zwp_tablet_tool_v2::ButtonState::Released),
+        ]
+    );
+
+    // 6. TipUp and ProximityOut.
+    handle_tablet_tool_tip_raw(
+        comp.state_mut(),
+        &tool_desc,
+        TabletToolTipState::Up,
+        p_move,
+        None,
+        ts(150),
+    );
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::Out,
+        Point::from((0.0, 0.0)),
+        None,
+        ts(160),
+    );
+    c1.roundtrip(&mut comp);
+    assert_eq!(c1.data.tablet_ups, 1);
+    assert_eq!(c1.data.tablet_proximity_outs, 1);
+}
+
+#[test]
+fn tablet_v2_output_mapping_and_session_lock_suppression() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    cfg.input.tablet.output = Some("DP-2".to_string());
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    let mid2 = comp.add_output("DP-2", (1200, 800), 1.0, (1000, 0));
+
+    // Focus DP-1; `input.tablet.output = "DP-2"` must still map tablet coordinates onto DP-2.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: leaf_core::MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    assert_eq!(comp.state().core.focused_monitor, Some(mid1));
+    assert_eq!(resolve_tablet_monitor(comp.state(), None), Some(mid2));
+    assert_eq!(
+        map_tablet_normalized(comp.state(), 0.5, 0.5, None),
+        Some(Point::from((1600.0, 400.0)))
+    );
+
+    // If `input.tablet.output` names a disconnected output, fall back to focused monitor (DP-1).
+    comp.state_mut().config.input.tablet.output = Some("HDMI-DISCONNECTED".to_string());
+    assert_eq!(resolve_tablet_monitor(comp.state(), None), Some(mid1));
+    assert_eq!(
+        map_tablet_normalized(comp.state(), 0.5, 0.5, None),
+        Some(Point::from((500.0, 400.0)))
+    );
+    comp.state_mut().config.input.tablet.output = Some("DP-2".to_string());
+
+    // Map a window on DP-2 (c2) and bind tablet seat on c2, then return focus to DP-1.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: leaf_core::MonitorTarget::Name("DP-2".to_string()),
+        })
+        .unwrap();
+    let mut c2 = TestClient::connect(&mut comp);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+    let tablet_mgr = c2
+        .data
+        .tablet_manager
+        .as_ref()
+        .expect("zwp_tablet_manager_v2")
+        .clone();
+    let seat = c2.data.seat.as_ref().expect("wl_seat").clone();
+    c2.data.tablet_seat = Some(tablet_mgr.get_tablet_seat(&seat, &c2.qh, ()));
+    c2.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: leaf_core::MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    assert_eq!(comp.state().core.focused_monitor, Some(mid1));
+
+    let tablet_desc = sample_tablet_descriptor();
+    let tool_desc = sample_stylus_descriptor();
+    let p_dp2 = map_tablet_normalized(comp.state(), 0.5, 0.5, None).unwrap();
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::In,
+        p_dp2,
+        None,
+        ts(200),
+    );
+    c2.roundtrip(&mut comp);
+    assert_eq!(c2.data.tablet_proximity_ins.len(), 1);
+    assert_eq!(c2.data.tablet_motions.last().copied(), Some((600.0, 400.0)));
+
+    // Lock the session: active stylus must immediately receive `proximity_out`, and all
+    // subsequent tablet events while locked must be suppressed.
+    let lock_mgr = c2
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .clone();
+    let lock = lock_mgr.lock(&c2.qh, ());
+    c2.roundtrip(&mut comp);
+    assert!(c2.data.session_locked);
+    assert_eq!(
+        c2.data.tablet_proximity_outs, 1,
+        "locking session must send proximity_out to active tablet tools"
+    );
+
+    c2.data.tablet_proximity_ins.clear();
+    c2.data.tablet_motions.clear();
+    c2.data.tablet_downs.clear();
+    c2.data.tablet_buttons.clear();
+
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::In,
+        p_dp2,
+        Some(TabletAxisFrame::new().pressure(0.5)),
+        ts(210),
+    );
+    handle_tablet_tool_axis_raw(
+        comp.state_mut(),
+        &tool_desc,
+        p_dp2,
+        Some(TabletAxisFrame::new().pressure(0.8)),
+        ts(220),
+    );
+    handle_tablet_tool_tip_raw(
+        comp.state_mut(),
+        &tool_desc,
+        TabletToolTipState::Down,
+        p_dp2,
+        None,
+        ts(230),
+    );
+    handle_tablet_tool_button_raw(
+        comp.state_mut(),
+        &tool_desc,
+        0x14b,
+        ButtonState::Pressed,
+        ts(240),
+    );
+    c2.roundtrip(&mut comp);
+    assert!(
+        c2.data.tablet_proximity_ins.is_empty()
+            && c2.data.tablet_motions.is_empty()
+            && c2.data.tablet_downs.is_empty()
+            && c2.data.tablet_buttons.is_empty(),
+        "desktop tablet events must be suppressed while session is locked"
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(mid1),
+        "tablet TipDown must not change desktop focus while session is locked"
+    );
+
+    // Unlocking resumes normal tablet delivery.
+    lock.unlock_and_destroy();
+    c2.roundtrip(&mut comp);
+
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::In,
+        p_dp2,
+        None,
+        ts(250),
+    );
+    c2.roundtrip(&mut comp);
+    assert_eq!(c2.data.tablet_proximity_ins.len(), 1);
 }

@@ -545,6 +545,15 @@ impl Default for EffectiveDeviceConfig {
     }
 }
 
+/// Graphics tablet input settings (`input { tablet { ... } }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabletConfig {
+    /// Optional output connector name (e.g. `"DP-1"`) to map absolute tablet coordinates onto.
+    /// When `None` (or if the named output is not currently connected), falls back to the
+    /// focused or primary monitor.
+    pub output: Option<String>,
+}
+
 /// Input device configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputConfig {
@@ -552,6 +561,7 @@ pub struct InputConfig {
     pub touchpad: TouchpadConfig,
     pub pointer: PointerConfig,
     pub trackpoint: PointerConfig,
+    pub tablet: TabletConfig,
     pub devices: Vec<DeviceInputRule>,
 }
 

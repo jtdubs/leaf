@@ -22,6 +22,7 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, primary_gpu};
+use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::input as libinput;
 use smithay::reexports::wayland_server::Display;
@@ -229,6 +230,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     state.keybinds.clear_suppressed();
                     state.reset_interaction_mode();
                     leaf_input::pointer::cancel_active_grab(&mut state);
+                    leaf_input::tablet::cancel_all_tools(&mut state);
                     pointer_constraints::deactivate_active_constraint(&mut state, false);
                     state.pointer.suppressed_buttons.clear();
                     state.pointer.pressed_buttons.clear();
@@ -321,6 +323,18 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     }
                 }
                 UdevLoopEvent::InputDeviceAdded(device) => {
+                    if device.has_capability(libinput::DeviceCapability::TabletTool) {
+                        let desc = TabletDescriptor::from(&device);
+                        debug!(
+                            "registering tablet device '{}' (sysname={})",
+                            device.name(),
+                            device.sysname()
+                        );
+                        state
+                            .seat
+                            .tablet_seat()
+                            .add_wp_tablet(&state.display_handle, &desc);
+                    }
                     device_tracker.on_device_added(
                         device,
                         &state.config.input,
@@ -328,6 +342,19 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     );
                 }
                 UdevLoopEvent::InputDeviceRemoved(device) => {
+                    if device.has_capability(libinput::DeviceCapability::TabletTool) {
+                        let desc = TabletDescriptor::from(&device);
+                        debug!(
+                            "removing tablet device '{}' (sysname={})",
+                            device.name(),
+                            device.sysname()
+                        );
+                        let tablet_seat = state.seat.tablet_seat();
+                        tablet_seat.remove_tablet(&desc);
+                        if tablet_seat.count_tablets() == 0 {
+                            tablet_seat.clear_tools();
+                        }
+                    }
                     device_tracker
                         .on_device_removed(&device, &mut state.pointer.device_scroll_factors);
                 }

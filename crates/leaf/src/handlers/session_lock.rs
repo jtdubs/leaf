@@ -16,7 +16,7 @@ use smithay::wayland::session_lock::{
 use tracing::{debug, info, warn};
 
 use crate::handlers::{pointer_constraints, shortcuts_inhibit};
-use crate::input::pointer;
+use crate::input::{pointer, tablet};
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
 impl SessionLockHandler for LeafState {
@@ -50,6 +50,7 @@ impl SessionLockHandler for LeafState {
             touch.cancel(self);
             touch.unset_grab(self);
         }
+        tablet::cancel_all_tools(self);
         self.gestures.reset();
         if self.seat.input_method().keyboard_grabbed()
             && let Some(keyboard) = self.seat.get_keyboard()

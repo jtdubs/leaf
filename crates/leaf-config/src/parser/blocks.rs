@@ -8,8 +8,8 @@ use crate::schema::{
     AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
     DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
     KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
-    ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TapButtonMap, ThemeConfig,
-    TouchpadConfig, VrrMode, WorkspaceConfig,
+    ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap,
+    ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig,
 };
 use crate::validate::{
     DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
@@ -221,6 +221,7 @@ pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut Par
             "touchpad" => parse_touchpad(child, &mut input.touchpad, ctx),
             "pointer" => parse_pointer(child, "pointer", &mut input.pointer, false, ctx),
             "trackpoint" => parse_pointer(child, "trackpoint", &mut input.trackpoint, true, ctx),
+            "tablet" => parse_tablet(child, &mut input.tablet, ctx),
             "device" => {
                 let (rule, spans) = parse_device_input(child, ctx);
                 input.devices.push(rule);
@@ -230,6 +231,29 @@ pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut Par
                 ctx.error(
                     format!("unknown section '{other}' in `input` block"),
                     "unknown input section",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_tablet(node: &KdlNode, tablet: &mut TabletConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "tablet", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "output" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    tablet.output = Some(s.to_string());
+                    ctx.spans.tablet_output = Some(ctx.loc(span));
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `input.tablet` block"),
+                    "unknown tablet option",
                     child.span(),
                 );
             }

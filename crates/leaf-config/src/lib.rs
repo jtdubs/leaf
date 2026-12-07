@@ -16,7 +16,7 @@ pub use schema::{
     EffectiveDeviceConfig, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, KeyChord,
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
     OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
-    SwipeDirection, SwitchConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
+    SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
     WorkspaceConfig,
 };
 pub use validate::{

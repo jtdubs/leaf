@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
-use smithay::backend::input::{InputTime, KeyState};
+use smithay::backend::input::{InputTime, KeyState, TabletToolDescriptor};
 use smithay::input::dnd::{
     DnDGrab, DndFocus, DndGrabHandler, DndTarget, GrabType, OfferData, Source,
 };
@@ -472,6 +472,19 @@ impl SeatHandler for LeafState {
 
 impl TabletSeatHandler for LeafState {
     type ToolFocus = WlSurface;
+
+    fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        if let CursorImageStatus::Surface(ref surface) = image {
+            let mid = pointer::monitor_at(self, self.pointer.location)
+                .or(self.pointer.last_cursor_monitor);
+            self.sync_surface_output(surface, mid);
+        }
+        self.client_cursor_status = image.clone();
+        if !self.pointer.compositor_cursor_override {
+            self.cursor_status = image;
+            self.request_cursor_redraw();
+        }
+    }
 }
 
 impl SelectionHandler for LeafState {

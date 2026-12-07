@@ -152,7 +152,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 6: Graphics Tablets (`zwp_tablet_v2` / `TabletSeatHandler`)**
+- [x] **Batch 6: Graphics Tablets (`zwp_tablet_v2` / `TabletSeatHandler`)**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/schema.rs`, `parser/blocks.rs`, `validate.rs` (optional `input { tablet { output "<name>" } }` output mapping)
     - `crates/leaf/src/input/tablet.rs` (new), `crates/leaf/src/input/mod.rs`

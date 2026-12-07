@@ -1388,3 +1388,56 @@ fn rejects_invalid_gestures_configuration() {
         "msgs: {msgs:?}"
     );
 }
+
+#[test]
+fn parses_input_tablet_configuration() {
+    let cfg = parse_and_validate(
+        "tablet.kdl",
+        r#"
+        input {
+            tablet {
+                output "DP-1"
+            }
+        }
+        "#,
+    )
+    .expect("valid input.tablet config should parse");
+    assert_eq!(cfg.input.tablet.output.as_deref(), Some("DP-1"));
+
+    let default_cfg = parse_and_validate("tablet-empty.kdl", "input { tablet { } }")
+        .expect("empty input.tablet block should parse with default None");
+    assert_eq!(default_cfg.input.tablet.output, None);
+}
+
+#[test]
+fn rejects_invalid_input_tablet_configuration() {
+    let msgs = expect_validation_errors(
+        r#"
+        input {
+            tablet {
+                output "   "
+                bogus #true
+            }
+        }
+        "#,
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("input.tablet output name cannot be empty")),
+        "msgs: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown option 'bogus' in `input.tablet` block")),
+        "msgs: {msgs:?}"
+    );
+
+    let mut programmatic = Config::default();
+    programmatic.input.tablet.output = Some(String::new());
+    let errs = validate_config_standalone(&programmatic).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("input.tablet output name cannot be empty")),
+        "errs: {errs:?}"
+    );
+}
