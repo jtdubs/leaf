@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use leaf_core::{
     CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection, MAX_RATIO, MIN_RATIO,
     MonitorTarget, NodeId, NodeSelector, RotationAngle, RuleAction, RuleMatcher, Size, SwapTarget,
@@ -45,6 +46,8 @@ pub enum Command {
     Subscribe(SubscribeArgs),
     /// Validate a KDL configuration file offline (no running compositor needed).
     Validate(ValidateArgs),
+    /// Generate shell completion scripts for bash, zsh, or fish.
+    Completions(CompletionsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -339,6 +342,30 @@ pub struct ValidateArgs {
     /// or ~/.config/leaf/config.kdl).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Target shell to generate completions for.
+    #[arg(value_enum)]
+    pub shell: CompletionShell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl From<CompletionShell> for Shell {
+    fn from(shell: CompletionShell) -> Self {
+        match shell {
+            CompletionShell::Bash => Self::Bash,
+            CompletionShell::Zsh => Self::Zsh,
+            CompletionShell::Fish => Self::Fish,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

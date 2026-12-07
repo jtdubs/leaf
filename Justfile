@@ -22,12 +22,39 @@ run-nested config="contrib/config.kdl":
 run:
     RUST_LOG=info cargo run --bin leaf -- --backend drm 2>&1 | tee leaf.log
 
-# Build release binaries and install `leaf`, `leafctl`, and the Wayland session desktop entry.
+PREFIX := env("PREFIX", "/usr/local")
+DESTDIR := env("DESTDIR", "")
+
+# Build release binaries and install `leaf`, `leafctl`, session integration files,
+# default config, and shell completions. Respects `PREFIX` (default: `/usr/local`)
+# and `DESTDIR` (default: empty).
 install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PREFIX="{{PREFIX}}"
+    DESTDIR="{{DESTDIR}}"
     cargo build --release --bin leaf --bin leafctl
-    sudo install -Dm755 target/release/leaf /usr/local/bin/leaf
-    sudo install -Dm755 target/release/leafctl /usr/local/bin/leafctl
-    sudo install -Dm644 contrib/leaf.desktop /usr/share/wayland-sessions/leaf.desktop
+
+    SUDO=""
+    if [[ -z "$DESTDIR" && "$(id -u)" -ne 0 ]]; then
+        SUDO="sudo"
+    fi
+
+    $SUDO install -Dm755 target/release/leaf "${DESTDIR}${PREFIX}/bin/leaf"
+    $SUDO install -Dm755 target/release/leafctl "${DESTDIR}${PREFIX}/bin/leafctl"
+    $SUDO install -Dm644 contrib/leaf.desktop "${DESTDIR}/usr/share/wayland-sessions/leaf.desktop"
+    $SUDO install -Dm644 contrib/leaf-portals.conf "${DESTDIR}/usr/share/xdg-desktop-portal/leaf-portals.conf"
+    $SUDO install -Dm644 contrib/systemd/leaf-session.target "${DESTDIR}/usr/lib/systemd/user/leaf-session.target"
+    $SUDO install -Dm644 contrib/config.kdl "${DESTDIR}/etc/leaf/config.kdl"
+
+    COMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$COMP_DIR"' EXIT
+    target/release/leafctl completions bash > "${COMP_DIR}/leafctl.bash"
+    target/release/leafctl completions zsh > "${COMP_DIR}/_leafctl"
+    target/release/leafctl completions fish > "${COMP_DIR}/leafctl.fish"
+    $SUDO install -Dm644 "${COMP_DIR}/leafctl.bash" "${DESTDIR}${PREFIX}/share/bash-completion/completions/leafctl"
+    $SUDO install -Dm644 "${COMP_DIR}/_leafctl" "${DESTDIR}${PREFIX}/share/zsh/site-functions/_leafctl"
+    $SUDO install -Dm644 "${COMP_DIR}/leafctl.fish" "${DESTDIR}${PREFIX}/share/fish/vendor_completions.d/leafctl.fish"
 
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.
 dev-reload *args:

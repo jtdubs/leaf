@@ -126,6 +126,7 @@ fn main() -> ExitCode {
                 error!("leaf winit backend exited with error: {err}");
                 return ExitCode::FAILURE;
             }
+            config_reload::stop_session_target();
             ExitCode::SUCCESS
         }
         SelectedBackend::Drm => {
@@ -133,6 +134,7 @@ fn main() -> ExitCode {
                 error!("leaf DRM/udev backend exited with error: {err}");
                 return ExitCode::FAILURE;
             }
+            config_reload::stop_session_target();
             ExitCode::SUCCESS
         }
     }

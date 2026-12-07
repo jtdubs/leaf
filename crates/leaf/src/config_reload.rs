@@ -9,7 +9,7 @@ use std::{env, thread};
 
 use leaf_config::{Config, ConfigError, load_from_path};
 use leaf_core::{CoreEvent, MonitorId};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::input::{self, keybinds};
 use crate::render::cursor;
@@ -17,6 +17,10 @@ use crate::state::LeafState;
 
 /// System-wide fallback configuration path checked when no user config exists.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/leaf/config.kdl";
+
+/// Optional `systemd --user` target started after session environment export and stopped on clean
+/// compositor exit.
+pub const SESSION_TARGET: &str = "leaf-session.target";
 
 /// How `leaf` resolves its configuration file on startup and `leafctl reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,8 +291,9 @@ pub fn export_session_environment(state: &LeafState) {
                  XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
                  XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
             );
-            static PORTALS_RESTARTED: AtomicBool = AtomicBool::new(false);
-            let should_restart_portals = !PORTALS_RESTARTED.swap(true, Ordering::AcqRel);
+            static SESSION_SERVICES_STARTED: AtomicBool = AtomicBool::new(false);
+            let should_start_session_services =
+                !SESSION_SERVICES_STARTED.swap(true, Ordering::AcqRel);
             let _ = thread::Builder::new()
                 .name("leaf-env-sync".into())
                 .spawn(move || {
@@ -303,7 +308,7 @@ pub fn export_session_environment(state: &LeafState) {
                         crate::state::reset_child_signals(&mut unset_cmd);
                         let _ = unset_cmd.status();
                     }
-                    if should_restart_portals {
+                    if should_start_session_services {
                         // Clear any `failed` state left by a rapid logout/re-login so `dbus-daemon`
                         // does not stall for 120s waiting on a dead activation of the GTK portal.
                         let mut reset_cmd = Command::new("systemctl");
@@ -334,12 +339,53 @@ pub fn export_session_environment(state: &LeafState) {
                             crate::state::reset_child_signals(&mut restart_cmd);
                             let _ = restart_cmd.status();
                         }
+
+                        start_session_target();
                     }
                 });
         }
         Err(err) => {
             warn!(
                 "best-effort dbus-update-activation-environment failed (continuing startup): {err}"
+            );
+        }
+    }
+}
+
+/// Best-effort, non-blocking activation of `leaf-session.target` via `systemctl --user`.
+///
+/// Silently ignored on non-systemd systems or when the unit is not installed.
+fn start_session_target() {
+    run_systemctl_session_target("start");
+}
+
+/// Best-effort, non-blocking deactivation of `leaf-session.target` via `systemctl --user` on
+/// clean compositor exit.
+///
+/// Never blocks teardown or fails exit on non-systemd systems.
+pub fn stop_session_target() {
+    run_systemctl_session_target("stop");
+}
+
+fn run_systemctl_session_target(verb: &str) {
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", verb, "--no-block", SESSION_TARGET])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::state::reset_child_signals(&mut cmd);
+    match cmd.status() {
+        Ok(status) if status.success() => {
+            debug!("systemctl --user {verb} --no-block {SESSION_TARGET} succeeded");
+        }
+        Ok(status) => {
+            debug!(
+                "best-effort systemctl --user {verb} --no-block {SESSION_TARGET} exited with {status}"
+            );
+        }
+        Err(err) => {
+            debug!(
+                "best-effort systemctl --user {verb} --no-block {SESSION_TARGET} skipped: {err}"
             );
         }
     }

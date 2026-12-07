@@ -919,3 +919,55 @@ fn format_edge_cases_empty_and_rich_states() {
 
     handle.join().expect("rich mock server finished");
 }
+
+#[test]
+fn completions_subcommand_generates_valid_scripts_for_bash_zsh_and_fish() {
+    for (shell, expected_marker) in [
+        ("bash", "_leafctl()"),
+        ("zsh", "#compdef leafctl"),
+        ("fish", "complete -c leafctl"),
+    ] {
+        let output = leafctl_cmd()
+            .args(["completions", shell])
+            .output()
+            .expect("run leafctl completions");
+        assert!(
+            output.status.success(),
+            "leafctl completions {shell} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("valid utf8 completion script");
+        assert!(
+            !stdout.trim().is_empty(),
+            "completion script for {shell} must not be empty"
+        );
+        assert!(
+            stdout.contains(expected_marker),
+            "expected '{expected_marker}' in {shell} completion output"
+        );
+        assert!(
+            stdout.contains("validate") && stdout.contains("completions"),
+            "expected leafctl subcommands in {shell} completion output"
+        );
+    }
+
+    let invalid = leafctl_cmd()
+        .args(["completions", "powershell"])
+        .output()
+        .expect("run leafctl completions with unsupported shell");
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn validate_succeeds_on_contrib_default_config() {
+    let config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contrib/config.kdl");
+    let output = leafctl_cmd()
+        .args(["validate", "--config", config.to_str().unwrap()])
+        .output()
+        .expect("run leafctl validate on contrib/config.kdl");
+    assert!(
+        output.status.success(),
+        "contrib/config.kdl failed validation: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, fs};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use clap_complete::Shell;
 use leaf_core::{CoreAction, LayoutTemplate};
 use leaf_ipc::{Query, Request, ShellAction};
 use miette::Report;
@@ -54,6 +55,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let path = resolve_config_path(args.config.as_deref())?;
             leaf_config::load_from_path(&path).map_err(AppError::Config)?;
             println!("Configuration valid: {}", path.display());
+            Ok(())
+        }
+        Command::Completions(args) => {
+            let shell = Shell::from(args.shell);
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
             Ok(())
         }
         Command::Subscribe(args) => {

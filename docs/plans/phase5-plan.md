@@ -42,7 +42,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 1: Host` (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/phase5-fallback-config-include`
 
-- [ ] **Batch 2: Session Integration, Install Layout & `leafctl` Shell Completions**
+- [x] **Batch 2: Session Integration, Install Layout & `leafctl` Shell Completions**
   - **Scope & Primary Files**:
     - `contrib/leaf-portals.conf`: `xdg-desktop-portal` routing config (`[preferred]`, `default=gtk`, `org.freedesktop.impl.portal.Screencast=wlr`, `org.freedesktop.impl.portal.Screenshot=wlr`).
     - `contrib/systemd/leaf-session.target`: Optional `systemd --user` session target (`BindsTo=graphical-session.target`, `Wants=graphical-session-pre.target`, `After=graphical-session-pre.target`) for user services (`waybar`, `mako`, `gammastep`, `hyprpolkitagent`).

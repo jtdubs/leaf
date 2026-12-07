@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=leaf
 Comment=BSP Wayland tiling compositor
-Exec=/usr/local/bin/leaf
+Exec=leaf
 Type=Application
 DesktopNames=leaf
