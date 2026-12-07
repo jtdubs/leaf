@@ -117,6 +117,9 @@ fn load_startup_config(
 }
 
 fn main() -> ExitCode {
+    // Mask SIGCHLD before any driver/backend threads (EGL, Mesa, libseat, XWayland) spawn so
+    // every thread inherits the mask and `calloop::signals::Signals` receives all SIGCHLD events.
+    leaf::state::mask_sigchld_for_process();
     let log_path = logging::init_logging();
     if let Some(ref path) = log_path {
         info!("logging initialized (file: {})", path.display());

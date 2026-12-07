@@ -319,8 +319,9 @@ pub fn fail_pending_screencopies(state: &mut LeafState, monitor_id: MonitorId) {
 /// Requests queued via `copy_with_damage` remain pending until `damaged` is `true` (an actual
 /// damaged frame was rendered on `monitor_id`), preventing busy-loop redraws on idle outputs.
 ///
-/// Strictly honors `SessionLockState`: when the session is locked (including `LockedClientDied`),
-/// only the lock surface over solid opaque black is rendered — desktop windows are never captured.
+/// Strictly honors `SessionLockState`: when the session is locked (whether actively locked with a
+/// live lock surface or in `LockedClientDied`), only solid opaque black is captured — desktop
+/// windows, lock surfaces, and cursor overlays are never exposed via screencopy.
 pub fn process_pending_screencopies(
     state: &mut LeafState,
     renderer: &mut GlesRenderer,
@@ -451,19 +452,23 @@ fn render_and_fulfill_group(
         }
     };
 
-    let layout = (!state.is_session_locked())
-        .then(|| leaf_core::compute_layout(&state.core, monitor_id))
-        .flatten();
-    let elements = if overlay_cursor {
-        render::assemble_output_elements_with_cursor(
-            renderer,
-            state,
-            monitor_id,
-            layout.as_ref(),
-            cursor_cache,
-        )
+    let elements = if state.is_session_locked() {
+        // Privacy invariant: while session-locked (active lock surface or `LockedClientDied`),
+        // render solid opaque black only — never expose desktop windows, lock surfaces, or cursor.
+        Vec::new()
     } else {
-        render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref())
+        let layout = leaf_core::compute_layout(&state.core, monitor_id);
+        if overlay_cursor {
+            render::assemble_output_elements_with_cursor(
+                renderer,
+                state,
+                monitor_id,
+                layout.as_ref(),
+                cursor_cache,
+            )
+        } else {
+            render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref())
+        }
     };
 
     let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);

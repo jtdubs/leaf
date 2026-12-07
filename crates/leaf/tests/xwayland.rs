@@ -124,7 +124,7 @@ fn x11_window_rules_match_instance_role_and_is_xwayland() {
     let config =
         parse_and_validate("test.kdl", kdl).expect("KDL window-rules must parse and validate");
     let mut core = State::new(config.to_core_config());
-    core.static_rules = config.static_window_rules();
+    core.set_static_rules(config.static_window_rules());
     let _ = core.on_monitor_added(
         "DP-1".into(),
         Rect::new(0, 0, 1920, 1080),

@@ -722,6 +722,7 @@ fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
                 output_phys_bounds,
                 leaf.border_width,
                 scale,
+                true,
             );
             let x0 = frame.frame_phys.loc.x;
             let y0 = frame.frame_phys.loc.y;
@@ -2160,8 +2161,9 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
     );
     frame3.destroy();
 
-    // 4. Security invariant: while session-locked (and after abrupt lock-client crash ->
-    //    `LockedClientDied`), screencopy MUST capture 100% opaque black — zero desktop pixels!
+    // 4. Security & privacy invariant: while session-locked (both with a live lock surface AND
+    //    after abrupt lock-client crash -> `LockedClientDied`), screencopy MUST capture 100%
+    //    opaque black — zero desktop pixels, zero lock-surface pixels, and zero cursor pixels!
     let mut lock_client = TestClient::connect(&mut comp);
     let lock = lock_client
         .data
@@ -2172,7 +2174,55 @@ fn offscreen_screencopy_full_output_subregion_and_lock_security() {
     lock_client.roundtrip(&mut comp);
     assert!(comp.state().is_session_locked());
 
+    // Attach a bright cyan lock surface to the output and verify screencopy still captures
+    // 100% opaque black (even when overlay_cursor=1).
+    let lock_wl_surface = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&lock_client.qh, ());
+    let lock_wl_out = lock_client.data.outputs[0].clone();
+    let lock_surface = lock.get_lock_surface(&lock_wl_surface, &lock_wl_out, &lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lock_pool, lock_buf) =
+        lock_client.create_shm_buffer_fn(200, 100, |_, _| [0, 200, 255, 255]);
+    lock_wl_surface.attach(Some(&lock_buf), 0, 0);
+    lock_wl_surface.damage_buffer(0, 0, 200, 100);
+    lock_wl_surface.commit();
+    lock_client.roundtrip(&mut comp);
+
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame_locked = sc_mgr.capture_output(1, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    let (mut file_locked, _pool_locked, buf_locked) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Argb8888);
+    frame_locked.copy(&buf_locked);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(150),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+
+    let img_locked = read_shm_bgra_as_rgba(&mut file_locked, 200, 100);
+    for (x, y) in [(10, 10), (50, 50), (150, 50), (190, 90)] {
+        assert_eq!(
+            img_locked.pixel(x, y),
+            [0, 0, 0, 255],
+            "screencopy during active session lock must hide lock surface & cursor at ({x}, {y})"
+        );
+    }
+    frame_locked.destroy();
+
     // Crash the lock client abruptly without calling `unlock_and_destroy`.
+    drop(lock_surface);
     drop(lock);
     drop(lock_client);
     comp.dispatch();

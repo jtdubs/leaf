@@ -214,6 +214,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 fl.border_width,
                 scale,
+                false,
             );
             push_window_popups(
                 renderer,
@@ -233,6 +234,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 fl.border_width,
                 scale,
+                false,
             );
             let border_color = window_border_color(
                 &state.config.theme,
@@ -255,8 +257,14 @@ fn push_output_elements<R>(
         }
 
         // 4. Unclipped popups for the fullscreen window.
-        let fs_frame =
-            PhysicalWindowFrame::from_logical(fs_rect, output_origin, output_phys_bounds, 0, scale);
+        let fs_frame = PhysicalWindowFrame::from_logical(
+            fs_rect,
+            output_origin,
+            output_phys_bounds,
+            0,
+            scale,
+            true,
+        );
         push_window_popups(
             renderer,
             state,
@@ -302,6 +310,7 @@ fn push_output_elements<R>(
             output_phys_bounds,
             fl.border_width,
             scale,
+            false,
         );
         push_window_popups(
             renderer,
@@ -345,6 +354,7 @@ fn push_output_elements<R>(
             output_phys_bounds,
             fl.border_width,
             scale,
+            false,
         );
         let border_color = window_border_color(
             &state.config.theme,
@@ -362,6 +372,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 mode_overlay_bw,
                 scale,
+                false,
                 border_color,
                 elements,
             );
@@ -436,6 +447,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 mark_bw,
                 scale,
+                true,
             );
             push_border_strips(
                 &mut state.solid_elements,
@@ -515,6 +527,7 @@ fn push_output_elements<R>(
             output_phys_bounds,
             monocle_border,
             scale,
+            true,
         );
 
         push_window_popups(
@@ -542,6 +555,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 mode_overlay_bw,
                 scale,
+                true,
                 border_color,
                 elements,
             );
@@ -567,6 +581,7 @@ fn push_output_elements<R>(
                     output_phys_bounds,
                     leaf.border_width,
                     scale,
+                    true,
                 );
                 push_window_popups(
                     renderer,
@@ -587,6 +602,7 @@ fn push_output_elements<R>(
                 output_phys_bounds,
                 leaf.border_width,
                 scale,
+                true,
             );
             match leaf.content {
                 LeafContent::Window(wid) => {
@@ -606,6 +622,7 @@ fn push_output_elements<R>(
                             output_phys_bounds,
                             mode_overlay_bw,
                             scale,
+                            true,
                             border_color,
                             elements,
                         );
@@ -638,6 +655,7 @@ fn push_output_elements<R>(
                             output_phys_bounds,
                             mode_overlay_bw,
                             scale,
+                            true,
                         )
                     } else {
                         frame
@@ -681,6 +699,7 @@ fn push_interaction_mode_overlay_border<R>(
     output_phys_bounds: Rectangle<i32, Physical>,
     mode_overlay_bw: i32,
     scale: f64,
+    clamp_to_output_edges: bool,
     border_color: Option<Color32F>,
     out: &mut Vec<LeafRenderElement<R>>,
 ) where
@@ -695,6 +714,7 @@ fn push_interaction_mode_overlay_border<R>(
         output_phys_bounds,
         mode_overlay_bw,
         scale,
+        clamp_to_output_edges,
     );
     push_border_strips(
         solid_cache,

@@ -164,6 +164,7 @@ pub fn export_session_environment(state: &LeafState) {
     if let Some(ref display) = x11_display {
         cmd.env("DISPLAY", display);
     }
+    crate::state::reset_child_signals(&mut cmd);
 
     match cmd.spawn() {
         Ok(mut child) => {
@@ -177,14 +178,17 @@ pub fn export_session_environment(state: &LeafState) {
                 .spawn(move || {
                     let _ = child.wait();
                     if clear_stale_display {
-                        let _ = Command::new("systemctl")
+                        let mut unset_cmd = Command::new("systemctl");
+                        unset_cmd
                             .args(["--user", "unset-environment", "DISPLAY"])
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+                            .stderr(Stdio::null());
+                        crate::state::reset_child_signals(&mut unset_cmd);
+                        let _ = unset_cmd.status();
                     }
-                    let _ = Command::new("systemctl")
+                    let mut restart_cmd = Command::new("systemctl");
+                    restart_cmd
                         .args([
                             "--user",
                             "try-restart",
@@ -193,8 +197,9 @@ pub fn export_session_environment(state: &LeafState) {
                         ])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                        .stderr(Stdio::null());
+                    crate::state::reset_child_signals(&mut restart_cmd);
+                    let _ = restart_cmd.status();
                 });
         }
         Err(err) => {
@@ -226,6 +231,7 @@ fn export_cursor_activation_environment(state: &mut LeafState) {
     if let Some(ref theme) = cursor_theme {
         cmd.env("XCURSOR_THEME", theme);
     }
+    crate::state::reset_child_signals(&mut cmd);
     match cmd.spawn() {
         Ok(child) => {
             state.track_spawned_child(child);

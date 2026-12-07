@@ -343,9 +343,13 @@ pub struct ValidateArgs {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum DirectionArg {
+    #[value(alias = "left")]
     West,
+    #[value(alias = "down")]
     South,
+    #[value(alias = "up")]
     North,
+    #[value(alias = "right")]
     East,
 }
 
@@ -362,18 +366,26 @@ impl From<DirectionArg> for Direction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum PreselectArg {
+    #[value(alias = "left")]
     West,
+    #[value(alias = "down")]
     South,
+    #[value(alias = "up")]
     North,
+    #[value(alias = "right")]
     East,
     Cancel,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum FocusDirectionArg {
+    #[value(alias = "left")]
     West,
+    #[value(alias = "down")]
     South,
+    #[value(alias = "up")]
     North,
+    #[value(alias = "right")]
     East,
     Next,
     Prev,
@@ -404,9 +416,13 @@ impl From<FocusDirectionArg> for FocusDirection {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SwapTargetArg {
+    #[value(alias = "left")]
     West,
+    #[value(alias = "down")]
     South,
+    #[value(alias = "up")]
     North,
+    #[value(alias = "right")]
     East,
     Biggest,
     Last,
@@ -547,10 +563,10 @@ pub fn expand_event_kinds(args: &[EventKindArg]) -> Vec<EventKind> {
 #[must_use]
 pub fn parse_monitor_target(raw: &str) -> MonitorTarget {
     match raw {
-        "west" => MonitorTarget::Direction(Direction::West),
-        "south" => MonitorTarget::Direction(Direction::South),
-        "north" => MonitorTarget::Direction(Direction::North),
-        "east" => MonitorTarget::Direction(Direction::East),
+        "west" | "left" => MonitorTarget::Direction(Direction::West),
+        "south" | "down" => MonitorTarget::Direction(Direction::South),
+        "north" | "up" => MonitorTarget::Direction(Direction::North),
+        "east" | "right" => MonitorTarget::Direction(Direction::East),
         "next" => MonitorTarget::Next,
         "prev" => MonitorTarget::Prev,
         other => MonitorTarget::Name(other.to_string()),
@@ -1038,5 +1054,60 @@ mod tests {
         assert!(Cli::try_parse_from(["leafctl", "node", "move", "east", "--mark"]).is_err());
         assert!(Cli::try_parse_from(["leafctl", "node", "swap"]).is_err());
         assert!(Cli::try_parse_from(["leafctl", "node", "move"]).is_err());
+    }
+
+    #[test]
+    fn direction_aliases_match_cardinal_directions() {
+        let pairs = [
+            ("north", "up"),
+            ("south", "down"),
+            ("west", "left"),
+            ("east", "right"),
+        ];
+
+        let parse_node = |argv: &[&str]| -> Request {
+            let cli = Cli::try_parse_from(argv).expect("parse node command");
+            let Command::Node(args) = cli.command else {
+                panic!("expected node command for {argv:?}");
+            };
+            request_from_node(args).expect("request_from_node")
+        };
+
+        for (cardinal, alias) in pairs {
+            // FocusDirectionArg
+            assert_eq!(
+                parse_node(&["leafctl", "node", "focus", cardinal]),
+                parse_node(&["leafctl", "node", "focus", alias]),
+            );
+            // DirectionArg (move, resize, select-extend, open-receptacle)
+            assert_eq!(
+                parse_node(&["leafctl", "node", "move", cardinal]),
+                parse_node(&["leafctl", "node", "move", alias]),
+            );
+            assert_eq!(
+                parse_node(&["leafctl", "node", "resize", cardinal, "20"]),
+                parse_node(&["leafctl", "node", "resize", alias, "20"]),
+            );
+            assert_eq!(
+                parse_node(&["leafctl", "node", "select-extend", cardinal]),
+                parse_node(&["leafctl", "node", "select-extend", alias]),
+            );
+            assert_eq!(
+                parse_node(&["leafctl", "node", "open-receptacle", cardinal]),
+                parse_node(&["leafctl", "node", "open-receptacle", alias]),
+            );
+            // SwapTargetArg
+            assert_eq!(
+                parse_node(&["leafctl", "node", "swap", cardinal]),
+                parse_node(&["leafctl", "node", "swap", alias]),
+            );
+            // PreselectArg
+            assert_eq!(
+                parse_node(&["leafctl", "node", "preselect", cardinal]),
+                parse_node(&["leafctl", "node", "preselect", alias]),
+            );
+            // MonitorTarget
+            assert_eq!(parse_monitor_target(cardinal), parse_monitor_target(alias));
+        }
     }
 }

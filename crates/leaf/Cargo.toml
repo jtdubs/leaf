@@ -10,6 +10,7 @@ clap.workspace = true
 leaf-config.workspace = true
 leaf-core.workspace = true
 leaf-ipc.workspace = true
+libc.workspace = true
 miette.workspace = true
 smithay.workspace = true
 tracing.workspace = true

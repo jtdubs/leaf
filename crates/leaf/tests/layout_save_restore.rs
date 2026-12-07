@@ -166,7 +166,7 @@ fn headless_wayland_layout_save_restore_roundtrip() {
     let _nw_browser = f4.spawn_mapped_window(&mut comp, "browser", "New Tab");
 
     assert!(comp.state().core.check_invariants().is_ok());
-    assert!(comp.state().core.one_shot_rules.is_empty());
+    assert!(comp.state().core.one_shot_rules().is_empty());
 
     // 7. Assert every single window landed in its exact restored receptacle / floating rect.
     let restored_rects = window_rects_by_app_id(&comp, monitor_id);

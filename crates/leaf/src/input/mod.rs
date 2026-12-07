@@ -128,6 +128,7 @@ pub fn spawn_command_in_dir(
 
     let mut cmd = Command::new(program);
     cmd.args(args);
+    crate::state::reset_child_signals(&mut cmd);
     if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         let path = Path::new(dir);
         if path.is_dir() {

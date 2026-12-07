@@ -233,34 +233,6 @@ pub fn is_node_in_target(
     }
 }
 
-/// Number of leaves in the subtree rooted at `node`.
-#[must_use]
-pub fn subtree_leaf_count(nodes: &SlotMap<NodeId, Node>, node: NodeId) -> usize {
-    collect_leaves(nodes, node).len()
-}
-
-/// Leftmost window leaf in the subtree rooted at `node`, if any.
-#[must_use]
-pub fn leftmost_window_leaf(nodes: &SlotMap<NodeId, Node>, node: NodeId) -> Option<WindowId> {
-    collect_window_leaves(nodes, node)
-        .into_iter()
-        .next()
-        .map(|(_, wid)| wid)
-}
-
-/// Find the `NodeId` holding `window_id` under `root`.
-#[must_use]
-pub fn find_window_node(
-    nodes: &SlotMap<NodeId, Node>,
-    root: Option<NodeId>,
-    window_id: WindowId,
-) -> Option<NodeId> {
-    let root = root?;
-    collect_window_leaves(nodes, root)
-        .into_iter()
-        .find_map(|(nid, wid)| (wid == window_id).then_some(nid))
-}
-
 /// Find the index of `child_id` inside `parent_id`'s `children`.
 #[must_use]
 pub fn child_index_in_parent(

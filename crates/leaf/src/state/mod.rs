@@ -8,14 +8,16 @@ mod outputs;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::mem::MaybeUninit;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Child;
+use std::process::{Child, Command};
+use std::ptr;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use calloop::LoopHandle;
 use calloop::ping::{self, Ping};
-use calloop::timer::{TimeoutAction, Timer};
+use calloop::signals::{Signal, Signals};
 use leaf_config::{Config, Modifier};
 use leaf_core::{CoreAction, CoreEvent, MonitorId, Rect, State, WindowId};
 use leaf_ipc::IpcEvent;
@@ -333,10 +335,8 @@ pub struct LeafState {
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
     /// `test`/`apply` through `DrmManager` instead of mutating virtual outputs directly.
     pub udev_backend_active: bool,
-    /// Spawned child processes tracked for non-blocking zombie reaping on the `calloop` event loop.
+    /// Spawned child processes tracked for non-blocking `SIGCHLD` zombie reaping on `calloop`.
     pub pending_children: Vec<Child>,
-    /// Whether the periodic non-blocking child-reaper `calloop` timer is currently armed.
-    reaper_timer_armed: bool,
     pub running: bool,
 }
 
@@ -349,7 +349,7 @@ impl LeafState {
         config: Config,
     ) -> Self {
         let mut core = State::new(config.to_core_config());
-        core.static_rules = config.static_window_rules();
+        core.set_static_rules(config.static_window_rules());
         for ws in &config.workspaces {
             core.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
                 name: ws.name.clone(),
@@ -412,6 +412,23 @@ impl LeafState {
             state.reconcile_session_lock();
         }) {
             warn!("failed to register session-lock disconnect ping source: {err}");
+        }
+
+        match Signals::new(&[Signal::SIGCHLD]) {
+            Ok(signals) => {
+                if let Err(err) =
+                    loop_handle.insert_source(signals, |event, (), state: &mut Self| {
+                        if event.signal() == Signal::SIGCHLD {
+                            state.reap_exited_children();
+                        }
+                    })
+                {
+                    warn!("failed to register SIGCHLD reaper source: {err}");
+                }
+            }
+            Err(err) => {
+                warn!("failed to create SIGCHLD signal source: {err}");
+            }
         }
 
         let keybinds = KeybindEngine::new(&config.modes);
@@ -496,34 +513,15 @@ impl LeafState {
             cursor_config_dirty: false,
             udev_backend_active: false,
             pending_children: Vec::new(),
-            reaper_timer_armed: false,
             running: true,
         }
     }
 
-    /// Track a spawned child process for non-blocking zombie reaping on the `calloop` event loop,
-    /// avoiding per-child OS reaper threads.
+    /// Track a spawned child process for non-blocking `SIGCHLD` zombie reaping on `calloop`,
+    /// achieving 0 Hz idle wakeups without per-child OS reaper threads.
     pub fn track_spawned_child(&mut self, child: Child) {
-        self.reap_exited_children();
         self.pending_children.push(child);
-        if !self.reaper_timer_armed {
-            let timer = Timer::from_duration(Duration::from_secs(1));
-            if self
-                .loop_handle
-                .insert_source(timer, |_, _, state: &mut LeafState| {
-                    state.reap_exited_children();
-                    if state.pending_children.is_empty() {
-                        state.reaper_timer_armed = false;
-                        TimeoutAction::Drop
-                    } else {
-                        TimeoutAction::ToDuration(Duration::from_secs(1))
-                    }
-                })
-                .is_ok()
-            {
-                self.reaper_timer_armed = true;
-            }
-        }
+        self.reap_exited_children();
     }
 
     /// Reap any exited child processes without blocking.
@@ -771,5 +769,131 @@ impl LeafState {
             .get(output_name)
             .copied()
             .unwrap_or(true)
+    }
+}
+
+/// Block `SIGCHLD` on the calling thread so threads spawned afterward inherit the mask and
+/// `calloop::signals::Signals` receives all `SIGCHLD` notifications via `signalfd`.
+///
+/// Call once at process startup in `main()` before spawning any worker/driver threads.
+/// Child processes spawned by `leaf` clear their signal mask via [`reset_child_signals`].
+pub fn mask_sigchld_for_process() {
+    // SAFETY: `sigemptyset`, `sigaddset`, and `pthread_sigmask` operate solely on a
+    // stack-local `sigset_t` with valid POSIX signal constants.
+    unsafe {
+        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(set.as_mut_ptr()) == 0
+            && libc::sigaddset(set.as_mut_ptr(), libc::SIGCHLD) == 0
+        {
+            let _ = libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), ptr::null_mut());
+        }
+    }
+}
+
+/// Reset the signal mask in a child process before `exec` so spawned applications never
+/// inherit `SIGCHLD` blocked from the compositor's `calloop::signals::Signals` handler.
+pub fn reset_child_signals(cmd: &mut Command) {
+    // SAFETY: `sigemptyset` and `sigprocmask` are async-signal-safe POSIX functions operating
+    // solely on a stack-local `sigset_t`, performing no heap allocation or locking.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(set.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigprocmask(libc::SIG_SETMASK, set.as_ptr(), ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::process;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use leaf_config::Config;
+
+    use crate::backend::headless::HeadlessCompositor;
+    use crate::input;
+
+    #[test]
+    fn spawned_child_unblocks_sigchld_and_calloop_reaps_on_exit() {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let out_path = env::temp_dir().join(format!(
+            "leaf-sigchld-test-{}-{:?}.txt",
+            process::id(),
+            thread::current().id()
+        ));
+        let _ = fs::remove_file(&out_path);
+
+        let script = format!(
+            "grep '^SigBlk:' /proc/self/status > '{}' && sleep 0.05",
+            out_path.display()
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        input::spawn_command_in_dir(comp.state_mut(), &argv, None)
+            .expect("spawn_command_in_dir should succeed");
+
+        assert_eq!(
+            comp.state().pending_children.len(),
+            1,
+            "running child must be tracked in pending_children"
+        );
+        let child_pid = comp.state().pending_children[0].id();
+
+        // Wait until the child exits (becomes a zombie or is already reaped by SIGCHLD).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !comp.state().pending_children.is_empty() && Instant::now() < deadline {
+            comp.dispatch();
+            if comp.state().pending_children.is_empty() {
+                break;
+            }
+            // In multi-threaded `cargo test`, another unmasked test-runner thread may absorb
+            // the process-directed SIGCHLD before this thread's signalfd sees it. Once the
+            // child has transitioned to zombie ('Z'), deliver a thread-directed SIGCHLD to
+            // exercise this thread's `calloop::signals::Signals` handler deterministically.
+            let is_zombie = fs::read_to_string(format!("/proc/{child_pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                .unwrap_or(false);
+            if is_zombie {
+                // SAFETY: Sending SIGCHLD to the current thread (where SIGCHLD is masked by
+                // `Signals::new`) queues it into this thread's signalfd without invoking any
+                // signal handler.
+                unsafe {
+                    libc::pthread_kill(libc::pthread_self(), libc::SIGCHLD);
+                }
+                comp.dispatch();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            comp.state().pending_children.is_empty(),
+            "calloop SIGCHLD source must reap exited child from pending_children"
+        );
+
+        let status_line = fs::read_to_string(&out_path).expect("child should have written SigBlk");
+        let _ = fs::remove_file(&out_path);
+
+        let hex = status_line
+            .trim()
+            .strip_prefix("SigBlk:")
+            .expect("expected SigBlk: prefix")
+            .trim();
+        let sigblk = u64::from_str_radix(hex, 16).expect("valid hex SigBlk mask");
+        let sigchld_bit = 1u64 << (libc::SIGCHLD - 1);
+        assert_eq!(
+            sigblk & sigchld_bit,
+            0,
+            "spawned child must not inherit SIGCHLD blocked (SigBlk={hex})"
+        );
     }
 }

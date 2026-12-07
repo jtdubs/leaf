@@ -34,7 +34,9 @@ pub use layout_template::{
     SplitChildTemplate, TreeNodeTemplate, WorkspaceTemplate,
 };
 pub use monitor::Monitor;
-pub use rules::{RuleAction, RuleMatcher, WindowRule, evaluate_rules};
+pub use rules::{
+    CompiledRuleMatcher, RuleAction, RuleMatcher, WindowRule, evaluate_compiled_rules,
+};
 pub use state::State;
 pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};
 pub use types::{

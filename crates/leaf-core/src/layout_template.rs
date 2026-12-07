@@ -341,7 +341,7 @@ impl State {
                     if let Some(matcher) =
                         build_exact_matcher(binding.app_id.as_deref(), binding.title.as_deref())
                     {
-                        self.one_shot_rules.push(WindowRule {
+                        self.push_one_shot_rule(WindowRule {
                             matcher,
                             action: RuleAction {
                                 floating: Some(false),
@@ -369,7 +369,7 @@ impl State {
                     build_exact_matcher(fl.app_id.as_deref(), fl.title.as_deref())
                 {
                     let rect = fl.rect.clamp_min_one();
-                    self.one_shot_rules.push(WindowRule {
+                    self.push_one_shot_rule(WindowRule {
                         matcher,
                         action: RuleAction {
                             floating: Some(true),
@@ -483,7 +483,7 @@ impl State {
         }
 
         // Drop any stale one-shot rules targeting removed receptacles or floating slots on this workspace.
-        self.one_shot_rules.retain(|rule| {
+        self.retain_one_shot_rules(|rule| {
             let stale_receptacle = rule
                 .action
                 .target_receptacle
@@ -728,7 +728,7 @@ mod tests {
         let nw4 = spawn_window(&mut fresh, "pavucontrol", "Volume Control");
 
         assert!(fresh.check_invariants().is_ok());
-        assert!(fresh.one_shot_rules.is_empty());
+        assert!(fresh.one_shot_rules().is_empty());
 
         let ws2 = fresh.workspace_by_name("2").unwrap();
         assert_eq!(fresh.windows[nw1].workspace, ws2);

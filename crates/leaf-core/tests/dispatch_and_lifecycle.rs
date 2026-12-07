@@ -489,7 +489,7 @@ fn one_shot_target_receptacle_rule_and_monocle_skips_receptacles() {
     let w2 = map_active_window(&mut state, "targeted");
     // Receptacle was replaced in place by w2!
     assert_eq!(state.nodes[rec_nid].window_id(), Some(w2));
-    assert!(state.one_shot_rules.is_empty());
+    assert!(state.one_shot_rules().is_empty());
 
     // Insert another receptacle and switch to Monocle: focus next cycles w2 -> w1 -> w2 skipping receptacle.
     state.apply_action(CoreAction::InsertReceptacle).unwrap();

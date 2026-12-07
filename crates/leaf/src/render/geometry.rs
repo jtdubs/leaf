@@ -105,10 +105,14 @@ impl PhysicalWindowFrame {
     /// Compute the physical outer frame, uniform physical border thickness, and inner
     /// physical content rect for a window whose logical outer frame is `frame_rect`.
     ///
-    /// Clamps `frame_phys`'s right and bottom edges to `output_phys_bounds` *before* computing
+    /// When `clamp_to_output_edges` is `true` (tiled, monocle, and fullscreen windows), clamps
+    /// `frame_phys`'s right and bottom edges to `output_phys_bounds` *before* computing
     /// `border_phys`, `content_phys`, and [`Self::border_strips`] so windows aligned with output
     /// edges at fractional scales (`2256×1504 @ 1.5×`, `1920×1080 @ 1.75×`) preserve uniform
     /// physical border thickness on all four sides.
+    ///
+    /// Pass `clamp_to_output_edges = false` for floating windows so dragging a floating window
+    /// past the right/bottom monitor edge does not pull its border inward over its content.
     #[must_use]
     pub fn from_logical(
         frame_rect: Rect,
@@ -116,14 +120,17 @@ impl PhysicalWindowFrame {
         output_phys_bounds: Rectangle<i32, Physical>,
         logical_border_width: i32,
         scale: f64,
+        clamp_to_output_edges: bool,
     ) -> Self {
         let mut frame_phys = round_rect_edges_in_output(frame_rect, output_origin, scale);
-        let max_right = output_phys_bounds.loc.x + output_phys_bounds.size.w;
-        let max_bottom = output_phys_bounds.loc.y + output_phys_bounds.size.h;
-        let clamped_right = (frame_phys.loc.x + frame_phys.size.w).min(max_right);
-        let clamped_bottom = (frame_phys.loc.y + frame_phys.size.h).min(max_bottom);
-        frame_phys.size.w = (clamped_right - frame_phys.loc.x).max(0);
-        frame_phys.size.h = (clamped_bottom - frame_phys.loc.y).max(0);
+        if clamp_to_output_edges {
+            let max_right = output_phys_bounds.loc.x + output_phys_bounds.size.w;
+            let max_bottom = output_phys_bounds.loc.y + output_phys_bounds.size.h;
+            let clamped_right = (frame_phys.loc.x + frame_phys.size.w).min(max_right);
+            let clamped_bottom = (frame_phys.loc.y + frame_phys.size.h).min(max_bottom);
+            frame_phys.size.w = (clamped_right - frame_phys.loc.x).max(0);
+            frame_phys.size.h = (clamped_bottom - frame_phys.loc.y).max(0);
+        }
 
         let raw_border = snap_border_width(logical_border_width, scale);
         let max_border = (frame_phys.size.w / 2).min(frame_phys.size.h / 2).max(0);
@@ -245,8 +252,14 @@ mod tests {
         let bounds = Rectangle::from_size(Size::from((3840, 2160)));
 
         // 2 logical px @ 1.5x -> 3 physical px on all 4 edges
-        let frame_15 =
-            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), bounds, 2, 1.5);
+        let frame_15 = PhysicalWindowFrame::from_logical(
+            Rect::new(11, 13, 333, 221),
+            (0, 0),
+            bounds,
+            2,
+            1.5,
+            true,
+        );
         assert_eq!(frame_15.border_phys, 3);
         let strips_15 = frame_15.border_strips();
         assert_eq!(strips_15[0].unwrap().size.h, 3); // top
@@ -255,8 +268,14 @@ mod tests {
         assert_eq!(strips_15[3].unwrap().size.w, 3); // right
 
         // 2 logical px @ 2.0x -> 4 physical px on all 4 edges
-        let frame_20 =
-            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), bounds, 2, 2.0);
+        let frame_20 = PhysicalWindowFrame::from_logical(
+            Rect::new(11, 13, 333, 221),
+            (0, 0),
+            bounds,
+            2,
+            2.0,
+            true,
+        );
         assert_eq!(frame_20.border_phys, 4);
         let strips_20 = frame_20.border_strips();
         assert_eq!(strips_20[0].unwrap().size.h, 4);
@@ -275,8 +294,14 @@ mod tests {
         // 2256x1504 @ 1.5x -> logical 1504x1003; un-clamped bottom rounds to 1505 (+1px overshoot).
         let (lw, lh) = logical_output_size((2256, 1504), 1.5);
         let bounds_15 = Rectangle::from_size(Size::from((2256, 1504)));
-        let frame_15 =
-            PhysicalWindowFrame::from_logical(Rect::new(0, 0, lw, lh), (0, 0), bounds_15, 2, 1.5);
+        let frame_15 = PhysicalWindowFrame::from_logical(
+            Rect::new(0, 0, lw, lh),
+            (0, 0),
+            bounds_15,
+            2,
+            1.5,
+            true,
+        );
         assert_eq!(frame_15.frame_phys, bounds_15);
         assert_eq!(frame_15.border_phys, 3);
         let strips = frame_15.border_strips();
@@ -297,8 +322,14 @@ mod tests {
         // 1920x1080 @ 1.75x -> logical 1098x618; un-clamped right/bottom round to 1922x1082 (+2px).
         let (lw, lh) = logical_output_size((1920, 1080), 1.75);
         let bounds_175 = Rectangle::from_size(Size::from((1920, 1080)));
-        let frame_175 =
-            PhysicalWindowFrame::from_logical(Rect::new(0, 0, lw, lh), (0, 0), bounds_175, 2, 1.75);
+        let frame_175 = PhysicalWindowFrame::from_logical(
+            Rect::new(0, 0, lw, lh),
+            (0, 0),
+            bounds_175,
+            2,
+            1.75,
+            true,
+        );
         assert_eq!(frame_175.frame_phys, bounds_175);
         assert_eq!(frame_175.border_phys, 4);
         let strips = frame_175.border_strips();
@@ -308,6 +339,37 @@ mod tests {
         assert_eq!(strips[2].unwrap().size.w, 4);
         assert_eq!(strips[3].unwrap().size.w, 4);
         assert_eq!(strips[3].unwrap().loc.x + strips[3].unwrap().size.w, 1920);
+    }
+
+    #[test]
+    fn floating_window_dragged_past_output_edge_does_not_clamp_border_inward() {
+        // 2256x1504 @ 1.5x -> logical 1504x1003.
+        let bounds_15 = Rectangle::from_size(Size::from((2256, 1504)));
+        // Floating window dragged 100 logical px past both the right and bottom output edges.
+        let floating_rect = Rect::new(1304, 803, 300, 300);
+        let frame =
+            PhysicalWindowFrame::from_logical(floating_rect, (0, 0), bounds_15, 2, 1.5, false);
+
+        // Outer frame extends past 2256x1504 without being clamped inward.
+        assert_eq!(frame.frame_phys.loc, Point::from((1956, 1205)));
+        assert_eq!(frame.frame_phys.size, Size::from((450, 450)));
+        assert_eq!(frame.border_phys, 3);
+
+        // Right and bottom borders remain off-screen (outside output_phys_bounds), NOT pulled
+        // inward onto the visible portion of the floating window.
+        let strips = frame.border_strips();
+        let bottom = strips[1].unwrap();
+        let right = strips[3].unwrap();
+        assert_eq!(bottom.loc.y, 1205 + 450 - 3);
+        assert_eq!(right.loc.x, 1956 + 450 - 3);
+        assert!(
+            bottom.intersection(bounds_15).is_none(),
+            "off-screen bottom border must clip away rather than pull inward"
+        );
+        assert!(
+            right.intersection(bounds_15).is_none(),
+            "off-screen right border must clip away rather than pull inward"
+        );
     }
 
     #[test]

@@ -388,8 +388,8 @@ pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
 #[must_use]
 pub fn snapshot_rules(state: &State) -> RulesSnapshot {
     RulesSnapshot {
-        static_rules: state.static_rules.clone(),
-        one_shot_rules: state.one_shot_rules.clone(),
+        static_rules: state.static_rules().to_vec(),
+        one_shot_rules: state.one_shot_rules().to_vec(),
     }
 }
 

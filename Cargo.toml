@@ -15,12 +15,13 @@ license = "MIT"
 rust-version = "1.85"
 
 [workspace.dependencies]
-calloop = "0.14"
+calloop = { version = "0.14", features = ["signals"] }
 clap = { version = "4", features = ["derive"] }
 kdl = "6"
 leaf-core = { path = "crates/leaf-core" }
 leaf-ipc = { path = "crates/leaf-ipc" }
 leaf-config = { path = "crates/leaf-config" }
+libc = "0.2"
 miette = { version = "7", features = ["fancy"] }
 proptest = "1"
 regex = "1"

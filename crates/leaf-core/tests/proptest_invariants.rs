@@ -593,7 +593,7 @@ fn apply_op(state: &mut State, op: Op) {
             cfg.default_floating_size = Size::new(600, 400);
             state.apply_event(CoreEvent::ConfigUpdated {
                 config: cfg,
-                static_rules: state.static_rules.clone(),
+                static_rules: state.static_rules().to_vec(),
             });
         }
         Op::ToggleMark => {

@@ -461,7 +461,7 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
         comp.state().config.theme.focused_border,
         Color::from_rgba(0xAA, 0x55, 0x00, 0xFF)
     );
-    assert_eq!(comp.state().core.static_rules.len(), 1);
+    assert_eq!(comp.state().core.static_rules().len(), 1);
     assert_eq!(
         comp.state()
             .core
@@ -1113,7 +1113,7 @@ fn e2e_config_reload_preserves_kdl_syntax_diagnostics_and_rejects_invalid_rule_r
         "expected invalid regex error, got {rule_resp:?}"
     );
     assert!(
-        comp.state().core.one_shot_rules.is_empty(),
+        comp.state().core.one_shot_rules().is_empty(),
         "rejected rule must not be inserted into one_shot_rules"
     );
 

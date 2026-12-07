@@ -21,47 +21,6 @@ pub struct RuleMatcher {
 }
 
 impl RuleMatcher {
-    /// Returns `true` if all specified criteria match `meta`.
-    #[must_use]
-    pub fn matches(&self, meta: &WindowMeta) -> bool {
-        if let Some(pat) = &self.app_id
-            && !matches_opt_regex(pat, meta.app_id.as_deref())
-        {
-            return false;
-        }
-        if let Some(pat) = &self.class
-            && !matches_opt_regex(pat, meta.app_id.as_deref())
-        {
-            return false;
-        }
-        if let Some(pat) = &self.title
-            && !matches_opt_regex(pat, meta.title.as_deref())
-        {
-            return false;
-        }
-        if let Some(pat) = &self.instance
-            && !matches_opt_regex(pat, meta.instance.as_deref())
-        {
-            return false;
-        }
-        if let Some(pat) = &self.role
-            && !matches_opt_regex(pat, meta.role.as_deref())
-        {
-            return false;
-        }
-        if let Some(wt) = self.window_type
-            && meta.window_type != wt
-        {
-            return false;
-        }
-        if let Some(xwayland) = self.is_xwayland
-            && meta.is_xwayland != xwayland
-        {
-            return false;
-        }
-        true
-    }
-
     /// Validate that all regex pattern fields compile cleanly.
     pub fn validate(&self) -> Result<(), String> {
         let fields = [
@@ -79,16 +38,6 @@ impl RuleMatcher {
             }
         }
         Ok(())
-    }
-}
-
-fn matches_opt_regex(pattern: &str, value: Option<&str>) -> bool {
-    let Some(val) = value else {
-        return false;
-    };
-    match Regex::new(pattern) {
-        Ok(re) => re.is_match(val),
-        Err(_) => val == pattern,
     }
 }
 
@@ -140,21 +89,124 @@ pub struct WindowRule {
     pub one_shot: bool,
 }
 
-/// Evaluate one-shot rules first (consuming the first matching one-shot rule), then static rules.
-pub fn evaluate_rules(
+/// A pre-compiled pattern from a [`RuleMatcher`] field.
+#[derive(Debug, Clone)]
+enum CompiledPattern {
+    Regex(Regex),
+    Literal(String),
+}
+
+impl CompiledPattern {
+    fn compile(pattern: &str) -> Self {
+        match Regex::new(pattern) {
+            Ok(re) => Self::Regex(re),
+            Err(_) => Self::Literal(pattern.to_string()),
+        }
+    }
+
+    fn is_match(&self, value: Option<&str>) -> bool {
+        let Some(val) = value else {
+            return false;
+        };
+        match self {
+            Self::Regex(re) => re.is_match(val),
+            Self::Literal(lit) => val == lit,
+        }
+    }
+}
+
+/// Pre-compiled representation of [`RuleMatcher`] that avoids recompiling regular expressions
+/// on every `WindowPending` evaluation.
+#[derive(Debug, Clone)]
+pub struct CompiledRuleMatcher {
+    app_id: Option<CompiledPattern>,
+    title: Option<CompiledPattern>,
+    class: Option<CompiledPattern>,
+    instance: Option<CompiledPattern>,
+    role: Option<CompiledPattern>,
+    window_type: Option<WindowType>,
+    is_xwayland: Option<bool>,
+}
+
+impl CompiledRuleMatcher {
+    /// Pre-compile all regex fields from `matcher`.
+    #[must_use]
+    pub fn compile(matcher: &RuleMatcher) -> Self {
+        Self {
+            app_id: matcher.app_id.as_deref().map(CompiledPattern::compile),
+            title: matcher.title.as_deref().map(CompiledPattern::compile),
+            class: matcher.class.as_deref().map(CompiledPattern::compile),
+            instance: matcher.instance.as_deref().map(CompiledPattern::compile),
+            role: matcher.role.as_deref().map(CompiledPattern::compile),
+            window_type: matcher.window_type,
+            is_xwayland: matcher.is_xwayland,
+        }
+    }
+
+    /// Returns `true` if all specified criteria match `meta`.
+    #[must_use]
+    pub fn matches(&self, meta: &WindowMeta) -> bool {
+        if let Some(pat) = &self.app_id
+            && !pat.is_match(meta.app_id.as_deref())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.class
+            && !pat.is_match(meta.app_id.as_deref())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.title
+            && !pat.is_match(meta.title.as_deref())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.instance
+            && !pat.is_match(meta.instance.as_deref())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.role
+            && !pat.is_match(meta.role.as_deref())
+        {
+            return false;
+        }
+        if let Some(wt) = self.window_type
+            && meta.window_type != wt
+        {
+            return false;
+        }
+        if let Some(xwayland) = self.is_xwayland
+            && meta.is_xwayland != xwayland
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Evaluate pre-compiled one-shot rules first (consuming the first matching one-shot rule),
+/// then pre-compiled static rules.
+pub fn evaluate_compiled_rules(
     meta: &WindowMeta,
     one_shot_rules: &mut Vec<WindowRule>,
+    compiled_one_shot: &mut Vec<CompiledRuleMatcher>,
     static_rules: &[WindowRule],
+    compiled_static: &[CompiledRuleMatcher],
 ) -> RuleAction {
+    debug_assert_eq!(one_shot_rules.len(), compiled_one_shot.len());
+    debug_assert_eq!(static_rules.len(), compiled_static.len());
+
     let mut resolved = RuleAction::default();
 
-    if let Some(idx) = one_shot_rules.iter().position(|r| r.matcher.matches(meta)) {
+    if let Some(idx) = compiled_one_shot.iter().position(|m| m.matches(meta)) {
         let rule = one_shot_rules.remove(idx);
+        compiled_one_shot.remove(idx);
         resolved.merge_fallback(&rule.action);
     }
 
-    for rule in static_rules {
-        if rule.matcher.matches(meta) {
+    for (rule, compiled) in static_rules.iter().zip(compiled_static.iter()) {
+        if compiled.matches(meta) {
             resolved.merge_fallback(&rule.action);
         }
     }
@@ -165,6 +217,9 @@ pub fn evaluate_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::{CoreAction, CoreEvent};
+    use crate::state::State;
+    use crate::types::CoreConfig;
 
     #[test]
     fn one_shot_rule_wins_and_is_consumed() {
@@ -180,6 +235,10 @@ mod tests {
             },
             one_shot: true,
         }];
+        let mut compiled_one_shot: Vec<_> = one_shot
+            .iter()
+            .map(|r| CompiledRuleMatcher::compile(&r.matcher))
+            .collect();
         let statics = vec![WindowRule {
             matcher: RuleMatcher {
                 app_id: Some("alacritty".to_string()),
@@ -192,20 +251,118 @@ mod tests {
             },
             one_shot: false,
         }];
+        let compiled_statics: Vec<_> = statics
+            .iter()
+            .map(|r| CompiledRuleMatcher::compile(&r.matcher))
+            .collect();
         let meta = WindowMeta {
             app_id: Some("alacritty".to_string()),
             ..Default::default()
         };
 
-        let first = evaluate_rules(&meta, &mut one_shot, &statics);
+        let first = evaluate_compiled_rules(
+            &meta,
+            &mut one_shot,
+            &mut compiled_one_shot,
+            &statics,
+            &compiled_statics,
+        );
         assert!(one_shot.is_empty());
+        assert!(compiled_one_shot.is_empty());
         assert_eq!(first.floating, Some(true));
         assert_eq!(first.workspace.as_deref(), Some("3"));
         assert_eq!(first.focus, Some(false));
 
-        let second = evaluate_rules(&meta, &mut one_shot, &statics);
+        let second = evaluate_compiled_rules(
+            &meta,
+            &mut one_shot,
+            &mut compiled_one_shot,
+            &statics,
+            &compiled_statics,
+        );
         assert_eq!(second.floating, Some(false));
         assert_eq!(second.workspace, None);
         assert_eq!(second.focus, Some(false));
+    }
+
+    #[test]
+    fn compiled_rule_matcher_matches_all_regex_fields_and_state_updates() {
+        let full_matcher = RuleMatcher {
+            app_id: Some("^org\\.example\\.App$".to_string()),
+            class: Some("example\\.App".to_string()),
+            title: Some("^Editor - .*\\.rs$".to_string()),
+            instance: Some("^main-inst$".to_string()),
+            role: Some("^browser-window$".to_string()),
+            window_type: Some(WindowType::Normal),
+            is_xwayland: Some(false),
+        };
+        let compiled = CompiledRuleMatcher::compile(&full_matcher);
+
+        let matching_meta = WindowMeta {
+            app_id: Some("org.example.App".to_string()),
+            title: Some("Editor - main.rs".to_string()),
+            instance: Some("main-inst".to_string()),
+            role: Some("browser-window".to_string()),
+            window_type: WindowType::Normal,
+            is_xwayland: false,
+            transient_for: None,
+        };
+        assert!(compiled.matches(&matching_meta));
+
+        let mut mismatch_title = matching_meta.clone();
+        mismatch_title.title = Some("Editor - main.txt".to_string());
+        assert!(!compiled.matches(&mismatch_title));
+
+        let mut mismatch_instance = matching_meta.clone();
+        mismatch_instance.instance = Some("other".to_string());
+        assert!(!compiled.matches(&mismatch_instance));
+
+        let mut mismatch_role = matching_meta.clone();
+        mismatch_role.role = Some("dialog".to_string());
+        assert!(!compiled.matches(&mismatch_role));
+
+        // Verify ConfigUpdated and AddOneShotRule pre-compile and apply rules in State.
+        let mut state = State::new(CoreConfig::default());
+        state.apply_event(CoreEvent::ConfigUpdated {
+            config: CoreConfig::default(),
+            static_rules: vec![WindowRule {
+                matcher: full_matcher,
+                action: RuleAction {
+                    workspace: Some("code".to_string()),
+                    floating: Some(false),
+                    focus: Some(false),
+                    ..Default::default()
+                },
+                one_shot: false,
+            }],
+        });
+
+        state
+            .apply(CoreAction::AddOneShotRule {
+                rule: WindowRule {
+                    matcher: RuleMatcher {
+                        title: Some("main\\.rs$".to_string()),
+                        ..Default::default()
+                    },
+                    action: RuleAction {
+                        floating: Some(true),
+                        ..Default::default()
+                    },
+                    one_shot: true,
+                },
+            })
+            .expect("add one-shot rule");
+
+        let (win1, _) = state.on_window_pending(matching_meta.clone());
+        assert!(state.one_shot_rules().is_empty());
+        assert!(state.windows[win1].floating);
+        assert!(!state.windows[win1].focus_on_activate);
+        assert_eq!(state.workspaces[state.windows[win1].workspace].name, "code");
+
+        // Second matching window uses only the compiled static rule.
+        let (win2, _) = state.on_window_pending(matching_meta);
+        assert!(!state.windows[win2].floating);
+        assert!(!state.windows[win2].focus_on_activate);
+        assert_eq!(state.workspaces[state.windows[win2].workspace].name, "code");
     }
 }

@@ -10,7 +10,7 @@ use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::compute_workspace_layout;
 use crate::monitor::Monitor;
-use crate::rules::{WindowRule, evaluate_rules};
+use crate::rules::{CompiledRuleMatcher, WindowRule, evaluate_compiled_rules};
 use crate::tree::{LeafContent, Node, NodeKind, PreselectTarget};
 use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
@@ -31,8 +31,10 @@ pub struct State {
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
     /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
     pub mark: Option<Mark>,
-    pub static_rules: Vec<WindowRule>,
-    pub one_shot_rules: Vec<WindowRule>,
+    static_rules: Vec<WindowRule>,
+    compiled_static_rules: Vec<CompiledRuleMatcher>,
+    one_shot_rules: Vec<WindowRule>,
+    compiled_one_shot_rules: Vec<CompiledRuleMatcher>,
     pub config: CoreConfig,
 }
 
@@ -58,11 +60,60 @@ impl State {
             last_workspace_by_output: HashMap::new(),
             mark: None,
             static_rules: Vec::new(),
+            compiled_static_rules: Vec::new(),
             one_shot_rules: Vec::new(),
+            compiled_one_shot_rules: Vec::new(),
             config,
         };
         state.create_workspace("1".to_string(), true, None);
         state
+    }
+
+    /// Configured static window rules.
+    #[must_use]
+    pub fn static_rules(&self) -> &[WindowRule] {
+        &self.static_rules
+    }
+
+    /// Pending ephemeral one-shot window rules.
+    #[must_use]
+    pub fn one_shot_rules(&self) -> &[WindowRule] {
+        &self.one_shot_rules
+    }
+
+    /// Replace static window rules and pre-compile their regex matchers.
+    pub fn set_static_rules(&mut self, rules: Vec<WindowRule>) {
+        self.compiled_static_rules = rules
+            .iter()
+            .map(|r| CompiledRuleMatcher::compile(&r.matcher))
+            .collect();
+        self.static_rules = rules;
+    }
+
+    /// Append a one-shot window rule and pre-compile its regex matcher.
+    pub(crate) fn push_one_shot_rule(&mut self, rule: WindowRule) {
+        let compiled = CompiledRuleMatcher::compile(&rule.matcher);
+        self.one_shot_rules.push(rule);
+        self.compiled_one_shot_rules.push(compiled);
+    }
+
+    /// Clear all pending ephemeral one-shot window rules.
+    pub(crate) fn clear_one_shot_rules(&mut self) {
+        self.one_shot_rules.clear();
+        self.compiled_one_shot_rules.clear();
+    }
+
+    /// Retain only one-shot window rules matching `keep`, keeping compiled matchers in sync.
+    pub(crate) fn retain_one_shot_rules(&mut self, mut keep: impl FnMut(&WindowRule) -> bool) {
+        let mut idx = 0;
+        while idx < self.one_shot_rules.len() {
+            if keep(&self.one_shot_rules[idx]) {
+                idx += 1;
+            } else {
+                self.one_shot_rules.remove(idx);
+                self.compiled_one_shot_rules.remove(idx);
+            }
+        }
     }
 
     /// O(1) lookup of the tiling tree `NodeId` holding `win_id` (or `None` if floating/unknown).
@@ -117,7 +168,13 @@ impl State {
     /// evaluate window rules once, place it into its target workspace, and emit its initial
     /// `ConfigureWindow` without stealing focus.
     pub fn on_window_pending(&mut self, meta: WindowMeta) -> (WindowId, Vec<Effect>) {
-        let resolved = evaluate_rules(&meta, &mut self.one_shot_rules, &self.static_rules);
+        let resolved = evaluate_compiled_rules(
+            &meta,
+            &mut self.one_shot_rules,
+            &mut self.compiled_one_shot_rules,
+            &self.static_rules,
+            &self.compiled_static_rules,
+        );
 
         let target_ws = match resolved.workspace {
             Some(ref name) => self.get_or_create_workspace(name),
@@ -193,23 +250,14 @@ impl State {
             CoreEvent::MonitorRemoved { monitor_id } => {
                 let prev_mon = self.focused_monitor;
                 if self.remove_monitor(monitor_id).is_some() {
-                    if prev_mon != self.focused_monitor {
-                        if let Some(prev) = prev_mon
-                            && let Some(prev_ws) =
-                                self.monitors.get(prev).map(|m| m.active_workspace)
-                        {
-                            self.emit_workspace_configures(prev_ws, &mut effects);
-                            effects.push(Effect::RequestRedraw { monitor_id: prev });
-                        }
-                        if let Some(new_mon) = self.focused_monitor
-                            && let Some(new_ws) =
-                                self.monitors.get(new_mon).map(|m| m.active_workspace)
-                        {
-                            self.emit_workspace_configures(new_ws, &mut effects);
-                            effects.push(Effect::RequestRedraw {
-                                monitor_id: new_mon,
-                            });
-                        }
+                    if prev_mon != self.focused_monitor
+                        && let Some(new_mon) = self.focused_monitor
+                        && let Some(new_ws) = self.monitors.get(new_mon).map(|m| m.active_workspace)
+                    {
+                        self.emit_workspace_configures(new_ws, &mut effects);
+                        effects.push(Effect::RequestRedraw {
+                            monitor_id: new_mon,
+                        });
                     }
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
@@ -344,7 +392,7 @@ impl State {
                 static_rules,
             } => {
                 self.config = config;
-                self.static_rules = static_rules;
+                self.set_static_rules(static_rules);
                 let viewed: Vec<(MonitorId, WorkspaceId)> = self
                     .monitors
                     .iter()
@@ -759,10 +807,10 @@ impl State {
                     ));
                 }
                 rule.one_shot = true;
-                self.one_shot_rules.push(rule);
+                self.push_one_shot_rule(rule);
             }
             CoreAction::ClearOneShotRules => {
-                self.one_shot_rules.clear();
+                self.clear_one_shot_rules();
             }
             CoreAction::ToggleMark => {
                 let prev_ws = self.mark.map(|m| m.workspace_id);
