@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| *(none currently active)* | — | — |
+| [phase5-plan.md](phase5-plan.md) | Phase 5: Public Release Readiness (Public Beta Gate) | Active (0 / 8 batches complete) |
