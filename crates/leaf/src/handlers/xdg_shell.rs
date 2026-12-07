@@ -2,15 +2,19 @@
 
 use std::collections::HashSet;
 
-use leaf_core::{CoreAction, CoreEvent, Effect, NodeSelector, WindowMeta, WindowType};
+use leaf_core::{
+    CoreAction, CoreEvent, Effect, NodeSelector, Rect, WindowId, WindowMeta, WindowType,
+};
 use smithay::desktop::{self, PopupKind};
 use smithay::input::Seat;
+use smithay::input::pointer::CursorIcon;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -19,6 +23,8 @@ use smithay::wayland::shell::xdg::{
 };
 use tracing::warn;
 
+use crate::handlers::pointer_constraints;
+use crate::input::pointer::{self, ActivePointerGrab, PointerGrab};
 use crate::state::{GrabbedPopup, LeafState, ManagedWindow, PendingToplevel};
 
 /// Buffer state committed on a `wl_surface.commit`.
@@ -267,6 +273,81 @@ impl XdgShellHandler for LeafState {
         }
     }
 
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        surface.send_configure();
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+        let Some((win_id, button, _start_rect)) =
+            validate_interactive_floating_grab(self, &surface, &seat, serial)
+        else {
+            return;
+        };
+
+        self.dismiss_popup_grabs();
+        pointer_constraints::deactivate_active_constraint(self, false);
+        self.pointer.grab = Some(ActivePointerGrab {
+            button,
+            kind: PointerGrab::MoveFloating {
+                window_id: win_id,
+                start_pos: self.pointer.location,
+                last_applied_dx: 0,
+                last_applied_dy: 0,
+            },
+        });
+        pointer::set_compositor_cursor(self, CursorIcon::Grabbing);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let (resize_left, resize_right, resize_top, resize_bottom, cursor_icon) = match edges {
+            xdg_toplevel::ResizeEdge::Top => (false, false, true, false, CursorIcon::NsResize),
+            xdg_toplevel::ResizeEdge::Bottom => (false, false, false, true, CursorIcon::NsResize),
+            xdg_toplevel::ResizeEdge::Left => (true, false, false, false, CursorIcon::EwResize),
+            xdg_toplevel::ResizeEdge::Right => (false, true, false, false, CursorIcon::EwResize),
+            xdg_toplevel::ResizeEdge::TopLeft => (true, false, true, false, CursorIcon::NwseResize),
+            xdg_toplevel::ResizeEdge::BottomRight => {
+                (false, true, false, true, CursorIcon::NwseResize)
+            }
+            xdg_toplevel::ResizeEdge::TopRight => {
+                (false, true, true, false, CursorIcon::NeswResize)
+            }
+            xdg_toplevel::ResizeEdge::BottomLeft => {
+                (true, false, false, true, CursorIcon::NeswResize)
+            }
+            xdg_toplevel::ResizeEdge::None | _ => return,
+        };
+
+        let Some((win_id, button, start_rect)) =
+            validate_interactive_floating_grab(self, &surface, &seat, serial)
+        else {
+            return;
+        };
+
+        self.dismiss_popup_grabs();
+        pointer_constraints::deactivate_active_constraint(self, false);
+        self.interactive_resize_active = true;
+        self.pointer.grab = Some(ActivePointerGrab {
+            button,
+            kind: PointerGrab::ResizeFloating {
+                window_id: win_id,
+                start_pos: self.pointer.location,
+                start_rect,
+                last_applied_rect: start_rect,
+                resize_left,
+                resize_right,
+                resize_top,
+                resize_bottom,
+            },
+        });
+        pointer::set_compositor_cursor(self, cursor_icon);
+    }
+
     fn title_changed(&mut self, surface: ToplevelSurface) {
         sync_window_meta_update(self, &surface);
     }
@@ -278,6 +359,65 @@ impl XdgShellHandler for LeafState {
     fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
         self.on_ack_configure(&surface, configure);
     }
+}
+
+fn validate_interactive_floating_grab(
+    state: &LeafState,
+    surface: &ToplevelSurface,
+    seat: &WlSeat,
+    serial: Serial,
+) -> Option<(WindowId, u32, Rect)> {
+    if state.is_session_locked() || state.pointer.grab.is_some() {
+        return None;
+    }
+    if Seat::<LeafState>::from_resource(seat).as_ref() != Some(&state.seat) {
+        return None;
+    }
+    let client_id = surface.wl_surface().client()?.id();
+    let serial_valid = state
+        .recent_input_serials
+        .iter()
+        .any(|(recorded_cid, recorded_serial)| {
+            *recorded_cid == client_id && *recorded_serial == serial
+        });
+    if !serial_valid {
+        return None;
+    }
+    let button = if state.pointer.pressed_buttons.contains(&pointer::BTN_LEFT) {
+        pointer::BTN_LEFT
+    } else {
+        *state.pointer.pressed_buttons.iter().next()?
+    };
+    let &win_id = state.surface_to_window.get(&surface.wl_surface().id())?;
+    let win = state.core.windows.get(win_id)?;
+    if !win.floating {
+        return None;
+    }
+    Some((win_id, button, win.floating_rect))
+}
+
+/// Read the committed `(min_size, max_size)` hints from an `xdg_toplevel`'s `SurfaceCachedState`.
+#[must_use]
+pub fn toplevel_size_hints(toplevel: &ToplevelSurface) -> (Size<i32, Logical>, Size<i32, Logical>) {
+    compositor::with_states(toplevel.wl_surface(), |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        let current = cached.current();
+        (current.min_size, current.max_size)
+    })
+}
+
+/// Clamp `dim` against optional Wayland `min`/`max` hints (`0` means unconstrained).
+#[must_use]
+pub fn clamp_dim(dim: i32, min: i32, max: i32) -> i32 {
+    let mut out = dim.max(1);
+    if min > 0 {
+        out = out.max(min);
+    }
+    if max > 0 {
+        let effective_max = if min > 0 { max.max(min) } else { max };
+        out = out.min(effective_max);
+    }
+    out
 }
 
 impl XdgDecorationHandler for LeafState {

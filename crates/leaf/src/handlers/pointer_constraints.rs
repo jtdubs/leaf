@@ -200,6 +200,7 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
 
     let mut pending_hint: Option<Point<f64, Logical>> = None;
     let mut should_warp_hint = false;
+    let mut pending_reclamp: Option<(Point<f64, Logical>, Point<f64, Logical>)> = None;
 
     with_pointer_constraint(&surface, &pointer, |constraint| {
         let Some(constraint) = constraint else {
@@ -207,7 +208,19 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
         };
 
         if constraint.is_active() {
-            if geo.is_none() {
+            if let Some((origin, bounds)) = geo {
+                if let PointerConstraint::Confined(confined) = &*constraint {
+                    let local = Point::from((
+                        state.pointer.location.x - origin.x,
+                        state.pointer.location.y - origin.y,
+                    ));
+                    if !point_in_constraint_region(local, bounds, confined.region()) {
+                        let clamped_local =
+                            clamp_confined_position(local, local, bounds, confined.region());
+                        pending_reclamp = Some((origin, clamped_local));
+                    }
+                }
+            } else {
                 if let PointerConstraint::Locked(locked) = &*constraint {
                     pending_hint = locked.cursor_position_hint();
                     should_warp_hint = !state.is_session_locked() && state.pointer.grab.is_none();
@@ -229,6 +242,25 @@ pub fn sync_pointer_constraint(state: &mut LeafState) {
             }
         }
     });
+
+    if let Some((origin, clamped_local)) = pending_reclamp {
+        let target = Point::from((origin.x + clamped_local.x, origin.y + clamped_local.y));
+        let clamped_global = pointer::clamp_pointer_to_outputs(state, target);
+        state.pointer.location = clamped_global;
+        state.pointer.last_absolute_location = None;
+        state.request_cursor_redraw();
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.motion(
+            state,
+            Some((surface.clone(), origin)),
+            &MotionEvent {
+                location: clamped_global,
+                serial,
+                time: InputTime::from_millis(0),
+            },
+        );
+        pointer.frame(state);
+    }
 
     if should_warp_hint && let Some(hint) = pending_hint {
         apply_cursor_position_hint(state, &surface, &pointer, hint);

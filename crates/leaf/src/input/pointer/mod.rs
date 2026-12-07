@@ -777,7 +777,7 @@ fn update_hover_cursor_with_hit(
     }
 }
 
-pub(super) fn set_compositor_cursor(state: &mut LeafState, icon: CursorIcon) {
+pub(crate) fn set_compositor_cursor(state: &mut LeafState, icon: CursorIcon) {
     if state.pointer.compositor_cursor_override
         && matches!(state.cursor_status, CursorImageStatus::Named(cur) if cur == icon)
     {

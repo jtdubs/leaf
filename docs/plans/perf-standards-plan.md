@@ -38,7 +38,7 @@ Batches are ordered so all **Tier 1/2** batches land first with full automated v
   - **Verification Tier**: Tier 2 (`just presubmit` + headless `wayland-client` integration tests)
   - **Suggested Worktree Name**: `.worktrees/perf-batch-2-wayland-standards`
 
-- [ ] **Batch 3: Screencopy & Remaining Protocol Compliance Polish**
+- [x] **Batch 3: Screencopy & Remaining Protocol Compliance Polish**
   - **Findings**: `S-H4`, `R-M5`, `S-M1`, `S-M2`, `S-M3`, `S-M4`, `S-M5`, `S-M7`
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/screencopy.rs` (capture in untransformed physical `mode.size` with output `Transform`, transform `CaptureOutputRegion` logical rects into physical buffer coordinates, cache `GlesRenderbuffer` + `OutputDamageTracker` per `(MonitorId, size)` while active, advertise `Xbgr8888`/`Abgr8888` to avoid CPU swizzle).

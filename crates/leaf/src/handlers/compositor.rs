@@ -18,8 +18,10 @@ use smithay::wayland::fractional_scale::{self, FractionalScaleHandler};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
 
+use tracing::warn;
+
 use crate::handlers::{layer_shell, session_lock, xdg_shell};
-use crate::state::{ClientState, LeafState, root_surface_of};
+use crate::state::{ClientState, LayerSurfaceMeta, LeafState, root_surface_of};
 
 impl CompositorHandler for LeafState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -122,7 +124,38 @@ impl CompositorHandler for LeafState {
 
         let surface_id = surface.id();
         if let Some(meta) = self.layer_surface_to_monitor.get(&surface_id).copied() {
-            layer_shell::handle_surface_commit(self, surface, meta.monitor_id);
+            layer_shell::handle_surface_commit(
+                self,
+                surface,
+                meta.monitor_id,
+                buffer_commit,
+                false,
+            );
+            return;
+        }
+        if buffer_commit != xdg_shell::BufferCommit::Removed
+            && let Some((monitor_id, desktop_layer)) =
+                self.unmapped_layer_surfaces.remove(&surface_id)
+        {
+            if let Some(output) = self.outputs.get(&monitor_id) {
+                let mut map = desktop::layer_map_for_output(output);
+                if let Err(err) = map.map_layer(&desktop_layer) {
+                    warn!("failed to re-map layer surface: {err}");
+                    return;
+                }
+            } else {
+                return;
+            }
+            let cached = desktop_layer.cached_state();
+            self.layer_surface_to_monitor.insert(
+                surface_id,
+                LayerSurfaceMeta {
+                    monitor_id,
+                    keyboard_interactivity: cached.keyboard_interactivity,
+                    layer: cached.layer,
+                },
+            );
+            layer_shell::handle_surface_commit(self, surface, monitor_id, buffer_commit, true);
             return;
         }
 

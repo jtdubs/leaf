@@ -30,14 +30,16 @@ use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::InputTime;
-use smithay::desktop::PopupManager;
+use smithay::desktop::{LayerSurface as DesktopLayerSurface, PopupManager};
 use smithay::input::pointer::{CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
+use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
@@ -315,6 +317,9 @@ pub struct LeafState {
     pub x11_window_to_window: HashMap<u32, WindowId>,
     /// O(1) index from mapped `wlr-layer-shell` root `wl_surface` ID to its host monitor & state.
     pub layer_surface_to_monitor: HashMap<ObjectId, LayerSurfaceMeta>,
+    /// `wlr-layer-shell` surfaces unmapped via a null-buffer commit (`BufferCommit::Removed`),
+    /// retained so a subsequent non-null commit can re-map them cleanly on their host output.
+    pub unmapped_layer_surfaces: HashMap<ObjectId, (MonitorId, DesktopLayerSurface)>,
     /// Last synced `(host_monitor, scale_bits, transform)` per window to skip redundant
     /// `sync_surface_output`.
     pub window_synced_output: HashMap<WindowId, (Option<MonitorId>, u64, Transform)>,
@@ -395,7 +400,10 @@ impl LeafState {
         }
 
         let compositor_state = CompositorState::new_v6::<Self>(&display_handle);
-        let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
+        let shm_state = ShmState::new::<Self>(
+            &display_handle,
+            vec![wl_shm::Format::Xbgr8888, wl_shm::Format::Abgr8888],
+        );
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let xkb_cfg = keybinds::xkb_config_from_keyboard(&config.input.keyboard);
@@ -414,7 +422,10 @@ impl LeafState {
         seat.add_pointer();
 
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
-        let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
+            &display_handle,
+            [xdg_toplevel::WmCapabilities::Fullscreen],
+        );
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
         let session_lock_manager_state =
@@ -522,6 +533,7 @@ impl LeafState {
             surface_to_window: HashMap::new(),
             x11_window_to_window: HashMap::new(),
             layer_surface_to_monitor: HashMap::new(),
+            unmapped_layer_surfaces: HashMap::new(),
             window_synced_output: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),

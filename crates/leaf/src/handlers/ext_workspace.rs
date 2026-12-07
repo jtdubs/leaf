@@ -90,24 +90,18 @@ pub struct ExtWorkspaceHandleData {
 /// Collect the ordered list of workspaces to advertise (all viewed or non-empty workspaces,
 /// sorted numerically first then lexicographically).
 fn collect_workspace_snapshots(state: &LeafState) -> Vec<WorkspaceSnapshot> {
-    let focused_ws = state
-        .core
-        .focused_monitor
-        .and_then(|mid| state.core.monitors.get(mid))
-        .map(|m| m.active_workspace);
-
     let mut entries: Vec<(WorkspaceId, String, bool)> = state
         .core
         .workspaces
         .iter()
-        .filter(|&(ws_id, ws)| {
-            focused_ws == Some(ws_id)
-                || state.core.monitor_for_workspace(ws_id).is_some()
+        .filter_map(|(ws_id, ws)| {
+            let is_active = state.core.monitor_for_workspace(ws_id).is_some();
+            let visible_or_occupied = is_active
                 || ws.root.is_some()
                 || !ws.floating.is_empty()
-                || ws.fullscreen.is_some()
+                || ws.fullscreen.is_some();
+            visible_or_occupied.then(|| (ws_id, ws.name.clone(), is_active))
         })
-        .map(|(ws_id, ws)| (ws_id, ws.name.clone(), focused_ws == Some(ws_id)))
         .collect();
 
     entries.sort_by(|a, b| compare_workspace_names(&a.1, &b.1));
@@ -115,8 +109,8 @@ fn collect_workspace_snapshots(state: &LeafState) -> Vec<WorkspaceSnapshot> {
     entries
         .into_iter()
         .enumerate()
-        .map(|(idx, (id, name, is_focused))| {
-            let ws_state = if is_focused {
+        .map(|(idx, (id, name, is_active))| {
+            let ws_state = if is_active {
                 WorkspaceState::Active
             } else {
                 WorkspaceState::empty()
@@ -249,7 +243,7 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
                 },
             ) {
                 inst.manager.workspace(&handle);
-                handle.id(snap.name.clone());
+                handle.id(format!("ws-{}", snap.id.to_ffi()));
                 handle.name(snap.name.clone());
                 handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
                 handle.capabilities(WorkspaceCapabilities::Activate);
@@ -318,7 +312,7 @@ impl GlobalDispatch<ExtWorkspaceManagerV1, ()> for LeafState {
                 },
             ) {
                 manager.workspace(&ws_handle);
-                ws_handle.id(snap.name.clone());
+                ws_handle.id(format!("ws-{}", snap.id.to_ffi()));
                 ws_handle.name(snap.name.clone());
                 ws_handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
                 ws_handle.capabilities(WorkspaceCapabilities::Activate);

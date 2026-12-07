@@ -10,7 +10,8 @@ use smithay::input::pointer::CursorIcon;
 use smithay::utils::{Logical, Point};
 use tracing::{debug, warn};
 
-use crate::state::LeafState;
+use crate::handlers::xdg_shell;
+use crate::state::{LeafState, ManagedWindow};
 
 use super::clamp::rect_contains_f64;
 use super::hit_test::{hit_test_divider, monitor_at};
@@ -51,14 +52,16 @@ pub enum PointerGrab {
         last_applied_dx: i32,
         last_applied_dy: i32,
     },
-    /// Resizing a floating window (`Mod4 + right-drag`).
+    /// Resizing a floating window (`Mod4 + right-drag` or client-initiated `resize_request`).
     ResizeFloating {
         window_id: WindowId,
         start_pos: Point<f64, Logical>,
         start_rect: Rect,
         last_applied_rect: Rect,
         resize_left: bool,
+        resize_right: bool,
         resize_top: bool,
+        resize_bottom: bool,
     },
     /// Dragging a tiled node to reposition it (`Mod4 + left-drag` on a tiled window).
     RepositionTiled {
@@ -305,7 +308,9 @@ pub(super) fn try_start_mod_drag(
             let center_x = f64::from(frame_rect.x) + f64::from(frame_rect.width) / 2.0;
             let center_y = f64::from(frame_rect.y) + f64::from(frame_rect.height) / 2.0;
             let resize_left = pos.x < center_x;
+            let resize_right = !resize_left;
             let resize_top = pos.y < center_y;
+            let resize_bottom = !resize_top;
 
             debug!("starting floating resize grab on {window_id:?}");
             state.interactive_resize_active = true;
@@ -317,7 +322,9 @@ pub(super) fn try_start_mod_drag(
                     start_rect: start_floating_rect,
                     last_applied_rect: start_floating_rect,
                     resize_left,
+                    resize_right,
                     resize_top,
+                    resize_bottom,
                 },
             });
             let icon = match (resize_left, resize_top) {
@@ -503,26 +510,58 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
             start_rect,
             last_applied_rect,
             resize_left,
+            resize_right,
             resize_top,
+            resize_bottom,
         } => {
             let dx = (pos.x - start_pos.x).round() as i32;
             let dy = (pos.y - start_pos.y).round() as i32;
-            let min_w = MIN_FLOATING_DIM.min(start_rect.width.max(1));
-            let min_h = MIN_FLOATING_DIM.min(start_rect.height.max(1));
+            let base_min_w = MIN_FLOATING_DIM.min(start_rect.width.max(1));
+            let base_min_h = MIN_FLOATING_DIM.min(start_rect.height.max(1));
+
+            let (hint_min_w, hint_max_w, hint_min_h, hint_max_h) =
+                match state.mapped_windows.get(&window_id) {
+                    Some(ManagedWindow::Wayland(toplevel)) => {
+                        let (min_size, max_size) = xdg_shell::toplevel_size_hints(toplevel);
+                        (min_size.w, max_size.w, min_size.h, max_size.h)
+                    }
+                    _ => (0, 0, 0, 0),
+                };
+
+            let min_w = if hint_min_w > 0 {
+                hint_min_w
+            } else if hint_max_w > 0 {
+                base_min_w.min(hint_max_w)
+            } else {
+                base_min_w
+            };
+            let min_h = if hint_min_h > 0 {
+                hint_min_h
+            } else if hint_max_h > 0 {
+                base_min_h.min(hint_max_h)
+            } else {
+                base_min_h
+            };
 
             let (new_x, new_w) = if resize_left {
-                let w = (start_rect.width - dx).max(min_w);
+                let w = xdg_shell::clamp_dim(start_rect.width - dx, min_w, hint_max_w);
                 let x = start_rect.right() - w;
                 (x, w)
+            } else if resize_right {
+                let w = xdg_shell::clamp_dim(start_rect.width + dx, min_w, hint_max_w);
+                (start_rect.x, w)
             } else {
-                (start_rect.x, (start_rect.width + dx).max(min_w))
+                (start_rect.x, start_rect.width)
             };
             let (new_y, new_h) = if resize_top {
-                let h = (start_rect.height - dy).max(min_h);
+                let h = xdg_shell::clamp_dim(start_rect.height - dy, min_h, hint_max_h);
                 let y = start_rect.bottom() - h;
                 (y, h)
+            } else if resize_bottom {
+                let h = xdg_shell::clamp_dim(start_rect.height + dy, min_h, hint_max_h);
+                (start_rect.y, h)
             } else {
-                (start_rect.y, (start_rect.height + dy).max(min_h))
+                (start_rect.y, start_rect.height)
             };
 
             let new_rect = Rect::new(new_x, new_y, new_w, new_h);

@@ -64,10 +64,12 @@ impl WlrLayerShellHandler for LeafState {
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
         let wl_surface = surface.wl_surface();
+        let surface_id = wl_surface.id();
         let affected_monitor = self
             .layer_surface_to_monitor
-            .remove(&wl_surface.id())
+            .remove(&surface_id)
             .map(|meta| meta.monitor_id);
+        self.unmapped_layer_surfaces.remove(&surface_id);
 
         if let Some(mid) = affected_monitor
             && let Some(output) = self.outputs.get(&mid)
@@ -118,13 +120,57 @@ impl WlrLayerShellHandler for LeafState {
 
 /// Handle `wl_surface.commit` for a mapped `wlr-layer-shell` surface on `monitor_id`.
 ///
-/// Arranges the output's `LayerMap`, sends the initial configure if not yet sent,
-/// pushes updated non-exclusive `workarea` into `leaf-core` only when geometry changed,
-/// and re-evaluates keyboard focus only on initial configure or interactivity/layer change.
-pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface, monitor_id: MonitorId) {
+/// Handles null-buffer unmap (`BufferCommit::Removed`), arranges the output's `LayerMap`,
+/// sends the initial configure if not yet sent, pushes updated non-exclusive `workarea`
+/// into `leaf-core` only when geometry changed, and re-evaluates keyboard focus only on
+/// initial configure, unmap/re-map, or interactivity/layer change.
+pub fn handle_surface_commit(
+    state: &mut LeafState,
+    surface: &WlSurface,
+    monitor_id: MonitorId,
+    buffer_commit: xdg_shell::BufferCommit,
+    force_focus_reevaluate: bool,
+) {
     let Some(output) = state.outputs.get(&monitor_id) else {
         return;
     };
+
+    if buffer_commit == xdg_shell::BufferCommit::Removed {
+        let unmapped = {
+            let mut map = desktop::layer_map_for_output(output);
+            let found = map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+                map.arrange();
+                Some(layer)
+            } else {
+                None
+            }
+        };
+        if let Some(layer) = unmapped {
+            let surface_id = surface.id();
+            state.layer_surface_to_monitor.remove(&surface_id);
+            state
+                .unmapped_layer_surfaces
+                .insert(surface_id, (monitor_id, layer));
+            if state.focus_arbiter.exclusive_layer_surface.as_ref() == Some(surface) {
+                state.focus_arbiter.exclusive_layer_surface = None;
+            }
+            if state.focus_arbiter.on_demand_layer_surface.as_ref() == Some(surface) {
+                state.focus_arbiter.on_demand_layer_surface = None;
+            }
+            state.dismiss_popup_grabs_for_root(surface);
+            state.sync_workarea_for_monitor(monitor_id);
+            state.reevaluate_focus();
+            if !state.is_session_locked() {
+                state.redraw_requested.insert(monitor_id);
+            }
+        }
+        return;
+    }
+
     let (initial_configure_sent, zone_or_geo_changed, cur_interactivity, cur_layer) = {
         let mut map = desktop::layer_map_for_output(output);
         let Some(layer) = map
@@ -145,7 +191,9 @@ pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface, monitor
                 .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
         })
         .unwrap_or(false);
-        if !initial_configure_sent {
+        if !initial_configure_sent
+            || (force_focus_reevaluate && buffer_commit == xdg_shell::BufferCommit::None)
+        {
             layer.layer_surface().send_configure();
         }
         let cached = layer.cached_state();
@@ -168,13 +216,13 @@ pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface, monitor
         true
     };
 
-    if !initial_configure_sent {
+    if !initial_configure_sent || force_focus_reevaluate {
         state.sync_surface_output(surface, Some(monitor_id));
     }
-    if !initial_configure_sent || zone_or_geo_changed {
+    if !initial_configure_sent || force_focus_reevaluate || zone_or_geo_changed {
         state.sync_workarea_for_monitor(monitor_id);
     }
-    if !initial_configure_sent || focus_meta_changed {
+    if !initial_configure_sent || force_focus_reevaluate || focus_meta_changed {
         state.reevaluate_focus();
     }
     if !state.is_session_locked() {

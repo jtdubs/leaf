@@ -10,7 +10,7 @@ use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::shell::xdg::Configure;
 use tracing::warn;
 
-use crate::handlers::ext_workspace;
+use crate::handlers::{ext_workspace, xdg_shell};
 use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 
 impl LeafState {
@@ -174,8 +174,18 @@ impl LeafState {
                     self.window_synced_output.insert(id, sync_key);
                 }
 
+                let (target_w, target_h) = if !cfg.tiled && !cfg.fullscreen {
+                    let (min_size, max_size) = xdg_shell::toplevel_size_hints(&toplevel);
+                    (
+                        xdg_shell::clamp_dim(clamped.width, min_size.w, max_size.w),
+                        xdg_shell::clamp_dim(clamped.height, min_size.h, max_size.h),
+                    )
+                } else {
+                    (clamped.width, clamped.height)
+                };
+
                 toplevel.with_pending_state(|state| {
-                    state.size = Some((clamped.width, clamped.height).into());
+                    state.size = Some((target_w, target_h).into());
                     state.bounds = bounds.map(|b| (b.width, b.height).into());
                     if state.decoration_mode.is_none() {
                         state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);

@@ -32,7 +32,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
-use smithay::utils::{Buffer, Point, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform};
 use std::time::Duration;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -78,6 +78,7 @@ struct ConfigureState {
 #[derive(Debug, Clone, Default)]
 struct ScreencopyFrameEvents {
     buffer: Option<(wl_shm::Format, u32, u32, u32)>,
+    buffers: Vec<(wl_shm::Format, u32, u32, u32)>,
     buffer_done: bool,
     flags: Option<zwlr_screencopy_frame_v1::Flags>,
     damage: Vec<(u32, u32, u32, u32)>,
@@ -321,6 +322,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for ClientData {
                 stride,
             } => {
                 state.screencopy.buffer = Some((format, width, height, stride));
+                state
+                    .screencopy
+                    .buffers
+                    .push((format, width, height, stride));
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 state.screencopy.buffer_done = true;
@@ -2843,4 +2848,214 @@ fn offscreen_screencopy_overlay_cursor_and_mismatched_buffer_rejection() {
         err_stride.code, 1,
         "expected InvalidBuffer (1), got {err_stride:?}"
     );
+}
+
+#[test]
+fn offscreen_screencopy_rotated_outputs_region_xbgr_and_cache_reuse() {
+    let mut renderer = create_offscreen_renderer();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    for transform in [Transform::_90, Transform::_180, Transform::_270] {
+        let mut cfg = Config::default();
+        cfg.general.inner_gap = 0;
+        cfg.general.outer_gap = 0;
+        cfg.general.smart_gaps = false;
+        cfg.general.smart_borders = false;
+        cfg.theme.border_width = 0;
+
+        let mut comp = HeadlessCompositor::new(cfg);
+        let mid = comp.add_output("DP-1", (240, 120), 1.0, (0, 0));
+        comp.state_mut()
+            .update_output_geometry(mid, (240, 120), 60_000, 1.0, (0, 0), transform);
+
+        let mode_size: Size<i32, Physical> = Size::from((240, 120));
+        let oriented_size = transform.transform_size(mode_size);
+        let (lw, lh) = (oriented_size.w, oriented_size.h);
+
+        // Map a 4-quadrant window filling the full logical output:
+        // TL = Red, TR = Green, BL = Blue, BR = Yellow.
+        let mut app = TestClient::connect(&mut comp);
+        let wl_compositor = app.data.compositor.as_ref().unwrap().clone();
+        let wm_base = app.data.wm_base.as_ref().unwrap().clone();
+        let surface = wl_compositor.create_surface(&app.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &app.qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&app.qh, ());
+        surface.commit();
+        app.roundtrip(&mut comp);
+        assert_eq!(
+            (
+                app.data.last_configure.width,
+                app.data.last_configure.height
+            ),
+            (lw, lh),
+            "logical configure for {transform:?} must match oriented size"
+        );
+
+        let (_pool, buf) = app.create_shm_buffer_fn(lw, lh, |x, y| {
+            match (x < lw / 2, y < lh / 2) {
+                (true, true) => [255, 0, 0, 255],     // TL: Red
+                (false, true) => [0, 255, 0, 255],    // TR: Green
+                (true, false) => [0, 0, 255, 255],    // BL: Blue
+                (false, false) => [255, 255, 0, 255], // BR: Yellow
+            }
+        });
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, lw, lh);
+        surface.commit();
+        app.roundtrip(&mut comp);
+
+        let mut capture_client = TestClient::connect(&mut comp);
+        let sc_mgr = capture_client
+            .data
+            .screencopy_manager
+            .clone()
+            .expect("zwlr_screencopy_manager_v1 must be bound");
+        let wl_out = capture_client.data.outputs[0].clone();
+
+        // 1. Full CaptureOutput: must advertise Xbgr8888, Abgr8888, Argb8888 with physical
+        // mode.size (240x120) before buffer_done.
+        capture_client.data.screencopy = ScreencopyFrameEvents::default();
+        let frame_full = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+        capture_client.roundtrip(&mut comp);
+        assert!(capture_client.data.screencopy.buffer_done);
+        let formats: Vec<wl_shm::Format> = capture_client
+            .data
+            .screencopy
+            .buffers
+            .iter()
+            .map(|(fmt, w, h, stride)| {
+                assert_eq!(
+                    (*w, *h, *stride),
+                    (240, 120, 240 * 4),
+                    "CaptureOutput for {transform:?} must advertise untransformed mode.size"
+                );
+                *fmt
+            })
+            .collect();
+        assert!(formats.contains(&wl_shm::Format::Xbgr8888));
+        assert!(formats.contains(&wl_shm::Format::Abgr8888));
+        assert!(formats.contains(&wl_shm::Format::Argb8888));
+
+        // Capture into zero-swizzle Xbgr8888 buffer.
+        let (mut file_full, _pool_full, buf_full) =
+            create_readable_shm_buffer(&capture_client, 240, 120, wl_shm::Format::Xbgr8888);
+        frame_full.copy(&buf_full);
+        capture_client.roundtrip(&mut comp);
+
+        screencopy::process_pending_screencopies(
+            comp.state_mut(),
+            &mut renderer,
+            &mut cursor_cache,
+            mid,
+            Duration::from_millis(50),
+            false,
+        );
+        capture_client.roundtrip(&mut comp);
+        assert!(
+            capture_client.data.screencopy.ready && !capture_client.data.screencopy.failed,
+            "rotated full screencopy for {transform:?} must succeed"
+        );
+        assert!(
+            comp.state()
+                .screencopy_manager_state
+                .has_cached_target(mid, false),
+            "renderbuffer must be cached after capture"
+        );
+        assert_eq!(
+            comp.state().screencopy_manager_state.cached_target_count(),
+            1
+        );
+
+        // Read raw Xbgr8888 (little-endian RGBA) pixels directly without swizzle.
+        file_full.seek(SeekFrom::Start(0)).unwrap();
+        let mut raw_full = vec![0u8; 240 * 120 * 4];
+        file_full.read_exact(&mut raw_full).unwrap();
+        let img_full = FramebufferImage {
+            width: 240,
+            height: 120,
+            rgba: raw_full,
+        };
+
+        // Check all 4 logical quadrant centers mapped into untransformed physical buffer space.
+        let quadrant_checks = [
+            (lw / 4, lh / 4, [255, 0, 0], "TL red"),
+            (3 * lw / 4, lh / 4, [0, 255, 0], "TR green"),
+            (lw / 4, 3 * lh / 4, [0, 0, 255], "BL blue"),
+            (3 * lw / 4, 3 * lh / 4, [255, 255, 0], "BR yellow"),
+        ];
+        for (lx, ly, expected_rgb, label) in quadrant_checks {
+            let phys_pt = transform
+                .invert()
+                .transform_point_in(Point::from((lx, ly)), &oriented_size);
+            assert_rgb_near(
+                img_full.pixel(phys_pt.x, phys_pt.y),
+                expected_rgb,
+                2,
+                &format!("{transform:?} full capture {label}"),
+            );
+        }
+
+        // 2. CaptureOutputRegion of the logical TR (Green) quadrant: must transform into
+        // physical coordinates and reuse the cached renderbuffer.
+        capture_client.data.screencopy = ScreencopyFrameEvents::default();
+        let frame_reg = sc_mgr.capture_output_region(
+            0,
+            &wl_out,
+            lw / 2,
+            0,
+            lw / 2,
+            lh / 2,
+            &capture_client.qh,
+            (),
+        );
+        capture_client.roundtrip(&mut comp);
+        assert!(capture_client.data.screencopy.buffer_done);
+        let (_, rw, rh, _) = capture_client.data.screencopy.buffers[0];
+        let (mut file_reg, _pool_reg, buf_reg) =
+            create_readable_shm_buffer(&capture_client, rw, rh, wl_shm::Format::Xbgr8888);
+        frame_reg.copy(&buf_reg);
+        capture_client.roundtrip(&mut comp);
+
+        screencopy::process_pending_screencopies(
+            comp.state_mut(),
+            &mut renderer,
+            &mut cursor_cache,
+            mid,
+            Duration::from_millis(80),
+            false,
+        );
+        capture_client.roundtrip(&mut comp);
+        assert!(
+            capture_client.data.screencopy.ready && !capture_client.data.screencopy.failed,
+            "rotated region screencopy for {transform:?} must succeed"
+        );
+        assert_eq!(
+            comp.state().screencopy_manager_state.cached_target_count(),
+            1,
+            "consecutive capture on same monitor must reuse single cached target"
+        );
+
+        file_reg.seek(SeekFrom::Start(0)).unwrap();
+        let mut raw_reg = vec![0u8; (rw * rh * 4) as usize];
+        file_reg.read_exact(&mut raw_reg).unwrap();
+        let img_reg = FramebufferImage {
+            width: rw,
+            height: rh,
+            rgba: raw_reg,
+        };
+        assert_rgb_near(
+            img_reg.pixel((rw / 2) as i32, (rh / 2) as i32),
+            [0, 255, 0],
+            2,
+            &format!("{transform:?} CaptureOutputRegion TR green quadrant"),
+        );
+
+        // 3. Removing the output evicts the cached renderbuffer.
+        comp.remove_output(mid);
+        assert_eq!(
+            comp.state().screencopy_manager_state.cached_target_count(),
+            0,
+            "output removal must evict cached screencopy renderbuffer"
+        );
+    }
 }

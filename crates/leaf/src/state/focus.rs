@@ -2,6 +2,7 @@
 
 use leaf_core::{LeafContent, MonitorId, Rect, WindowId};
 use smithay::desktop::{self, PopupKind, WindowSurfaceType};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, SERIAL_COUNTER, Serial};
@@ -271,27 +272,49 @@ impl LeafState {
     }
 
     /// Keep `focus_arbiter.exclusive_layer_surface` (highest `Overlay` → `Top` layer surface
-    /// with `KeyboardInteractivity::Exclusive` on the focused monitor) and
+    /// with `KeyboardInteractivity::Exclusive`, preferring the focused monitor and falling back
+    /// deterministically across other outputs with `Overlay` before `Top`) and
     /// `focus_arbiter.on_demand_layer_surface` valid against current `LayerMap` state.
     fn sync_layer_focus_arbiter(&mut self) {
-        let exclusive = self
+        let find_exclusive_on_output = |output: &Output, layer_kind: WlrLayer| {
+            let map = desktop::layer_map_for_output(output);
+            for layer in map.layers_on(layer_kind).rev() {
+                if layer.wl_surface().alive()
+                    && layer.cached_state().keyboard_interactivity
+                        == KeyboardInteractivity::Exclusive
+                {
+                    return Some(layer.wl_surface().clone());
+                }
+            }
+            None
+        };
+
+        let mut exclusive = self
             .core
             .focused_monitor
             .and_then(|mid| self.outputs.get(&mid))
             .and_then(|output| {
-                let map = desktop::layer_map_for_output(output);
-                for layer_kind in [WlrLayer::Overlay, WlrLayer::Top] {
-                    for layer in map.layers_on(layer_kind).rev() {
-                        if layer.wl_surface().alive()
-                            && layer.cached_state().keyboard_interactivity
-                                == KeyboardInteractivity::Exclusive
-                        {
-                            return Some(layer.wl_surface().clone());
-                        }
+                find_exclusive_on_output(output, WlrLayer::Overlay)
+                    .or_else(|| find_exclusive_on_output(output, WlrLayer::Top))
+            });
+
+        if exclusive.is_none() {
+            let mut other_outputs: Vec<_> = self
+                .outputs
+                .iter()
+                .filter(|&(&mid, _)| Some(mid) != self.core.focused_monitor)
+                .map(|(_, output)| output)
+                .collect();
+            other_outputs.sort_by_key(|a| a.name());
+            'outer: for layer_kind in [WlrLayer::Overlay, WlrLayer::Top] {
+                for output in &other_outputs {
+                    if let Some(surface) = find_exclusive_on_output(output, layer_kind) {
+                        exclusive = Some(surface);
+                        break 'outer;
                     }
                 }
-                None
-            });
+            }
+        }
         self.focus_arbiter.exclusive_layer_surface = exclusive;
 
         if let Some(ref on_demand) = self.focus_arbiter.on_demand_layer_surface {

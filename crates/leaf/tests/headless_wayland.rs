@@ -68,6 +68,12 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 };
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
+    self, ZwpConfinedPointerV1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+    Lifetime as ConstraintLifetime, ZwpPointerConstraintsV1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
@@ -186,10 +192,12 @@ struct ClientData {
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
+    pointer_constraints: Option<ZwpPointerConstraintsV1>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
     compositor_version: u32,
+    wm_capabilities: Vec<xdg_toplevel::WmCapabilities>,
     last_toplevel_configure: ToplevelConfigure,
     toplevel_configures: Vec<ToplevelConfigure>,
     last_popup_configure: PopupConfigure,
@@ -209,6 +217,8 @@ struct ClientData {
     pointer_focus: Option<WlSurface>,
     pointer_enter_serial: Option<u32>,
     last_pointer_button_serial: Option<u32>,
+    pointer_motion_coords: Vec<(f64, f64)>,
+    pointer_confined_count: usize,
     pointer_axis_values: Vec<(wl_pointer::Axis, f64)>,
     pointer_axis_stops: Vec<wl_pointer::Axis>,
     surface_outputs: HashMap<u32, HashSet<u32>>,
@@ -226,6 +236,7 @@ struct ClientData {
     ext_workspace_groups: Vec<ExtWorkspaceGroupHandleV1>,
     ext_workspace_group_outputs: usize,
     ext_workspaces: HashMap<u32, (ExtWorkspaceHandleV1, String, ExtWorkspaceState, bool)>,
+    ext_workspace_ids: HashMap<u32, String>,
     ext_workspace_done_count: usize,
 }
 
@@ -314,6 +325,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -361,6 +375,13 @@ impl Dispatch<WlPointer, ()> for ClientData {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_focus = None;
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_motion_coords.push((surface_x, surface_y));
             }
             wl_pointer::Event::Button { serial, .. } => {
                 state.last_pointer_button_serial = Some(serial);
@@ -478,6 +499,17 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 state.last_toplevel_configure.bounds = Some((width, height));
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.wm_capabilities = capabilities
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&chunk| {
+                        let raw = u32::from_ne_bytes(chunk);
+                        xdg_toplevel::WmCapabilities::try_from(raw).ok()
+                    })
+                    .collect();
             }
             _ => {}
         }
@@ -3110,6 +3142,9 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for ClientData {
             )
         });
         match event {
+            ext_workspace_handle_v1::Event::Id { id: ws_id } => {
+                state.ext_workspace_ids.insert(id, ws_id);
+            }
             ext_workspace_handle_v1::Event::Name { name } => {
                 entry.1 = name;
             }
@@ -3122,6 +3157,23 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for ClientData {
                 entry.3 = true;
             }
             _ => {}
+        }
+    }
+}
+
+delegate_noop!(ClientData: ignore ZwpPointerConstraintsV1);
+
+impl Dispatch<ZwpConfinedPointerV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, zwp_confined_pointer_v1::Event::Confined) {
+            state.pointer_confined_count += 1;
         }
     }
 }
@@ -5218,5 +5270,751 @@ fn touchpad_finger_scroll_only_emits_axis_stop_on_explicit_zero_stop() {
         client.data.pointer_axis_stops,
         vec![wl_pointer::Axis::VerticalScroll],
         "explicit vertical finger-lift Some(0.0) must emit axis_stop(VerticalScroll) only"
+    );
+}
+
+#[test]
+fn xdg_shell_wm_capabilities_unmaximize_and_floating_move_resize_requests() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surface, _xdg, toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.float", "FloatApp");
+    client.roundtrip(&mut comp);
+
+    // 1. `wm_capabilities` advertises ONLY `Fullscreen` (no Maximize/Minimize/WindowMenu).
+    assert_eq!(
+        client.data.wm_capabilities,
+        vec![xdg_toplevel::WmCapabilities::Fullscreen],
+        "xdg_toplevel.wm_capabilities must advertise only Fullscreen"
+    );
+
+    // 2. `unmaximize_request` (`unset_maximized`) sends a configure so clients never stall.
+    let cfg_before = client.data.toplevel_configures.len();
+    toplevel.unset_maximized();
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.toplevel_configures.len() > cfg_before,
+        "unset_maximized must trigger a configure reply"
+    );
+
+    let seat = client.data.seat.as_ref().unwrap().clone();
+    let win_id = comp.state().core.derived_focused_window().unwrap();
+
+    // 3. Tiled window: `move_request` / `resize_request` must be ignored.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 300.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    client.roundtrip(&mut comp);
+    let serial = client
+        .data
+        .last_pointer_button_serial
+        .expect("pointer button serial must be delivered");
+    toplevel._move(&seat, serial);
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pointer.grab.is_none(),
+        "tiled window move_request must not start a pointer grab"
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    client.roundtrip(&mut comp);
+
+    // 4. Float window and verify `move_request` with valid serial moves it, while invalid serial is rejected.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: leaf_core::Rect::new(100, 100, 400, 300),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((200.0, 200.0)),
+        InputTime::from_millis(20),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(21),
+    );
+    client.roundtrip(&mut comp);
+    let move_serial = client.data.last_pointer_button_serial.unwrap();
+
+    // Invalid serial rejected.
+    toplevel._move(&seat, move_serial.wrapping_add(999));
+    client.roundtrip(&mut comp);
+    assert!(comp.state().pointer.grab.is_none());
+
+    // Valid serial starts MoveFloating grab.
+    toplevel._move(&seat, move_serial);
+    client.roundtrip(&mut comp);
+    assert!(matches!(
+        comp.state().pointer.grab.as_ref().map(|g| &g.kind),
+        Some(pointer::PointerGrab::MoveFloating { .. })
+    ));
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((250.0, 240.0)),
+        InputTime::from_millis(22),
+    );
+    let moved_rect = comp.state().core.windows[win_id].floating_rect;
+    assert_eq!((moved_rect.x, moved_rect.y), (150, 140));
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(23),
+    );
+    assert!(comp.state().pointer.grab.is_none());
+
+    // 5. Floating single-edge `resize_request` (`ResizeEdge::Right`) only changes width (not height/x/y),
+    // and `ResizeEdge::None` is ignored.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 250.0)),
+        InputTime::from_millis(30),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(31),
+    );
+    client.roundtrip(&mut comp);
+    let resize_serial = client.data.last_pointer_button_serial.unwrap();
+
+    toplevel.resize(&seat, resize_serial, xdg_toplevel::ResizeEdge::None);
+    client.roundtrip(&mut comp);
+    assert!(comp.state().pointer.grab.is_none());
+
+    toplevel.resize(&seat, resize_serial, xdg_toplevel::ResizeEdge::Right);
+    client.roundtrip(&mut comp);
+    assert!(matches!(
+        comp.state().pointer.grab.as_ref().map(|g| &g.kind),
+        Some(pointer::PointerGrab::ResizeFloating {
+            resize_left: false,
+            resize_right: true,
+            resize_top: false,
+            resize_bottom: false,
+            ..
+        })
+    ));
+
+    let before_resize = comp.state().core.windows[win_id].floating_rect;
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((360.0, 330.0)), // dx = +60, dy = +80
+        InputTime::from_millis(32),
+    );
+    let after_resize = comp.state().core.windows[win_id].floating_rect;
+    assert_eq!(after_resize.x, before_resize.x);
+    assert_eq!(after_resize.y, before_resize.y);
+    assert_eq!(after_resize.width, before_resize.width + 60);
+    assert_eq!(
+        after_resize.height, before_resize.height,
+        "Right-edge-only resize must not change height"
+    );
+
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(33),
+    );
+}
+
+#[test]
+fn floating_min_max_size_clamps_configure_and_interactive_resize() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surface, _xdg, toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.hints", "HintsApp");
+    client.roundtrip(&mut comp);
+
+    let win_id = comp.state().core.derived_focused_window().unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: leaf_core::Rect::new(200, 150, 300, 220),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    // Commit min_size = (200, 150) and max_size = (400, 300).
+    toplevel.set_min_size(200, 150);
+    toplevel.set_max_size(400, 300);
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    // 1. Configure clamping below min_size -> clamped to (200, 150).
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: leaf_core::Rect::new(200, 150, 100, 80),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        (
+            client.data.last_toplevel_configure.width,
+            client.data.last_toplevel_configure.height
+        ),
+        (200, 150),
+        "floating configure below min_size must clamp to min_size"
+    );
+
+    // 2. Configure clamping above max_size -> clamped to (400, 300).
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: leaf_core::Rect::new(200, 150, 600, 500),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        (
+            client.data.last_toplevel_configure.width,
+            client.data.last_toplevel_configure.height
+        ),
+        (400, 300),
+        "floating configure above max_size must clamp to max_size"
+    );
+
+    // 3. Interactive TopLeft resize past min_size and max_size: anchored right/bottom edges
+    // must NEVER slide!
+    let start_rect = leaf_core::Rect::new(200, 150, 300, 220);
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: start_rect,
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    let seat = client.data.seat.as_ref().unwrap().clone();
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((250.0, 200.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    client.roundtrip(&mut comp);
+    let serial = client.data.last_pointer_button_serial.unwrap();
+    toplevel.resize(&seat, serial, xdg_toplevel::ResizeEdge::TopLeft);
+    client.roundtrip(&mut comp);
+
+    // Drag inward by (+250, +200) -> raw size (50, 20), clamped to min_size (200, 150).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((500.0, 400.0)),
+        InputTime::from_millis(12),
+    );
+    let min_clamped = comp.state().core.windows[win_id].floating_rect;
+    assert_eq!((min_clamped.width, min_clamped.height), (200, 150));
+    assert_eq!(
+        min_clamped.right(),
+        start_rect.right(),
+        "anchored right edge must not slide when hitting min_size"
+    );
+    assert_eq!(
+        min_clamped.bottom(),
+        start_rect.bottom(),
+        "anchored bottom edge must not slide when hitting min_size"
+    );
+
+    // Drag outward by (-250, -200) -> raw size (550, 420), clamped to max_size (400, 300).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((0.0, 0.0)),
+        InputTime::from_millis(13),
+    );
+    let max_clamped = comp.state().core.windows[win_id].floating_rect;
+    assert_eq!((max_clamped.width, max_clamped.height), (400, 300));
+    assert_eq!(
+        max_clamped.right(),
+        start_rect.right(),
+        "anchored right edge must not slide when hitting max_size"
+    );
+    assert_eq!(
+        max_clamped.bottom(),
+        start_rect.bottom(),
+        "anchored bottom edge must not slide when hitting max_size"
+    );
+
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(14),
+    );
+}
+
+#[test]
+fn layer_shell_null_buffer_unmap_remap_and_cross_monitor_exclusive_focus() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let _dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    // Focus DP-1 and map a regular window there.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    let mut app = TestClient::connect(&mut comp);
+    let (app_surface, _x, _tl, _d, _fs, _pool, _buf) =
+        app.create_mapped_toplevel(&mut comp, "app.main", "Main");
+    app.roundtrip(&mut comp);
+    assert_eq!(app.data.keyboard_focus.as_ref(), Some(&app_surface));
+
+    // 1. Map an Exclusive Top layer surface with 40px exclusive zone on DP-1.
+    let mut layer_client = TestClient::connect(&mut comp);
+    let qh = layer_client.qh();
+    let layer_wl = layer_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let dp1_out = layer_client.data.outputs[0].clone();
+    let dp2_out = layer_client.data.outputs[1].clone();
+    let layer_surf = layer_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &layer_wl,
+            Some(&dp1_out),
+            ClientLayer::Top,
+            "bar-excl".to_string(),
+            &qh,
+            (),
+        );
+    layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    layer_surf.set_size(0, 40);
+    layer_surf.set_exclusive_zone(40);
+    layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+
+    let (_lpool, lbuf) = layer_client.create_shm_buffer(1920, 40);
+    layer_wl.attach(Some(&lbuf), 0, 0);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().core.monitors[dp1].workarea.y, 40);
+    assert_eq!(comp.state().core.monitors[dp1].workarea.height, 1040);
+    assert_eq!(layer_client.data.keyboard_focus.as_ref(), Some(&layer_wl));
+    assert!(app.data.keyboard_focus.is_none());
+
+    // 2. Null-buffer commit unmaps the layer surface: workarea restores and focus returns to app!
+    layer_wl.attach(None, 0, 0);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.monitors[dp1].workarea.height,
+        1080,
+        "null-buffer unmap must release exclusive zone"
+    );
+    assert_eq!(
+        app.data.keyboard_focus.as_ref(),
+        Some(&app_surface),
+        "null-buffer unmap must return keyboard focus to app"
+    );
+    assert!(layer_client.data.keyboard_focus.is_none());
+
+    // 3. Re-map per wlr-layer-shell spec: re-set state + empty commit -> configure -> attach buffer.
+    layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    layer_surf.set_size(0, 40);
+    layer_surf.set_exclusive_zone(40);
+    layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    layer_wl.attach(Some(&lbuf), 0, 0);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().core.monitors[dp1].workarea.height, 1040);
+    assert_eq!(layer_client.data.keyboard_focus.as_ref(), Some(&layer_wl));
+
+    // Unmap DP-1's layer again before testing cross-monitor Exclusive focus.
+    layer_wl.attach(None, 0, 0);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+    assert_eq!(app.data.keyboard_focus.as_ref(), Some(&app_surface));
+
+    // 4. Cross-monitor Exclusive focus: an Exclusive layer on unfocused DP-2 takes keyboard focus.
+    let mut dp2_layer_client = TestClient::connect(&mut comp);
+    let qh2 = dp2_layer_client.qh();
+    let dp2_wl = dp2_layer_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh2, ());
+    let dp2_layer = dp2_layer_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &dp2_wl,
+            Some(&dp2_layer_client.data.outputs[1]),
+            ClientLayer::Top,
+            "dp2-launcher".to_string(),
+            &qh2,
+            (),
+        );
+    dp2_layer.set_size(300, 200);
+    dp2_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    dp2_wl.commit();
+    dp2_layer_client.roundtrip(&mut comp);
+    let (_p2, b2) = dp2_layer_client.create_shm_buffer(300, 200);
+    dp2_wl.attach(Some(&b2), 0, 0);
+    dp2_wl.commit();
+    dp2_layer_client.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(
+        dp2_layer_client.data.keyboard_focus.as_ref(),
+        Some(&dp2_wl),
+        "Exclusive layer on unfocused output DP-2 must receive keyboard focus"
+    );
+
+    // 5. Re-mapping the Exclusive layer on focused output DP-1 takes precedence over DP-2's!
+    let _ = dp2_out;
+    layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    layer_surf.set_size(0, 40);
+    layer_surf.set_exclusive_zone(40);
+    layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    layer_wl.attach(Some(&lbuf), 0, 0);
+    layer_wl.commit();
+    layer_client.roundtrip(&mut comp);
+    dp2_layer_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        layer_client.data.keyboard_focus.as_ref(),
+        Some(&layer_wl),
+        "Exclusive layer on focused monitor DP-1 must take precedence over DP-2"
+    );
+}
+
+#[test]
+fn xdg_activation_v1_validates_tokens_and_dismisses_popup_grabs() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Client A on workspace "1", Client B on workspace "2" (focused).
+    let mut client_a = TestClient::connect(&mut comp);
+    let (surf_a, _xa, _tla, _da, _fsa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "AppA");
+    client_a.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+
+    let mut client_b = TestClient::connect(&mut comp);
+    let (surf_b, xdg_b, _tlb, _db, _fsb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "AppB");
+    client_b.roundtrip(&mut comp);
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+
+    // 1. Unfocused Client A requests a token without serial -> rejected (activation does nothing).
+    let act_a = client_a.data.xdg_activation.as_ref().unwrap().clone();
+    let tok_unfocused = act_a.get_activation_token(&client_a.qh(), ());
+    tok_unfocused.set_surface(&surf_a);
+    tok_unfocused.commit();
+    client_a.roundtrip(&mut comp);
+    let token_str_unfocused = client_a.data.activation_tokens.pop().unwrap();
+    act_a.activate(token_str_unfocused, &surf_a);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert_eq!(
+        client_b.data.keyboard_focus.as_ref(),
+        Some(&surf_b),
+        "unfocused client without serial must not steal focus via xdg_activation"
+    );
+
+    // 2. Focused Client B requests a token with a bogus serial -> rejected.
+    let act_b = client_b.data.xdg_activation.as_ref().unwrap().clone();
+    let seat_b = client_b.data.seat.as_ref().unwrap().clone();
+    let tok_bogus = act_b.get_activation_token(&client_b.qh(), ());
+    tok_bogus.set_surface(&surf_b);
+    tok_bogus.set_serial(0xDEAD_BEEF, &seat_b);
+    tok_bogus.commit();
+    client_b.roundtrip(&mut comp);
+    let token_str_bogus = client_b.data.activation_tokens.pop().unwrap();
+    act_b.activate(token_str_bogus, &surf_a);
+    client_b.roundtrip(&mut comp);
+    assert_eq!(
+        client_b.data.keyboard_focus.as_ref(),
+        Some(&surf_b),
+        "bogus input serial must not activate another window"
+    );
+
+    // 3. Deliver a real click to Client B, open a grabbed xdg_popup on Client B, then activate
+    // Client A using a valid token -> must dismiss the popup grab (popup_done) and focus Client A!
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 300.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    client_b.roundtrip(&mut comp);
+    let valid_serial = client_b.data.last_pointer_button_serial.unwrap();
+
+    // Create and grab a popup on Client B.
+    let qh_b = client_b.qh();
+    let pos = client_b
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh_b, ());
+    pos.set_size(120, 80);
+    pos.set_anchor_rect(10, 10, 10, 10);
+    let popup_wl = client_b
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_b, ());
+    let popup_xdg = client_b
+        .data
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&popup_wl, &qh_b, true);
+    let popup = popup_xdg.get_popup(Some(&xdg_b), &pos, &qh_b, ());
+    popup.grab(&seat_b, valid_serial);
+    popup_wl.commit();
+    client_b.roundtrip(&mut comp);
+    let (_pp, pb) = client_b.create_shm_buffer(120, 80);
+    popup_wl.attach(Some(&pb), 0, 0);
+    popup_wl.commit();
+    client_b.roundtrip(&mut comp);
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 1);
+
+    // Create a valid activation token from Client B with valid_serial and activate Client A.
+    let tok_valid = act_b.get_activation_token(&qh_b, ());
+    tok_valid.set_surface(&surf_b);
+    tok_valid.set_serial(valid_serial, &seat_b);
+    tok_valid.commit();
+    client_b.roundtrip(&mut comp);
+    let token_str_valid = client_b.data.activation_tokens.pop().unwrap();
+
+    act_a.activate(token_str_valid, &surf_a);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert!(
+        client_b.data.popup_done_count >= 1,
+        "valid xdg_activation must dismiss active popup grabs with popup_done"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
+    assert_eq!(
+        client_a.data.keyboard_focus.as_ref(),
+        Some(&surf_a),
+        "valid xdg_activation token must switch workspace and focus target window"
+    );
+}
+
+#[test]
+fn pointer_constraints_live_set_region_reclamps_pointer_immediately() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surface, _xdg, _tl, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.game", "Game");
+    client.roundtrip(&mut comp);
+
+    // Move pointer to (350, 250) inside the window so it has both keyboard & pointer focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((350.0, 250.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+
+    let pc = client
+        .data
+        .pointer_constraints
+        .as_ref()
+        .expect("zwp_pointer_constraints_v1 must be bound")
+        .clone();
+    let wl_ptr = client.data.pointer.as_ref().unwrap().clone();
+    let wl_comp = client.data.compositor.as_ref().unwrap().clone();
+    let qh = client.qh();
+
+    // Initial confinement region [0..400, 0..300) contains (350, 250).
+    let r1 = wl_comp.create_region(&qh, ());
+    r1.add(0, 0, 400, 300);
+    let confined = pc.confine_pointer(
+        &surface,
+        &wl_ptr,
+        Some(&r1),
+        ConstraintLifetime::Persistent,
+        &qh,
+        (),
+    );
+    surface.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_confined_count, 1,
+        "confined pointer constraint must activate immediately"
+    );
+
+    // Shrink confinement region live to [50..200, 50..150) without moving the pointer!
+    client.data.pointer_motion_coords.clear();
+    let r2 = wl_comp.create_region(&qh, ());
+    r2.add(50, 50, 150, 100);
+    confined.set_region(Some(&r2));
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let loc = comp.state().pointer.location;
+    assert!(
+        (50.0..200.0).contains(&loc.x) && (50.0..150.0).contains(&loc.y),
+        "live set_region must immediately re-clamp pointer inside [50..200, 50..150), got {loc:?}"
+    );
+    let last_motion = client
+        .data
+        .pointer_motion_coords
+        .last()
+        .copied()
+        .expect("live set_region re-clamp must deliver wl_pointer.motion");
+    assert!(
+        (50.0..200.0).contains(&last_motion.0) && (50.0..150.0).contains(&last_motion.1),
+        "delivered wl_pointer.motion must be inside new region, got {last_motion:?}"
+    );
+}
+
+#[test]
+fn ext_workspace_v1_multi_monitor_active_and_immutable_id_across_rename() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let _dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let _dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    // Both DP-1's workspace ("1") and DP-2's workspace ("2") must be marked Active!
+    let live_states: HashMap<String, ExtWorkspaceState> = bar
+        .data
+        .ext_workspaces
+        .values()
+        .filter(|(_, _, _, removed)| !removed)
+        .map(|(_, name, st, _)| (name.clone(), *st))
+        .collect();
+    assert_eq!(
+        live_states.get("1"),
+        Some(&ExtWorkspaceState::Active),
+        "workspace on DP-1 must be Active"
+    );
+    assert_eq!(
+        live_states.get("2"),
+        Some(&ExtWorkspaceState::Active),
+        "workspace on DP-2 must also be Active"
+    );
+
+    // Find handle protocol ID for workspace "1" and capture its immutable `id` string.
+    let ws1_proto_id = bar
+        .data
+        .ext_workspaces
+        .iter()
+        .find(|(_, (_, name, _, removed))| !removed && name == "1")
+        .map(|(&pid, _)| pid)
+        .expect("workspace 1 handle must exist");
+    let initial_id = bar
+        .data
+        .ext_workspace_ids
+        .get(&ws1_proto_id)
+        .cloned()
+        .expect("ext_workspace_handle_v1.id must be sent");
+    assert!(
+        initial_id.starts_with("ws-"),
+        "workspace id must use stable 'ws-<ffi>' format, got '{initial_id}'"
+    );
+
+    // Rename workspace "1" -> "code" and sync ext_workspace_v1.
+    let ws1_core_id = comp
+        .state()
+        .core
+        .workspaces
+        .iter()
+        .find(|(_, ws)| ws.name == "1")
+        .map(|(id, _)| id)
+        .unwrap();
+    comp.state_mut().core.workspaces[ws1_core_id].name = "code".to_string();
+    leaf::handlers::ext_workspace::sync_ext_workspaces(comp.state_mut());
+    bar.roundtrip(&mut comp);
+
+    assert_eq!(
+        bar.data.ext_workspaces[&ws1_proto_id].1, "code",
+        "ext_workspace_handle_v1.name must update on rename"
+    );
+    assert_eq!(
+        bar.data.ext_workspace_ids.get(&ws1_proto_id),
+        Some(&initial_id),
+        "ext_workspace_handle_v1.id must remain immutable across workspace rename"
     );
 }

@@ -162,6 +162,14 @@ impl LeafState {
         }
         self.layer_surface_to_monitor
             .retain(|_, meta| meta.monitor_id != monitor_id);
+        self.unmapped_layer_surfaces.retain(|_, (mid, layer)| {
+            if *mid == monitor_id {
+                layer.layer_surface().send_close();
+                false
+            } else {
+                true
+            }
+        });
         self.window_synced_output
             .retain(|_, (mid, _, _)| *mid != Some(monitor_id));
         pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);

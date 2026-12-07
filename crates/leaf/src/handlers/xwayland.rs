@@ -760,9 +760,17 @@ impl XwmHandler for LeafState {
             edges,
             X11ResizeEdge::Left | X11ResizeEdge::TopLeft | X11ResizeEdge::BottomLeft
         );
+        let resize_right = matches!(
+            edges,
+            X11ResizeEdge::Right | X11ResizeEdge::TopRight | X11ResizeEdge::BottomRight
+        );
         let resize_top = matches!(
             edges,
             X11ResizeEdge::Top | X11ResizeEdge::TopLeft | X11ResizeEdge::TopRight
+        );
+        let resize_bottom = matches!(
+            edges,
+            X11ResizeEdge::Bottom | X11ResizeEdge::BottomLeft | X11ResizeEdge::BottomRight
         );
 
         pointer_constraints::deactivate_active_constraint(self, false);
@@ -775,7 +783,9 @@ impl XwmHandler for LeafState {
                 start_rect,
                 last_applied_rect: start_rect,
                 resize_left,
+                resize_right,
                 resize_top,
+                resize_bottom,
             },
         });
     }
