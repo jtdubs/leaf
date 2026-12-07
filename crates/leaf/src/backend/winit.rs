@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use leaf_config::{Config, Modifier};
+use leaf_core::compute_layout;
 use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -164,7 +165,12 @@ pub fn run_winit(
     let mut last_winit_cursor: Option<(bool, CursorIcon)> = None;
 
     while state.running {
-        event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
+        let dispatch_timeout = if !state.redraw_requested.is_empty() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
+        event_loop.dispatch(dispatch_timeout, &mut state)?;
         display.dispatch_clients(&mut state)?;
         state.flush_ipc_events();
         if state.cursor_config_dirty {
@@ -195,18 +201,35 @@ pub fn run_winit(
 
         let mut frame_damaged = false;
         if state.redraw_requested.remove(&monitor_id) {
+            let layout = (!state.is_session_locked())
+                .then(|| compute_layout(&state.core, monitor_id))
+                .flatten();
             let age = backend.buffer_age().unwrap_or(0);
             let render_damage = {
                 let (renderer, mut fb) = backend.bind()?;
-                let elements = render::assemble_output_elements(renderer, &mut state, monitor_id);
+                let elements = render::assemble_output_elements(
+                    renderer,
+                    &mut state,
+                    monitor_id,
+                    layout.as_ref(),
+                );
                 let clear_color = render::background_clear_color(&state.config.general);
                 let res =
                     damage_tracker.render_output(renderer, &mut fb, age, &elements, clear_color)?;
                 res.damage.cloned()
             };
-            frame_damaged = render_damage.as_ref().is_some_and(|d| !d.is_empty());
-            backend.submit(render_damage.as_deref())?;
-            render::send_output_frame_callbacks(&state, monitor_id, start_time.elapsed());
+            if let Some(damage) = render_damage
+                && !damage.is_empty()
+            {
+                frame_damaged = true;
+                backend.submit(Some(&damage))?;
+            }
+            render::send_output_frame_callbacks(
+                &state,
+                monitor_id,
+                layout.as_ref(),
+                start_time.elapsed(),
+            );
             state.flush_x11_coalesced_configures();
         }
 

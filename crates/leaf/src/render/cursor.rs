@@ -106,19 +106,35 @@ pub struct CachedCursorImage {
     pub from_xcursor_theme: bool,
 }
 
-/// Active resolved XCursor theme name and XDG icon search paths.
+/// Active resolved XCursor theme name and pre-flattened inheritance `cursors/` directories.
 #[derive(Debug, Clone)]
 struct ResolvedCursorTheme {
     name: String,
-    search_paths: Vec<PathBuf>,
+    /// Ordered list of existing `<theme>/cursors` directories across the theme's transitive
+    /// `Inherits=` chain, pre-resolved once during init/reload to avoid repeated `index.theme`
+    /// disk reads on cursor alias misses.
+    cursor_dirs: Vec<PathBuf>,
 }
 
 impl ResolvedCursorTheme {
-    /// Locate `icon_name` in `self.name` or any transitively inherited theme (`index.theme`
-    /// `Inherits=`, supporting multiple comma/semicolon-separated entries and cycle detection).
-    fn load_icon(&self, icon_name: &str) -> Option<PathBuf> {
+    /// Pre-resolve the flattened `cursors/` search directories for `name` and all transitively
+    /// inherited themes (`index.theme` `Inherits=`, with cycle detection).
+    fn new(name: String, search_paths: &[PathBuf]) -> Self {
+        let mut cursor_dirs = Vec::new();
         let mut visited = HashSet::new();
-        resolve_icon_in_theme(&self.name, icon_name, &self.search_paths, &mut visited)
+        collect_theme_cursor_dirs(&name, search_paths, &mut visited, &mut cursor_dirs);
+        Self { name, cursor_dirs }
+    }
+
+    /// Locate `icon_name` across the pre-resolved `cursors/` directory chain.
+    fn load_icon(&self, icon_name: &str) -> Option<PathBuf> {
+        for dir in &self.cursor_dirs {
+            let icon_path = dir.join(icon_name);
+            if icon_path.is_file() {
+                return Some(icon_path);
+            }
+        }
+        None
     }
 }
 
@@ -143,7 +159,7 @@ pub fn effective_cursor_env(config: &CursorConfig) -> (Option<String>, u32) {
         .or_else(|| {
             let search_paths = collect_search_paths();
             find_first_usable_theme(&candidate_theme_names(config), &search_paths)
-                .map(|(name, _)| name)
+                .map(|(theme, _)| theme.name)
         });
     (theme, base_size)
 }
@@ -182,18 +198,15 @@ fn candidate_theme_names(config: &CursorConfig) -> Vec<String> {
 fn find_first_usable_theme(
     candidates: &[String],
     search_paths: &[PathBuf],
-) -> Option<(String, PathBuf)> {
+) -> Option<(ResolvedCursorTheme, PathBuf)> {
     for theme_name in candidates {
-        let theme = ResolvedCursorTheme {
-            name: theme_name.clone(),
-            search_paths: search_paths.to_vec(),
-        };
+        let theme = ResolvedCursorTheme::new(theme_name.clone(), search_paths);
         for probe in ["default", "left_ptr", "arrow", "top_left_arrow"] {
             if let Some(path) = theme.load_icon(probe)
                 && let Ok(bytes) = fs::read(&path)
                 && parser::parse_xcursor(&bytes).is_some()
             {
-                return Some((theme_name.clone(), path));
+                return Some((theme, path));
             }
         }
     }
@@ -224,14 +237,16 @@ impl CursorThemeCache {
         let base_size = resolve_base_size(config);
         let candidate_themes = candidate_theme_names(config);
 
-        let theme = if let Some((name, sample_path)) =
+        let theme = if let Some((resolved, sample_path)) =
             find_first_usable_theme(&candidate_themes, &search_paths)
         {
             info!(
-                "initialized xcursor theme '{name}' (base_size={base_size}, sample={})",
+                "initialized xcursor theme '{}' (base_size={base_size}, dirs={}, sample={})",
+                resolved.name,
+                resolved.cursor_dirs.len(),
                 sample_path.display()
             );
-            Some(ResolvedCursorTheme { name, search_paths })
+            Some(resolved)
         } else {
             warn!(
                 "no usable xcursor theme found (tried {candidate_themes:?} in {search_paths:?}); \
@@ -282,9 +297,11 @@ impl CursorThemeCache {
     pub fn get_or_load(&mut self, icon: CursorIcon, scale: f64) -> &CachedCursorImage {
         let target_px = self.target_pixel_size(scale);
         let key = (icon, target_px);
-        if !self.cache.contains_key(&key) {
-            let loaded = self.load_from_theme(icon, target_px).unwrap_or_else(|| {
-                if let Some(ref theme) = self.theme {
+        let theme = self.theme.as_ref();
+        let base_size = self.base_size;
+        self.cache.entry(key).or_insert_with(|| {
+            load_from_theme(theme, base_size, icon, target_px).unwrap_or_else(|| {
+                if let Some(theme) = theme {
                     warn!(
                         theme = %theme.name,
                         ?icon,
@@ -292,48 +309,49 @@ impl CursorThemeCache {
                         "xcursor icon missing in theme; falling back to built-in bitmap"
                     );
                 }
-                build_fallback_cursor_for_icon(icon, self.base_size)
-            });
-            self.cache.insert(key, loaded);
-        }
-        self.cache
-            .get(&key)
-            .expect("cached cursor image must exist after insertion")
+                build_fallback_cursor_for_icon(icon, base_size)
+            })
+        })
     }
+}
 
-    fn load_from_theme(&self, icon: CursorIcon, target_px: u32) -> Option<CachedCursorImage> {
-        let theme = self.theme.as_ref()?;
-        let candidates = icon_name_candidates(icon);
+fn load_from_theme(
+    theme: Option<&ResolvedCursorTheme>,
+    base_size: u32,
+    icon: CursorIcon,
+    target_px: u32,
+) -> Option<CachedCursorImage> {
+    let theme = theme?;
+    let candidates = icon_name_candidates(icon);
 
-        for name in candidates {
-            let Some(path) = theme.load_icon(name) else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Some(images) = parser::parse_xcursor(&bytes) else {
-                continue;
-            };
-            if let Some(best) = select_best_image(&images, target_px)
-                && let Some(cached) = cached_from_xcursor(best, self.base_size)
-            {
-                debug!(
-                    theme = %theme.name,
-                    ?icon,
-                    matched = name,
-                    path = %path.display(),
-                    target_px,
-                    nominal_size = best.size,
-                    width = best.width,
-                    height = best.height,
-                    "loaded xcursor icon"
-                );
-                return Some(cached);
-            }
+    for name in candidates {
+        let Some(path) = theme.load_icon(name) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(images) = parser::parse_xcursor(&bytes) else {
+            continue;
+        };
+        if let Some(best) = select_best_image(&images, target_px)
+            && let Some(cached) = cached_from_xcursor(best, base_size)
+        {
+            debug!(
+                theme = %theme.name,
+                ?icon,
+                matched = name,
+                path = %path.display(),
+                target_px,
+                nominal_size = best.size,
+                width = best.width,
+                height = best.height,
+                "loaded xcursor icon"
+            );
+            return Some(cached);
         }
-        None
     }
+    None
 }
 
 /// Build the ordered list of CSS and legacy X11 cursor icon names to probe for `icon`.
@@ -517,14 +535,14 @@ fn parse_index_theme_inherits(content: &str) -> Vec<String> {
     inherits
 }
 
-fn resolve_icon_in_theme(
+fn collect_theme_cursor_dirs(
     theme_name: &str,
-    icon_name: &str,
     search_paths: &[PathBuf],
     visited: &mut HashSet<String>,
-) -> Option<PathBuf> {
+    out_dirs: &mut Vec<PathBuf>,
+) {
     if !visited.insert(theme_name.to_string()) {
-        return None;
+        return;
     }
 
     let mut inherited_themes: Vec<String> = Vec::new();
@@ -534,9 +552,9 @@ fn resolve_icon_in_theme(
         if !theme_dir.is_dir() {
             continue;
         }
-        let icon_path = theme_dir.join("cursors").join(icon_name);
-        if icon_path.is_file() {
-            return Some(icon_path);
+        let cursors_dir = theme_dir.join("cursors");
+        if cursors_dir.is_dir() && !out_dirs.contains(&cursors_dir) {
+            out_dirs.push(cursors_dir);
         }
 
         let index_path = theme_dir.join("index.theme");
@@ -554,12 +572,8 @@ fn resolve_icon_in_theme(
     }
 
     for parent in inherited_themes {
-        if let Some(found) = resolve_icon_in_theme(&parent, icon_name, search_paths, visited) {
-            return Some(found);
-        }
+        collect_theme_cursor_dirs(&parent, search_paths, visited, out_dirs);
     }
-
-    None
 }
 
 /// Select the `xcursor` image whose nominal `size` is closest to `target_px` (with valid pixel data).
@@ -704,55 +718,58 @@ pub fn surface_cursor_hotspot(surface: &WlSurface) -> Point<i32, Logical> {
     })
 }
 
-/// Assemble front-most (`Kind::Cursor`) render elements for `monitor_id`.
+/// Push front-most (`Kind::Cursor`) render elements for `monitor_id` directly into `out`.
 ///
-/// Returns an empty vector when the pointer is outside `monitor_id` or when
-/// `state.cursor_status` is [`CursorImageStatus::Hidden`].
-pub fn assemble_cursor_elements<R>(
+/// Pushes nothing when the pointer is outside `monitor_id` or when `state.cursor_status` is
+/// [`CursorImageStatus::Hidden`].
+pub fn push_cursor_elements<R>(
     renderer: &mut R,
     state: &LeafState,
     monitor_id: MonitorId,
     cursor_cache: &mut CursorThemeCache,
-) -> Vec<LeafRenderElement<R>>
-where
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
     let Some(monitor) = state.core.monitors.get(monitor_id) else {
-        return Vec::new();
+        return;
     };
     let Some(output) = state.outputs.get(&monitor_id) else {
-        return Vec::new();
+        return;
     };
 
     let pointer_loc = state.pointer.location;
     if !pointer_in_monitor(monitor.geometry, pointer_loc) {
-        return Vec::new();
+        return;
     }
 
     let scale = sanitize_scale(output.current_scale().fractional_scale());
     let output_origin = (monitor.geometry.x, monitor.geometry.y);
 
     match &state.cursor_status {
-        CursorImageStatus::Hidden => Vec::new(),
-        CursorImageStatus::Named(icon) => render_named_cursor(
+        CursorImageStatus::Hidden => {}
+        CursorImageStatus::Named(icon) => push_named_cursor(
             renderer,
             cursor_cache,
             *icon,
             pointer_loc,
             output_origin,
             scale,
+            out,
         ),
         CursorImageStatus::Surface(surface) => {
             if !surface.alive() {
-                return render_named_cursor(
+                push_named_cursor(
                     renderer,
                     cursor_cache,
                     CursorIcon::Default,
                     pointer_loc,
                     output_origin,
                     scale,
+                    out,
                 );
+                return;
             }
             let hotspot = surface_cursor_hotspot(surface);
             let rel_x = pointer_loc.x - f64::from(output_origin.0) - f64::from(hotspot.x);
@@ -770,23 +787,22 @@ where
                 1.0,
                 Kind::Cursor,
             );
-            elements
-                .into_iter()
-                .map(LeafRenderElement::Surface)
-                .collect()
+            for elem in elements {
+                out.push(LeafRenderElement::Surface(elem));
+            }
         }
     }
 }
 
-fn render_named_cursor<R>(
+fn push_named_cursor<R>(
     renderer: &mut R,
     cursor_cache: &mut CursorThemeCache,
     icon: CursorIcon,
     pointer_loc: Point<f64, Logical>,
     output_origin: (i32, i32),
     scale: f64,
-) -> Vec<LeafRenderElement<R>>
-where
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
@@ -808,10 +824,9 @@ where
         Some(cached.logical_size),
         Kind::Cursor,
     ) {
-        Ok(elem) => vec![LeafRenderElement::Memory(elem)],
+        Ok(elem) => out.push(LeafRenderElement::Memory(elem)),
         Err(err) => {
             warn!("failed to create cursor MemoryRenderBufferRenderElement: {err}");
-            Vec::new()
         }
     }
 }

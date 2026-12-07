@@ -451,10 +451,19 @@ fn render_and_fulfill_group(
         }
     };
 
+    let layout = (!state.is_session_locked())
+        .then(|| leaf_core::compute_layout(&state.core, monitor_id))
+        .flatten();
     let elements = if overlay_cursor {
-        render::assemble_output_elements_with_cursor(renderer, state, monitor_id, cursor_cache)
+        render::assemble_output_elements_with_cursor(
+            renderer,
+            state,
+            monitor_id,
+            layout.as_ref(),
+            cursor_cache,
+        )
     } else {
-        render::assemble_output_elements(renderer, state, monitor_id)
+        render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref())
     };
 
     let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);

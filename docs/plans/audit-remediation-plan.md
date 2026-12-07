@@ -79,7 +79,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/audit-batch4-ipc-config`
 
-- [ ] **Batch 5: Rendering & DRM/Udev Hot Paths, HiDPI Borders & Backend Lifecycle**
+- [x] **Batch 5: Rendering & DRM/Udev Hot Paths, HiDPI Borders & Backend Lifecycle**
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/surface.rs`, `drm.rs`, `mod.rs`
     - `crates/leaf/src/backend/winit.rs`

@@ -583,7 +583,10 @@ fn render_output_to_rgba(
         Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, buf_size)
             .expect("failed to create offscreen GlesRenderbuffer");
 
-    let elements = render::assemble_output_elements(renderer, state, monitor_id);
+    let layout = (!state.is_session_locked())
+        .then(|| compute_layout(&state.core, monitor_id))
+        .flatten();
+    let elements = render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref());
     let clear_color = render::background_clear_color(&state.config.general);
     let mut damage_tracker =
         OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);
@@ -756,9 +759,12 @@ fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
                 [0, 0, 255]
             };
 
+            let output_phys_bounds =
+                Rectangle::from_size(Size::from((img.width as i32, img.height as i32)));
             let frame = PhysicalWindowFrame::from_logical(
                 leaf.frame_rect,
                 (0, 0),
+                output_phys_bounds,
                 leaf.border_width,
                 scale,
             );
@@ -1289,7 +1295,13 @@ fn frame_callback_commit_schedules_redraw_and_delivers_done() {
     );
 
     // Delivering frame callbacks after a redraw wakes the client.
-    render::send_output_frame_callbacks(comp.state(), mid, Duration::from_millis(16));
+    let layout = compute_layout(&comp.state().core, mid);
+    render::send_output_frame_callbacks(
+        comp.state(),
+        mid,
+        layout.as_ref(),
+        Duration::from_millis(16),
+    );
     comp.flush();
     client.roundtrip(&mut comp);
     assert_eq!(client.data.frame_done_count, 1);
@@ -1314,8 +1326,16 @@ fn render_output_with_cursor_to_rgba(
         Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, buf_size)
             .expect("failed to create offscreen GlesRenderbuffer");
 
-    let elements =
-        render::assemble_output_elements_with_cursor(renderer, state, monitor_id, cursor_cache);
+    let layout = (!state.is_session_locked())
+        .then(|| compute_layout(&state.core, monitor_id))
+        .flatten();
+    let elements = render::assemble_output_elements_with_cursor(
+        renderer,
+        state,
+        monitor_id,
+        layout.as_ref(),
+        cursor_cache,
+    );
     let clear_color = render::background_clear_color(&state.config.general);
     let mut damage_tracker =
         OutputDamageTracker::new(phys_size, Scale::from(scale), Transform::Normal);
@@ -2512,7 +2532,10 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
                         age: usize|
      -> bool {
         let state = comp.state_mut();
-        let elements = render::assemble_output_elements(renderer, state, mid);
+        let layout = (!state.is_session_locked())
+            .then(|| compute_layout(&state.core, mid))
+            .flatten();
+        let elements = render::assemble_output_elements(renderer, state, mid, layout.as_ref());
         let clear_color = render::background_clear_color(&state.config.general);
         let mut fb = renderer
             .bind(renderbuffer)
@@ -2605,5 +2628,59 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
             1
         ),
         "idle frame after overlay update must return to zero damage"
+    );
+}
+
+#[test]
+fn hidpi_2256x1504_at_1_5x_preserves_uniform_3px_borders_on_all_four_edges() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 2; // 2 logical px @ 1.5x -> 3 physical px on all 4 edges
+    config.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    // 2256x1504 @ 1.5x -> logical 1504x1003; un-clamped bottom rounds to 1505 (+1px overshoot).
+    let mid = comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let mut win = client.map_solid_window(&mut comp, [255, 0, 0, 255]);
+    client.roundtrip(&mut comp);
+    let cfg = client.data.last_configure.clone();
+    client.reattach_solid(&mut comp, &mut win, cfg.width, cfg.height, [255, 0, 0, 255]);
+
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_eq!((img.width, img.height), (2256, 1504));
+
+    let border_rgb = [0, 255, 0];
+    let mid_x = 2256 / 2;
+    let mid_y = 1504 / 2;
+
+    let mut top_w = 0;
+    while top_w < 10 && img.pixel(mid_x, top_w)[..3] == border_rgb {
+        top_w += 1;
+    }
+    let mut bottom_w = 0;
+    while bottom_w < 10 && img.pixel(mid_x, 1503 - bottom_w)[..3] == border_rgb {
+        bottom_w += 1;
+    }
+    let mut left_w = 0;
+    while left_w < 10 && img.pixel(left_w, mid_y)[..3] == border_rgb {
+        left_w += 1;
+    }
+    let mut right_w = 0;
+    while right_w < 10 && img.pixel(2255 - right_w, mid_y)[..3] == border_rgb {
+        right_w += 1;
+    }
+
+    assert_eq!(
+        (top_w, bottom_w, left_w, right_w),
+        (3, 3, 3, 3),
+        "2256x1504 @ 1.5x must preserve uniform 3px physical borders on all four edges (no bottom-edge clipping)"
     );
 }

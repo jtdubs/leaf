@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use leaf_config::VrrMode;
-use leaf_core::{MonitorId, Rect, compute_layout};
+use leaf_core::{MonitorId, Rect, WorkspaceLayout, compute_layout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
@@ -20,6 +20,7 @@ use tracing::{debug, error, info, warn};
 use crate::backend::output_config::ActiveOutputSnapshot;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
+use crate::render::geometry::rects_intersect;
 use crate::state::{LeafState, ManagedWindow};
 
 /// Concrete `DrmCompositor` type used for every active CRTC surface in the `udev` backend.
@@ -51,10 +52,24 @@ impl OutputScanoutState {
             && !self.has_fullscreen_popups
     }
 
-    /// Inspect live [`LeafState`] for `monitor_id` to determine fullscreen direct-scanout and
-    /// VRR (`on-demand`) eligibility.
+    /// Inspect live [`LeafState`] for `monitor_id` (computing layout on demand) to determine
+    /// fullscreen direct-scanout and VRR (`on-demand`) eligibility.
     #[must_use]
     pub fn from_leaf_state(state: &LeafState, monitor_id: MonitorId) -> Self {
+        let layout = (!state.is_session_locked())
+            .then(|| compute_layout(&state.core, monitor_id))
+            .flatten();
+        Self::from_layout(state, monitor_id, layout.as_ref())
+    }
+
+    /// Inspect live [`LeafState`] and a precomputed [`WorkspaceLayout`] for `monitor_id` to
+    /// determine fullscreen direct-scanout and VRR (`on-demand`) eligibility.
+    #[must_use]
+    pub fn from_layout(
+        state: &LeafState,
+        monitor_id: MonitorId,
+        layout: Option<&WorkspaceLayout>,
+    ) -> Self {
         if state.is_session_locked() {
             return Self {
                 session_locked: true,
@@ -68,7 +83,7 @@ impl OutputScanoutState {
         let Some(output) = state.outputs.get(&monitor_id) else {
             return Self::default();
         };
-        let Some(layout) = compute_layout(&state.core, monitor_id) else {
+        let Some(layout) = layout else {
             return Self::default();
         };
         let Some((fs_wid, _)) = layout.fullscreen else {
@@ -110,17 +125,6 @@ impl OutputScanoutState {
             has_fullscreen_popups,
         }
     }
-}
-
-fn rects_intersect(a: Rect, b: Rect) -> bool {
-    a.width > 0
-        && a.height > 0
-        && b.width > 0
-        && b.height > 0
-        && a.x < b.right()
-        && a.right() > b.x
-        && a.y < b.bottom()
-        && a.bottom() > b.y
 }
 
 /// Compute whether DRM Variable Refresh Rate (VRR) should be enabled for the next frame.
@@ -221,7 +225,8 @@ pub struct DrmOutputSurface {
     pub snapshot: ActiveOutputSnapshot,
     pub drm_mode: DrmMode,
     /// Attempt DRM hardware cursor plane scanout (`ALLOW_CURSOR_PLANE_SCANOUT`); automatically
-    /// falls back to composited software cursor rendering if cursor plane presentation fails.
+    /// falls back to composited software cursor rendering if cursor plane presentation fails
+    /// while software compositing succeeds, and re-enables on VT activate / mode changes.
     pub use_hardware_cursor: bool,
     /// Whether the DRM connector advertises VRR (`vrr_capable`).
     pub vrr_capable: bool,
@@ -248,7 +253,12 @@ impl DrmOutputSurface {
         cursor_cache: &mut CursorThemeCache,
         elapsed: Duration,
     ) -> bool {
-        let scanout_state = OutputScanoutState::from_leaf_state(state, self.monitor_id);
+        let layout = (!state.is_session_locked())
+            .then(|| compute_layout(&state.core, self.monitor_id))
+            .flatten();
+
+        let scanout_state =
+            OutputScanoutState::from_layout(state, self.monitor_id, layout.as_ref());
         let vrr_mode = state
             .config
             .outputs
@@ -283,6 +293,7 @@ impl DrmOutputSurface {
             renderer,
             state,
             self.monitor_id,
+            layout.as_ref(),
             cursor_cache,
         );
         let clear_color = render::background_clear_color(&state.config.general);
@@ -309,19 +320,23 @@ impl DrmOutputSurface {
                 {
                     Ok(res) => res,
                     Err(gl_err) if self.use_hardware_cursor => {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::render_frame with hardware cursor plane failed ({gl_err}); \
-                             falling back to software cursor compositing"
-                        );
-                        self.use_hardware_cursor = false;
                         match self.compositor.render_frame(
                             renderer,
                             &elements,
                             clear_color,
                             FrameFlags::empty(),
                         ) {
-                            Ok(res) => res,
+                            Ok(res) => {
+                                // Only disable HW cursor if SW compositing actually succeeded
+                                // (avoiding latching on transient EBUSY / VT-switch failures).
+                                warn!(
+                                    output = %self.connector_name,
+                                    "DrmCompositor::render_frame with hardware cursor plane failed ({gl_err}); \
+                                     falling back to software cursor compositing until next VT activate/mode change"
+                                );
+                                self.use_hardware_cursor = false;
+                                res
+                            }
                             Err(sw_err) => {
                                 warn!(
                                     output = %self.connector_name,
@@ -341,19 +356,21 @@ impl DrmOutputSurface {
                 }
             }
             Err(err) if self.use_hardware_cursor => {
-                warn!(
-                    output = %self.connector_name,
-                    "DrmCompositor::render_frame with hardware cursor plane failed ({err}); \
-                     falling back to software cursor compositing"
-                );
-                self.use_hardware_cursor = false;
                 match self.compositor.render_frame(
                     renderer,
                     &elements,
                     clear_color,
                     FrameFlags::empty(),
                 ) {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame with hardware cursor plane failed ({err}); \
+                             falling back to software cursor compositing until next VT activate/mode change"
+                        );
+                        self.use_hardware_cursor = false;
+                        res
+                    }
                     Err(sw_err) => {
                         warn!(
                             output = %self.connector_name,
@@ -372,6 +389,13 @@ impl DrmOutputSurface {
             }
         };
 
+        if render_result.is_empty {
+            // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
+            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_ref(), elapsed);
+            state.flush_x11_coalesced_configures();
+            return false;
+        }
+
         let scanned_out = matches!(
             render_result.primary_element,
             PrimaryPlaneElement::Element(_)
@@ -385,28 +409,17 @@ impl DrmOutputSurface {
             );
         }
 
-        // Ensure GL rendering completes before KMS scanout and before any client explicit-sync
-        // release point is signaled when previous frame buffer references are dropped.
-        if let PrimaryPlaneElement::Swapchain(ref element) = render_result.primary_element
-            && let Err(err) = element.sync.wait()
-        {
-            debug!(
-                output = %self.connector_name,
-                "swapchain sync wait returned error: {err}"
-            );
-        }
-
-        if render_result.is_empty {
-            // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
-            render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
-            state.flush_x11_coalesced_configures();
-            return false;
-        }
-
+        // Rely on kernel dma-buf implicit/explicit sync in `DrmCompositor::queue_frame()` rather
+        // than blocking the main compositor thread on GPU fence completion.
         match self.compositor.queue_frame(()) {
             Ok(()) => {
                 self.vblank_state.on_frame_queued();
-                render::send_output_frame_callbacks(state, self.monitor_id, elapsed);
+                render::send_output_frame_callbacks(
+                    state,
+                    self.monitor_id,
+                    layout.as_ref(),
+                    elapsed,
+                );
                 state.flush_x11_coalesced_configures();
                 true
             }
@@ -418,12 +431,22 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "temporary queue_frame failure (e.g. VT switch / EBUSY): {inner}"
                         );
+                        state.redraw_requested.insert(self.monitor_id);
                     }
                     SwapBuffersError::ContextLost(inner) => {
                         error!(
                             output = %self.connector_name,
                             "DRM/EGL context lost during queue_frame: {inner}"
                         );
+                        if let Err(reset_err) = self.compositor.reset_state() {
+                            warn!(
+                                output = %self.connector_name,
+                                "DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                            );
+                        }
+                        self.compositor.reset_buffers();
+                        self.vblank_state.reset();
+                        state.redraw_requested.insert(self.monitor_id);
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "frame already swapped");

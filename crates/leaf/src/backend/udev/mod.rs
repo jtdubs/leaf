@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken};
 use leaf_config::Config;
 use smithay::backend::drm::{DrmEvent, DrmNode, NodeType};
 use smithay::backend::input::InputEvent;
@@ -33,6 +33,7 @@ use tracing::{debug, error, info, warn};
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
 use crate::config_reload;
+use crate::handlers::pointer_constraints;
 use crate::input as leaf_input;
 use crate::ipc;
 use crate::logging;
@@ -202,20 +203,8 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                 .push_back(UdevLoopEvent::Udev(event));
         })?;
 
-    // 6. Register ~60Hz fallback frame timer for occluded, unviewed, or DPMS-off outputs.
-    let timer_queue = Rc::clone(&event_queue);
-    event_loop.handle().insert_source(
-        Timer::from_duration(Duration::from_millis(16)),
-        move |_, _, _| {
-            timer_queue
-                .borrow_mut()
-                .push_back(UdevLoopEvent::FallbackFrameTick);
-            TimeoutAction::ToDuration(Duration::from_millis(16))
-        },
-    )?;
-
     // Unregistered fallback `Output` handle used solely for `SurfaceFrameThrottlingState`
-    // bookkeeping when delivering fallback frame callbacks while all outputs are DPMS-off.
+    // bookkeeping when delivering fallback frame callbacks while outputs are occluded/DPMS-off.
     let fallback_output = Output::new(
         "leaf-fallback".into(),
         PhysicalProperties {
@@ -227,7 +216,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         },
     );
 
-    // 7. Eagerly spawn rootless XWayland, export session environment (`WAYLAND_DISPLAY`,
+    // 6. Eagerly spawn rootless XWayland, export session environment (`WAYLAND_DISPLAY`,
     //    `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`), and launch `spawn-at-startup` commands.
     if let Err(err) = state.start_xwayland() {
         warn!("failed to start XWayland (continuing without X11 support): {err}");
@@ -237,9 +226,16 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
 
     let start_time = Instant::now();
     let mut session_active = session.is_active();
+    let mut fallback_timer_token: Option<RegistrationToken> = None;
+    let mut pending_added_devices: Vec<(DrmNode, PathBuf)> = Vec::new();
 
     while state.running {
-        event_loop.dispatch(Some(Duration::from_millis(16)), &mut state)?;
+        let dispatch_timeout = if session_active && !state.redraw_requested.is_empty() {
+            Some(Duration::from_millis(16))
+        } else {
+            None
+        };
+        event_loop.dispatch(dispatch_timeout, &mut state)?;
         display.dispatch_clients(&mut state)?;
 
         // Drain queued backend events sequentially.
@@ -253,6 +249,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     state.keybinds.clear_suppressed();
                     state.reset_interaction_mode();
                     leaf_input::pointer::cancel_active_grab(&mut state);
+                    pointer_constraints::deactivate_active_constraint(&mut state, false);
                     state.pointer.suppressed_buttons.clear();
                     state.pointer.pressed_buttons.clear();
                 }
@@ -263,19 +260,41 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                         warn!("failed to resume libinput context: {err:?}");
                     }
                     drm_manager.activate(&mut state);
+                    for (node, path) in pending_added_devices.drain(..) {
+                        if let Err(err) = drm_manager.add_device(
+                            node,
+                            &path,
+                            &mut session,
+                            &event_loop.handle(),
+                            &event_queue,
+                            &mut state,
+                        ) {
+                            warn!("failed to add deferred hotplugged DRM device {node}: {err}");
+                        }
+                    }
                 }
                 UdevLoopEvent::Udev(UdevEvent::Added { device_id, path }) => {
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
-                            if let Err(err) = drm_manager.add_device(
-                                node,
-                                &path,
-                                &mut session,
-                                &event_loop.handle(),
-                                &event_queue,
-                                &mut state,
-                            ) {
-                                warn!("failed to add hotplugged DRM device {node}: {err}");
+                            if session_active {
+                                if let Err(err) = drm_manager.add_device(
+                                    node,
+                                    &path,
+                                    &mut session,
+                                    &event_loop.handle(),
+                                    &event_queue,
+                                    &mut state,
+                                ) {
+                                    warn!("failed to add hotplugged DRM device {node}: {err}");
+                                }
+                            } else {
+                                info!(
+                                    "deferring hotplugged DRM device {node} ({}) while session is paused",
+                                    path.display()
+                                );
+                                if !pending_added_devices.iter().any(|(n, _)| *n == node) {
+                                    pending_added_devices.push((node, path));
+                                }
                             }
                         }
                         Err(err) => warn!("ignoring udev Added with invalid DRM node: {err}"),
@@ -296,6 +315,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                 UdevLoopEvent::Udev(UdevEvent::Removed { device_id }) => {
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
+                            pending_added_devices.retain(|(n, _)| *n != node);
                             drm_manager.remove_device(node, &event_loop.handle(), &mut state);
                         }
                         Err(err) => debug!("ignoring udev Removed for non-DRM node: {err}"),
@@ -313,13 +333,15 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     device_tracker.on_device_removed(&device);
                 }
                 UdevLoopEvent::FallbackFrameTick => {
-                    let active_monitors = drm_manager.active_monitor_ids();
-                    render::send_fallback_frame_callbacks(
-                        &state,
-                        &active_monitors,
-                        &fallback_output,
-                        start_time.elapsed(),
-                    );
+                    if session_active {
+                        let active_monitors = drm_manager.active_monitor_ids();
+                        render::send_fallback_frame_callbacks(
+                            &state,
+                            &active_monitors,
+                            &fallback_output,
+                            start_time.elapsed(),
+                        );
+                    }
                 }
             }
         }
@@ -369,6 +391,35 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
             let elapsed = start_time.elapsed();
             drm_manager.flush_redraws(&mut state, elapsed);
             drm_manager.process_pending_screencopies(&mut state, elapsed);
+        }
+
+        // Dynamically arm/disarm the ~60 Hz fallback frame timer so idle sessions with all
+        // mapped windows visible sleep completely without unconditional 60 Hz wakeups.
+        let need_fallback_timer = session_active
+            && render::has_occluded_or_unviewed_windows(&state, |mid| {
+                drm_manager.is_monitor_active(mid)
+            });
+        match (need_fallback_timer, fallback_timer_token) {
+            (true, None) => {
+                let timer_queue = Rc::clone(&event_queue);
+                match event_loop.handle().insert_source(
+                    Timer::from_duration(Duration::from_millis(16)),
+                    move |_, _, _| {
+                        timer_queue
+                            .borrow_mut()
+                            .push_back(UdevLoopEvent::FallbackFrameTick);
+                        TimeoutAction::ToDuration(Duration::from_millis(16))
+                    },
+                ) {
+                    Ok(token) => fallback_timer_token = Some(token),
+                    Err(err) => warn!("failed to arm fallback frame timer: {err}"),
+                }
+            }
+            (false, Some(token)) => {
+                event_loop.handle().remove(token);
+                fallback_timer_token = None;
+            }
+            _ => {}
         }
 
         display.flush_clients()?;

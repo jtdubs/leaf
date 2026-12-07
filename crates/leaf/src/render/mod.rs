@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
 use leaf_core::{
-    Direction, FocusTarget, LeafContent, MonitorId, Node, NodeId, PreselectTarget, Rect, State,
-    WindowId, WorkspaceId, compute_layout,
+    Direction, FocusTarget, LayoutMode, LeafContent, MonitorId, Node, NodeId, PreselectTarget,
+    Rect, State, WindowId, WorkspaceId, WorkspaceLayout, compute_layout,
 };
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
@@ -33,7 +33,8 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::{
-    PhysicalWindowFrame, round_rect_edges_in_output, sanitize_scale, surface_render_location,
+    PhysicalWindowFrame, rects_intersect, round_rect_edges_in_output, sanitize_scale,
+    surface_render_location,
 };
 use crate::state::{LeafState, ManagedWindow};
 
@@ -101,6 +102,7 @@ struct CachedSolidEntry {
 #[derive(Debug, Default)]
 pub struct SolidElementCache {
     entries: HashMap<SolidElementKey, CachedSolidEntry>,
+    receptacle_entries: usize,
 }
 
 impl SolidElementCache {
@@ -117,11 +119,17 @@ impl SolidElementCache {
             color.b().to_bits(),
             color.a().to_bits(),
         ];
-        let entry = self.entries.entry(key).or_insert_with(|| CachedSolidEntry {
-            id: Id::new(),
-            commit: CommitCounter::default(),
-            rect,
-            color_bits,
+        let is_receptacle = matches!(key, SolidElementKey::ReceptacleBorder(_, _));
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            if is_receptacle {
+                self.receptacle_entries += 1;
+            }
+            CachedSolidEntry {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                rect,
+                color_bits,
+            }
         });
         if entry.rect != rect || entry.color_bits != color_bits {
             entry.rect = rect;
@@ -151,13 +159,25 @@ impl SolidElementCache {
         );
     }
 
-    /// Prune any entries referencing windows, nodes, or monitors no longer present in `core`.
-    pub fn prune_stale(&mut self, core: &State) {
+    /// Prune cached receptacle border entries whose `NodeId` is no longer present in `core`.
+    ///
+    /// Fast O(1) no-op when no receptacle border entries are cached.
+    pub fn prune_stale_receptacles(&mut self, core: &State) {
+        if self.receptacle_entries == 0 {
+            return;
+        }
+        let mut remaining = 0usize;
         self.entries.retain(|key, _| match key {
-            SolidElementKey::WindowBorder(wid, _) => core.windows.contains_key(*wid),
-            SolidElementKey::ReceptacleBorder(nid, _) => core.nodes.contains_key(*nid),
-            SolidElementKey::Overlay(mid, _) => core.monitors.contains_key(*mid),
+            SolidElementKey::ReceptacleBorder(nid, _) => {
+                let keep = core.nodes.contains_key(*nid);
+                if keep {
+                    remaining += 1;
+                }
+                keep
+            }
+            _ => true,
         });
+        self.receptacle_entries = remaining;
     }
 }
 
@@ -205,14 +225,16 @@ pub fn assemble_output_elements_with_cursor<R>(
     renderer: &mut R,
     state: &mut LeafState,
     monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
     cursor_cache: &mut CursorThemeCache,
 ) -> Vec<LeafRenderElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
-    let mut elements = cursor::assemble_cursor_elements(renderer, state, monitor_id, cursor_cache);
-    elements.extend(assemble_output_elements(renderer, state, monitor_id));
+    let mut elements = Vec::with_capacity(32);
+    cursor::push_cursor_elements(renderer, state, monitor_id, cursor_cache, &mut elements);
+    push_output_elements(renderer, state, monitor_id, layout, &mut elements);
     elements
 }
 
@@ -222,16 +244,30 @@ pub fn assemble_output_elements<R>(
     renderer: &mut R,
     state: &mut LeafState,
     monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
 ) -> Vec<LeafRenderElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
-    let Some(output) = state.outputs.get(&monitor_id).cloned() else {
-        return Vec::new();
-    };
+    let mut elements = Vec::with_capacity(32);
+    push_output_elements(renderer, state, monitor_id, layout, &mut elements);
+    elements
+}
 
-    state.solid_elements.prune_stale(&state.core);
+fn push_output_elements<R>(
+    renderer: &mut R,
+    state: &mut LeafState,
+    monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
+    elements: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    let Some(output) = state.outputs.get(&monitor_id).cloned() else {
+        return;
+    };
 
     let scale = sanitize_scale(output.current_scale().fractional_scale());
     let phys_size: Size<i32, Physical> = output.current_mode().map_or(Size::from((1, 1)), |mode| {
@@ -242,7 +278,6 @@ where
     // Security invariant: while session-locked (including `LockedClientDied`), bypass all
     // workspace, floating, fullscreen, and layer-shell rendering completely.
     if state.is_session_locked() {
-        let mut elements: Vec<LeafRenderElement<R>> = Vec::new();
         if let Some(lock_surface) = state.lock_surface_for_output(&output) {
             let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
                 render_elements_from_surface_tree(
@@ -264,17 +299,18 @@ where
             output_phys_bounds,
             Color32F::new(0.0, 0.0, 0.0, 1.0),
         )));
-        return elements;
+        return;
     }
 
     let Some(monitor) = state.core.monitors.get(monitor_id) else {
-        return Vec::new();
+        return;
     };
-    let Some(layout) = compute_layout(&state.core, monitor_id) else {
-        return Vec::new();
+    let Some(layout) = layout else {
+        return;
     };
 
-    let output_origin = (monitor.geometry.x, monitor.geometry.y);
+    let monitor_geometry = monitor.geometry;
+    let output_origin = (monitor_geometry.x, monitor_geometry.y);
     let monitor_workarea = monitor.workarea;
     let ws_id = monitor.active_workspace;
     let is_focused_monitor = state.core.focused_monitor == Some(monitor_id);
@@ -285,8 +321,6 @@ where
         .get(ws_id)
         .and_then(|ws| ws.focused_target);
 
-    let mut elements: Vec<LeafRenderElement<R>> = Vec::new();
-
     // Case A: Fullscreen window active on this workspace.
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {
         let above_fs: Vec<_> = layout
@@ -296,16 +330,17 @@ where
             .collect();
 
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
-        push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, &mut elements);
+        push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, elements);
 
         // 1.5 X11 override-redirect popups/menus above fullscreen & floating windows.
-        push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
+        push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
 
         // 2. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
         for fl in above_fs.iter().rev() {
             let frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
                 output_origin,
+                output_phys_bounds,
                 fl.border_width,
                 scale,
             );
@@ -315,7 +350,7 @@ where
                 fl.window_id,
                 frame.content_phys.loc,
                 scale,
-                &mut elements,
+                elements,
             );
         }
 
@@ -324,6 +359,7 @@ where
             let frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
                 output_origin,
+                output_phys_bounds,
                 fl.border_width,
                 scale,
             );
@@ -343,19 +379,20 @@ where
                 output_phys_bounds,
                 border_color,
                 scale,
-                &mut elements,
+                elements,
             );
         }
 
         // 4. Unclipped popups for the fullscreen window.
-        let fs_frame = PhysicalWindowFrame::from_logical(fs_rect, output_origin, 0, scale);
+        let fs_frame =
+            PhysicalWindowFrame::from_logical(fs_rect, output_origin, output_phys_bounds, 0, scale);
         push_window_popups(
             renderer,
             state,
             fs_wid,
             fs_frame.content_phys.loc,
             scale,
-            &mut elements,
+            elements,
         );
 
         // 5. Fullscreen window surface (borderless, clipped to output bounds).
@@ -368,41 +405,40 @@ where
             output_phys_bounds,
             None,
             scale,
-            &mut elements,
+            elements,
         );
 
         // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
-        push_layer_elements(renderer, &output, WlrLayer::Top, scale, &mut elements);
-        push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, &mut elements);
-        push_layer_elements(
-            renderer,
-            &output,
-            WlrLayer::Background,
-            scale,
-            &mut elements,
-        );
+        push_layer_elements(renderer, &output, WlrLayer::Top, scale, elements);
+        push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, elements);
+        push_layer_elements(renderer, &output, WlrLayer::Background, scale, elements);
 
-        return elements;
+        return;
     }
 
     // Case B: Normal (non-fullscreen) composition.
 
     // 1. `Overlay` layer, X11 override-redirect popups/menus, and `Top` layer above workspace windows.
-    push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, &mut elements);
-    push_override_redirect_elements(renderer, state, output_origin, scale, &mut elements);
-    push_layer_elements(renderer, &output, WlrLayer::Top, scale, &mut elements);
+    push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, elements);
+    push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
+    push_layer_elements(renderer, &output, WlrLayer::Top, scale, elements);
 
     // 2. Unclipped popups for floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
-        let frame =
-            PhysicalWindowFrame::from_logical(fl.frame_rect, output_origin, fl.border_width, scale);
+        let frame = PhysicalWindowFrame::from_logical(
+            fl.frame_rect,
+            output_origin,
+            output_phys_bounds,
+            fl.border_width,
+            scale,
+        );
         push_window_popups(
             renderer,
             state,
             fl.window_id,
             frame.content_phys.loc,
             scale,
-            &mut elements,
+            elements,
         );
     }
 
@@ -422,7 +458,7 @@ where
             output_phys_bounds,
             scale,
             color_to_premultiplied_f32(state.config.theme.resize_edge_color),
-            &mut elements,
+            elements,
         );
     }
 
@@ -432,8 +468,13 @@ where
 
     // 2. Floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
-        let frame =
-            PhysicalWindowFrame::from_logical(fl.frame_rect, output_origin, fl.border_width, scale);
+        let frame = PhysicalWindowFrame::from_logical(
+            fl.frame_rect,
+            output_origin,
+            output_phys_bounds,
+            fl.border_width,
+            scale,
+        );
         let border_color = window_border_color(
             &state.config.theme,
             fl.window_id,
@@ -448,6 +489,7 @@ where
             let overlay_frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
                 output_origin,
+                output_phys_bounds,
                 mode_overlay_bw,
                 scale,
             );
@@ -457,7 +499,7 @@ where
                 &overlay_frame,
                 output_phys_bounds,
                 color,
-                &mut elements,
+                elements,
             );
         }
         push_window_elements(
@@ -469,7 +511,7 @@ where
             output_phys_bounds,
             border_color,
             scale,
-            &mut elements,
+            elements,
         );
     }
 
@@ -499,7 +541,7 @@ where
                 output_phys_bounds,
                 scale,
                 color_to_premultiplied_f32(state.config.theme.resize_edge_color),
-                &mut elements,
+                elements,
             );
         }
     }
@@ -524,15 +566,20 @@ where
         };
         if let Some(mark_rect) = mark_rect {
             let mark_bw = state.config.theme.border_width.max(3);
-            let mark_frame =
-                PhysicalWindowFrame::from_logical(mark_rect, output_origin, mark_bw, scale);
+            let mark_frame = PhysicalWindowFrame::from_logical(
+                mark_rect,
+                output_origin,
+                output_phys_bounds,
+                mark_bw,
+                scale,
+            );
             push_border_strips(
                 &mut state.solid_elements,
                 |edge| SolidElementKey::Overlay(monitor_id, OverlayKind::MarkBorder(edge)),
                 &mark_frame,
                 output_phys_bounds,
                 color_to_premultiplied_f32(state.config.theme.mark_border),
-                &mut elements,
+                elements,
             );
         }
     }
@@ -547,7 +594,7 @@ where
             output_phys_bounds,
             scale,
             color_to_premultiplied_f32(state.config.theme.preselect_color),
-            &mut elements,
+            elements,
         );
     }
     if let Some(marquee_rect) = state.pointer.marquee_preview_rect_for_monitor(monitor_id) {
@@ -559,7 +606,7 @@ where
             output_phys_bounds,
             scale,
             selected_split_overlay_color(&state.config.theme, active_mode),
-            &mut elements,
+            elements,
         );
     }
 
@@ -573,7 +620,7 @@ where
             output_phys_bounds,
             scale,
             color_to_premultiplied_f32(state.config.theme.preselect_color),
-            &mut elements,
+            elements,
         );
     }
 
@@ -587,7 +634,7 @@ where
             output_phys_bounds,
             scale,
             selected_split_overlay_color(&state.config.theme, active_mode),
-            &mut elements,
+            elements,
         );
     }
 
@@ -601,6 +648,7 @@ where
         let frame = PhysicalWindowFrame::from_logical(
             monitor_workarea,
             output_origin,
+            output_phys_bounds,
             monocle_border,
             scale,
         );
@@ -611,7 +659,7 @@ where
             monocle_wid,
             frame.content_phys.loc,
             scale,
-            &mut elements,
+            elements,
         );
 
         let border_color = window_border_color(
@@ -628,6 +676,7 @@ where
             let overlay_frame = PhysicalWindowFrame::from_logical(
                 monitor_workarea,
                 output_origin,
+                output_phys_bounds,
                 mode_overlay_bw,
                 scale,
             );
@@ -637,7 +686,7 @@ where
                 &overlay_frame,
                 output_phys_bounds,
                 color,
-                &mut elements,
+                elements,
             );
         }
         push_window_elements(
@@ -649,7 +698,7 @@ where
             output_phys_bounds,
             border_color,
             scale,
-            &mut elements,
+            elements,
         );
     } else {
         // Dedicated unclipped popup pass for all tiled windows (above sibling tiled windows).
@@ -658,6 +707,7 @@ where
                 let frame = PhysicalWindowFrame::from_logical(
                     leaf.frame_rect,
                     output_origin,
+                    output_phys_bounds,
                     leaf.border_width,
                     scale,
                 );
@@ -667,7 +717,7 @@ where
                     wid,
                     frame.content_phys.loc,
                     scale,
-                    &mut elements,
+                    elements,
                 );
             }
         }
@@ -677,6 +727,7 @@ where
             let frame = PhysicalWindowFrame::from_logical(
                 leaf.frame_rect,
                 output_origin,
+                output_phys_bounds,
                 leaf.border_width,
                 scale,
             );
@@ -696,6 +747,7 @@ where
                         let overlay_frame = PhysicalWindowFrame::from_logical(
                             leaf.frame_rect,
                             output_origin,
+                            output_phys_bounds,
                             mode_overlay_bw,
                             scale,
                         );
@@ -705,7 +757,7 @@ where
                             &overlay_frame,
                             output_phys_bounds,
                             color,
-                            &mut elements,
+                            elements,
                         );
                     }
                     push_window_elements(
@@ -717,7 +769,7 @@ where
                         output_phys_bounds,
                         border_color,
                         scale,
-                        &mut elements,
+                        elements,
                     );
                 }
                 LeafContent::Receptacle => {
@@ -733,6 +785,7 @@ where
                         PhysicalWindowFrame::from_logical(
                             leaf.frame_rect,
                             output_origin,
+                            output_phys_bounds,
                             mode_overlay_bw,
                             scale,
                         )
@@ -745,7 +798,7 @@ where
                         &receptacle_frame,
                         output_phys_bounds,
                         color,
-                        &mut elements,
+                        elements,
                     );
                     if is_ws_focused {
                         push_solid_overlay(
@@ -756,7 +809,7 @@ where
                             output_phys_bounds,
                             scale,
                             selected_split_overlay_color(&state.config.theme, active_mode),
-                            &mut elements,
+                            elements,
                         );
                     }
                 }
@@ -765,48 +818,79 @@ where
     }
 
     // 6. `Bottom` and `Background` layers behind tiled/monocle windows.
-    push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, &mut elements);
-    push_layer_elements(
-        renderer,
-        &output,
-        WlrLayer::Background,
-        scale,
-        &mut elements,
-    );
-
-    elements
+    push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, elements);
+    push_layer_elements(renderer, &output, WlrLayer::Background, scale, elements);
 }
 
-/// Collect all window IDs currently visible on `monitor_id` (excluding windows occluded by
-/// fullscreen or monocle mode).
-fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<WindowId> {
-    let Some(layout) = compute_layout(&state.core, monitor_id) else {
-        return Vec::new();
-    };
-
-    let mut visible_windows: Vec<WindowId> = Vec::new();
+/// Invoke `f` for every window ID currently visible in `layout` (excluding windows occluded
+/// by fullscreen or monocle mode).
+fn for_each_visible_window(layout: &WorkspaceLayout, mut f: impl FnMut(WindowId)) {
     if let Some((fs_wid, _)) = layout.fullscreen {
-        visible_windows.push(fs_wid);
+        f(fs_wid);
         for fl in &layout.floating {
             if fl.above_fullscreen {
-                visible_windows.push(fl.window_id);
+                f(fl.window_id);
             }
         }
     } else {
         for fl in &layout.floating {
-            visible_windows.push(fl.window_id);
+            f(fl.window_id);
         }
         if let Some((monocle_wid, _)) = layout.monocle_window {
-            visible_windows.push(monocle_wid);
+            f(monocle_wid);
         } else {
             for leaf in &layout.leaves {
                 if let LeafContent::Window(wid) = leaf.content {
-                    visible_windows.push(wid);
+                    f(wid);
                 }
             }
         }
     }
-    visible_windows
+}
+
+/// Returns `true` if any mapped window is currently occluded (by fullscreen or monocle),
+/// on an unviewed workspace, or on a monitor that is not actively scanning out (e.g. DPMS-off).
+///
+/// Zero-allocation check used to gate the ~60 Hz fallback frame callback timer so idle
+/// sessions with all windows visible sleep completely without 60 Hz wakeups.
+#[must_use]
+pub fn has_occluded_or_unviewed_windows(
+    state: &LeafState,
+    is_monitor_active: impl Fn(MonitorId) -> bool,
+) -> bool {
+    if state.mapped_windows.is_empty() {
+        return false;
+    }
+
+    for &wid in state.mapped_windows.keys() {
+        let Some(win) = state.core.windows.get(wid) else {
+            continue;
+        };
+        let ws_id = win.workspace;
+        let active_mon = state
+            .core
+            .monitors
+            .iter()
+            .find(|&(mid, m)| m.active_workspace == ws_id && is_monitor_active(mid));
+        if active_mon.is_none() {
+            return true;
+        }
+        let Some(ws) = state.core.workspaces.get(ws_id) else {
+            continue;
+        };
+        if let Some(fs_wid) = ws.fullscreen {
+            let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
+            if wid != fs_wid && !above_fs {
+                return true;
+            }
+        } else if !win.floating
+            && ws.layout == LayoutMode::Monocle
+            && state.core.derived_monocle_window(ws_id) != Some(wid)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Send `wl_surface.frame` callbacks to all visible windows, mapped layer-shell surfaces
@@ -814,7 +898,12 @@ fn visible_windows_on_monitor(state: &LeafState, monitor_id: MonitorId) -> Vec<W
 ///
 /// When session-locked, only the output's active `lock_surface` and cursor surface receive
 /// frame callbacks.
-pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, elapsed: Duration) {
+pub fn send_output_frame_callbacks(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    layout: Option<&WorkspaceLayout>,
+    elapsed: Duration,
+) {
     let Some(output) = state.outputs.get(&monitor_id) else {
         return;
     };
@@ -845,20 +934,34 @@ pub fn send_output_frame_callbacks(state: &LeafState, monitor_id: MonitorId, ela
         return;
     }
 
-    for wid in visible_windows_on_monitor(state, monitor_id) {
-        if let Some(window) = state.mapped_windows.get(&wid) {
-            send_window_frames(window, output, elapsed);
-        }
+    if let Some(layout) = layout {
+        for_each_visible_window(layout, |wid| {
+            if let Some(window) = state.mapped_windows.get(&wid) {
+                send_window_frames(window, output, elapsed);
+            }
+        });
     }
 
-    for x11 in &state.override_redirect_windows {
-        if x11.alive()
-            && x11.is_mapped()
-            && let Some(surface) = x11.wl_surface()
-        {
-            send_frames_surface_tree(&surface, output, elapsed, Some(Duration::ZERO), |_, _| {
-                Some(output.clone())
-            });
+    if let Some(monitor) = state.core.monitors.get(monitor_id) {
+        let monitor_geometry = monitor.geometry;
+        for x11 in &state.override_redirect_windows {
+            if !x11.alive() || !x11.is_mapped() {
+                continue;
+            }
+            let geo = x11.geometry();
+            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if !rects_intersect(x11_rect, monitor_geometry) {
+                continue;
+            }
+            if let Some(surface) = x11.wl_surface() {
+                send_frames_surface_tree(
+                    &surface,
+                    output,
+                    elapsed,
+                    Some(Duration::ZERO),
+                    |_, _| Some(output.clone()),
+                );
+            }
         }
     }
 
@@ -899,8 +1002,10 @@ pub fn send_fallback_frame_callbacks(
 ) {
     let mut visible_on_active: HashSet<WindowId> = HashSet::new();
     for &mid in active_monitors {
-        for wid in visible_windows_on_monitor(state, mid) {
-            visible_on_active.insert(wid);
+        if let Some(layout) = compute_layout(&state.core, mid) {
+            for_each_visible_window(&layout, |wid| {
+                visible_on_active.insert(wid);
+            });
         }
     }
 
@@ -1084,25 +1189,30 @@ fn push_window_elements<R>(
 }
 
 /// Emit unclipped render elements for mapped X11 override-redirect windows (menus, tooltips,
-/// dropdowns) at their self-requested global logical X11 coordinates.
+/// dropdowns) intersecting `monitor_geometry` at their self-requested global logical coordinates.
 fn push_override_redirect_elements<R>(
     renderer: &mut R,
     state: &LeafState,
-    output_origin: (i32, i32),
+    monitor_geometry: Rect,
     scale: f64,
     out: &mut Vec<LeafRenderElement<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
+    let output_origin = (monitor_geometry.x, monitor_geometry.y);
     for x11 in state.override_redirect_windows.iter().rev() {
         if !x11.alive() || !x11.is_mapped() {
+            continue;
+        }
+        let geo = x11.geometry();
+        let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+        if !rects_intersect(x11_rect, monitor_geometry) {
             continue;
         }
         let Some(surface) = x11.wl_surface() else {
             continue;
         };
-        let geo = x11.geometry();
         let render_loc = Point::from((
             (f64::from(geo.loc.x - output_origin.0) * scale).round() as i32,
             (f64::from(geo.loc.y - output_origin.1) * scale).round() as i32,
@@ -1243,7 +1353,8 @@ fn push_border_strips<R>(
     R: Renderer + ImportAll + ImportMem,
 {
     for (edge, strip) in BORDER_EDGES.into_iter().zip(frame.border_strips()) {
-        if let Some(clipped) = strip.intersection(output_phys_bounds)
+        if let Some(strip) = strip
+            && let Some(clipped) = strip.intersection(output_phys_bounds)
             && !clipped.is_empty()
         {
             out.push(LeafRenderElement::Solid(solid_cache.element(

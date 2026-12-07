@@ -75,11 +75,25 @@ pub fn snap_border_width(border_width: i32, scale: f64) -> i32 {
     ((f64::from(border_width) * s).round() as i32).max(1)
 }
 
+/// Returns `true` if `a` and `b` have non-empty area and strictly overlap.
+#[must_use]
+pub const fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0
+        && a.height > 0
+        && b.width > 0
+        && b.height > 0
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
 /// Physical frame, uniform border strips, and inner clipped content region for a window
 /// in output-local physical coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalWindowFrame {
-    /// Outer frame rect (rounded edge-to-edge in output-local physical pixels).
+    /// Outer frame rect (rounded edge-to-edge in output-local physical pixels, right/bottom
+    /// clamped to `output_phys_bounds` so fractional-scale edge overshoot never clips borders).
     pub frame_phys: Rectangle<i32, Physical>,
     /// Uniform physical border thickness on all four edges (`>= 0`).
     pub border_phys: i32,
@@ -90,14 +104,27 @@ pub struct PhysicalWindowFrame {
 impl PhysicalWindowFrame {
     /// Compute the physical outer frame, uniform physical border thickness, and inner
     /// physical content rect for a window whose logical outer frame is `frame_rect`.
+    ///
+    /// Clamps `frame_phys`'s right and bottom edges to `output_phys_bounds` *before* computing
+    /// `border_phys`, `content_phys`, and [`Self::border_strips`] so windows aligned with output
+    /// edges at fractional scales (`2256×1504 @ 1.5×`, `1920×1080 @ 1.75×`) preserve uniform
+    /// physical border thickness on all four sides.
     #[must_use]
     pub fn from_logical(
         frame_rect: Rect,
         output_origin: (i32, i32),
+        output_phys_bounds: Rectangle<i32, Physical>,
         logical_border_width: i32,
         scale: f64,
     ) -> Self {
-        let frame_phys = round_rect_edges_in_output(frame_rect, output_origin, scale);
+        let mut frame_phys = round_rect_edges_in_output(frame_rect, output_origin, scale);
+        let max_right = output_phys_bounds.loc.x + output_phys_bounds.size.w;
+        let max_bottom = output_phys_bounds.loc.y + output_phys_bounds.size.h;
+        let clamped_right = (frame_phys.loc.x + frame_phys.size.w).min(max_right);
+        let clamped_bottom = (frame_phys.loc.y + frame_phys.size.h).min(max_bottom);
+        frame_phys.size.w = (clamped_right - frame_phys.loc.x).max(0);
+        frame_phys.size.h = (clamped_bottom - frame_phys.loc.y).max(0);
+
         let raw_border = snap_border_width(logical_border_width, scale);
         let max_border = (frame_phys.size.w / 2).min(frame_phys.size.h / 2).max(0);
         let border_phys = raw_border.min(max_border);
@@ -122,12 +149,12 @@ impl PhysicalWindowFrame {
 
     /// Return the four mutually disjoint physical border strips `[top, bottom, left, right]`.
     ///
-    /// When `border_phys == 0`, returns an empty `Vec`.
+    /// Entries are `None` when `border_phys == 0` or the corresponding strip has zero area.
     #[must_use]
-    pub fn border_strips(&self) -> Vec<Rectangle<i32, Physical>> {
+    pub fn border_strips(&self) -> [Option<Rectangle<i32, Physical>>; 4] {
         let b = self.border_phys;
         if b <= 0 || self.frame_phys.size.w <= 0 || self.frame_phys.size.h <= 0 {
-            return Vec::new();
+            return [None; 4];
         }
         let fx = self.frame_phys.loc.x;
         let fy = self.frame_phys.loc.y;
@@ -135,27 +162,26 @@ impl PhysicalWindowFrame {
         let fh = self.frame_phys.size.h;
         let inner_h = (fh - 2 * b).max(0);
 
-        let mut strips = Vec::with_capacity(4);
-        // Top
-        strips.push(Rectangle::new(Point::from((fx, fy)), Size::from((fw, b))));
-        // Bottom
-        strips.push(Rectangle::new(
+        let top = Some(Rectangle::new(Point::from((fx, fy)), Size::from((fw, b))));
+        let bottom = Some(Rectangle::new(
             Point::from((fx, fy + fh - b)),
             Size::from((fw, b)),
         ));
-        if inner_h > 0 {
-            // Left
-            strips.push(Rectangle::new(
-                Point::from((fx, fy + b)),
-                Size::from((b, inner_h)),
-            ));
-            // Right
-            strips.push(Rectangle::new(
-                Point::from((fx + fw - b, fy + b)),
-                Size::from((b, inner_h)),
-            ));
-        }
-        strips
+        let (left, right) = if inner_h > 0 {
+            (
+                Some(Rectangle::new(
+                    Point::from((fx, fy + b)),
+                    Size::from((b, inner_h)),
+                )),
+                Some(Rectangle::new(
+                    Point::from((fx + fw - b, fy + b)),
+                    Size::from((b, inner_h)),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        [top, bottom, left, right]
     }
 }
 
@@ -216,32 +242,72 @@ mod tests {
 
     #[test]
     fn uniform_physical_border_thickness_at_1_5x_and_2_0x() {
+        let bounds = Rectangle::from_size(Size::from((3840, 2160)));
+
         // 2 logical px @ 1.5x -> 3 physical px on all 4 edges
         let frame_15 =
-            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), 2, 1.5);
+            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), bounds, 2, 1.5);
         assert_eq!(frame_15.border_phys, 3);
         let strips_15 = frame_15.border_strips();
-        assert_eq!(strips_15.len(), 4);
-        assert_eq!(strips_15[0].size.h, 3); // top
-        assert_eq!(strips_15[1].size.h, 3); // bottom
-        assert_eq!(strips_15[2].size.w, 3); // left
-        assert_eq!(strips_15[3].size.w, 3); // right
+        assert_eq!(strips_15[0].unwrap().size.h, 3); // top
+        assert_eq!(strips_15[1].unwrap().size.h, 3); // bottom
+        assert_eq!(strips_15[2].unwrap().size.w, 3); // left
+        assert_eq!(strips_15[3].unwrap().size.w, 3); // right
 
         // 2 logical px @ 2.0x -> 4 physical px on all 4 edges
         let frame_20 =
-            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), 2, 2.0);
+            PhysicalWindowFrame::from_logical(Rect::new(11, 13, 333, 221), (0, 0), bounds, 2, 2.0);
         assert_eq!(frame_20.border_phys, 4);
         let strips_20 = frame_20.border_strips();
-        assert_eq!(strips_20.len(), 4);
-        assert_eq!(strips_20[0].size.h, 4);
-        assert_eq!(strips_20[1].size.h, 4);
-        assert_eq!(strips_20[2].size.w, 4);
-        assert_eq!(strips_20[3].size.w, 4);
+        assert_eq!(strips_20[0].unwrap().size.h, 4);
+        assert_eq!(strips_20[1].unwrap().size.h, 4);
+        assert_eq!(strips_20[2].unwrap().size.w, 4);
+        assert_eq!(strips_20[3].unwrap().size.w, 4);
 
         // 1 logical px @ 1.5x -> 2 physical px on all 4 edges
         assert_eq!(snap_border_width(1, 1.5), 2);
         // 0 logical px -> 0 physical px
         assert_eq!(snap_border_width(0, 1.5), 0);
+    }
+
+    #[test]
+    fn fractional_scale_edge_clamping_preserves_uniform_borders() {
+        // 2256x1504 @ 1.5x -> logical 1504x1003; un-clamped bottom rounds to 1505 (+1px overshoot).
+        let (lw, lh) = logical_output_size((2256, 1504), 1.5);
+        let bounds_15 = Rectangle::from_size(Size::from((2256, 1504)));
+        let frame_15 =
+            PhysicalWindowFrame::from_logical(Rect::new(0, 0, lw, lh), (0, 0), bounds_15, 2, 1.5);
+        assert_eq!(frame_15.frame_phys, bounds_15);
+        assert_eq!(frame_15.border_phys, 3);
+        let strips = frame_15.border_strips();
+        for strip in strips.into_iter().flatten() {
+            let clipped = strip.intersection(bounds_15).unwrap();
+            assert_eq!(
+                clipped, strip,
+                "border strip must lie fully within output bounds"
+            );
+        }
+        assert_eq!(strips[0].unwrap().size.h, 3);
+        assert_eq!(strips[1].unwrap().size.h, 3);
+        assert_eq!(strips[1].unwrap().loc.y + strips[1].unwrap().size.h, 1504);
+        assert_eq!(strips[2].unwrap().size.w, 3);
+        assert_eq!(strips[3].unwrap().size.w, 3);
+        assert_eq!(strips[3].unwrap().loc.x + strips[3].unwrap().size.w, 2256);
+
+        // 1920x1080 @ 1.75x -> logical 1098x618; un-clamped right/bottom round to 1922x1082 (+2px).
+        let (lw, lh) = logical_output_size((1920, 1080), 1.75);
+        let bounds_175 = Rectangle::from_size(Size::from((1920, 1080)));
+        let frame_175 =
+            PhysicalWindowFrame::from_logical(Rect::new(0, 0, lw, lh), (0, 0), bounds_175, 2, 1.75);
+        assert_eq!(frame_175.frame_phys, bounds_175);
+        assert_eq!(frame_175.border_phys, 4);
+        let strips = frame_175.border_strips();
+        assert_eq!(strips[0].unwrap().size.h, 4);
+        assert_eq!(strips[1].unwrap().size.h, 4);
+        assert_eq!(strips[1].unwrap().loc.y + strips[1].unwrap().size.h, 1080);
+        assert_eq!(strips[2].unwrap().size.w, 4);
+        assert_eq!(strips[3].unwrap().size.w, 4);
+        assert_eq!(strips[3].unwrap().loc.x + strips[3].unwrap().size.w, 1920);
     }
 
     #[test]

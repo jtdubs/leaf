@@ -1099,6 +1099,7 @@ impl LeafState {
     /// Apply a pure `CoreAction` and execute all resulting shell effects.
     pub fn apply_core_action(&mut self, action: CoreAction) -> Result<(), CoreError> {
         let effects = self.core.apply(action)?;
+        self.solid_elements.prune_stale_receptacles(&self.core);
         self.execute_effects(effects);
         Ok(())
     }
@@ -1115,6 +1116,7 @@ impl LeafState {
             _ => {}
         }
         let effects = self.core.apply_event(event);
+        self.solid_elements.prune_stale_receptacles(&self.core);
         self.execute_effects(effects);
     }
 
