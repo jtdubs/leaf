@@ -29,6 +29,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 
+use crate::handlers::input_method;
 use crate::render::cursor::CursorThemeCache;
 use crate::render::geometry::{
     PhysicalWindowFrame, rects_intersect, round_rect_edges_in_output, sanitize_scale,
@@ -209,6 +210,11 @@ fn push_output_elements<R>(
         .workspaces
         .get(ws_id)
         .and_then(|ws| ws.focused_target);
+
+    // IME candidate popups render in the top overlay pass (above windows, `xdg_popup`s, and
+    // layer surfaces; below cursor & DnD icon), constrained to monitor bounds and strictly
+    // suppressed while session-locked (early return above).
+    push_ime_popup_elements(renderer, state, monitor_id, output_origin, scale, elements);
 
     // Case A: Fullscreen window active on this workspace.
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {
@@ -1076,6 +1082,43 @@ fn push_surface_popups<R>(
         let popup_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
             renderer,
             popup_surface,
+            render_loc,
+            Scale::from(scale),
+            1.0,
+            Kind::Unspecified,
+        );
+        for elem in popup_elements {
+            out.push(LeafRenderElement::Surface(elem));
+        }
+    }
+}
+
+fn push_ime_popup_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    monitor_id: MonitorId,
+    output_origin: (i32, i32),
+    scale: f64,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    if state.ime_popups.is_empty() {
+        return;
+    }
+    for popup in state.ime_popups.iter().rev() {
+        let Some(global_loc) = input_method::resolve_ime_popup_placement(state, popup, monitor_id)
+        else {
+            continue;
+        };
+        let render_loc = Point::from((
+            (f64::from(global_loc.x - output_origin.0) * scale).round() as i32,
+            (f64::from(global_loc.y - output_origin.1) * scale).round() as i32,
+        ));
+        let popup_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
             render_loc,
             Scale::from(scale),
             1.0,

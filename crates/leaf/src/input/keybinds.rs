@@ -11,6 +11,7 @@ use smithay::input::keyboard::{
 };
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::input_method::InputMethodSeat;
 use tracing::{debug, warn};
 
 use crate::handlers::shortcuts_inhibit;
@@ -447,6 +448,12 @@ pub fn handle_key_event(
         warn!("keyboard event received but seat has no keyboard");
         return;
     };
+
+    // Security invariant: while session-locked, lock-screen keystrokes must never be forwarded
+    // to an IME keyboard grab (even if the IME grabbed the keyboard before or during lock).
+    if state.is_session_locked() && state.seat.input_method().keyboard_grabbed() {
+        keyboard.unset_grab(state);
+    }
 
     let serial = SERIAL_COUNTER.next_serial();
     let mut quasi_transition: Option<KeybindDecision> = None;

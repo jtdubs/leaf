@@ -52,6 +52,9 @@ use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::input_method::{
+    InputMethodManagerState, InputMethodSeat, PopupSurface as ImePopupSurface,
+};
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
 };
@@ -73,6 +76,7 @@ use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
 use smithay::wayland::xdg_foreign::XdgForeignState;
@@ -352,9 +356,13 @@ pub struct LeafState {
     pub clock: Clock<Monotonic>,
     pub presentation_state: PresentationState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub text_input_manager_state: TextInputManagerState,
+    pub input_method_manager_state: InputMethodManagerState,
     pub popups: PopupManager,
     /// Active tracked `xdg_popup` surface IDs for O(1) popup short-circuiting.
     pub tracked_popups: HashSet<ObjectId>,
+    /// Active `zwp_input_popup_surface_v2` IME candidate popups.
+    pub ime_popups: Vec<ImePopupSurface>,
 
     // XWayland runtime state
     pub xwm: Option<X11Wm>,
@@ -545,6 +553,11 @@ impl LeafState {
         let clock = Clock::<Monotonic>::new();
         let presentation_state = PresentationState::new::<Self>(&display_handle, clock.id() as u32);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
+        let text_input_manager_state = TextInputManagerState::new::<Self>(&display_handle);
+        let input_method_manager_state =
+            InputMethodManagerState::new::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
 
         let (session_lock_ping, ping_source) =
             ping::make_ping().expect("failed to create session-lock disconnect ping");
@@ -621,8 +634,11 @@ impl LeafState {
             clock,
             presentation_state,
             xwayland_shell_state,
+            text_input_manager_state,
+            input_method_manager_state,
             popups: PopupManager::default(),
             tracked_popups: HashSet::new(),
+            ime_popups: Vec::new(),
             xwm: None,
             xwayland_display: None,
             xwayland_client: None,
@@ -830,6 +846,11 @@ impl LeafState {
                     SERIAL_COUNTER.next_serial(),
                     InputTime::from_millis(0),
                 );
+            }
+            if self.seat.input_method().keyboard_grabbed()
+                && let Some(keyboard) = self.seat.get_keyboard()
+            {
+                keyboard.unset_grab(self);
             }
             self.dnd_icon = None;
             pointer_constraints::deactivate_active_constraint(self, false);

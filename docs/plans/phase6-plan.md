@@ -94,7 +94,7 @@ Operational work plan decomposing **Phase 6: Broader Ecosystem, Input & Desktop 
 
 ---
 
-- [ ] **Batch 4: Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`)**
+- [x] **Batch 4: Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`)**
   - **Scope & Primary Files**:
     - `Cargo.toml`, `crates/leaf/Cargo.toml` (add `wayland-protocols-misc = { version = "0.3", features = ["client"] }` to workspace deps and `crates/leaf` `[dev-dependencies]` for `zwp_input_method_v2` headless tests)
     - `crates/leaf/src/handlers/input_method.rs` (new), `crates/leaf/src/handlers/mod.rs`

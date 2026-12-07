@@ -62,6 +62,8 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
@@ -69,6 +71,9 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity, Xdg
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     Layer as ClientLayer, ZwlrLayerShellV1,
 };
@@ -110,6 +115,8 @@ struct ClientData {
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     alpha_modifier: Option<WpAlphaModifierV1>,
     viewporter: Option<WpViewporter>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    input_method_manager: Option<ZwpInputMethodManagerV2>,
     outputs: Vec<WlOutput>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
@@ -172,6 +179,12 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_input_method_manager_v2" => {
+                    state.input_method_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(9), qh, ()));
@@ -432,6 +445,11 @@ delegate_noop!(ClientData: ignore WpAlphaModifierV1);
 delegate_noop!(ClientData: ignore WpAlphaModifierSurfaceV1);
 delegate_noop!(ClientData: ignore WpViewporter);
 delegate_noop!(ClientData: ignore WpViewport);
+delegate_noop!(ClientData: ignore ZwpTextInputManagerV3);
+delegate_noop!(ClientData: ignore ZwpTextInputV3);
+delegate_noop!(ClientData: ignore ZwpInputMethodManagerV2);
+delegate_noop!(ClientData: ignore ZwpInputMethodV2);
+delegate_noop!(ClientData: ignore ZwpInputPopupSurfaceV2);
 
 struct TestClient {
     conn: Connection,
@@ -3867,5 +3885,141 @@ fn alpha_modifier_blends_surface_over_compositor_background() {
         [200, 0, 0],
         2,
         "destroying wp_alpha_modifier_surface_v1 must restore opaque red rendering",
+    );
+}
+
+#[test]
+fn ime_popup_renders_at_cursor_offset_clamps_to_output_and_hides_on_dismiss_or_lock() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(10, 10, 10, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+
+    // Mock IME client binds zwp_input_method_v2.
+    let mut ime = TestClient::connect(&mut comp);
+    let ime_mgr = ime
+        .data
+        .input_method_manager
+        .clone()
+        .expect("zwp_input_method_manager_v2 must be advertised");
+    let ime_seat = ime.data.seat.clone().unwrap();
+    let ime_qh = ime.queue.handle();
+    let input_method = ime_mgr.get_input_method(&ime_seat, &ime_qh, ());
+    ime.roundtrip(&mut comp);
+
+    // App maps a solid blue 400x300 window and enables zwp_text_input_v3.
+    let mut app = TestClient::connect(&mut comp);
+    let _win = app.map_solid_window(&mut comp, [0, 0, 200, 255]);
+    let ti_mgr = app
+        .data
+        .text_input_manager
+        .clone()
+        .expect("zwp_text_input_manager_v3 must be advertised");
+    let app_seat = app.data.seat.clone().unwrap();
+    let app_qh = app.queue.handle();
+    let text_input = ti_mgr.get_text_input(&app_seat, &app_qh, ());
+    app.roundtrip(&mut comp);
+
+    text_input.enable();
+    text_input.set_cursor_rectangle(40, 30, 2, 20);
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    // Mock IME creates a solid green 80x40 candidate popup surface.
+    let ime_comp = ime.data.compositor.clone().unwrap();
+    let ime_shm = ime.data.shm.clone().unwrap();
+    let popup_surf = ime_comp.create_surface(&ime_qh, ());
+    let _ime_popup = input_method.get_input_popup_surface(&popup_surf, &ime_qh, ());
+    let (_popup_pool, popup_buf) =
+        create_shm_buffer_fn(&ime_shm, &ime_qh, 80, 40, |_, _| [0, 220, 0, 255]);
+    popup_surf.attach(Some(&popup_buf), 0, 0);
+    popup_surf.damage_buffer(0, 0, 80, 40);
+    popup_surf.commit();
+    ime.roundtrip(&mut comp);
+
+    // Expected popup rect: x = 40..120, y = 30 + 20 = 50..90.
+    let img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img.pixel(80, 70),
+        [0, 220, 0],
+        2,
+        "IME popup must render green directly below cursor_rectangle at (40..120, 50..90)",
+    );
+    assert_rgb_near(
+        img.pixel(20, 20),
+        [0, 0, 200],
+        2,
+        "window outside IME popup must remain blue",
+    );
+    assert_rgb_near(
+        img.pixel(80, 35),
+        [0, 0, 200],
+        2,
+        "cursor row above IME popup must remain unobscured blue",
+    );
+
+    // Move cursor near bottom-right corner: (360, 270, 2, 20).
+    // Below would overflow y=300 -> flips above to y = 270 - 40 = 230..270;
+    // Right would overflow x=400 -> clamps to x = 400 - 80 = 320..400.
+    text_input.set_cursor_rectangle(360, 270, 2, 20);
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    let img_clamped = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_clamped.pixel(350, 250),
+        [0, 220, 0],
+        2,
+        "IME popup near bottom-right edge must flip above cursor and clamp to (320..400, 230..270)",
+    );
+    assert_rgb_near(
+        img_clamped.pixel(80, 70),
+        [0, 0, 200],
+        2,
+        "previous IME popup location must be cleared back to window blue",
+    );
+
+    // Locking the session strictly suppresses IME popup rendering (opaque black).
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let locker_qh = locker.queue.handle();
+    let lock = lock_mgr.lock(&locker_qh, ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let img_locked = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_locked.pixel(350, 250),
+        [0, 0, 0],
+        1,
+        "IME popup MUST be strictly suppressed while session is locked",
+    );
+
+    // Unlock and verify dismissing via disable() removes the popup cleanly.
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    text_input.disable();
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    let img_dismissed = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_dismissed.pixel(350, 250),
+        [0, 0, 200],
+        2,
+        "dismissed IME popup must disappear from rendered output",
     );
 }

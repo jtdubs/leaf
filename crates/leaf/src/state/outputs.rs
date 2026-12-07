@@ -455,6 +455,15 @@ impl LeafState {
                 return Some(mid);
             }
         }
+        if !self.ime_popups.is_empty()
+            && let Some(popup) = self
+                .ime_popups
+                .iter()
+                .find(|p| p.alive() && p.wl_surface() == &root)
+            && let Some(parent) = popup.get_parent()
+        {
+            return self.monitor_for_surface(&parent.surface);
+        }
         let is_cursor_or_dnd_surface = matches!(
             &self.client_cursor_status,
             CursorImageStatus::Surface(s) if s == surface || s == &root
@@ -511,12 +520,23 @@ impl LeafState {
 
     /// Update `wl_surface.enter`/`leave`, `wp_fractional_scale_v1`, and `wl_surface` v6
     /// preferred buffer scale/transform for `surface`, its subsurface tree, and any tracked
-    /// `xdg_popup`s rooted at `surface`.
+    /// `xdg_popup`s or IME popups rooted at `surface`.
     pub fn sync_surface_output(&self, surface: &WlSurface, monitor_id: Option<MonitorId>) {
         self.sync_surface_tree_output(surface, monitor_id);
         if self.has_active_popups() {
             for (popup, _) in PopupManager::popups_for_surface(surface) {
                 self.sync_surface_tree_output(popup.wl_surface(), monitor_id);
+            }
+        }
+        if !self.ime_popups.is_empty() {
+            for popup in &self.ime_popups {
+                if popup.alive()
+                    && popup
+                        .get_parent()
+                        .is_some_and(|parent| &parent.surface == surface)
+                {
+                    self.sync_surface_tree_output(popup.wl_surface(), monitor_id);
+                }
             }
         }
     }

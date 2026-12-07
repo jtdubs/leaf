@@ -28,6 +28,7 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::{
     SelectionHandler, SelectionSource, SelectionTarget, primary_selection,
 };
+use smithay::wayland::text_input::TextInputSeat;
 use smithay::xwayland::xwm::XwmOfferData;
 use tracing::{debug, warn};
 
@@ -61,7 +62,13 @@ impl KeyboardTarget<LeafState> for KeyboardFocusTarget {
         serial: Serial,
     ) {
         match self {
-            Self::Wayland(surface) => KeyboardTarget::enter(surface, seat, data, keys, serial),
+            Self::Wayland(surface) => {
+                KeyboardTarget::enter(surface, seat, data, keys, serial);
+                if data.is_session_locked() {
+                    seat.text_input().leave();
+                    seat.text_input().set_focus(None);
+                }
+            }
             Self::X11(x11) => KeyboardTarget::enter(x11.as_ref(), seat, data, keys, serial),
         }
     }

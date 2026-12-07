@@ -23,7 +23,7 @@ use smithay::xwayland::XWaylandClientData;
 
 use tracing::warn;
 
-use crate::handlers::{layer_shell, session_lock, xdg_shell};
+use crate::handlers::{input_method, layer_shell, session_lock, xdg_shell};
 use crate::state::{ClientState, LayerSurfaceMeta, LeafState, root_surface_of};
 
 /// Per-surface cached `wp_alpha_modifier_v1` multiplier (`u64::MAX` encodes `None`), used to
@@ -221,6 +221,8 @@ impl CompositorHandler for LeafState {
                 } else if self.layer_surface_to_monitor.contains_key(&popup_root_id) {
                     self.request_layer_redraw_by_id(&popup_root_id);
                 }
+            } else if input_method::handle_surface_commit(self, surface) {
+                // IME popup output sync & redraw already scheduled.
             } else {
                 let is_dnd_icon = self
                     .dnd_icon

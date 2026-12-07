@@ -28,7 +28,9 @@ use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback as server_presentation_feedback;
 use smithay::utils::{Point, Transform};
+use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::presentation::Refresh;
+use smithay::wayland::text_input::TextInputSeat;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -109,6 +111,8 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 };
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{self, ZwpTextInputV3};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
@@ -133,6 +137,16 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
+    self, ZwpInputMethodKeyboardGrabV2,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::{
+    self, ZwpInputMethodV2,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_popup_surface_v2::{
+    self, ZwpInputPopupSurfaceV2,
+};
 use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::{
     self, ZwlrDataControlDeviceV1,
 };
@@ -271,6 +285,8 @@ struct ClientData {
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     presentation: Option<WpPresentation>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    input_method_manager: Option<ZwpInputMethodManagerV2>,
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
@@ -302,6 +318,21 @@ struct ClientData {
     preferred_scales_by_fs: HashMap<u32, Vec<u32>>,
     keyboard_focus: Option<WlSurface>,
     last_keyboard_key_serial: Option<u32>,
+    keyboard_keys: Vec<(u32, wl_keyboard::KeyState)>,
+    text_input_entered: Option<WlSurface>,
+    text_input_enter_count: usize,
+    text_input_leave_count: usize,
+    text_input_preedits: Vec<(Option<String>, i32, i32)>,
+    text_input_commits: Vec<Option<String>>,
+    text_input_done_serials: Vec<u32>,
+    ime_activate_count: usize,
+    ime_deactivate_count: usize,
+    ime_surrounding_texts: Vec<(String, u32, u32)>,
+    ime_done_count: u32,
+    ime_popup_rects: Vec<(i32, i32, i32, i32)>,
+    ime_grab_keymap_count: usize,
+    ime_grab_repeat_info: Option<(i32, i32)>,
+    ime_grab_keys: Vec<(u32, wl_keyboard::KeyState)>,
     pointer_focus: Option<WlSurface>,
     pointer_enter_serial: Option<u32>,
     last_pointer_button_serial: Option<u32>,
@@ -448,6 +479,12 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "wp_presentation" => {
                     state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_input_method_manager_v2" => {
+                    state.input_method_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -604,8 +641,16 @@ impl Dispatch<WlKeyboard, ()> for ClientData {
             wl_keyboard::Event::Leave { .. } => {
                 state.keyboard_focus = None;
             }
-            wl_keyboard::Event::Key { serial, .. } => {
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
                 state.last_keyboard_key_serial = Some(serial);
+                if let WEnum::Value(ks) = key_state {
+                    state.keyboard_keys.push((key, ks));
+                }
             }
             _ => {}
         }
@@ -1102,6 +1147,126 @@ delegate_noop!(ClientData: ignore XdgActivationV1);
 delegate_noop!(ClientData: ignore ExtIdleNotifierV1);
 delegate_noop!(ClientData: ignore ZwpIdleInhibitManagerV1);
 delegate_noop!(ClientData: ignore ZwpIdleInhibitorV1);
+delegate_noop!(ClientData: ignore ZwpTextInputManagerV3);
+delegate_noop!(ClientData: ignore ZwpInputMethodManagerV2);
+
+impl Dispatch<ZwpTextInputV3, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input_entered = Some(surface);
+                state.text_input_enter_count += 1;
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_entered = None;
+                state.text_input_leave_count += 1;
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .text_input_preedits
+                    .push((text, cursor_begin, cursor_end));
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input_commits.push(text);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                state.text_input_done_serials.push(serial);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodV2, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_v2::Event::Activate => {
+                state.ime_activate_count += 1;
+            }
+            zwp_input_method_v2::Event::Deactivate => {
+                state.ime_deactivate_count += 1;
+            }
+            zwp_input_method_v2::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.ime_surrounding_texts.push((text, cursor, anchor));
+            }
+            zwp_input_method_v2::Event::Done => {
+                state.ime_done_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputPopupSurfaceV2, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpInputPopupSurfaceV2,
+        event: zwp_input_popup_surface_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_popup_surface_v2::Event::TextInputRectangle {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            state.ime_popup_rects.push((x, y, width, height));
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_keyboard_grab_v2::Event::Keymap { .. } => {
+                state.ime_grab_keymap_count += 1;
+            }
+            zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
+                state.ime_grab_repeat_info = Some((rate, delay));
+            }
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                key,
+                state: WEnum::Value(ks),
+                ..
+            } => {
+                state.ime_grab_keys.push((key, ks));
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for ClientData {
     fn event(
@@ -8937,6 +9102,7 @@ fn wp_security_context_v1_sandboxed_client_hides_privileged_globals() {
         "zwlr_foreign_toplevel_manager_v1",
         "ext_foreign_toplevel_list_v1",
         "ext_workspace_manager_v1",
+        "zwp_input_method_manager_v2",
     ];
     for global in privileged_globals {
         assert!(
@@ -8976,6 +9142,7 @@ fn wp_security_context_v1_sandboxed_client_hides_privileged_globals() {
         "zxdg_exporter_v2",
         "zxdg_importer_v2",
         "xdg_wm_dialog_v1",
+        "zwp_text_input_manager_v3",
     ] {
         assert!(
             sandboxed.data.globals.contains(allowed),
@@ -9001,4 +9168,434 @@ fn wp_security_context_v1_sandboxed_client_hides_privileged_globals() {
     drop(close_write);
     comp.dispatch();
     let _ = fs::remove_file(&socket_path);
+}
+
+#[test]
+fn ime_text_input_lifecycle_surrounding_text_preedit_commit_and_popup() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    // Mock IME client binds zwp_input_method_manager_v2.
+    let mut ime = TestClient::connect(&mut comp);
+    let ime_mgr = ime
+        .data
+        .input_method_manager
+        .clone()
+        .expect("zwp_input_method_manager_v2 must be advertised");
+    let ime_seat = ime.data.seat.clone().unwrap();
+    let input_method = ime_mgr.get_input_method(&ime_seat, &ime.qh(), ());
+    ime.roundtrip(&mut comp);
+
+    // Text client maps a toplevel and binds zwp_text_input_v3.
+    let mut app = TestClient::connect(&mut comp);
+    let (app_surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        app.create_mapped_toplevel(&mut comp, "org.example.Editor", "Editor");
+    let ti_mgr = app
+        .data
+        .text_input_manager
+        .clone()
+        .expect("zwp_text_input_manager_v3 must be advertised");
+    let app_seat = app.data.seat.clone().unwrap();
+    let text_input = ti_mgr.get_text_input(&app_seat, &app.qh(), ());
+    app.roundtrip(&mut comp);
+
+    assert_eq!(
+        app.data.text_input_entered.as_ref().map(Proxy::id),
+        Some(app_surf.id()),
+        "focused text client must receive zwp_text_input_v3.enter"
+    );
+
+    // App enables text input, sets surrounding text and cursor rectangle, and commits.
+    text_input.enable();
+    text_input.set_surrounding_text("hello world".to_string(), 5, 5);
+    text_input.set_cursor_rectangle(40, 30, 2, 18);
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(ime.data.ime_activate_count, 1);
+    assert_eq!(
+        ime.data.ime_surrounding_texts,
+        vec![("hello world".to_string(), 5, 5)]
+    );
+    assert!(ime.data.ime_done_count >= 1);
+    let done_serial = ime.data.ime_done_count;
+
+    // Mock IME creates a candidate popup surface.
+    let ime_comp = ime.data.compositor.clone().unwrap();
+    let ime_shm = ime.data.shm.clone().unwrap();
+    let popup_surf = ime_comp.create_surface(&ime.qh(), ());
+    let _ime_popup = input_method.get_input_popup_surface(&popup_surf, &ime.qh(), ());
+    let (_popup_pool, popup_buf) = create_shm_buffer(&ime_shm, &ime.qh(), 100, 32);
+    popup_surf.attach(Some(&popup_buf), 0, 0);
+    popup_surf.damage_buffer(0, 0, 100, 32);
+    popup_surf.commit();
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().ime_popups.len(),
+        1,
+        "IME popup must be tracked in LeafState::ime_popups"
+    );
+    let tracked = &comp.state().ime_popups[0];
+    let parent = tracked
+        .get_parent()
+        .expect("IME popup must resolve its parent surface");
+    assert!(parent.location.size.w > 0 && parent.location.size.h > 0);
+    assert_eq!(
+        (
+            tracked.text_input_rectangle().loc.x,
+            tracked.text_input_rectangle().loc.y,
+            tracked.text_input_rectangle().size.w,
+            tracked.text_input_rectangle().size.h,
+        ),
+        (40, 30, 2, 18)
+    );
+
+    // Updating cursor rectangle repositions the IME popup and notifies it.
+    comp.state_mut().redraw_requested.clear();
+    text_input.set_cursor_rectangle(100, 60, 2, 18);
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(
+        ime.data.ime_popup_rects.last().copied(),
+        Some((100, 60, 2, 18))
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&mid),
+        "repositioning IME popup must request redraw on host monitor"
+    );
+
+    // Mock IME sends preedit + commit string back to the focused app.
+    let current_ime_serial = ime.data.ime_done_count;
+    assert!(current_ime_serial >= done_serial);
+    input_method.set_preedit_string("nihao".to_string(), 0, 5);
+    input_method.commit_string("你好".to_string());
+    input_method.commit(current_ime_serial);
+    ime.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(
+        app.data.text_input_preedits,
+        vec![(Some("nihao".to_string()), 0, 5)]
+    );
+    assert_eq!(app.data.text_input_commits, vec![Some("你好".to_string())]);
+    assert!(
+        !app.data.text_input_done_serials.is_empty(),
+        "text client must receive zwp_text_input_v3.done"
+    );
+
+    // Disabling text input deactivates the IME and dismisses the popup.
+    let deactivates_before = ime.data.ime_deactivate_count;
+    text_input.disable();
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(ime.data.ime_deactivate_count, deactivates_before + 1);
+    assert!(
+        comp.state().ime_popups.is_empty(),
+        "deactivating IME must dismiss tracked IME popup"
+    );
+}
+
+#[test]
+fn ime_keyboard_grab_forwarding_and_compositor_keybind_vt_precedence() {
+    let mut config = Config::default();
+    config
+        .modes
+        .get_mut("default")
+        .expect("default mode must exist")
+        .binds
+        .push(Keybind {
+            chord: KeyChord {
+                modifiers: vec![Modifier::Super],
+                key: "Return".to_string(),
+                raw: "Mod4+Return".to_string(),
+            },
+            allow_when_locked: false,
+            action: ShellAction::Core(CoreAction::FocusWorkspace {
+                name: "2".to_string(),
+            }),
+        });
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    let mut ime = TestClient::connect(&mut comp);
+    let ime_mgr = ime.data.input_method_manager.clone().unwrap();
+    let ime_seat = ime.data.seat.clone().unwrap();
+    let input_method = ime_mgr.get_input_method(&ime_seat, &ime.qh(), ());
+    ime.roundtrip(&mut comp);
+
+    let mut app = TestClient::connect(&mut comp);
+    let _app_kb = app.data.seat.clone().unwrap().get_keyboard(&app.qh(), ());
+    let (_app_surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        app.create_mapped_toplevel(&mut comp, "org.example.App", "App");
+    let ti_mgr = app.data.text_input_manager.clone().unwrap();
+    let text_input = ti_mgr.get_text_input(&app.data.seat.clone().unwrap(), &app.qh(), ());
+    app.roundtrip(&mut comp);
+
+    text_input.enable();
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    // Mock IME grabs the seat keyboard.
+    let _grab = input_method.grab_keyboard(&ime.qh(), ());
+    ime.roundtrip(&mut comp);
+    assert!(comp.state().seat.input_method().keyboard_grabbed());
+    assert!(ime.data.ime_grab_keymap_count >= 1);
+    assert!(ime.data.ime_grab_repeat_info.is_some());
+
+    // Normal key ('a': evdev 30 -> xkb 38) forwards to the IME grab, not the app's wl_keyboard.
+    app.data.keyboard_keys.clear();
+    ime.data.ime_grab_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(30 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(30 + 8),
+        KeyState::Released,
+        InputTime::from_millis(20),
+    );
+    ime.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    assert_eq!(
+        ime.data.ime_grab_keys,
+        vec![
+            (30, wl_keyboard::KeyState::Pressed),
+            (30, wl_keyboard::KeyState::Released),
+        ],
+        "unmatched keys must be forwarded to the IME keyboard grab"
+    );
+    assert!(
+        app.data.keyboard_keys.is_empty(),
+        "focused app wl_keyboard must not receive keys while IME holds keyboard grab"
+    );
+
+    // Compositor keybind (Super_L: evdev 125, Return: evdev 28) takes precedence over IME grab.
+    ime.data.ime_grab_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(125 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(30),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(28 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(40),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(28 + 8),
+        KeyState::Released,
+        InputTime::from_millis(50),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(125 + 8),
+        KeyState::Released,
+        InputTime::from_millis(60),
+    );
+    ime.roundtrip(&mut comp);
+
+    let active_ws = comp.state().core.monitors[mid].active_workspace;
+    assert_eq!(
+        comp.state().core.workspaces[active_ws].name,
+        "2",
+        "compositor keybind must execute even while IME holds keyboard grab"
+    );
+    assert!(
+        !ime.data.ime_grab_keys.iter().any(|&(k, _)| k == 28),
+        "intercepted compositor keybind key must not leak to IME keyboard grab"
+    );
+
+    // VT switch (Ctrl_L: evdev 29 + Alt_L: evdev 56 + F2: evdev 60 -> XF86Switch_VT_2) takes
+    // precedence over IME grab.
+    ime.data.ime_grab_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(29 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(70),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(56 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(80),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(60 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(90),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(60 + 8),
+        KeyState::Released,
+        InputTime::from_millis(100),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(56 + 8),
+        KeyState::Released,
+        InputTime::from_millis(110),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(29 + 8),
+        KeyState::Released,
+        InputTime::from_millis(120),
+    );
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().pending_vt_switch,
+        Some(2),
+        "VT switch chord must intercept before IME keyboard grab"
+    );
+    assert!(
+        !ime.data.ime_grab_keys.iter().any(|&(k, _)| k == 60),
+        "VT switch key must not leak to IME keyboard grab"
+    );
+}
+
+#[test]
+fn ime_session_lock_suppresses_text_input_and_unsets_keyboard_grab() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    let mut ime = TestClient::connect(&mut comp);
+    let ime_mgr = ime.data.input_method_manager.clone().unwrap();
+    let ime_seat = ime.data.seat.clone().unwrap();
+    let input_method = ime_mgr.get_input_method(&ime_seat, &ime.qh(), ());
+    ime.roundtrip(&mut comp);
+
+    let mut app = TestClient::connect(&mut comp);
+    let (_app_surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        app.create_mapped_toplevel(&mut comp, "org.example.App", "App");
+    let ti_mgr = app.data.text_input_manager.clone().unwrap();
+    let text_input = ti_mgr.get_text_input(&app.data.seat.clone().unwrap(), &app.qh(), ());
+    app.roundtrip(&mut comp);
+
+    text_input.enable();
+    text_input.commit();
+    app.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    let _grab = input_method.grab_keyboard(&ime.qh(), ());
+    ime.roundtrip(&mut comp);
+    assert!(comp.state().seat.input_method().keyboard_grabbed());
+
+    // Lock the session with a dedicated lock client and map its lock surface.
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&locker.qh(), ());
+    let lock_surf = locker
+        .data
+        .compositor
+        .clone()
+        .unwrap()
+        .create_surface(&locker.qh(), ());
+    let lock_output = locker.data.outputs[0].clone();
+    let _lock_surface = lock.get_lock_surface(&lock_surf, &lock_output, &locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let (_lock_pool, lock_buf) =
+        create_shm_buffer(locker.data.shm.as_ref().unwrap(), &locker.qh(), 800, 600);
+    lock_surf.attach(Some(&lock_buf), 0, 0);
+    lock_surf.commit();
+    locker.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+
+    // Text input must be left/cleared and IME deactivated when locked.
+    assert!(
+        comp.state().seat.text_input().focus().is_none(),
+        "lock surface must never hold text_input focus"
+    );
+    assert!(app.data.text_input_leave_count >= 1);
+    assert!(ime.data.ime_deactivate_count >= 1);
+
+    // Even if lock client creates a text_input, it must not receive enter or activate the IME.
+    let locker_ti = locker
+        .data
+        .text_input_manager
+        .clone()
+        .unwrap()
+        .get_text_input(&locker.data.seat.clone().unwrap(), &locker.qh(), ());
+    locker_ti.enable();
+    locker_ti.commit();
+    locker.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+    assert_eq!(locker.data.text_input_enter_count, 0);
+    assert_eq!(ime.data.ime_activate_count, 1);
+
+    // Keystrokes while locked must go to the lock surface and NEVER to the IME keyboard grab.
+    locker.data.keyboard_keys.clear();
+    ime.data.ime_grab_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(48 + 8), // 'b'
+        KeyState::Pressed,
+        InputTime::from_millis(200),
+    );
+    locker.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(
+        locker.data.keyboard_keys,
+        vec![(48, wl_keyboard::KeyState::Pressed)],
+        "lock surface must receive password keystrokes"
+    );
+    assert!(
+        ime.data.ime_grab_keys.is_empty(),
+        "IME keyboard grab MUST NOT receive keystrokes while session is locked"
+    );
+
+    // Even if the IME re-requests grab_keyboard while locked, defensive unset_grab protects
+    // subsequent lock-screen keystrokes.
+    let _grab2 = input_method.grab_keyboard(&ime.qh(), ());
+    ime.roundtrip(&mut comp);
+    locker.data.keyboard_keys.clear();
+    ime.data.ime_grab_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(46 + 8), // 'c'
+        KeyState::Pressed,
+        InputTime::from_millis(210),
+    );
+    locker.roundtrip(&mut comp);
+    ime.roundtrip(&mut comp);
+
+    assert_eq!(
+        locker.data.keyboard_keys,
+        vec![(46, wl_keyboard::KeyState::Pressed)]
+    );
+    assert!(
+        ime.data.ime_grab_keys.is_empty(),
+        "IME grab re-acquired while locked must be unset before forwarding keys"
+    );
+
+    // Unlock and confirm text_input focus returns to the app surface.
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+    app.roundtrip(&mut comp);
+    assert!(
+        app.data.text_input_entered.is_some(),
+        "app must regain text_input focus after session unlock"
+    );
 }

@@ -17,6 +17,7 @@ use smithay::utils::IsAlive;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
+use crate::handlers::input_method;
 use crate::render::cursor;
 use crate::render::geometry::rects_intersect;
 use crate::state::{LeafState, ManagedWindow};
@@ -172,6 +173,17 @@ pub fn take_output_presentation_feedback(
         }
     }
 
+    for popup in &state.ime_popups {
+        if input_method::resolve_ime_popup_placement(state, popup, monitor_id).is_some() {
+            take_presentation_feedback_surface_tree(
+                popup.wl_surface(),
+                &mut output_feedback,
+                primary_output,
+                feedback_flags,
+            );
+        }
+    }
+
     Some(output_feedback)
 }
 
@@ -318,6 +330,18 @@ pub fn send_output_frame_callbacks(
             Some(Duration::ZERO),
             |_, _| Some(output.clone()),
         );
+    }
+
+    for popup in &state.ime_popups {
+        if input_method::resolve_ime_popup_placement(state, popup, monitor_id).is_some() {
+            send_frames_surface_tree(
+                popup.wl_surface(),
+                output,
+                elapsed,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
     }
 }
 
