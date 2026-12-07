@@ -6,3 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
+| [phase6-plan.md](phase6-plan.md) | Phase 6: Broader Ecosystem, Input & Desktop Parity | In Progress |
