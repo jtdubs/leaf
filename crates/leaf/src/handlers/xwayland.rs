@@ -10,6 +10,7 @@ use std::{io, iter, thread};
 use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::XWaylandScale;
 use leaf_core::{CoreAction, CoreEvent, NodeSelector, Rect, WindowId, WindowMeta, WindowType};
+use smithay::input::pointer::CursorIcon;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -982,6 +983,10 @@ impl XwmHandler for LeafState {
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 fullscreen_request while session is locked");
+            return;
+        }
         let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) else {
             return;
         };
@@ -1000,6 +1005,10 @@ impl XwmHandler for LeafState {
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 unfullscreen_request while session is locked");
+            return;
+        }
         let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) else {
             return;
         };
@@ -1057,6 +1066,7 @@ impl XwmHandler for LeafState {
         };
         let is_floating = self.core.windows.get(win_id).is_some_and(|w| w.floating);
         if is_floating {
+            self.dismiss_popup_grabs();
             pointer_constraints::deactivate_active_constraint(self, false);
             self.pointer.grab = Some(pointer::ActivePointerGrab {
                 button: evdev_button,
@@ -1067,6 +1077,7 @@ impl XwmHandler for LeafState {
                     last_applied_dy: 0,
                 },
             });
+            pointer::set_compositor_cursor(self, CursorIcon::Grabbing);
         }
     }
 
@@ -1096,23 +1107,18 @@ impl XwmHandler for LeafState {
             return;
         };
 
-        let resize_left = matches!(
-            edges,
-            X11ResizeEdge::Left | X11ResizeEdge::TopLeft | X11ResizeEdge::BottomLeft
-        );
-        let resize_right = matches!(
-            edges,
-            X11ResizeEdge::Right | X11ResizeEdge::TopRight | X11ResizeEdge::BottomRight
-        );
-        let resize_top = matches!(
-            edges,
-            X11ResizeEdge::Top | X11ResizeEdge::TopLeft | X11ResizeEdge::TopRight
-        );
-        let resize_bottom = matches!(
-            edges,
-            X11ResizeEdge::Bottom | X11ResizeEdge::BottomLeft | X11ResizeEdge::BottomRight
-        );
+        let (resize_left, resize_right, resize_top, resize_bottom, cursor_icon) = match edges {
+            X11ResizeEdge::Top => (false, false, true, false, CursorIcon::NsResize),
+            X11ResizeEdge::Bottom => (false, false, false, true, CursorIcon::NsResize),
+            X11ResizeEdge::Left => (true, false, false, false, CursorIcon::EwResize),
+            X11ResizeEdge::Right => (false, true, false, false, CursorIcon::EwResize),
+            X11ResizeEdge::TopLeft => (true, false, true, false, CursorIcon::NwseResize),
+            X11ResizeEdge::BottomRight => (false, true, false, true, CursorIcon::NwseResize),
+            X11ResizeEdge::TopRight => (false, true, true, false, CursorIcon::NeswResize),
+            X11ResizeEdge::BottomLeft => (true, false, false, true, CursorIcon::NeswResize),
+        };
 
+        self.dismiss_popup_grabs();
         pointer_constraints::deactivate_active_constraint(self, false);
         self.interactive_resize_active = true;
         self.pointer.grab = Some(pointer::ActivePointerGrab {
@@ -1128,6 +1134,7 @@ impl XwmHandler for LeafState {
                 resize_bottom,
             },
         });
+        pointer::set_compositor_cursor(self, cursor_icon);
     }
 
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {

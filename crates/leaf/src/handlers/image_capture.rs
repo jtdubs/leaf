@@ -171,6 +171,35 @@ pub fn build_dmabuf_constraints<'a>(
     })
 }
 
+/// Check whether `format` is accepted by the currently advertised DMA-BUF capture constraints.
+///
+/// Both the fourcc (restricted to `SUPPORTED_DMABUF_FOURCCS`) and the modifier must match an
+/// advertised entry; if no DMA-BUF constraints are advertised (`None`), DMA-BUF targets are
+/// rejected so the client falls back to `wl_shm` or waits for updated constraints.
+#[must_use]
+pub fn dmabuf_format_matches_constraints(
+    constraints: Option<&[(Fourcc, Vec<Modifier>)]>,
+    format: Format,
+) -> bool {
+    if !SUPPORTED_DMABUF_FOURCCS.contains(&format.code) {
+        return false;
+    }
+    let Some(formats) = constraints else {
+        return false;
+    };
+    formats
+        .iter()
+        .any(|(code, modifiers)| *code == format.code && modifiers.contains(&format.modifier))
+}
+
+fn dmabuf_constraints_eq(a: Option<&DmabufConstraints>, b: Option<&DmabufConstraints>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.node == b.node && a.formats == b.formats,
+        _ => false,
+    }
+}
+
 impl ImageCaptureSourceHandler for LeafState {
     fn source_destroyed(&mut self, _source: ImageCaptureSource) {
         // Per `ext-image-capture-source-v1`, destroying the source object does not stop
@@ -492,11 +521,11 @@ fn fulfill_frame(
     let full_damage = Rectangle::from_size(buf_size);
 
     let fail_constraints = |state: &LeafState, req: PendingImageCopyFrame| {
-        if req
-            .session
-            .current_constraints()
-            .is_none_or(|c| c.size != buf_size)
-            && let Some(updated) = compute_constraints_for_kind(state, req.source)
+        if let Some(updated) = compute_constraints_for_kind(state, req.source)
+            && req.session.current_constraints().is_none_or(|c| {
+                c.size != updated.size
+                    || !dmabuf_constraints_eq(c.dma.as_ref(), updated.dma.as_ref())
+            })
         {
             req.session.update_constraints(updated);
         }
@@ -509,7 +538,15 @@ fn fulfill_frame(
                 fail_constraints(state, req);
                 return;
             };
-            if dmabuf.size() != buf_size {
+            if dmabuf.size() != buf_size
+                || !dmabuf_format_matches_constraints(
+                    state
+                        .image_capture_manager_state
+                        .dmabuf_constraints()
+                        .map(|c| c.formats.as_slice()),
+                    dmabuf.format(),
+                )
+            {
                 fail_constraints(state, req);
                 return;
             }
@@ -679,4 +716,67 @@ fn toplevel_capture_geometry(
     let phys_w = (f64::from(logical_size.w) * scale).round().max(1.0) as i32;
     let phys_h = (f64::from(logical_size.h) * scale).round().max(1.0) as i32;
     Some((Size::from((phys_w, phys_h)), scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_format_matches_constraints_validates_fourcc_and_modifier() {
+        let formats = vec![
+            (Fourcc::Abgr8888, vec![Modifier::Linear]),
+            (Fourcc::Xrgb8888, vec![Modifier::Invalid, Modifier::Linear]),
+        ];
+
+        // No advertised constraints rejects DMA-BUF targets.
+        assert!(!dmabuf_format_matches_constraints(
+            None,
+            Format {
+                code: Fourcc::Abgr8888,
+                modifier: Modifier::Linear,
+            },
+        ));
+
+        // Exact fourcc + modifier match succeeds.
+        assert!(dmabuf_format_matches_constraints(
+            Some(&formats),
+            Format {
+                code: Fourcc::Abgr8888,
+                modifier: Modifier::Linear,
+            },
+        ));
+        assert!(dmabuf_format_matches_constraints(
+            Some(&formats),
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Invalid,
+            },
+        ));
+
+        // Unadvertised modifier for an advertised fourcc is rejected.
+        assert!(!dmabuf_format_matches_constraints(
+            Some(&formats),
+            Format {
+                code: Fourcc::Abgr8888,
+                modifier: Modifier::Invalid,
+            },
+        ));
+
+        // Unadvertised or unsupported fourcc is rejected.
+        assert!(!dmabuf_format_matches_constraints(
+            Some(&formats),
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+        ));
+        assert!(!dmabuf_format_matches_constraints(
+            Some(&formats),
+            Format {
+                code: Fourcc::Nv12,
+                modifier: Modifier::Linear,
+            },
+        ));
+    }
 }

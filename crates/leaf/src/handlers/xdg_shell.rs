@@ -242,6 +242,10 @@ impl XdgShellHandler for LeafState {
             }
             return;
         };
+        if self.is_session_locked() {
+            surface.send_configure();
+            return;
+        }
         let already_fs = self
             .core
             .windows
@@ -249,10 +253,19 @@ impl XdgShellHandler for LeafState {
             .and_then(|w| w.workspace)
             .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
-        if !already_fs {
-            let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
+        let mut sent_configure = false;
+        if !already_fs
+            && let Ok(effects) = self.core.apply(CoreAction::ToggleFullscreen {
                 target: Some(NodeSelector::Window(win_id)),
-            });
+            })
+        {
+            sent_configure = effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
+            self.execute_effects(effects);
+        }
+        if !sent_configure {
+            surface.send_configure();
         }
     }
 
@@ -264,6 +277,10 @@ impl XdgShellHandler for LeafState {
             }
             return;
         };
+        if self.is_session_locked() {
+            surface.send_configure();
+            return;
+        }
         let is_fs = self
             .core
             .windows
@@ -271,10 +288,19 @@ impl XdgShellHandler for LeafState {
             .and_then(|w| w.workspace)
             .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
-        if is_fs {
-            let _ = self.apply_core_action(CoreAction::ToggleFullscreen {
+        let mut sent_configure = false;
+        if is_fs
+            && let Ok(effects) = self.core.apply(CoreAction::ToggleFullscreen {
                 target: Some(NodeSelector::Window(win_id)),
-            });
+            })
+        {
+            sent_configure = effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
+            self.execute_effects(effects);
+        }
+        if !sent_configure {
+            surface.send_configure();
         }
     }
 

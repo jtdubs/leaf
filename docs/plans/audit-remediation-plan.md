@@ -66,7 +66,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland` *(note: `udev/mod.rs` and `udev/input.rs` changes also noted for Tier 3 VT-switch/touchpad smoke checklist)*
   - **Suggested Worktree Name**: `.worktrees/audit-b3-input-grabs`
 
-- [ ] **Batch 4: Protocol Handler Spec & Lifecycle Hardening**
+- [x] **Batch 4: Protocol Handler Spec & Lifecycle Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/ext_workspace.rs`
     - `crates/leaf/src/handlers/desktop_protocols.rs`

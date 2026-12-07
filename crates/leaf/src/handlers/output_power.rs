@@ -9,7 +9,7 @@ use smithay::reexports::wayland_protocols_wlr::output_power_management::v1::serv
 use smithay::reexports::wayland_protocols_wlr::output_power_management::v1::server::zwlr_output_power_v1::{
     self, Mode as OutputPowerMode, ZwlrOutputPowerV1,
 };
-use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::backend::{ClientId, GlobalId};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
@@ -41,6 +41,12 @@ impl OutputPowerManagerState {
     #[must_use]
     pub fn global(&self) -> GlobalId {
         self.global.clone()
+    }
+
+    /// Total number of tracked `zwlr_output_power_v1` control handles across all outputs.
+    #[must_use]
+    pub fn control_count(&self) -> usize {
+        self.controls.values().map(Vec::len).sum()
     }
 }
 
@@ -149,6 +155,31 @@ impl Dispatch<ZwlrOutputPowerManagerV1, ()> for LeafState {
     }
 }
 
+fn remove_output_power_control(
+    state: &mut LeafState,
+    resource: &ZwlrOutputPowerV1,
+    data: &OutputPowerData,
+) {
+    if let Some(ref output_name) = data.output_name {
+        let remove_key = if let Some(controls) = state
+            .output_power_manager_state
+            .controls
+            .get_mut(output_name)
+        {
+            controls.retain(|c| c != resource && c.is_alive());
+            controls.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            state
+                .output_power_manager_state
+                .controls
+                .remove(output_name);
+        }
+    }
+}
+
 impl Dispatch<ZwlrOutputPowerV1, OutputPowerData> for LeafState {
     fn request(
         state: &mut Self,
@@ -183,16 +214,18 @@ impl Dispatch<ZwlrOutputPowerV1, OutputPowerData> for LeafState {
                 }
             }
             zwlr_output_power_v1::Request::Destroy => {
-                if let Some(ref output_name) = data.output_name
-                    && let Some(controls) = state
-                        .output_power_manager_state
-                        .controls
-                        .get_mut(output_name)
-                {
-                    controls.retain(|c| c != resource && c.is_alive());
-                }
+                remove_output_power_control(state, resource, data);
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrOutputPowerV1,
+        data: &OutputPowerData,
+    ) {
+        remove_output_power_control(state, resource, data);
     }
 }

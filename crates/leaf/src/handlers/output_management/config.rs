@@ -11,6 +11,7 @@ use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zw
     self, ZwlrOutputConfigurationV1,
 };
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_head_v1::AdaptiveSyncState;
+use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_output::Transform as WlTransform;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum,
@@ -449,6 +450,17 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for LeafState {
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrOutputConfigurationV1,
+        _data: &OutputConfigData,
+    ) {
+        state
+            .pending_output_configs
+            .retain(|pending| pending.config != *resource);
     }
 }
 

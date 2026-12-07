@@ -18,7 +18,7 @@ use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_scre
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::{
     self, ZwlrScreencopyManagerV1,
 };
-use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::backend::{ClientId, GlobalId};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_shm;
@@ -344,6 +344,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for LeafState {
         if !with_damage {
             state.redraw_requested.insert(spec.monitor_id);
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrScreencopyFrameV1,
+        _data: &ScreencopyFrameData,
+    ) {
+        state
+            .pending_screencopies
+            .retain(|pending| pending.frame != *resource);
     }
 }
 

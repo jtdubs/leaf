@@ -19,7 +19,7 @@ use smithay::reexports::wayland_protocols::ext::workspace::v1::server::ext_works
 use smithay::reexports::wayland_protocols::ext::workspace::v1::server::ext_workspace_manager_v1::{
     self, ExtWorkspaceManagerV1,
 };
-use smithay::reexports::wayland_server::backend::{GlobalId, ObjectId};
+use smithay::reexports::wayland_server::backend::{ClientId, GlobalId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -47,8 +47,10 @@ struct ManagerInstance {
     group: ExtWorkspaceGroupHandleV1,
     /// `MonitorId -> Vec<WlOutput>` instances currently entered into `group` for this client.
     entered_outputs: HashMap<MonitorId, Vec<WlOutput>>,
-    /// `WorkspaceId -> (handle, last_snapshot)` currently advertised to this client.
-    workspaces: HashMap<WorkspaceId, (ExtWorkspaceHandleV1, WorkspaceSnapshot)>,
+    /// `Some((handle, last_snapshot))` while the handle is live; `None` once the client
+    /// explicitly destroys the handle for a still-active workspace so subsequent syncs do not
+    /// re-announce it.
+    workspaces: HashMap<WorkspaceId, Option<(ExtWorkspaceHandleV1, WorkspaceSnapshot)>>,
     /// Workspace activation queued by `ext_workspace_handle_v1.activate` awaiting `commit`.
     pending_activate: Option<WorkspaceId>,
 }
@@ -77,6 +79,12 @@ impl ExtWorkspaceManagerState {
     #[must_use]
     pub fn global(&self) -> GlobalId {
         self.global.clone()
+    }
+
+    /// Number of currently tracked `ext_workspace_manager_v1` client instances.
+    #[must_use]
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
     }
 }
 
@@ -200,7 +208,7 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
             }
         }
 
-        // 2. Remove workspaces that are no longer active/occupied, and prune dead handles.
+        // 2. Remove workspaces that are no longer active/occupied, and tombstone dead handles.
         let removed_ws: Vec<WorkspaceId> = inst
             .workspaces
             .keys()
@@ -208,7 +216,7 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
             .filter(|id| !active_ids.contains(id))
             .collect();
         for ws_id in removed_ws {
-            if let Some((handle, _)) = inst.workspaces.remove(&ws_id)
+            if let Some(Some((handle, _))) = inst.workspaces.remove(&ws_id)
                 && handle.is_alive()
             {
                 inst.group.workspace_leave(&handle);
@@ -216,46 +224,64 @@ pub fn sync_ext_workspaces(state: &mut LeafState) {
                 changed = true;
             }
         }
-        inst.workspaces.retain(|_, (handle, _)| handle.is_alive());
+        for entry_opt in inst.workspaces.values_mut() {
+            if entry_opt
+                .as_ref()
+                .is_some_and(|(handle, _)| !handle.is_alive())
+            {
+                *entry_opt = None;
+            }
+        }
 
         // 3. Create or update advertised workspaces.
         let manager_obj_id = inst.manager.id();
         let manager_tag = object_id_tag(&manager_obj_id);
         for snap in &snapshots {
-            if let Some((handle, prev)) = inst.workspaces.get_mut(&snap.id) {
-                if !handle.is_alive() {
-                    continue;
+            match inst.workspaces.get_mut(&snap.id) {
+                Some(Some((handle, prev))) => {
+                    if !handle.is_alive() {
+                        continue;
+                    }
+                    if prev.name != snap.name {
+                        handle.name(snap.name.clone());
+                        changed = true;
+                    }
+                    if prev.coordinate != snap.coordinate {
+                        handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
+                        changed = true;
+                    }
+                    if prev.state != snap.state {
+                        handle.state(snap.state);
+                        changed = true;
+                    }
+                    *prev = snap.clone();
                 }
-                if prev.name != snap.name {
-                    handle.name(snap.name.clone());
-                    changed = true;
+                Some(None) => {
+                    // Client explicitly destroyed its handle while the workspace remained active.
                 }
-                if prev.coordinate != snap.coordinate {
-                    handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
-                    changed = true;
+                None => {
+                    if let Ok(handle) = client
+                        .create_resource::<ExtWorkspaceHandleV1, _, LeafState>(
+                            &dh,
+                            inst.manager.version(),
+                            ExtWorkspaceHandleData {
+                                workspace_id: snap.id,
+                                manager_id_index: manager_tag,
+                            },
+                        )
+                    {
+                        inst.manager.workspace(&handle);
+                        handle.id(format!("ws-{}", snap.id.to_ffi()));
+                        handle.name(snap.name.clone());
+                        handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
+                        handle.capabilities(WorkspaceCapabilities::Activate);
+                        handle.state(snap.state);
+                        inst.group.workspace_enter(&handle);
+                        inst.workspaces
+                            .insert(snap.id, Some((handle, snap.clone())));
+                        changed = true;
+                    }
                 }
-                if prev.state != snap.state {
-                    handle.state(snap.state);
-                    changed = true;
-                }
-                *prev = snap.clone();
-            } else if let Ok(handle) = client.create_resource::<ExtWorkspaceHandleV1, _, LeafState>(
-                &dh,
-                inst.manager.version(),
-                ExtWorkspaceHandleData {
-                    workspace_id: snap.id,
-                    manager_id_index: manager_tag,
-                },
-            ) {
-                inst.manager.workspace(&handle);
-                handle.id(format!("ws-{}", snap.id.to_ffi()));
-                handle.name(snap.name.clone());
-                handle.coordinates(snap.coordinate.to_ne_bytes().to_vec());
-                handle.capabilities(WorkspaceCapabilities::Activate);
-                handle.state(snap.state);
-                inst.group.workspace_enter(&handle);
-                inst.workspaces.insert(snap.id, (handle, snap.clone()));
-                changed = true;
             }
         }
 
@@ -327,7 +353,7 @@ impl GlobalDispatch<ExtWorkspaceManagerV1, ()> for LeafState {
                 ws_handle.capabilities(WorkspaceCapabilities::Activate);
                 ws_handle.state(snap.state);
                 group.workspace_enter(&ws_handle);
-                workspaces.insert(snap.id, (ws_handle, snap));
+                workspaces.insert(snap.id, Some((ws_handle, snap)));
             }
         }
 
@@ -382,6 +408,18 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for LeafState {
             _ => {}
         }
     }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtWorkspaceManagerV1,
+        _data: &(),
+    ) {
+        state
+            .ext_workspace_state
+            .instances
+            .retain(|inst| &inst.manager != resource);
+    }
 }
 
 impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for LeafState {
@@ -399,6 +437,18 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for LeafState {
             | ext_workspace_group_handle_v1::Request::Destroy => {}
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtWorkspaceGroupHandleV1,
+        _data: &(),
+    ) {
+        state
+            .ext_workspace_state
+            .instances
+            .retain(|inst| &inst.group != resource);
     }
 }
 
@@ -422,18 +472,34 @@ impl Dispatch<ExtWorkspaceHandleV1, ExtWorkspaceHandleData> for LeafState {
                 }
             }
             ext_workspace_handle_v1::Request::Destroy => {
-                if let Some(inst) = state.ext_workspace_state.instances.iter_mut().find(|inst| {
-                    inst.manager.client().as_ref() == Some(client)
-                        && object_id_tag(&inst.manager.id()) == data.manager_id_index
-                }) {
-                    inst.workspaces
-                        .retain(|_, (handle, _)| handle != resource && handle.is_alive());
-                }
+                tombstone_workspace_handle(state, resource);
             }
             ext_workspace_handle_v1::Request::Deactivate
             | ext_workspace_handle_v1::Request::Remove
             | ext_workspace_handle_v1::Request::Assign { .. } => {}
             _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtWorkspaceHandleV1,
+        _data: &ExtWorkspaceHandleData,
+    ) {
+        tombstone_workspace_handle(state, resource);
+    }
+}
+
+fn tombstone_workspace_handle(state: &mut LeafState, resource: &ExtWorkspaceHandleV1) {
+    for inst in &mut state.ext_workspace_state.instances {
+        for entry_opt in inst.workspaces.values_mut() {
+            if entry_opt
+                .as_ref()
+                .is_some_and(|(handle, _)| handle == resource)
+            {
+                *entry_opt = None;
+            }
         }
     }
 }

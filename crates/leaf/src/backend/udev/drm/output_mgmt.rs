@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::mem;
 
 use smithay::backend::drm::DrmNode;
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::Transform;
 use tracing::{info, warn};
 
@@ -76,6 +77,9 @@ impl DrmManager {
     }
 
     fn handle_pending_output_config(&mut self, state: &mut LeafState, req: PendingOutputConfig) {
+        if !req.config.is_alive() {
+            return;
+        }
         if req.serial != state.output_management_state.serial() {
             req.config.cancelled();
             return;

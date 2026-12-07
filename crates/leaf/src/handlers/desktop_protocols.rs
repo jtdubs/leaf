@@ -19,6 +19,21 @@ use tracing::debug;
 use crate::state::LeafState;
 
 const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
+const MAX_LIVE_ACTIVATION_TOKENS: usize = 256;
+
+fn prune_expired_activation_tokens(state: &mut LeafState) {
+    let mut expired_tokens = Vec::new();
+    state.xdg_activation_state.retain_tokens(|tok, data| {
+        let keep = data.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE;
+        if !keep {
+            expired_tokens.push(tok.clone());
+        }
+        keep
+    });
+    for expired in expired_tokens {
+        state.verified_activation_tokens.remove(&expired);
+    }
+}
 
 impl XdgActivationHandler for LeafState {
     fn activation_state(&mut self) -> &mut XdgActivationState {
@@ -26,8 +41,19 @@ impl XdgActivationHandler for LeafState {
     }
 
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        prune_expired_activation_tokens(self);
+
         if self.is_session_locked() {
             debug!("rejecting xdg_activation_v1 token creation while session is locked");
+            return false;
+        }
+
+        let live_count = self.xdg_activation_state.tokens().count();
+        if live_count >= MAX_LIVE_ACTIVATION_TOKENS {
+            debug!(
+                live_count,
+                "rejecting xdg_activation_v1 token creation (live token cap reached)"
+            );
             return false;
         }
 
@@ -98,17 +124,7 @@ impl XdgActivationHandler for LeafState {
         // Consume token so activation tokens are single-use, and prune expired tokens.
         let was_verified = self.verified_activation_tokens.remove(&token);
         self.xdg_activation_state.remove_token(&token);
-        let mut expired_tokens = Vec::new();
-        self.xdg_activation_state.retain_tokens(|tok, data| {
-            let keep = data.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE;
-            if !keep {
-                expired_tokens.push(tok.clone());
-            }
-            keep
-        });
-        for expired in expired_tokens {
-            self.verified_activation_tokens.remove(&expired);
-        }
+        prune_expired_activation_tokens(self);
 
         if token_data.timestamp.elapsed() > MAX_ACTIVATION_TOKEN_AGE {
             debug!("ignoring expired xdg_activation_v1 token");
@@ -182,5 +198,61 @@ impl IdleInhibitHandler for LeafState {
 impl IdleNotifierHandler for LeafState {
     fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
         &mut self.idle_notifier_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use leaf_config::Config;
+
+    use super::*;
+    use crate::HeadlessCompositor;
+
+    #[test]
+    fn token_created_prunes_expired_tokens_and_enforces_live_cap() {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let state = comp.state_mut();
+
+        // Seed an expired token in both `xdg_activation_state` and `verified_activation_tokens`.
+        let expired_data = XdgActivationTokenData {
+            timestamp: Instant::now() - MAX_ACTIVATION_TOKEN_AGE - Duration::from_secs(1),
+            ..XdgActivationTokenData::default()
+        };
+        let (expired_tok, _) = state
+            .xdg_activation_state
+            .create_external_token(expired_data);
+        let expired_tok = expired_tok.clone();
+        state.verified_activation_tokens.insert(expired_tok.clone());
+
+        // Creating a fresh token must prune the expired token from both structures.
+        let fresh_tok = XdgActivationToken::from("fresh-test-token".to_string());
+        assert!(state.token_created(fresh_tok, XdgActivationTokenData::default()));
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&expired_tok)
+                .is_none(),
+            "expired token must be pruned from xdg_activation_state on token_created"
+        );
+        assert!(
+            !state.verified_activation_tokens.contains(&expired_tok),
+            "expired token must be pruned from verified_activation_tokens on token_created"
+        );
+
+        // Fill up to MAX_LIVE_ACTIVATION_TOKENS fresh tokens; the next creation must be rejected.
+        for _ in 0..MAX_LIVE_ACTIVATION_TOKENS {
+            let _ = state.xdg_activation_state.create_external_token(None);
+        }
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_LIVE_ACTIVATION_TOKENS
+        );
+        let overflow_tok = XdgActivationToken::from("overflow-test-token".to_string());
+        assert!(
+            !state.token_created(overflow_tok, XdgActivationTokenData::default()),
+            "token_created must reject new tokens once MAX_LIVE_ACTIVATION_TOKENS is reached"
+        );
     }
 }

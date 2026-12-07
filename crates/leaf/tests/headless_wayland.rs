@@ -9745,3 +9745,241 @@ fn ime_popup_hit_test_routes_to_ime_without_stealing_focus_and_accumulates_subsu
         "clicking IME candidate popup must not steal tiling focus from the editor"
     );
 }
+
+#[test]
+fn ext_workspace_destroy_tombstone_prevents_reannouncement() {
+    use leaf::handlers::ext_workspace;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Map a window on workspace "1", then switch to workspace "2" so both "1" and "2" are active.
+    let mut app = TestClient::connect(&mut comp);
+    let (_s1, _x1, _tl1, _d1, _fs1, _p1, _b1) =
+        app.create_mapped_toplevel(&mut comp, "app.ws1", "WS1");
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+    assert_eq!(bar.data.ext_workspaces.len(), 2);
+
+    // Client destroys the handle for workspace "2" while workspace "2" remains active.
+    let (ws2_key, ws2_handle) = bar
+        .data
+        .ext_workspaces
+        .iter()
+        .find(|(_, (_, name, _, removed))| !removed && name == "2")
+        .map(|(k, (h, _, _, _))| (*k, h.clone()))
+        .expect("workspace 2 handle must exist");
+    ws2_handle.destroy();
+    bar.data.ext_workspaces.remove(&ws2_key);
+    bar.roundtrip(&mut comp);
+
+    let count_after_destroy = bar.data.ext_workspaces.len();
+    assert_eq!(count_after_destroy, 1);
+
+    // Triggering subsequent syncs while workspace "2" stays active must NOT re-announce it.
+    ext_workspace::sync_ext_workspaces(comp.state_mut());
+    bar.roundtrip(&mut comp);
+    assert_eq!(
+        bar.data.ext_workspaces.len(),
+        1,
+        "destroyed ext_workspace handle must stay tombstoned while workspace remains active"
+    );
+
+    // Switching back to workspace "1" removes empty workspace "2" (clearing the tombstone).
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert_eq!(bar.data.ext_workspaces.len(), 1);
+
+    // Re-entering workspace "2" after it left active_ids must announce a fresh handle.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data
+            .ext_workspaces
+            .values()
+            .any(|(_, name, _, removed)| !removed && name == "2"),
+        "workspace 2 should be re-announced once it leaves active_ids and becomes active again"
+    );
+}
+
+#[test]
+fn xdg_shell_fullscreen_noop_scratchpad_and_locked_always_configure() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surf, _xdg, tl, _dec, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.fs", "FS");
+    client.roundtrip(&mut comp);
+    let wid = comp.state().core.derived_focused_window().unwrap();
+
+    // 1. No-op `unset_fullscreen` when not fullscreen must still emit a configure.
+    let before = client.data.toplevel_configures.len();
+    tl.unset_fullscreen();
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.toplevel_configures.len() > before,
+        "no-op unset_fullscreen must still send xdg_surface.configure"
+    );
+
+    // 2. Enter fullscreen, then send no-op `set_fullscreen` -> must still emit a configure.
+    tl.set_fullscreen(None);
+    client.roundtrip(&mut comp);
+    let ws_id = comp.state().core.windows[wid].workspace.unwrap();
+    assert_eq!(comp.state().core.workspaces[ws_id].fullscreen, Some(wid));
+
+    let before = client.data.toplevel_configures.len();
+    tl.set_fullscreen(None);
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.toplevel_configures.len() > before,
+        "no-op set_fullscreen when already fullscreen must still send xdg_surface.configure"
+    );
+
+    // 3. While session-locked, `unset_fullscreen` must NOT mutate fullscreen state and MUST configure.
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    let before = client.data.toplevel_configures.len();
+    tl.unset_fullscreen();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].fullscreen,
+        Some(wid),
+        "unset_fullscreen must be ignored while session is locked"
+    );
+    assert!(
+        client.data.toplevel_configures.len() > before,
+        "locked unset_fullscreen must still send xdg_surface.configure"
+    );
+
+    // Unlock and exit fullscreen.
+    comp.state_mut().session_lock = SessionLockState::Unlocked;
+    tl.unset_fullscreen();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.workspaces[ws_id].fullscreen, None);
+
+    // 4. While session-locked, `set_fullscreen` must NOT mutate fullscreen state and MUST configure.
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    let before = client.data.toplevel_configures.len();
+    tl.set_fullscreen(None);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].fullscreen,
+        None,
+        "set_fullscreen must be ignored while session is locked"
+    );
+    assert!(
+        client.data.toplevel_configures.len() > before,
+        "locked set_fullscreen must still send xdg_surface.configure"
+    );
+
+    // 5. Hidden scratchpad window `set_fullscreen` (returns Err in core) must still configure.
+    comp.state_mut().session_lock = SessionLockState::Unlocked;
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    assert!(comp.state().core.scratchpad.contains(&wid));
+    let before = client.data.toplevel_configures.len();
+    tl.set_fullscreen(None);
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.toplevel_configures.len() > before,
+        "rejected set_fullscreen on hidden scratchpad window must still send xdg_surface.configure"
+    );
+}
+
+#[test]
+fn dispatch_destroyed_cleans_up_protocol_resources_on_client_disconnect() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. Abrupt disconnect of a client holding `ext_workspace_manager_v1` and a pending
+    //    `zwlr_screencopy_frame_v1`.
+    {
+        let mut client = TestClient::connect(&mut comp);
+        client.roundtrip(&mut comp);
+        assert_eq!(comp.state().ext_workspace_state.instance_count(), 1);
+
+        let sc_mgr = client
+            .data
+            .screencopy_manager
+            .clone()
+            .expect("zwlr_screencopy_manager_v1 must be bound");
+        let wl_out = client.data.outputs[0].clone();
+        let frame = sc_mgr.capture_output(0, &wl_out, &client.qh(), ());
+        client.roundtrip(&mut comp);
+        let (_pool, buf) = client.create_shm_buffer(1920, 1080);
+        frame.copy(&buf);
+        client.roundtrip(&mut comp);
+        assert_eq!(comp.state().pending_screencopies.len(), 1);
+        // Drop `client` abruptly without sending Stop / Destroy.
+    }
+    comp.dispatch();
+    assert_eq!(
+        comp.state().ext_workspace_state.instance_count(),
+        0,
+        "ext_workspace_manager_v1 instance must be removed on abrupt client disconnect"
+    );
+    assert!(
+        comp.state().pending_screencopies.is_empty(),
+        "pending_screencopies must be cleaned up on abrupt client disconnect"
+    );
+
+    // 2. Abrupt disconnect of a client holding `zwlr_output_manager_v1`, a queued udev
+    //    `zwlr_output_configuration_v1`, and a `zwlr_output_power_v1` handle.
+    comp.state_mut().udev_backend_active = true;
+    {
+        let stream = comp.connect_client().unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let mut queue = conn.new_event_queue::<OutputMgmtClientData>();
+        let qh = queue.handle();
+        let mut data = OutputMgmtClientData::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+        assert_eq!(comp.state().output_management_state.manager_count(), 1);
+
+        let mgr = data.wlr_output_manager.clone().unwrap();
+        let power_mgr = data.wlr_power_manager.clone().unwrap();
+        let wl_out = data.wl_outputs[0].clone();
+        let _power = power_mgr.get_output_power(&wl_out, &qh, ());
+
+        let head = data.heads.values().next().unwrap().0.clone();
+        let cfg = mgr.create_configuration(data.last_serial.unwrap(), &qh, ());
+        let _cfg_head = cfg.enable_head(&head, &qh, ());
+        cfg.test();
+        pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+        assert_eq!(comp.state().pending_output_configs.len(), 1);
+        assert_eq!(comp.state().output_power_manager_state.control_count(), 1);
+        // Drop connection abruptly without Destroy / Stop.
+    }
+    comp.dispatch();
+    assert_eq!(
+        comp.state().output_management_state.manager_count(),
+        0,
+        "zwlr_output_manager_v1 instance must be removed on abrupt client disconnect"
+    );
+    assert!(
+        comp.state().pending_output_configs.is_empty(),
+        "pending_output_configs must be cleaned up on abrupt client disconnect"
+    );
+    assert_eq!(
+        comp.state().output_power_manager_state.control_count(),
+        0,
+        "zwlr_output_power_v1 controls must be cleaned up on abrupt client disconnect"
+    );
+}

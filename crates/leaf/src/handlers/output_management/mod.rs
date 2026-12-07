@@ -15,7 +15,7 @@ use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zw
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_mode_v1::{
     self, ZwlrOutputModeV1,
 };
-use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::backend::{ClientId, GlobalId};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
@@ -87,6 +87,12 @@ impl OutputManagementState {
     #[must_use]
     pub fn head(&self, name: &str) -> Option<&OutputHeadState> {
         self.heads.get(name)
+    }
+
+    /// Number of currently tracked `zwlr_output_manager_v1` client instances.
+    #[must_use]
+    pub fn manager_count(&self) -> usize {
+        self.managers.len()
     }
 }
 
@@ -164,6 +170,13 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for LeafState {
             }
             _ => {}
         }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &ZwlrOutputManagerV1, _data: &()) {
+        state
+            .output_management_state
+            .managers
+            .retain(|m| m.resource != *resource);
     }
 }
 
