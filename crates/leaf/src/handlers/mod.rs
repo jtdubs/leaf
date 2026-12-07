@@ -22,6 +22,7 @@ pub mod session_lock;
 pub mod shortcuts_inhibit;
 pub mod syncobj;
 pub mod tearing;
+pub mod virtual_input;
 pub mod xdg_shell;
 pub mod xwayland;
 

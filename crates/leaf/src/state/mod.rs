@@ -87,6 +87,8 @@ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
+use smithay::wayland::virtual_pointer::VirtualPointerManagerState;
 use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
 use smithay::wayland::xdg_foreign::XdgForeignState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
@@ -105,6 +107,7 @@ use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::tearing::TearingControlManagerState;
+use crate::handlers::virtual_input::VirtualKeyboardState;
 use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
 use crate::input::gestures::GestureState;
@@ -381,6 +384,8 @@ pub struct LeafState {
     pub xwayland_shell_state: XWaylandShellState,
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
+    pub virtual_keyboard_manager_state: VirtualKeyboardManagerState,
+    pub virtual_pointer_manager_state: VirtualPointerManagerState,
     pub tablet_manager_state: TabletManagerState,
     pub popups: PopupManager,
     /// Active tracked `xdg_popup` surface IDs for O(1) popup short-circuiting.
@@ -440,6 +445,7 @@ pub struct LeafState {
 
     // Input, keybinding modes, pointer & gesture tracking
     pub keybinds: KeybindEngine,
+    pub virtual_keyboard: VirtualKeyboardState,
     pub pointer: PointerState,
     pub gestures: GestureState,
     /// Bounded ring of recent `(client_id, serial)` pairs delivered via pointer button or
@@ -611,6 +617,14 @@ impl LeafState {
             InputMethodManagerState::new::<Self, _>(&display_handle, |client| {
                 !ClientState::is_client_sandboxed(client)
             });
+        let virtual_keyboard_manager_state =
+            VirtualKeyboardManagerState::new::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
+        let virtual_pointer_manager_state =
+            VirtualPointerManagerState::new::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
         let tablet_manager_state = TabletManagerState::new::<Self>(&display_handle);
 
         let (session_lock_ping, ping_source) =
@@ -700,6 +714,8 @@ impl LeafState {
             xwayland_shell_state,
             text_input_manager_state,
             input_method_manager_state,
+            virtual_keyboard_manager_state,
+            virtual_pointer_manager_state,
             tablet_manager_state,
             popups: PopupManager::default(),
             tracked_popups: HashSet::new(),
@@ -735,6 +751,7 @@ impl LeafState {
             output_power_modes: HashMap::new(),
             pending_output_configs: Vec::new(),
             keybinds,
+            virtual_keyboard: VirtualKeyboardState::default(),
             pointer: PointerState::default(),
             gestures: GestureState::default(),
             recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),

@@ -9107,6 +9107,8 @@ fn wp_security_context_v1_sandboxed_client_hides_privileged_globals() {
         "ext_foreign_toplevel_list_v1",
         "ext_workspace_manager_v1",
         "zwp_input_method_manager_v2",
+        "zwp_virtual_keyboard_manager_v1",
+        "zwlr_virtual_pointer_manager_v1",
     ];
     for global in privileged_globals {
         assert!(

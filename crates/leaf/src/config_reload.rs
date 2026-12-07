@@ -175,6 +175,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
             warn!("{msg}");
             return Err(msg);
         }
+        state.virtual_keyboard.on_seat_keymap_reloaded();
         keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
         keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
     }

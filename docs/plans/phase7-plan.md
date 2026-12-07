@@ -88,7 +88,7 @@ This plan decomposes **Phase 7** of [`docs/roadmap.md`](../roadmap.md) into 6 co
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/phase7-gaming-pacing`
 
-- [ ] **Batch 5: Virtual Input (`zwp_virtual_keyboard_v1` & `zwlr_virtual_pointer_v1`)**
+- [x] **Batch 5: Virtual Input (`zwp_virtual_keyboard_v1` & `zwlr_virtual_pointer_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/virtual_input.rs` (new), `crates/leaf/src/handlers/mod.rs`, `crates/leaf/src/state/mod.rs`:
       - Initialize Smithay's `VirtualKeyboardManagerState::new::<LeafState, _>(&display_handle, |client| !ClientState::is_client_sandboxed(client))` and `VirtualPointerManagerState::new::<LeafState, _>(&display_handle, |client| !ClientState::is_client_sandboxed(client))`.

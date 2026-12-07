@@ -7,14 +7,15 @@ use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
 use leaf_ipc::{InputsSnapshot, KeyboardInputSnapshot, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::keyboard::{
-    FilterResult, KeyboardHandle, Keycode, Keysym, Layout, ModifiersState, XkbConfig, keysyms, xkb,
+    FilterResult, KeyboardHandle, KeyboardSource, Keycode, Keysym, Layout, ModifiersState,
+    XkbConfig, keysyms, xkb,
 };
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::input_method::InputMethodSeat;
 use tracing::{debug, warn};
 
-use crate::handlers::shortcuts_inhibit;
+use crate::handlers::{shortcuts_inhibit, virtual_input};
 use crate::input;
 use crate::state::LeafState;
 
@@ -434,9 +435,22 @@ pub fn modifier_for_keysym(sym: Keysym) -> Option<Modifier> {
 
 /// Process a key press/release by raw [`Keycode`] through the seat keyboard and keybind engine.
 ///
-/// Used by both live backends (`winit`, future `libinput`) and headless synthetic input tests.
+/// Used by both live backends (`winit`, `libinput`) and headless synthetic input tests.
 pub fn handle_key_event(
     state: &mut LeafState,
+    keycode: Keycode,
+    key_state: KeyState,
+    time: InputTime,
+) {
+    virtual_input::restore_seat_keymap_if_virtual(state);
+    handle_key_event_from_source(state, KeyboardSource::MAIN, keycode, key_state, time);
+}
+
+/// Process a key press/release attributed to a specific [`KeyboardSource`] (physical seat or
+/// auxiliary virtual keyboard) through the seat keyboard and keybind engine.
+pub fn handle_key_event_from_source(
+    state: &mut LeafState,
+    source: KeyboardSource,
     keycode: Keycode,
     key_state: KeyState,
     time: InputTime,
@@ -458,7 +472,8 @@ pub fn handle_key_event(
     let serial = SERIAL_COUNTER.next_serial();
     let mut quasi_transition: Option<KeybindDecision> = None;
 
-    let decision = keyboard.input::<KeybindDecision, _>(
+    let decision = keyboard.input_from_source::<KeybindDecision, _>(
+        source,
         state,
         keycode,
         key_state,
