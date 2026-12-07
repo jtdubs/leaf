@@ -5,7 +5,7 @@
 - **Fast iteration & high testability**: Keep all window-management state and geometry computation pure, deterministic, and independent of Wayland/Smithay.
 - **Strict crate boundaries & lightweight CLI**: Ship `leaf` (the Smithay compositor) alongside a tiny zero-Smithay `leafctl` binary (IPC + `validate`) so CLI calls and CI config validation never link EGL/DRM/libinput.
 - **Daily-driver pragmatism**: Target real hardware from day one (NVIDIA RTX 4070 Ti desktop + HiDPI fractional-scale laptop), keeping visuals minimal (solid borders, gaps, preselection overlays; no rounded corners/blur in initial milestones).
-- **Future-proofed for XWayland**: Abstract window identity and metadata in the core so XWayland plugs in cleanly in a later phase.
+- **Integrated XWayland**: Abstract window identity and metadata in `leaf-core` so native `xdg-shell` and `xwayland_shell_v1` windows share one unified tiling, rule, and focus pipeline.
 
 ---
 
@@ -15,7 +15,7 @@
 leaf/
 ├── Cargo.toml                 # Workspace root + pinned Smithay git rev
 ├── crates/
-│   ├── leaf-core/             # Pure BSP tree, workspaces, monitors, focus, rules, layout
+│   ├── leaf-core/             # Pure canonical N-ary tiling tree, workspaces, monitors, focus, rules, layout
 │   ├── leaf-ipc/              # Wire protocol types (NDJSON), ShellAction wrapper over CoreAction
 │   ├── leaf-config/           # KDL config AST, parser, validator, default config
 │   ├── leafctl/               # Tiny zero-Smithay CLI binary (IPC client + `validate`)
@@ -33,7 +33,7 @@ leafctl        (depends on leaf-ipc, leaf-config, clap; zero Smithay)
 leaf           (depends on leaf-core, leaf-ipc, leaf-config, smithay, calloop, clap)
 ```
 
-Letting `leaf-ipc` and `leaf-config` depend on pure `leaf-core` avoids duplicating core domain types (`CoreAction`, `WindowRule`, `WindowMeta`, `Direction`, `LayoutMode`, `Rect`). `leaf-ipc` defines `ShellAction` wrapping `Core(CoreAction)` alongside shell-level actions (`Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `OutputEnable`, `OutputDisable`).
+Letting `leaf-ipc` and `leaf-config` depend on pure `leaf-core` avoids duplicating core domain types (`CoreAction`, `WindowRule`, `WindowMeta`, `Direction`, `LayoutMode`, `Rect`). `leaf-ipc` defines `ShellAction` wrapping `Core(CoreAction)` alongside shell-level actions (`Spawn`, `ReloadConfig`, `Exit`, `EnterMode`, `LatchNormal`, `StepBackMode`, `OutputEnable`, `OutputDisable`).
 
 ---
 
@@ -133,27 +133,35 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
 - **Desktop Ecosystem (Phase 3)**:
   - `zwlr_layer_shell_v1` (`waybar`, `mako`, `wob`, `tofi`, `swaybg`)
   - `ext_session_lock_manager_v1` (`swaylock`) + `allow-when-locked=true` bindings
+  - `ext_workspace_manager_v1` (native `waybar` workspace bar without scripts)
   - `zxdg_output_manager_v1` (logical output geometry for `slurp`/`grim` under fractional scaling)
+  - `zwlr_output_manager_v1` & `zwlr_output_power_manager_v1` (`kanshi`, `wlr-randr`, DPMS power toggles)
   - `zwlr_screencopy_manager_v1` (for `grim`/`slurp`/`farge` and `xdg-desktop-portal-wlr` screencasting)
   - `zwlr_data_control_manager_v1` (`wl-copy`/`wl-paste` clipboard persistence)
   - `zwp_primary_selection_device_manager_v1`, `xdg_activation_v1`, `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1`
-  - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for `hyprpolkitagent` and portals.
+  - `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1` (pointer lock/confine and relative motion for games/3D apps)
+  - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for `hyprpolkitagent` and portals.
+- **XWayland (Phase 4)**: `xwayland_shell_v1` (Smithay `XWayland` + `X11Wm` surface adapter).
 
 ---
 
-## 6. XWayland Extension Point (Deferred)
+## 6. XWayland Integration
 
-XWayland is deferred past the initial native-Wayland daily-driver milestone, but the core is designed so it slots in cleanly later:
+XWayland is integrated as a clean surface adapter alongside native `xdg-shell` using Smithay's `XWayland`, `XWaylandShellState` (`xwayland_shell_v1`), and `X11Wm`:
 - `leaf-core` identifies every managed window by an opaque `WindowId` and stores normalized `WindowMeta`:
   - `app_id: Option<String>` (Wayland `app_id` or X11 `WM_CLASS` class)
+  - `class: Option<String>` (X11 `WM_CLASS` class)
   - `instance: Option<String>` (X11 `WM_CLASS` instance)
   - `title: Option<String>`
   - `role: Option<String>` (X11 `WM_WINDOW_ROLE`)
-  - `window_type: WindowType` (`Normal`, `Dialog`, `Utility`, `Popup`, ...) — for native Wayland, the shell synthesizes `WindowType::Dialog` when `xdg_toplevel.parent().is_some()` or when `min_size == max_size` (and non-zero).
+  - `window_type: WindowType` (`Normal`, `Dialog`, `Utility`, `Popup`, `Splash`, `Toolbar`) — for native Wayland, the shell synthesizes `WindowType::Dialog` when `xdg_toplevel.parent().is_some()` or when `min_size == max_size` (and non-zero); for X11, mapped directly from `_NET_WM_WINDOW_TYPE`.
   - `transient_for: Option<WindowId>`
   - `is_xwayland: bool`
-- Override-redirect X11 windows bypass `leaf-core` tiling and are rendered as unmanaged popups by the Smithay shell.
-- Managed X11 windows emit the exact same lifecycle events into `leaf-core`.
+- **Logical scale 1.0**: X11 clients operate in `leaf`'s logical coordinate space (`client_scale = 1.0`), ensuring consistent geometry across integer and fractionally scaled monitors.
+- **Override-redirect tracking**: Override-redirect X11 windows (menus, tooltips, dropdowns) bypass `leaf-core` tiling, are tracked separately in `LeafState`, and are rendered monitor-culled above managed windows.
+- **Selection sync**: Clipboard and primary selection synchronize bidirectionally between Wayland and X11 via `XwmHandler` (gated on `!is_session_locked()`).
+- **Crash-respawn policy**: `XWaylandStatus` (`Stopped | Starting | Running | RespawnScheduled`) manages clean teardown of orphaned X11 windows on unexpected `Xwayland` exit and schedules delayed respawn with a bounded consecutive-crash cap (`MAX_XWAYLAND_RESPAWN_ATTEMPTS`).
+- Managed X11 windows emit the exact same lifecycle events (`on_window_pending`, `WindowActivated`, `WindowClosed`, interactive move/resize) into `leaf-core`.
 
 ---
 

@@ -6,13 +6,14 @@ Guidance for coding agents and contributors working on `leaf`.
 
 `leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (binary space partitioning, preselection, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC CLI (`leafctl`).
 
-The initial goal is to replace `sway` as a reliable daily driver on both a desktop (NVIDIA RTX 4070 Ti, 4K outputs) and a HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), before expanding to broader hardware and XWayland support.
+The primary target is a reliable daily driver replacing `sway` on both a desktop (NVIDIA RTX 4070 Ti, 4K outputs) and a HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), with full native Wayland and XWayland support.
 
 ## Essential References
 
 - **Documentation Map**: [docs/README.md](docs/README.md) — Documentation layout and lifecycle.
-- **System Architecture**: [docs/architecture.md](docs/architecture.md) — Crate boundaries, async Wayland boundary, rendering, NVIDIA/HiDPI, XWayland extension point.
-- **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, BSP tree, preselection, receptacles, monocle, floating, and core invariants.
+- **System Architecture**: [docs/architecture.md](docs/architecture.md) — Crate boundaries, async Wayland boundary, rendering, NVIDIA/HiDPI, and XWayland integration.
+- **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, canonical alternating N-ary tree, preselection, receptacles, monocle, floating, and core invariants.
+- **Interaction Model**: [docs/interaction-model.md](docs/interaction-model.md) — Quasi-mode, latched Layout/Visual/Resize modes, persistent Mark, receptacles, sticky-depth navigation, and unified mouse gestures.
 - **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
 - **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.

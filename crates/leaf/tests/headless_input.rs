@@ -1,13 +1,12 @@
-//! Headless synthetic keyboard & pointer input integration tests for Phase 1 Batch 3.
+//! Headless synthetic keyboard, pointer, switch, and quasi-mode input integration tests.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::fd::AsFd;
+mod common;
+
+use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use std::{env, process, thread};
 
+use common::{create_shm_buffer, poll_until, roundtrip_client, unique_temp_path};
 use leaf::HeadlessCompositor;
 use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
@@ -33,7 +32,7 @@ use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
@@ -57,8 +56,6 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
-
-static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // XKB keycodes (evdev + 8) for standard US QWERTY layout.
 const KEY_ESC: u32 = 1 + 8;
@@ -397,43 +394,12 @@ impl TestClient {
     }
 
     fn roundtrip(&mut self, comp: &mut HeadlessCompositor) {
-        for _ in 0..4 {
-            let _ = self.conn.flush();
-            comp.dispatch();
-            let _ = self.queue.dispatch_pending(&mut self.data);
-            if let Some(guard) = self.conn.prepare_read() {
-                let _ = guard.read();
-            }
-            let _ = self.queue.dispatch_pending(&mut self.data);
-        }
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, comp, 4);
     }
 
     fn create_shm_buffer(&self, width: i32, height: i32) -> (WlShmPool, WlBuffer) {
         let shm = self.data.shm.as_ref().expect("wl_shm not bound");
-        let stride = width * 4;
-        let size = (stride * height) as usize;
-        let id = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("leaf-input-shm-{}-{id}", process::id()));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .expect("open temp shm file");
-        file.write_all(&vec![0xFFu8; size]).expect("write shm data");
-        let _ = fs::remove_file(&path);
-        let pool = shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width,
-            height,
-            stride,
-            wl_shm::Format::Argb8888,
-            &self.qh,
-            (),
-        );
-        (pool, buffer)
+        create_shm_buffer(shm, &self.qh, width, height)
     }
 
     fn spawn_mapped_window(
@@ -815,8 +781,10 @@ fn nested_mod_alt_remapping_and_shell_actions() {
         Some(&true)
     );
 
-    let probe_path = env::temp_dir().join(format!("leaf-spawn-probe-{}.txt", process::id()));
+    let probe_path = unique_temp_path("spawn-probe", "txt");
+    let probe_tmp = unique_temp_path("spawn-probe", "tmp");
     let _ = fs::remove_file(&probe_path);
+    let _ = fs::remove_file(&probe_tmp);
     dispatch_shell_action(
         comp.state_mut(),
         ShellAction::Spawn {
@@ -824,23 +792,21 @@ fn nested_mod_alt_remapping_and_shell_actions() {
                 "sh".into(),
                 "-c".into(),
                 format!(
-                    "printf '%s|%s' \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" > '{}'",
+                    "printf '%s|%s' \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" > '{}' && mv '{}' '{}'",
+                    probe_tmp.display(),
+                    probe_tmp.display(),
                     probe_path.display()
                 ),
             ],
         },
     )
     .unwrap();
-    for _ in 0..40 {
-        if probe_path.exists()
-            && fs::read_to_string(&probe_path)
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            probe_path.exists()
+        }),
+        "timed out waiting for spawned process to atomically write env probe"
+    );
     let contents = fs::read_to_string(&probe_path).expect("spawned process should write env");
     let _ = fs::remove_file(&probe_path);
     assert_eq!(contents, "wayland-leaf-test|/tmp/leaf-test.sock");

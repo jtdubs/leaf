@@ -164,7 +164,7 @@ When a tiled leaf `A` (window or receptacle) is removed:
 
 | Command | `Leaf(Window)` | `Leaf(Receptacle)` | Internal `Split` | `TiledSlice` | `Floating(Window)` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `focus <dir>` | Nearest leaf in `<dir>` (tie-break by `focus_history`) | Nearest leaf in `<dir>` | Nearest leaf *outside* subtree from `Split` rect | Nearest leaf *outside* slice from slice rect | No-op (use `focus-layer-toggle`) |
+| `focus <dir>` | Nearest leaf in `<dir>` (tie-break by `focus_history`) | Nearest leaf in `<dir>` | Nearest leaf *outside* subtree from `Split` rect | Nearest leaf *outside* slice from slice rect | Nearest floating neighbor in `<dir>` (use `focus-layer-toggle` to switch layers) |
 | `focus parent` | Select parent `Split` | Select parent `Split` | Select parent `Split` (no-op at `root`) | Select `parent` `Split` | No-op |
 | `focus child` | No-op | No-op | Step down toward MRU `focus_history` descendant (else `children[0]`) | Narrow to MRU `focus_history` child in slice (else `children[start]`) | No-op |
 | `select-extend <dir>` | Extend along parent's axis to include adjacent sibling (creating a `TiledSlice` or full `parent`) | Same as `Leaf(Window)` | Extend along grandparent's axis (if any) | Grow `start..end` by 1 in `<dir>` along `parent.axis` (canonicalizing to `TiledNode(parent)` when full) | No-op |
@@ -236,10 +236,10 @@ Rules are evaluated **once** at initial window placement (on `xdg_toplevel` init
 1. **Canonical N-ary tree validity**: Every `NodeId` reachable from a workspace `root` exists in `nodes`, has a consistent `parent` pointer, forms an acyclic tree, and no unreachable orphan nodes remain in `nodes`. Every `Split` has `children.len() >= 2`, strictly alternating `axis` (no child `Split` has `child.axis == parent.axis`), and all `weight` values finite and `> 0.0`.
 2. **Window exclusivity**: Every `WindowId` in `windows` appears in *exactly one* place (either one tiled leaf or one workspace's `floating` list), never both and never in two workspaces.
 3. **Exact partition**: In `Tiled` mode with zero gaps, the union of all leaf rects (windows + receptacles) equals `monitor.workarea` with zero overlap, and every emitted configure rect has `width >= 1 && height >= 1`.
-4. **Viewport bijection**: No two active monitors reference the same `WorkspaceId`.
+4. **Viewport & workspace-order bijection**: No two active monitors reference the same `WorkspaceId`; `workspace_order` is a bijection with `workspaces.keys()`; every `WorkspaceId` in `last_workspace_by_output` exists in `workspaces`.
 5. **Referential workspace integrity**: For every workspace `ws`:
    - `ws.focused_target`: `TiledNode(nid)` is reachable from `ws.root`; `TiledSlice { parent, start, end }` references a reachable `Split` with `start < end`, `end <= parent.children.len()`, and `2 <= end - start < parent.children.len()`; `Floating(wid)` is in `ws.floating`; `Some` iff `ws.root.is_some() || !ws.floating.is_empty()`.
    - `ws.preselect`: if `Some((target, _))`, `target` is a valid reachable `NodeId` or canonical `TiledSlice` in `ws.root`.
    - `ws.fullscreen`: if `Some(wid)`, `wid` belongs to `ws` (tiled or floating).
-   - `ws.focus_history`: deduplicated, and every `wid` belongs to `ws`.
+   - `ws.focus_history`: deduplicated, every `wid` belongs to `ws`, and every entry has `WindowLifecycle::Active`.
 6. **Monitor focus**: `focused_monitor` is `Some` iff `monitors` is non-empty.

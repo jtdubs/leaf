@@ -571,3 +571,233 @@ fn layout_save_and_restore_via_file_and_stdin() {
         } if w == "2"
     ));
 }
+
+#[test]
+fn workspace_monitor_and_exit_subcommands() {
+    let dir = temp_dir("ws-mon-exit");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 7);
+
+    for args in [
+        &["workspace", "focus", "2"][..],
+        &["workspace", "send-window", "3"][..],
+        &["workspace", "layout", "monocle"][..],
+        &["workspace", "layout", "toggle"][..],
+        &["monitor", "focus", "next"][..],
+        &["monitor", "focus", "DP-1"][..],
+        &["exit"][..],
+    ] {
+        let out = run_leafctl_with_socket(&socket, args);
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 7);
+    assert!(matches!(
+        reqs[0],
+        Request::Action(ShellAction::Core(CoreAction::FocusWorkspace { ref name })) if name == "2"
+    ));
+    assert!(matches!(
+        reqs[1],
+        Request::Action(ShellAction::Core(CoreAction::MoveToWorkspace { ref name, .. })) if name == "3"
+    ));
+    assert!(matches!(
+        reqs[2],
+        Request::Action(ShellAction::Core(CoreAction::SetLayout {
+            selection: leaf_core::LayoutSelection::Monocle
+        }))
+    ));
+    assert!(matches!(
+        reqs[3],
+        Request::Action(ShellAction::Core(CoreAction::SetLayout {
+            selection: leaf_core::LayoutSelection::Toggle
+        }))
+    ));
+    assert!(matches!(
+        reqs[4],
+        Request::Action(ShellAction::Core(CoreAction::FocusMonitor {
+            target: leaf_core::MonitorTarget::Next
+        }))
+    ));
+    assert!(matches!(
+        reqs[5],
+        Request::Action(ShellAction::Core(CoreAction::FocusMonitor {
+            target: leaf_core::MonitorTarget::Name(ref n)
+        })) if n == "DP-1"
+    ));
+    assert_eq!(reqs[6], Request::Action(ShellAction::Exit));
+}
+
+#[test]
+fn subscribe_all_streams_all_event_kinds_human_and_json() {
+    let dir = temp_dir("subscribe-all");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let state = populated_state();
+    let mon_id = state.focused_monitor.unwrap();
+    let ws_id = state.monitors[mon_id].active_workspace;
+    let win_id = state.derived_focused_window().unwrap();
+
+    let listener = UnixListener::bind(&socket).expect("bind mock subscribe socket");
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept subscriber");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read subscribe req");
+            let req: Request = decode_line(&line).expect("decode subscribe req");
+            assert_eq!(
+                req,
+                Request::Subscribe(vec![
+                    EventKind::Monitor,
+                    EventKind::Workspace,
+                    EventKind::Focus,
+                    EventKind::Window,
+                    EventKind::Mode,
+                ])
+            );
+
+            stream
+                .write_all(encode_line(&Response::ok_empty()).unwrap().as_bytes())
+                .unwrap();
+            for ev in [
+                IpcEvent::MonitorChanged { monitor_id: mon_id },
+                IpcEvent::WorkspaceChanged {
+                    workspace_id: ws_id,
+                },
+                IpcEvent::FocusChanged {
+                    monitor_id: Some(mon_id),
+                    workspace_id: Some(ws_id),
+                    window_id: Some(win_id),
+                },
+                IpcEvent::WindowChanged { window_id: win_id },
+                IpcEvent::ModeChanged {
+                    mode: "resize".to_string(),
+                },
+            ] {
+                stream
+                    .write_all(encode_line(&ev).unwrap().as_bytes())
+                    .unwrap();
+            }
+            stream.flush().unwrap();
+        }
+    });
+
+    let human = run_leafctl_with_socket(&socket, &["subscribe", "all"]);
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("monitor_changed"));
+    assert!(text.contains("workspace_changed"));
+    assert!(text.contains("focus_changed"));
+    assert!(text.contains("window_changed"));
+    assert!(text.contains("mode_changed mode=resize"));
+
+    let json = run_leafctl_with_socket(&socket, &["subscribe", "all", "--json"]);
+    assert!(json.status.success());
+    let json_lines: Vec<&str> = str::from_utf8(&json.stdout).unwrap().lines().collect();
+    assert_eq!(json_lines.len(), 5);
+    assert!(json_lines[4].contains("\"mode_changed\""));
+
+    server.join().expect("subscribe mock server finished");
+}
+
+#[test]
+fn format_edge_cases_empty_and_rich_states() {
+    let dir = temp_dir("format-edges");
+    let _guard = TempDirGuard(dir.clone());
+    let empty_socket = dir.join("empty.sock");
+
+    // 1. Empty state (no monitors, default hidden workspace, no windows, no rules).
+    let empty_state = State::new(CoreConfig::default());
+    let (_rec, handle) = spawn_mock_state_server(&empty_socket, empty_state, 6);
+
+    let out = run_leafctl_with_socket(&empty_socket, &["query", "monitors"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No monitors connected."));
+
+    let out = run_leafctl_with_socket(&empty_socket, &["query", "workspaces"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("monitor=hidden"));
+
+    let out = run_leafctl_with_socket(&empty_socket, &["query", "tree", "--workspace", "1"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(empty)"));
+
+    let out = run_leafctl_with_socket(&empty_socket, &["query", "windows"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No windows."));
+
+    let out = run_leafctl_with_socket(&empty_socket, &["query", "focused"]);
+    assert!(out.status.success());
+    let focused_empty = String::from_utf8_lossy(&out.stdout);
+    assert!(focused_empty.contains("monitor:   none"));
+
+    let out = run_leafctl_with_socket(&empty_socket, &["rule", "list"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(none)"));
+    handle.join().expect("empty mock server finished");
+
+    // 2. Rich state: receptacles, preselect, floating layer, mark, depth, resize, visual.
+    let rich_socket = dir.join("rich.sock");
+    let mut state = populated_state();
+    state
+        .apply(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: Some(0.35),
+            target: None,
+        })
+        .unwrap();
+    state.apply(CoreAction::ToggleMark).unwrap();
+    state.apply(CoreAction::ResizeAutoEdge).unwrap();
+    state.apply(CoreAction::VisualStart).unwrap();
+
+    let (_rec, handle) = spawn_mock_state_server(&rich_socket, state, 5);
+
+    let tree_out = run_leafctl_with_socket(&rich_socket, &["query", "tree"]);
+    assert!(tree_out.status.success());
+    let tree_str = String::from_utf8_lossy(&tree_out.stdout);
+    assert!(tree_str.contains("Receptacle"), "tree: {tree_str}");
+    assert!(tree_str.contains("preselect"), "tree: {tree_str}");
+    assert!(tree_str.contains("Floating:"), "tree: {tree_str}");
+
+    let focused_out = run_leafctl_with_socket(&rich_socket, &["query", "focused"]);
+    assert!(focused_out.status.success());
+    let focused_str = String::from_utf8_lossy(&focused_out.stdout);
+    assert!(focused_str.contains("mark:"), "focused: {focused_str}");
+    assert!(focused_str.contains("resize:"), "focused: {focused_str}");
+    assert!(focused_str.contains("visual:"), "focused: {focused_str}");
+
+    let up_out = run_leafctl_with_socket(&rich_socket, &["node", "focus", "parent"]);
+    assert!(up_out.status.success());
+    let focused_parent = run_leafctl_with_socket(&rich_socket, &["query", "focused"]);
+    assert!(focused_parent.status.success());
+    let focused_parent_str = String::from_utf8_lossy(&focused_parent.stdout);
+    assert!(
+        focused_parent_str.contains("depth:"),
+        "focused_parent: {focused_parent_str}"
+    );
+
+    let win_out = run_leafctl_with_socket(&rich_socket, &["query", "windows"]);
+    assert!(win_out.status.success());
+    let win_str = String::from_utf8_lossy(&win_out.stdout);
+    assert!(win_str.contains("[floating]"), "windows: {win_str}");
+    assert!(win_str.contains("[tiled]"), "windows: {win_str}");
+
+    handle.join().expect("rich mock server finished");
+}

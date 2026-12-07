@@ -1,0 +1,619 @@
+//! Comprehensive positive and negative parsing + semantic validation tests for `leaf-config`.
+
+use std::path::Path;
+
+use leaf_config::{
+    Color, Config, ConfigError, KeyChord, Keybind, ModeConfig, Modifier, OutputTransform, VrrMode,
+    load_from_path, parse_and_validate, validate_config_standalone,
+};
+use leaf_core::{
+    AutomaticScheme, CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection,
+    MonitorTarget, Point, RotationAngle, Size, SwapTarget, WindowType,
+};
+use leaf_ipc::ShellAction;
+
+fn expect_validation_errors(kdl: &str) -> Vec<String> {
+    match parse_and_validate("test.kdl", kdl) {
+        Err(ConfigError::Validation { errors, .. }) => {
+            errors.into_iter().map(|d| d.message).collect()
+        }
+        Err(other) => panic!("expected ConfigError::Validation, got {other:?}"),
+        Ok(cfg) => panic!("expected validation error, but config parsed ok: {cfg:?}"),
+    }
+}
+
+#[test]
+fn parses_all_top_level_blocks_and_options() {
+    let kdl = r##"
+        general {
+            focus-follows-mouse #false
+            floating-modifier "Alt"
+            quasi-modifier "Super"
+            quasi-mode "layout"
+            automatic-scheme "spiral"
+            smart-borders #true
+            smart-gaps #true
+            inner-gap 12
+            outer-gap 6
+            background "#102030"
+            default-floating-size width=900 height=600
+        }
+
+        theme {
+            border-width 3
+            focused-border "#ff0000"
+            focused-inactive-border "#00ff0080"
+            unfocused-border "#0000ff"
+            preselect-color "#11223344"
+            mark-border "#445566"
+            resize-edge-color "#778899"
+            mode-layout-border "#aabbcc"
+            mode-visual-border "#ddeeff"
+            mode-resize-border "#123456"
+            mode-unfocused-border "#654321"
+        }
+
+        cursor {
+            theme "Adwaita"
+            size 32
+        }
+
+        input {
+            keyboard {
+                xkb-layout "us,de"
+                xkb-variant "altgr-intl,"
+                xkb-model "pc105"
+                xkb-options "ctrl:nocaps"
+                numlock #true
+                repeat-delay 250
+                repeat-rate 45
+            }
+            touchpad {
+                tap #true
+                dwt #false
+                natural-scroll #true
+                accel-speed 0.35
+                middle-emulation #true
+            }
+        }
+
+        output "DP-1" {
+            mode "3840x2160@144"
+            position x=0 y=0
+            scale 1.5
+            enabled #true
+            transform "90"
+            vrr "on-demand"
+        }
+
+        output "eDP-1" {
+            mode "2256x1504"
+            position x=2560 y=0
+            scale 1.75
+            enabled #false
+            transform "flipped-270"
+            vrr "on"
+        }
+
+        workspace "1" output="DP-1"
+        workspace "2"
+
+        spawn-at-startup "waybar" "--config" "/tmp/bar"
+
+        switches {
+            lid-close { output-disable "eDP-1"; }
+            lid-open { output-enable "eDP-1"; }
+        }
+
+        window-rule {
+            match app-id="^firefox$" title="Picture-in-Picture" class="Firefox" instance="Navigator" role="browser" window-type="dialog" is-xwayland=#false
+            floating #true
+            fullscreen #false
+            focus #false
+            workspace "2"
+            size width=640 height=360
+        }
+
+        mode "layout" one-shot=#true {
+            h { focus-direction "west"; }
+            Escape { latch-normal; }
+        }
+
+        binds {
+            Mod4+Return allow-when-locked=#true { spawn "foot" "-e" "fish"; }
+        }
+    "##;
+
+    let cfg = parse_and_validate("full.kdl", kdl).expect("full config should parse");
+
+    assert!(!cfg.general.focus_follows_mouse);
+    assert_eq!(cfg.general.floating_modifier, Modifier::Alt);
+    assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
+    assert_eq!(cfg.general.quasi_mode, "layout");
+    assert_eq!(cfg.general.automatic_scheme, AutomaticScheme::Spiral);
+    assert!(cfg.general.smart_borders);
+    assert!(cfg.general.smart_gaps);
+    assert_eq!(cfg.general.inner_gap, 12);
+    assert_eq!(cfg.general.outer_gap, 6);
+    assert_eq!(cfg.general.background, Color::parse_hex("#102030").unwrap());
+    assert_eq!(cfg.general.default_floating_size, Size::new(900, 600));
+
+    assert_eq!(cfg.theme.border_width, 3);
+    assert_eq!(
+        cfg.theme.focused_border,
+        Color::parse_hex("#ff0000").unwrap()
+    );
+    assert_eq!(
+        cfg.theme.focused_inactive_border,
+        Color::parse_hex("#00ff0080").unwrap()
+    );
+    assert_eq!(
+        cfg.theme.mode_unfocused_border,
+        Color::parse_hex("#654321").unwrap()
+    );
+
+    assert_eq!(cfg.cursor.theme.as_deref(), Some("Adwaita"));
+    assert_eq!(cfg.cursor.size, Some(32));
+
+    assert_eq!(cfg.input.keyboard.xkb_layout.as_deref(), Some("us,de"));
+    assert_eq!(
+        cfg.input.keyboard.xkb_variant.as_deref(),
+        Some("altgr-intl,")
+    );
+    assert_eq!(cfg.input.keyboard.xkb_model.as_deref(), Some("pc105"));
+    assert_eq!(
+        cfg.input.keyboard.xkb_options.as_deref(),
+        Some("ctrl:nocaps")
+    );
+    assert!(cfg.input.keyboard.numlock);
+    assert_eq!(cfg.input.keyboard.repeat_delay, 250);
+    assert_eq!(cfg.input.keyboard.repeat_rate, 45);
+    assert!(cfg.input.touchpad.tap);
+    assert!(!cfg.input.touchpad.dwt);
+    assert!(cfg.input.touchpad.natural_scroll);
+    assert_eq!(cfg.input.touchpad.accel_speed, Some(0.35));
+    assert!(cfg.input.touchpad.middle_emulation);
+
+    assert_eq!(cfg.outputs.len(), 2);
+    assert_eq!(cfg.outputs[0].name, "DP-1");
+    assert_eq!(cfg.outputs[0].position, Some(Point::new(0, 0)));
+    assert_eq!(cfg.outputs[0].scale, Some(1.5));
+    assert!(cfg.outputs[0].enabled);
+    assert_eq!(cfg.outputs[0].transform, OutputTransform::Rot90);
+    assert_eq!(cfg.outputs[0].vrr, VrrMode::OnDemand);
+    assert!(!cfg.outputs[1].enabled);
+    assert_eq!(cfg.outputs[1].transform, OutputTransform::Flipped270);
+    assert_eq!(cfg.outputs[1].vrr, VrrMode::On);
+
+    assert_eq!(cfg.workspaces.len(), 2);
+    assert_eq!(cfg.workspaces[0].output.as_deref(), Some("DP-1"));
+    assert_eq!(cfg.workspaces[1].output, None);
+    assert_eq!(
+        cfg.spawn_at_startup,
+        vec![vec![
+            "waybar".to_string(),
+            "--config".to_string(),
+            "/tmp/bar".to_string()
+        ]]
+    );
+    assert_eq!(
+        cfg.switches.lid_close,
+        Some(ShellAction::OutputDisable {
+            name: "eDP-1".to_string()
+        })
+    );
+    assert_eq!(
+        cfg.switches.lid_open,
+        Some(ShellAction::OutputEnable {
+            name: "eDP-1".to_string()
+        })
+    );
+
+    assert_eq!(cfg.window_rules.len(), 1);
+    let rule = &cfg.window_rules[0];
+    assert_eq!(rule.matcher.app_id.as_deref(), Some("^firefox$"));
+    assert_eq!(rule.matcher.title.as_deref(), Some("Picture-in-Picture"));
+    assert_eq!(rule.matcher.class.as_deref(), Some("Firefox"));
+    assert_eq!(rule.matcher.instance.as_deref(), Some("Navigator"));
+    assert_eq!(rule.matcher.role.as_deref(), Some("browser"));
+    assert_eq!(rule.matcher.window_type, Some(WindowType::Dialog));
+    assert_eq!(rule.matcher.is_xwayland, Some(false));
+    assert_eq!(rule.action.floating, Some(true));
+    assert_eq!(rule.action.fullscreen, Some(false));
+    assert_eq!(rule.action.focus, Some(false));
+    assert_eq!(rule.action.workspace.as_deref(), Some("2"));
+    assert_eq!(rule.action.size, Some(Size::new(640, 360)));
+
+    assert!(cfg.modes["layout"].one_shot);
+    assert!(cfg.modes["default"].binds[0].allow_when_locked);
+}
+
+#[test]
+fn parses_all_shell_action_bind_syntaxes() {
+    let kdl = r##"
+        general {
+            quasi-modifier "none"
+            automatic-scheme "longest-side"
+        }
+
+        mode "resize" {
+            Escape { enter-mode "default"; }
+        }
+
+        binds {
+            Mod4+a { close-window; }
+            Mod4+b { toggle-fullscreen; }
+            Mod4+c { toggle-monocle; }
+            Mod4+d { toggle-floating; }
+            Mod4+e { focus-layer-toggle; }
+            Mod4+f { reload-config; }
+            Mod4+g { exit; }
+            Mod4+h { focus-parent; }
+            Mod4+i { focus-child; }
+            Mod4+j { select-shrink; }
+            Mod4+k { preselect-cancel; }
+            Mod4+l { insert-receptacle; }
+            Mod4+m { kill-receptacles; }
+            Mod4+n { balance; }
+            Mod4+o { equalize; }
+            Mod4+p { toggle-mark; }
+            Mod4+q { clear-mark; }
+            Mod4+r { swap-mark; }
+            Mod4+s { move-mark; }
+            Mod4+t { collapse-to-leaf; }
+            Mod4+u { focus-mru; }
+            Mod4+v { visual-start; }
+            Mod4+w { visual-exit; }
+            Mod4+x { resize-auto-edge; }
+            Mod4+y { resize-exit; }
+            Mod4+z { latch-normal; }
+            Mod4+1 { step-back-mode; }
+            Mod4+2 { set-layout "monocle"; }
+            Mod4+3 { set-layout "tiled"; }
+            Mod4+4 { set-layout "toggle"; }
+            Mod4+5 { enter-mode "resize"; }
+            Mod4+6 { output-enable "DP-1"; }
+            Mod4+7 { output-disable "DP-1"; }
+            Mod4+8 { focus-direction "north"; }
+            Mod4+9 { focus "next"; }
+            Mod4+0 { select-extend "east"; }
+            Mod4+Shift+a { preselect "south" ratio=0.4; }
+            Mod4+Shift+b { preselect "west"; }
+            Mod4+Shift+c { swap "biggest"; }
+            Mod4+Shift+d { swap "last"; }
+            Mod4+Shift+e { swap "east"; }
+            Mod4+Shift+f { move "north"; }
+            Mod4+Shift+g { rotate 90; }
+            Mod4+Shift+h { rotate "180"; }
+            Mod4+Shift+i { rotate 270; }
+            Mod4+Shift+j { flip "horizontal"; }
+            Mod4+Shift+k { flip "vertical"; }
+            Mod4+Shift+l { resize "east" 24; }
+            Mod4+Shift+m { workspace "code"; }
+            Mod4+Shift+n { move-to-workspace "code"; }
+            Mod4+Shift+o { focus-monitor "next"; }
+            Mod4+Shift+p { focus-monitor "prev"; }
+            Mod4+Shift+q { focus-monitor "west"; }
+            Mod4+Shift+r { focus-monitor "DP-2"; }
+            Mod4+Shift+s { focus-monitor name="HDMI-A-1"; }
+            Mod4+Shift+t { open-receptacle "south"; }
+            Mod4+Shift+u { visual-move "east"; }
+            Mod4+Shift+v { resize-select-edge "west"; }
+            Mod4+Shift+w { resize-push-edge "east" -16; }
+        }
+    "##;
+
+    let cfg = parse_and_validate("actions.kdl", kdl).expect("all actions should parse");
+    assert_eq!(cfg.general.quasi_modifier, None);
+    let actions: Vec<&ShellAction> = cfg.modes["default"]
+        .binds
+        .iter()
+        .map(|b| &b.action)
+        .collect();
+    assert!(actions.contains(&&ShellAction::LatchNormal));
+    assert!(actions.contains(&&ShellAction::StepBackMode));
+    assert!(actions.contains(&&ShellAction::Core(CoreAction::SetLayout {
+        selection: LayoutSelection::Monocle
+    })));
+    assert!(actions.contains(&&ShellAction::Core(CoreAction::Focus {
+        direction: FocusDirection::Next
+    })));
+    assert!(actions.contains(&&ShellAction::Core(CoreAction::Swap {
+        target: SwapTarget::Biggest,
+        source: None
+    })));
+    assert!(actions.contains(&&ShellAction::Core(CoreAction::Rotate {
+        angle: RotationAngle::Deg180,
+        target: None
+    })));
+    assert!(actions.contains(&&ShellAction::Core(CoreAction::Flip {
+        axis: FlipAxis::Vertical,
+        target: None
+    })));
+    assert!(
+        actions.contains(&&ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("HDMI-A-1".to_string())
+        }))
+    );
+    assert!(
+        actions.contains(&&ShellAction::Core(CoreAction::ResizePushEdge {
+            direction: Direction::East,
+            delta_px: -16
+        }))
+    );
+}
+
+#[test]
+fn rejects_syntax_and_io_errors() {
+    let err = parse_and_validate("bad.kdl", "general { inner-gap ").unwrap_err();
+    assert!(matches!(err, ConfigError::Syntax(_)));
+
+    let io_err = load_from_path(Path::new("/nonexistent/leaf-missing-config.kdl")).unwrap_err();
+    assert!(matches!(io_err, ConfigError::Io { .. }));
+}
+
+#[test]
+fn rejects_unknown_nodes_properties_and_type_mismatches() {
+    let kdl = r##"
+        unknown-top-level 123
+        general {
+            unknown-general #true
+            floating-modifier "NotAMod"
+            quasi-modifier "Bogus"
+            automatic-scheme "diagonal"
+            inner-gap "not-an-int"
+            focus-follows-mouse 42
+            background "not-a-color"
+            default-floating-size width=100
+        }
+        theme {
+            unknown-theme "#ffffff"
+            border-width #true
+        }
+        cursor {
+            unknown-cursor "x"
+            size -4
+        }
+        input {
+            mouse {}
+            keyboard {
+                unknown-kb #true
+            }
+            touchpad {
+                unknown-tp #true
+                accel-speed "fast"
+            }
+        }
+        output "DP-1" {
+            mode "badmode"
+            position 10 20
+            position x=10
+            position x=10 y=20 z=30
+            transform "45"
+            vrr "maybe"
+            unknown-out #true
+        }
+        workspace
+        workspace "1" "2" foo="bar"
+        workspace 123 output=456
+        switches {
+            tablet-mode { exit; }
+            lid-close {}
+        }
+        window-rule {
+            match "pos" unknown-crit="x" window-type="invalid"
+            unknown-dir #true
+        }
+        mode { h { exit; } }
+        mode "" { h { exit; } }
+        mode "m1" "extra" bad-prop=#true {
+            NotAKey+ { exit; }
+            Mod4+a "pos" bad=#true { exit; }
+            Mod4+b { unknown-action; }
+            Mod4+c { close-window "extra"; }
+            Mod4+d { set-layout "grid"; }
+            Mod4+e { focus "diagonal"; }
+            Mod4+f { focus-direction "up"; }
+            Mod4+g { preselect; }
+            Mod4+h { preselect "north" "south" bad=1; }
+            Mod4+i { preselect "bogus"; }
+            Mod4+j { swap "nobody"; }
+            Mod4+k { rotate 45; }
+            Mod4+l { rotate; }
+            Mod4+m { flip "diagonal"; }
+            Mod4+n { resize "east"; }
+            Mod4+o { resize "bogus" 10; }
+            Mod4+p { focus-monitor; }
+            Mod4+q { focus-monitor "DP-1" name="DP-2" bad=1; }
+        }
+    "##;
+
+    let msgs = expect_validation_errors(kdl);
+    assert!(
+        msgs.len() >= 25,
+        "expected many parser errors, got {}: {msgs:?}",
+        msgs.len()
+    );
+    assert!(msgs.iter().any(|m| m.contains("unknown-top-level")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-general")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-theme")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-cursor")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-kb")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-tp")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-out")));
+    assert!(msgs.iter().any(|m| m.contains("unknown-action")));
+    assert!(msgs.iter().any(|m| m.contains("invalid rotation angle")));
+}
+
+#[test]
+fn rejects_semantic_validation_errors_across_all_blocks() {
+    let kdl = r##"
+        general {
+            inner-gap -5
+            outer-gap -2
+            default-floating-size width=0 height=-10
+            quasi-modifier "Super"
+            quasi-mode "nonexistent-quasi"
+        }
+        theme {
+            border-width -1
+        }
+        cursor {
+            theme "   "
+            size 256
+        }
+        input {
+            keyboard {
+                repeat-delay -10
+                repeat-rate -1
+            }
+            touchpad {
+                accel-speed 2.5
+            }
+        }
+        output "" {
+            scale 0.0
+        }
+        output "DP-1" {
+            scale -1.0
+        }
+        output "DP-1" {}
+        workspace ""
+        workspace "1"
+        workspace "1"
+        spawn-at-startup ""
+        window-rule {
+            match app-id="[unclosed" title="(" class="*bad" instance="[a-" role="(unclosed"
+            workspace "  "
+            size width=0 height=100
+        }
+        mode "dup" {
+            h { exit; }
+            h { reload-config; }
+        }
+        mode "dup" {
+            j { exit; }
+        }
+        binds {
+            Mod4+a { enter-mode "missing-mode"; }
+            Mod4+b { preselect "east" ratio=0.99; }
+            Mod4+c { spawn ""; }
+            Mod4+d { workspace " "; }
+            Mod4+e { move-to-workspace ""; }
+            Mod4+f { output-enable ""; }
+            Mod4+g { output-disable " "; }
+        }
+    "##;
+
+    let msgs = expect_validation_errors(kdl);
+    let expected_substrings = [
+        "inner-gap must be non-negative",
+        "outer-gap must be non-negative",
+        "default-floating-size dimensions must be positive",
+        "quasi-mode references unknown mode 'nonexistent-quasi'",
+        "border-width must be non-negative",
+        "cursor theme name cannot be empty",
+        "cursor size must be within 8..=128",
+        "repeat-delay must be non-negative",
+        "repeat-rate must be non-negative",
+        "touchpad accel-speed must be within -1.0..=1.0",
+        "output name cannot be empty",
+        "duplicate output block for 'DP-1'",
+        "scale must be > 0",
+        "workspace name cannot be empty",
+        "duplicate workspace block for '1'",
+        "spawn-at-startup requires a non-empty command",
+        "invalid regex in window-rule `app-id`",
+        "invalid regex in window-rule `title`",
+        "invalid regex in window-rule `class`",
+        "invalid regex in window-rule `instance`",
+        "invalid regex in window-rule `role`",
+        "window-rule workspace name cannot be empty",
+        "window-rule size must have positive dimensions",
+        "duplicate keybinding 'h' in mode 'dup'",
+        "duplicate mode block 'dup'",
+        "enter-mode references unknown mode 'missing-mode'",
+        "preselect ratio",
+        "spawn action requires a non-empty command",
+        "workspace requires a non-empty argument",
+        "move-to-workspace requires a non-empty argument",
+        "output-enable requires a non-empty argument",
+        "output-disable requires a non-empty argument",
+    ];
+    for needle in expected_substrings {
+        assert!(
+            msgs.iter().any(|m| m.contains(needle)),
+            "expected diagnostic containing {needle:?}, got: {msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn standalone_validation_catches_programmatic_action_errors() {
+    let mut cfg = Config::default();
+    let mode = ModeConfig {
+        name: "default".to_string(),
+        one_shot: false,
+        binds: vec![
+            Keybind {
+                chord: KeyChord::parse("Mod4+a").unwrap(),
+                action: ShellAction::EnterMode {
+                    name: "ghost".to_string(),
+                },
+                allow_when_locked: false,
+            },
+            Keybind {
+                chord: KeyChord::parse("Mod4+b").unwrap(),
+                action: ShellAction::Spawn { argv: vec![] },
+                allow_when_locked: false,
+            },
+            Keybind {
+                chord: KeyChord::parse("Mod4+c").unwrap(),
+                action: ShellAction::Core(CoreAction::Preselect {
+                    direction: Direction::East,
+                    ratio: Some(0.01),
+                    target: None,
+                }),
+                allow_when_locked: false,
+            },
+            Keybind {
+                chord: KeyChord::parse("Mod4+d").unwrap(),
+                action: ShellAction::Core(CoreAction::FocusWorkspace {
+                    name: " ".to_string(),
+                }),
+                allow_when_locked: false,
+            },
+            Keybind {
+                chord: KeyChord::parse("Mod4+e").unwrap(),
+                action: ShellAction::Core(CoreAction::MoveToWorkspace {
+                    name: "".to_string(),
+                    target: None,
+                }),
+                allow_when_locked: false,
+            },
+        ],
+    };
+    cfg.modes.insert("default".to_string(), mode);
+    cfg.switches.lid_close = Some(ShellAction::OutputDisable {
+        name: "".to_string(),
+    });
+    cfg.switches.lid_open = Some(ShellAction::OutputEnable {
+        name: " ".to_string(),
+    });
+
+    let errs = validate_config_standalone(&cfg).unwrap_err();
+    for needle in [
+        "enter-mode references unknown mode 'ghost'",
+        "spawn action requires a non-empty command",
+        "preselect ratio",
+        "workspace requires a non-empty argument",
+        "move-to-workspace requires a non-empty argument",
+        "output-disable requires a non-empty argument",
+        "output-enable requires a non-empty argument",
+    ] {
+        assert!(
+            errs.iter().any(|e| e.contains(needle)),
+            "expected standalone validation error {needle:?}, got {errs:?}"
+        );
+    }
+}

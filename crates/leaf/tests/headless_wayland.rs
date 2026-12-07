@@ -1,20 +1,22 @@
-//! Headless `wayland-client` integration tests for `leaf` Phase 1 Batch 1.
+//! Headless `wayland-client` protocol integration tests for `leaf`.
+
+mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::Duration;
-use std::{env, process, thread};
 
+use common::{create_shm_buffer, ipc_roundtrip, poll_until, roundtrip_client, unique_temp_path};
 use leaf::input::{keybinds, pointer};
 use leaf::render::cursor;
 use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Config, KeyChord, Keybind, Modifier};
 use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
-use leaf_ipc::{EventKind, Query, Request, Response, ShellAction, decode_line, encode_line};
+use leaf_ipc::{EventKind, Query, Request, ShellAction};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::Keycode;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -132,8 +134,6 @@ use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_powe
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{
     self, Mode as ClientPowerMode, ZwlrOutputPowerV1,
 };
-
-static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default)]
 struct ToplevelConfigure {
@@ -829,41 +829,13 @@ impl TestClient {
 
     /// Drive bidirectional client <-> server message exchange until quiescent.
     fn roundtrip(&mut self, compositor: &mut HeadlessCompositor) {
-        for _ in 0..4 {
-            let _ = self.conn.flush();
-            compositor.dispatch();
-            if let Some(guard) = self.conn.prepare_read() {
-                let _ = guard.read();
-            }
-            self.queue
-                .dispatch_pending(&mut self.data)
-                .expect("client event queue dispatch failed");
-        }
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, compositor, 4);
     }
 
     /// Allocate a tiny `wl_shm` ARGB8888 buffer backed by an unlinked temporary file.
     fn create_shm_buffer(&self, width: i32, height: i32) -> (WlShmPool, WlBuffer) {
-        let stride = width * 4;
-        let size = (stride * height) as usize;
-        let id = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("leaf-test-shm-{}-{id}", process::id()));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .expect("failed to create shm temp file");
-        let _ = fs::remove_file(&path);
-        file.write_all(&vec![0xFFu8; size])
-            .expect("failed to fill shm file");
-
         let shm = self.data.shm.as_ref().expect("wl_shm not bound");
-        let qh = self.qh();
-        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
-        let buffer =
-            pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, &qh, ());
-        (pool, buffer)
+        create_shm_buffer(shm, &self.qh(), width, height)
     }
 
     /// Create and map a full `xdg_toplevel` (initial empty commit -> wait configure -> attach buffer -> commit).
@@ -2191,27 +2163,6 @@ fn layer_shell_popup_constrained_against_hosting_monitor_geometry() {
     );
 }
 
-fn ipc_roundtrip(
-    comp: &mut HeadlessCompositor,
-    stream: &mut UnixStream,
-    req: &Request,
-) -> Response {
-    let encoded = encode_line(req).expect("failed to encode IPC request");
-    stream
-        .write_all(encoded.as_bytes())
-        .expect("failed to write IPC request");
-    stream.flush().expect("failed to flush IPC request");
-    for _ in 0..8 {
-        comp.dispatch();
-    }
-    let mut reader = BufReader::new(stream.try_clone().expect("failed to clone IPC stream"));
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .expect("failed to read IPC response");
-    decode_line::<Response>(&line).expect("failed to decode IPC response")
-}
-
 #[test]
 fn session_lock_lifecycle_focus_routing_and_concurrent_rejection() {
     let mut comp = HeadlessCompositor::new(Config::default());
@@ -2405,11 +2356,7 @@ fn session_lock_keybinds_pointer_grab_and_ipc_security() {
     let mut comp = HeadlessCompositor::new(cfg);
     comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
 
-    let sock_path = env::temp_dir().join(format!(
-        "leaf-session-lock-ipc-{}-{}.sock",
-        process::id(),
-        SHM_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let sock_path = unique_temp_path("session-lock-ipc", "sock");
     let _ = fs::remove_file(&sock_path);
     comp.start_ipc(sock_path.clone())
         .expect("failed to start IPC server");
@@ -2860,9 +2807,14 @@ fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
     let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
     client.roundtrip(&mut comp);
 
-    // Wait past the 40ms idle timeout and dispatch -> expect `idled`.
-    thread::sleep(Duration::from_millis(65));
-    client.roundtrip(&mut comp);
+    // Poll past the 40ms idle timeout until `idled` arrives (bounded deadline).
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            !client.data.idle_events.is_empty()
+        }),
+        "timed out waiting for idle notification to fire idled"
+    );
     assert_eq!(
         client.data.idle_events,
         vec!["idled"],
@@ -2887,7 +2839,7 @@ fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
     let inhibitor = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
     client.roundtrip(&mut comp);
 
-    // Wait past timeout -> must remain suppressed (no new `idled`).
+    // Wait past the 40ms timeout -> must remain suppressed (no new `idled`).
     thread::sleep(Duration::from_millis(75));
     client.roundtrip(&mut comp);
     assert_eq!(
@@ -2898,9 +2850,13 @@ fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
 
     // Destroy inhibitor -> idle timer restarts and fires `idled` after timeout.
     inhibitor.destroy();
-    client.roundtrip(&mut comp);
-    thread::sleep(Duration::from_millis(75));
-    client.roundtrip(&mut comp);
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() >= 3
+        }),
+        "timed out waiting for idled after destroying idle inhibitor"
+    );
     assert_eq!(
         client.data.idle_events,
         vec!["idled", "resumed", "idled"],
@@ -3565,18 +3521,28 @@ fn wlr_output_manager_advertises_heads_rejects_invalid_and_applies_live_config()
     assert_eq!(comp.state().core.monitors[dp1].geometry.width, 1920);
     assert_eq!(comp.state().core.monitors[dp1].geometry.height, 1080);
 
-    // 2. `test` with a stale serial must return `cancelled`.
+    // 2. `test` and `apply` with a stale serial must return `cancelled`.
     let stale_cfg = manager.create_configuration(serial1.wrapping_sub(1), &qh, ());
     let _ = stale_cfg.enable_head(&dp1_head_proxy, &qh, ());
     stale_cfg.disable_head(&edp1_head_proxy);
     stale_cfg.test();
     pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+
+    let stale_apply = manager.create_configuration(serial1.wrapping_sub(1), &qh, ());
+    let _ = stale_apply.enable_head(&dp1_head_proxy, &qh, ());
+    stale_apply.disable_head(&edp1_head_proxy);
+    stale_apply.apply();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
     assert_eq!(
         data.config_outcomes,
-        vec![ConfigOutcome::Failed, ConfigOutcome::Cancelled]
+        vec![
+            ConfigOutcome::Failed,
+            ConfigOutcome::Cancelled,
+            ConfigOutcome::Cancelled
+        ]
     );
 
-    // 3. `apply` switching DP-1 to 2560x1440@144Hz, scale=1.0, Rot90, pos=(100, 50) and disabling eDP-1.
+    // 2b. Valid `test` dry-run succeeds without mutating live outputs or advancing serial.
     let mode_1440p = dp1_head
         .modes
         .iter()
@@ -3584,6 +3550,32 @@ fn wlr_output_manager_advertises_heads_rejects_invalid_and_applies_live_config()
         .map(|(proxy, _)| proxy.clone())
         .expect("1440p mode must be advertised on DP-1");
 
+    let dry_run_cfg = manager.create_configuration(serial1, &qh, ());
+    let dry_dp1 = dry_run_cfg.enable_head(&dp1_head_proxy, &qh, ());
+    dry_dp1.set_mode(&mode_1440p);
+    dry_dp1.set_position(100, 50);
+    dry_run_cfg.disable_head(&edp1_head_proxy);
+    dry_run_cfg.test();
+    pump_output_mgmt(&mut comp, &conn, &mut queue, &mut data);
+    assert_eq!(
+        data.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded),
+        "valid test_configuration dry-run must succeed"
+    );
+    assert_eq!(
+        data.last_serial,
+        Some(serial1),
+        "test_configuration dry-run must not advance output configuration serial"
+    );
+    assert_eq!(
+        comp.state().core.monitors.len(),
+        2,
+        "test_configuration dry-run must not mutate live outputs"
+    );
+    assert_eq!(comp.state().core.monitors[dp1].geometry.width, 1920);
+    assert_eq!(comp.state().core.monitors[dp1].geometry.height, 1080);
+
+    // 3. `apply` switching DP-1 to 2560x1440@144Hz, scale=1.0, Rot90, pos=(100, 50) and disabling eDP-1.
     let apply_cfg = manager.create_configuration(serial1, &qh, ());
     let cfg_dp1 = apply_cfg.enable_head(&dp1_head_proxy, &qh, ());
     cfg_dp1.set_mode(&mode_1440p);
@@ -3599,6 +3591,8 @@ fn wlr_output_manager_advertises_heads_rejects_invalid_and_applies_live_config()
         vec![
             ConfigOutcome::Failed,
             ConfigOutcome::Cancelled,
+            ConfigOutcome::Cancelled,
+            ConfigOutcome::Succeeded,
             ConfigOutcome::Succeeded
         ]
     );
@@ -4127,9 +4121,13 @@ fn subsurface_idle_inhibitor_suppresses_idle_notification() {
 
     // Destroying the subsurface inhibitor allows idle notification to fire.
     inhibitor.destroy();
-    client.roundtrip(&mut comp);
-    thread::sleep(Duration::from_millis(75));
-    client.roundtrip(&mut comp);
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            !client.data.idle_events.is_empty()
+        }),
+        "timed out waiting for idled after destroying subsurface idle inhibitor"
+    );
     assert_eq!(
         client.data.idle_events,
         vec!["idled"],

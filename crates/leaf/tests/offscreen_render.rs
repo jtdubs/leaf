@@ -1,14 +1,17 @@
-//! Offscreen `GlesRenderer` FBO pixel-assertion tests for `leaf` Phase 1 Batch 2.
+//! Offscreen `GlesRenderer` FBO pixel-assertion tests for `leaf`.
 //!
 //! Verifies fractional-scaling edge rounding (zero seams/overlaps at `1.5x`), uniform physical
 //! border thickness at `1.5x` and `2.0x`, CSD `window_geometry` offset alignment, oversized
-//! client buffer clipping, and alpha-blended preselection + internal-`Split` overlays.
+//! client buffer clipping, alpha-blended preselection + internal-`Split` overlays, layer ordering,
+//! session-lock opacity, and `zwlr_screencopy_manager_v1` pixel readback.
+
+mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::{env, process};
+
+use common::{create_shm_buffer_fn, roundtrip_client, unique_temp_path};
 
 use leaf::handlers::screencopy;
 use leaf::input::pointer;
@@ -64,8 +67,6 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
     self, ZwlrScreencopyFrameV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
-
-static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default)]
 struct ConfigureState {
@@ -387,63 +388,17 @@ impl TestClient {
     }
 
     fn roundtrip(&mut self, compositor: &mut HeadlessCompositor) {
-        let _ = self.conn.flush();
-        for _ in 0..8 {
-            compositor.dispatch();
-            let _ = self.queue.dispatch_pending(&mut self.data);
-            if let Some(guard) = self.conn.prepare_read() {
-                let _ = guard.read();
-            }
-            let _ = self.queue.dispatch_pending(&mut self.data);
-            let _ = self.conn.flush();
-        }
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, compositor, 8);
     }
 
     fn create_shm_buffer_fn(
         &self,
         width: i32,
         height: i32,
-        mut pixel_rgba: impl FnMut(i32, i32) -> [u8; 4],
+        pixel_rgba: impl FnMut(i32, i32) -> [u8; 4],
     ) -> (WlShmPool, WlBuffer) {
-        let stride = width * 4;
-        let size = (stride * height) as usize;
-        let id = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("leaf-render-shm-{}-{id}.bin", process::id()));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .expect("failed to create shm file");
-        let mut pixels = Vec::with_capacity(size);
-        for y in 0..height {
-            for x in 0..width {
-                let [r, g, b, a] = pixel_rgba(x, y);
-                // wl_shm::Format::Argb8888 on little-endian is [B, G, R, A] premultiplied.
-                let af = f32::from(a) / 255.0;
-                let pr = (f32::from(r) * af).round() as u8;
-                let pg = (f32::from(g) * af).round() as u8;
-                let pb = (f32::from(b) * af).round() as u8;
-                pixels.extend_from_slice(&[pb, pg, pr, a]);
-            }
-        }
-        file.write_all(&pixels).expect("failed to write shm pixels");
-        file.flush().expect("failed to flush shm file");
-        let _ = fs::remove_file(&path);
-
         let shm = self.data.shm.as_ref().expect("wl_shm not bound");
-        let pool = shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width,
-            height,
-            stride,
-            wl_shm::Format::Argb8888,
-            &self.qh,
-            (),
-        );
-        (pool, buffer)
+        create_shm_buffer_fn(shm, &self.qh, width, height, pixel_rgba)
     }
 
     /// Create an `xdg_toplevel`, complete initial configure, attach a solid-color SHM buffer
@@ -1998,8 +1953,7 @@ fn create_readable_shm_buffer(
 ) -> (File, WlShmPool, WlBuffer) {
     let stride = (width * 4) as i32;
     let size = (stride as usize) * (height as usize);
-    let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!("leaf-screencopy-{}-{seq}.shm", process::id()));
+    let path = unique_temp_path("screencopy", "shm");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -2682,5 +2636,161 @@ fn hidpi_2256x1504_at_1_5x_preserves_uniform_3px_borders_on_all_four_edges() {
         (top_w, bottom_w, left_w, right_w),
         (3, 3, 3, 3),
         "2256x1504 @ 1.5x must preserve uniform 3px physical borders on all four edges (no bottom-edge clipping)"
+    );
+}
+
+#[test]
+fn offscreen_screencopy_overlay_cursor_and_mismatched_buffer_rejection() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut app = TestClient::connect(&mut comp);
+    let _win = app.map_solid_window(&mut comp, [10, 20, 200, 255]);
+
+    // Position the pointer in the middle of the output so `overlay_cursor = 1` composites it.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 50.0)),
+        InputTime::from_millis(5),
+    );
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    let mut capture_client = TestClient::connect(&mut comp);
+    let sc_mgr = capture_client
+        .data
+        .screencopy_manager
+        .clone()
+        .expect("zwlr_screencopy_manager_v1 must be bound");
+    let wl_out = capture_client.data.outputs[0].clone();
+
+    // 1. Capture with `overlay_cursor = 1` succeeds and renders cursor pixels over the blue window.
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame_cur = sc_mgr.capture_output(1, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    let (mut file_cur, _pool_cur, buf_cur) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Argb8888);
+    frame_cur.copy(&buf_cur);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(100),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready);
+    assert!(!capture_client.data.screencopy.failed);
+
+    let img_cur = read_shm_bgra_as_rgba(&mut file_cur, 200, 100);
+    // Background far from cursor is solid blue [10, 20, 200].
+    assert_rgb_near(img_cur.pixel(10, 10), [10, 20, 200], 2, "far from cursor");
+    // Inside a 16x16 region around (100, 50), at least one pixel must differ due to the cursor.
+    let mut cursor_pixels_found = false;
+    for y in 42..68 {
+        for x in 92..118 {
+            let px = img_cur.pixel(x, y);
+            if (i32::from(px[0]) - 10).abs() > 10
+                || (i32::from(px[1]) - 20).abs() > 10
+                || (i32::from(px[2]) - 200).abs() > 10
+            {
+                cursor_pixels_found = true;
+            }
+        }
+    }
+    assert!(
+        cursor_pixels_found,
+        "overlay_cursor=1 capture must composite visible cursor pixels"
+    );
+
+    // 2. Mismatched dimensions (100x50 instead of 200x100) -> protocol error InvalidBuffer (1).
+    let mut bad_dim_client = TestClient::connect(&mut comp);
+    let mgr_dim = bad_dim_client.data.screencopy_manager.clone().unwrap();
+    let out_dim = bad_dim_client.data.outputs[0].clone();
+    let frame_dim = mgr_dim.capture_output(0, &out_dim, &bad_dim_client.qh, ());
+    bad_dim_client.roundtrip(&mut comp);
+    let (_f_dim, _p_dim, buf_dim) =
+        create_readable_shm_buffer(&bad_dim_client, 100, 50, wl_shm::Format::Argb8888);
+    frame_dim.copy(&buf_dim);
+    bad_dim_client.roundtrip(&mut comp);
+    let err_dim = bad_dim_client
+        .conn
+        .protocol_error()
+        .expect("mismatched SHM buffer dimensions must raise InvalidBuffer protocol error");
+    assert_eq!(
+        err_dim.code, 1,
+        "expected InvalidBuffer (1), got {err_dim:?}"
+    );
+
+    // 3. Supported alternate format (`Xrgb8888`) succeeds.
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame_xrgb = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    let (_f_xrgb, _p_xrgb, buf_xrgb) =
+        create_readable_shm_buffer(&capture_client, 200, 100, wl_shm::Format::Xrgb8888);
+    frame_xrgb.copy(&buf_xrgb);
+    capture_client.roundtrip(&mut comp);
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        dp1,
+        Duration::from_millis(140),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(
+        capture_client.data.screencopy.ready && !capture_client.data.screencopy.failed,
+        "Xrgb8888 SHM buffer must succeed for screencopy"
+    );
+
+    // 4. Mismatched stride (816 instead of 800) -> protocol error InvalidBuffer (1).
+    let mut bad_stride_client = TestClient::connect(&mut comp);
+    let mgr_stride = bad_stride_client.data.screencopy_manager.clone().unwrap();
+    let out_stride = bad_stride_client.data.outputs[0].clone();
+    let frame_stride = mgr_stride.capture_output(0, &out_stride, &bad_stride_client.qh, ());
+    bad_stride_client.roundtrip(&mut comp);
+    let bad_stride = 200 * 4 + 16;
+    let bad_size = (bad_stride * 100) as usize;
+    let bad_path = unique_temp_path("screencopy-stride", "shm");
+    let bad_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&bad_path)
+        .expect("create stride shm file");
+    let _ = fs::remove_file(&bad_path);
+    bad_file.set_len(bad_size as u64).unwrap();
+    let shm = bad_stride_client.data.shm.as_ref().unwrap();
+    let bad_pool = shm.create_pool(bad_file.as_fd(), bad_size as i32, &bad_stride_client.qh, ());
+    let bad_buf = bad_pool.create_buffer(
+        0,
+        200,
+        100,
+        bad_stride,
+        wl_shm::Format::Argb8888,
+        &bad_stride_client.qh,
+        (),
+    );
+    frame_stride.copy(&bad_buf);
+    bad_stride_client.roundtrip(&mut comp);
+    let err_stride = bad_stride_client
+        .conn
+        .protocol_error()
+        .expect("mismatched SHM buffer stride must raise InvalidBuffer protocol error");
+    assert_eq!(
+        err_stride.code, 1,
+        "expected InvalidBuffer (1), got {err_stride:?}"
     );
 }

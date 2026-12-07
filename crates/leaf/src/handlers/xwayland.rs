@@ -885,3 +885,86 @@ fn x11_button_to_evdev(x11_button: u32) -> u32 {
         _ => pointer::BTN_LEFT,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use leaf_config::Config;
+
+    use super::*;
+    use crate::HeadlessCompositor;
+
+    #[test]
+    fn x11_button_to_evdev_maps_standard_buttons() {
+        assert_eq!(x11_button_to_evdev(1), pointer::BTN_LEFT);
+        assert_eq!(x11_button_to_evdev(2), pointer::BTN_MIDDLE);
+        assert_eq!(x11_button_to_evdev(3), pointer::BTN_RIGHT);
+        assert_eq!(x11_button_to_evdev(0), pointer::BTN_LEFT);
+        assert_eq!(x11_button_to_evdev(99), pointer::BTN_LEFT);
+    }
+
+    #[test]
+    fn resolve_x11_grab_button_validates_pressed_buttons() {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        assert_eq!(resolve_x11_grab_button(comp.state(), 0), None);
+        assert_eq!(resolve_x11_grab_button(comp.state(), 1), None);
+
+        comp.state_mut()
+            .pointer
+            .pressed_buttons
+            .insert(pointer::BTN_RIGHT);
+        assert_eq!(
+            resolve_x11_grab_button(comp.state(), 0),
+            Some(pointer::BTN_RIGHT)
+        );
+        assert_eq!(
+            resolve_x11_grab_button(comp.state(), 3),
+            Some(pointer::BTN_RIGHT)
+        );
+        assert_eq!(resolve_x11_grab_button(comp.state(), 1), None);
+
+        // When both BTN_LEFT and BTN_RIGHT are pressed, button 0 prefers BTN_LEFT.
+        comp.state_mut()
+            .pointer
+            .pressed_buttons
+            .insert(pointer::BTN_LEFT);
+        assert_eq!(
+            resolve_x11_grab_button(comp.state(), 0),
+            Some(pointer::BTN_LEFT)
+        );
+        assert_eq!(
+            resolve_x11_grab_button(comp.state(), 1),
+            Some(pointer::BTN_LEFT)
+        );
+    }
+
+    #[test]
+    fn schedule_xwayland_respawn_respects_status_and_backoff_cap() {
+        let mut comp = HeadlessCompositor::new(Config::default());
+
+        // Non-Stopped states are ignored without incrementing attempts.
+        comp.state_mut().xwayland_status = XWaylandStatus::Running;
+        schedule_xwayland_respawn(comp.state_mut());
+        assert_eq!(comp.state().xwayland_status, XWaylandStatus::Running);
+        assert_eq!(comp.state().xwayland_respawn_attempts, 0);
+
+        // Stopped transitions to RespawnScheduled up to MAX_XWAYLAND_RESPAWN_ATTEMPTS.
+        for expected_attempt in 1..=MAX_XWAYLAND_RESPAWN_ATTEMPTS {
+            comp.state_mut().xwayland_status = XWaylandStatus::Stopped;
+            schedule_xwayland_respawn(comp.state_mut());
+            assert_eq!(
+                comp.state().xwayland_status,
+                XWaylandStatus::RespawnScheduled
+            );
+            assert_eq!(comp.state().xwayland_respawn_attempts, expected_attempt);
+        }
+
+        // Beyond the cap, status remains Stopped and no further respawn is scheduled.
+        comp.state_mut().xwayland_status = XWaylandStatus::Stopped;
+        schedule_xwayland_respawn(comp.state_mut());
+        assert_eq!(comp.state().xwayland_status, XWaylandStatus::Stopped);
+        assert_eq!(
+            comp.state().xwayland_respawn_attempts,
+            MAX_XWAYLAND_RESPAWN_ATTEMPTS + 1
+        );
+    }
+}

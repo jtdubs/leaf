@@ -319,8 +319,222 @@ mod tests {
     }
 
     #[test]
-    fn decode_empty_line_errors() {
-        let err = decode_line::<Request>("   \n").unwrap_err();
-        assert!(matches!(err, ProtocolError::EmptyLine));
+    fn decode_line_error_cases() {
+        assert!(matches!(
+            decode_line::<Request>(""),
+            Err(ProtocolError::EmptyLine)
+        ));
+        assert!(matches!(
+            decode_line::<Request>("   \r\n"),
+            Err(ProtocolError::EmptyLine)
+        ));
+        assert!(matches!(
+            decode_line::<Response>("{\"ok\":true} trailing\n"),
+            Err(ProtocolError::Json(_))
+        ));
+        assert!(matches!(
+            decode_line::<Response>("{\"ok\":true}\n{\"ok\":true}\n"),
+            Err(ProtocolError::Json(_))
+        ));
+        assert!(matches!(
+            decode_line::<Request>("{\"query\":\"does_not_exist\"}\n"),
+            Err(ProtocolError::Json(_))
+        ));
+        assert!(matches!(
+            decode_line::<IpcEvent>("{\"event\":\"unknown_event\"}\n"),
+            Err(ProtocolError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn query_windows_floating_only_and_unknown_workspace() {
+        let mut state = populated_state();
+        state
+            .apply(CoreAction::ToggleFloating { target: None })
+            .unwrap();
+
+        let all = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: None,
+                floating_only: false,
+            },
+        );
+        let Some(ResponseData::Windows(all_wins)) = all.data else {
+            panic!("expected windows response");
+        };
+        assert_eq!(all_wins.len(), 2);
+
+        let floating = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: Some("1".to_string()),
+                floating_only: true,
+            },
+        );
+        let Some(ResponseData::Windows(float_wins)) = floating.data else {
+            panic!("expected floating windows response");
+        };
+        assert_eq!(float_wins.len(), 1);
+        assert!(float_wins[0].floating);
+
+        let unknown = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: Some("ghost-ws".to_string()),
+                floating_only: false,
+            },
+        );
+        assert!(!unknown.is_ok());
+        assert!(unknown.error.unwrap().contains("ghost-ws"));
+        assert!(snapshot_windows(&state, Some("ghost-ws"), false).is_empty());
+    }
+
+    #[test]
+    fn snapshot_tree_covers_receptacles_preselects_floating_monocle_and_slices() {
+        let mut state = populated_state();
+        // Add a third window so we can form a multi-child split and select a slice.
+        let (w3, _) = state.on_window_pending(WindowMeta {
+            app_id: Some("foot".to_string()),
+            title: Some("term-3".to_string()),
+            ..Default::default()
+        });
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w3 })
+            .unwrap();
+
+        // Float one window, open a receptacle, and set a preselect on the receptacle.
+        state
+            .apply(CoreAction::ToggleFloating { target: None })
+            .unwrap();
+        state
+            .apply(CoreAction::OpenReceptacle {
+                direction: Direction::East,
+            })
+            .unwrap();
+        state
+            .apply(CoreAction::Preselect {
+                direction: Direction::South,
+                ratio: Some(0.4),
+                target: None,
+            })
+            .unwrap();
+
+        let snap = snapshot_tree(&state, Some("1")).expect("workspace 1 tree");
+        assert_eq!(snap.floating.len(), 1);
+        assert!(snap.preselect.is_some());
+        assert_eq!(snap.layout, LayoutMode::Tiled);
+
+        fn has_receptacle(node: &TreeNodeSnapshot) -> bool {
+            match &node.kind {
+                TreeNodeKindSnapshot::Receptacle { .. } => true,
+                TreeNodeKindSnapshot::Window { .. } => false,
+                TreeNodeKindSnapshot::Split { children, .. } => {
+                    children.iter().any(|c| has_receptacle(&c.node))
+                }
+            }
+        }
+        assert!(has_receptacle(snap.root.as_ref().unwrap()));
+
+        // Switch to monocle mode and verify snapshot reflects it.
+        state
+            .apply(CoreAction::SetLayout {
+                selection: leaf_core::LayoutSelection::Monocle,
+            })
+            .unwrap();
+        let monocle_snap = snapshot_tree(&state, Some("1")).unwrap();
+        assert_eq!(monocle_snap.layout, LayoutMode::Monocle);
+
+        // Switch back to tiled, create a contiguous slice focus, and preselect the slice.
+        state
+            .apply(CoreAction::SetLayout {
+                selection: leaf_core::LayoutSelection::Tiled,
+            })
+            .unwrap();
+        state.apply(CoreAction::VisualStart).unwrap();
+        state
+            .apply(CoreAction::VisualMove {
+                direction: Direction::West,
+            })
+            .unwrap();
+        state
+            .apply(CoreAction::Preselect {
+                direction: Direction::North,
+                ratio: None,
+                target: None,
+            })
+            .unwrap();
+        let slice_snap = snapshot_tree(&state, Some("1")).unwrap();
+        assert!(slice_snap.preselect.is_some());
+    }
+
+    #[test]
+    fn snapshot_monitors_sorts_by_geometry_coordinates() {
+        let mut state = State::new(CoreConfig::default());
+        state.on_monitor_added(
+            "DP-2".to_string(),
+            Rect::new(1920, 0, 1920, 1080),
+            Rect::new(1920, 0, 1920, 1080),
+        );
+        state.on_monitor_added(
+            "eDP-1".to_string(),
+            Rect::new(0, 1080, 1920, 1080),
+            Rect::new(0, 1080, 1920, 1080),
+        );
+        state.on_monitor_added(
+            "DP-1".to_string(),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        );
+
+        let monitors = snapshot_monitors(&state);
+        let names: Vec<&str> = monitors.iter().map(|m| m.output_name.as_str()).collect();
+        assert_eq!(names, vec!["DP-1", "eDP-1", "DP-2"]);
+    }
+
+    #[test]
+    fn exhaustive_core_ipc_event_mapping() {
+        let state = populated_state();
+        let mon_id = state.focused_monitor.unwrap();
+        let ws_id = state.monitors[mon_id].active_workspace;
+        let win_id = state.derived_focused_window().unwrap();
+
+        let cases = vec![
+            (
+                CoreIpcEvent::MonitorChanged { monitor_id: mon_id },
+                EventKind::Monitor,
+                "monitor_changed",
+            ),
+            (
+                CoreIpcEvent::WorkspaceChanged {
+                    workspace_id: ws_id,
+                },
+                EventKind::Workspace,
+                "workspace_changed",
+            ),
+            (
+                CoreIpcEvent::FocusChanged {
+                    monitor_id: Some(mon_id),
+                    workspace_id: Some(ws_id),
+                    window_id: Some(win_id),
+                },
+                EventKind::Focus,
+                "focus_changed",
+            ),
+            (
+                CoreIpcEvent::WindowChanged { window_id: win_id },
+                EventKind::Window,
+                "window_changed",
+            ),
+        ];
+
+        for (core_ev, expected_kind, expected_tag) in cases {
+            let ipc_ev = IpcEvent::from(core_ev);
+            assert_eq!(ipc_ev.kind(), expected_kind);
+            let line = encode_line(&ipc_ev).unwrap();
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(val["event"], expected_tag);
+            assert_eq!(decode_line::<IpcEvent>(&line).unwrap(), ipc_ev);
+        }
     }
 }

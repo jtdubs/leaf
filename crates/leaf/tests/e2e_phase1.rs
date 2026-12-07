@@ -1,18 +1,18 @@
-//! Full Phase 1 end-to-end integration tests combining real `wayland-client` connections,
+//! End-to-end integration tests combining real `wayland-client` connections,
 //! Unix domain socket NDJSON IPC requests & subscriptions, synthetic input, multi-output
 //! hotplug, slow-subscriber eviction, session-lock IPC gating, startup commands, and atomic
 //! config reload.
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::mem;
-use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use std::{env, process, thread};
+mod common;
 
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{SimpleTestClient as TestClient, ipc_request, unique_temp_path};
 use leaf::HeadlessCompositor;
 use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
@@ -26,323 +26,14 @@ use leaf_ipc::{
 };
 use smithay::backend::input::{InputTime, KeyState};
 use smithay::input::keyboard::Keycode;
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
-
-static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
 // XKB keycodes (evdev + 8) for standard US QWERTY layout.
 const KEY_P: u32 = 25 + 8;
 const KEY_LEFTMETA: u32 = 125 + 8;
 
-fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
-    let n = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    env::temp_dir().join(format!("leaf-e2e-{prefix}-{}-{n}.{ext}", process::id()))
-}
-
 fn ts(ms: u32) -> InputTime {
     InputTime::from_millis(ms)
-}
-
-#[derive(Debug, Clone, Default)]
-struct ToplevelConfigure {
-    width: i32,
-    height: i32,
-    states: Vec<xdg_toplevel::State>,
-}
-
-#[derive(Default)]
-struct E2eClientData {
-    compositor: Option<WlCompositor>,
-    shm: Option<WlShm>,
-    seat: Option<WlSeat>,
-    keyboard: Option<WlKeyboard>,
-    wm_base: Option<XdgWmBase>,
-    pending_width: i32,
-    pending_height: i32,
-    pending_states: Vec<xdg_toplevel::State>,
-    configures: Vec<ToplevelConfigure>,
-}
-
-impl Dispatch<WlRegistry, ()> for E2eClientData {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "wl_seat" => {
-                    state.seat = Some(registry.bind(name, version.min(9), qh, ()));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Dispatch<WlSeat, ()> for E2eClientData {
-    fn event(
-        state: &mut Self,
-        seat: &WlSeat,
-        event: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = event
-            && caps.contains(wl_seat::Capability::Keyboard)
-            && state.keyboard.is_none()
-        {
-            state.keyboard = Some(seat.get_keyboard(qh, ()));
-        }
-    }
-}
-
-impl Dispatch<WlKeyboard, ()> for E2eClientData {
-    fn event(
-        _: &mut Self,
-        _: &WlKeyboard,
-        _: wl_keyboard::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<XdgWmBase, ()> for E2eClientData {
-    fn event(
-        _: &mut Self,
-        wm_base: &XdgWmBase,
-        event: xdg_wm_base::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
-        }
-    }
-}
-
-impl Dispatch<XdgSurface, ()> for E2eClientData {
-    fn event(
-        state: &mut Self,
-        xdg_surface: &XdgSurface,
-        event: xdg_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let xdg_surface::Event::Configure { serial } = event {
-            state.configures.push(ToplevelConfigure {
-                width: state.pending_width,
-                height: state.pending_height,
-                states: mem::take(&mut state.pending_states),
-            });
-            xdg_surface.ack_configure(serial);
-        }
-    }
-}
-
-impl Dispatch<XdgToplevel, ()> for E2eClientData {
-    fn event(
-        state: &mut Self,
-        _: &XdgToplevel,
-        event: xdg_toplevel::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            state.pending_width = width;
-            state.pending_height = height;
-            state.pending_states = states
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|&c| xdg_toplevel::State::try_from(u32::from_ne_bytes(c)).ok())
-                .collect();
-        }
-    }
-}
-
-delegate_noop!(E2eClientData: ignore WlCompositor);
-delegate_noop!(E2eClientData: ignore WlSurface);
-delegate_noop!(E2eClientData: ignore WlShm);
-delegate_noop!(E2eClientData: ignore WlShmPool);
-delegate_noop!(E2eClientData: ignore WlBuffer);
-
-struct TestClient {
-    conn: Connection,
-    queue: EventQueue<E2eClientData>,
-    data: E2eClientData,
-}
-
-struct MappedWindow {
-    _surface: WlSurface,
-    _xdg_surface: XdgSurface,
-    _toplevel: XdgToplevel,
-    _pool: WlShmPool,
-    _buffer: WlBuffer,
-}
-
-impl TestClient {
-    fn connect(comp: &mut HeadlessCompositor) -> Self {
-        let stream = comp.connect_client().expect("connect headless client");
-        let conn = Connection::from_socket(stream).expect("Connection::from_socket");
-        let queue = conn.new_event_queue::<E2eClientData>();
-        let qh = queue.handle();
-        let display = conn.display();
-        let _registry = display.get_registry(&qh, ());
-        let mut client = Self {
-            conn,
-            queue,
-            data: E2eClientData::default(),
-        };
-        client.roundtrip(comp);
-        client.roundtrip(comp);
-        client
-    }
-
-    fn roundtrip(&mut self, comp: &mut HeadlessCompositor) {
-        let _ = self.conn.flush();
-        comp.dispatch();
-        let _ = self.queue.dispatch_pending(&mut self.data);
-        if let Some(guard) = self.conn.prepare_read() {
-            let _ = guard.read();
-        }
-        let _ = self.queue.dispatch_pending(&mut self.data);
-        let _ = self.conn.flush();
-        comp.dispatch();
-    }
-
-    fn spawn_mapped_window(
-        &mut self,
-        comp: &mut HeadlessCompositor,
-        app_id: &str,
-        title: &str,
-    ) -> MappedWindow {
-        let qh = self.queue.handle();
-        let compositor = self.data.compositor.as_ref().expect("wl_compositor");
-        let wm_base = self.data.wm_base.as_ref().expect("xdg_wm_base");
-        let shm = self.data.shm.clone().expect("wl_shm");
-
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_app_id(app_id.to_string());
-        toplevel.set_title(title.to_string());
-        surface.commit();
-
-        self.roundtrip(comp);
-
-        let cfg = self
-            .data
-            .configures
-            .last()
-            .cloned()
-            .expect("initial configure must be sent before buffer commit");
-        let w = cfg.width.max(1);
-        let h = cfg.height.max(1);
-
-        let stride = w * 4;
-        let size = (stride * h) as usize;
-        let path = unique_temp_path("shm", "bin");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .expect("create shm file");
-        file.write_all(&vec![0xFFu8; size]).expect("write shm");
-        let _ = fs::remove_file(&path);
-
-        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
-        let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &qh, ());
-
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, w, h);
-        surface.commit();
-        self.roundtrip(comp);
-
-        MappedWindow {
-            _surface: surface,
-            _xdg_surface: xdg_surface,
-            _toplevel: toplevel,
-            _pool: pool,
-            _buffer: buffer,
-        }
-    }
-}
-
-/// Send one NDJSON IPC request over the Unix socket while pumping `comp.dispatch()` in-process.
-fn ipc_request(comp: &mut HeadlessCompositor, socket_path: &Path, req: &Request) -> Response {
-    let mut stream = UnixStream::connect(socket_path).expect("connect IPC socket");
-    stream.set_nonblocking(true).expect("set_nonblocking");
-    let encoded = leaf_ipc::encode_line(req).expect("encode request");
-    stream
-        .write_all(encoded.as_bytes())
-        .expect("write IPC request");
-
-    let mut raw = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        comp.dispatch();
-        let mut buf = [0u8; 4096];
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.contains(&b'\n') {
-                    break;
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(err) => panic!("IPC read error: {err}"),
-        }
-    }
-
-    let line = String::from_utf8(raw).expect("valid UTF-8 IPC response");
-    leaf_ipc::decode_line::<Response>(&line).expect("decode IPC response")
 }
 
 /// Open a non-blocking IPC event subscriber, verifying the initial `{ "ok": true }` ack line.
@@ -1426,5 +1117,73 @@ fn e2e_config_reload_preserves_kdl_syntax_diagnostics_and_rejects_invalid_rule_r
         "rejected rule must not be inserted into one_shot_rules"
     );
 
+    let _ = fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn config_reload_edge_cases_none_missing_and_removed_ws_hints() {
+    let cfg = Config {
+        workspaces: vec![
+            leaf_config::WorkspaceConfig {
+                name: "1".to_string(),
+                output: Some("DP-1".to_string()),
+            },
+            leaf_config::WorkspaceConfig {
+                name: "2".to_string(),
+                output: Some("DP-2".to_string()),
+            },
+        ],
+        ..Config::default()
+    };
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. `config_path == None` returns an error without mutating state.
+    comp.state_mut().config_path = None;
+    let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
+    assert!(
+        err.contains("no configuration file path configured"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Missing/unreadable config path returns an IO error without mutating state.
+    let missing_path = unique_temp_path("missing-reload", "kdl");
+    let _ = fs::remove_file(&missing_path);
+    comp.state_mut().config_path = Some(missing_path.clone());
+    let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
+    assert!(
+        err.contains("failed to read config file"),
+        "unexpected missing-file error: {err}"
+    );
+
+    // 3. Reloading a config that removes workspace "2"'s `output` hint clears `preferred_output`.
+    let ws2_id = comp
+        .state()
+        .core
+        .workspace_by_name("2")
+        .expect("workspace 2 created");
+    assert_eq!(
+        comp.state().core.workspaces[ws2_id]
+            .preferred_output
+            .as_deref(),
+        Some("DP-2")
+    );
+
+    let cfg_path = unique_temp_path("ws-hints-reload", "kdl");
+    fs::write(
+        &cfg_path,
+        r#"
+            workspace "1" output="DP-1"
+        "#,
+    )
+    .expect("write reload config");
+    comp.state_mut().config_path = Some(cfg_path.clone());
+    config_reload::reload_config(comp.state_mut()).expect("reload should succeed");
+
+    assert_eq!(
+        comp.state().core.workspaces[ws2_id].preferred_output,
+        None,
+        "removed workspace output hint must be cleared on reload"
+    );
     let _ = fs::remove_file(&cfg_path);
 }

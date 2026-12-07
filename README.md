@@ -4,7 +4,7 @@
 
 `leaf` combines the spatial clarity of `bspwm`, the noun → verb tree-editing ergonomics of modal editors like Vim and Kakoune, and the declarative KDL configuration of modern Wayland compositors—built around a **canonical alternating N-ary tiling tree**, a **global workspace pool**, and a **`Mod4` quasi-mode** that scales smoothly from single-keystroke chords to modifier-free layout surgery.
 
-> **Status:** Entering daily-driver testing for native Wayland sessions (tested on NVIDIA RTX 4070 Ti 4K desktops and HiDPI fractional-scale laptops). XWayland support is planned next; see [docs/roadmap.md](docs/roadmap.md).
+> **Status:** Daily-driver ready for native Wayland and XWayland sessions (tested on NVIDIA RTX 4070 Ti 4K desktops and HiDPI fractional-scale laptops). See [docs/roadmap.md](docs/roadmap.md) for completed phases and future milestones.
 
 <!--
 ## Preview
@@ -31,7 +31,7 @@ Most tiling window managers force an awkward tradeoff:
 2. **Quasi-Mode + Latched Layout Mode** — Holding `Mod4` temporarily enters **Layout mode** (quasi-mode). Tap one key and release for instant chords (`Mod4+l`, `Mod4+1`, `Mod4+x`), or keep `Mod4` held across a multi-step sequence. Want to reorganize without holding a modifier? Press `Esc` while holding `Mod4` to **latch** Layout mode, preserving your current selection, tree depth, submode, and mark.
 3. **Selection-First, Noun → Verb Grammar** — Instead of memorizing dozens of single-purpose commands, you navigate and select a target (a leaf, a subtree, or a contiguous slice), optionally drop a persistent **Mark** (`Space`), open **Receptacles** (`i`/`a`/`O`/`o`) as empty structural slots, and apply orthogonal verbs (`s` swap, `m` move, `/` rotate, `=` equalize). The mouse speaks the exact same grammar.
 4. **Monitors as Viewports over a Global Workspace Pool** — Workspaces live in a global pool rather than being pinned to monitors. Summoning a workspace currently visible on another monitor cleanly swaps viewports; closing a laptop lid detaches the viewport while keeping every workspace and window intact.
-5. **Pure Core, Tiny CLI, Modern Wayland** — The entire tiling/workspace state machine lives in a 100% pure, property-tested crate (`leaf-core`) decoupled from Wayland/Smithay. `leafctl` is a lightweight zero-Smithay CLI for live queries, tree commands, event streaming, layout save/restore, and offline config validation. On the compositor side: native `ext-workspace-v1` (zero-script Waybar), explicit sync (`wp_linux_drm_syncobj_manager_v1`) for NVIDIA, edge-rounded fractional scaling (`1.5x`/`2x`) with zero 1px seams, and crash-safe `ext-session-lock-v1`.
+5. **Pure Core, Tiny CLI, Modern Wayland + XWayland** — The entire tiling/workspace state machine lives in a 100% pure, property-tested crate (`leaf-core`) decoupled from Wayland/Smithay. `leafctl` is a lightweight zero-Smithay CLI for live queries, tree commands, event streaming, layout save/restore, and offline config validation. On the compositor side: native `ext-workspace-v1` (zero-script Waybar), integrated XWayland (`xwayland_shell_v1` with override-redirect tracking, clipboard/primary selection sync, and crash respawn), explicit sync (`wp_linux_drm_syncobj_manager_v1`) for NVIDIA, edge-rounded fractional scaling (`1.5x`/`2x`) with zero 1px seams, and crash-safe `ext-session-lock-v1`.
 
 ---
 

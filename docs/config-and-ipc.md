@@ -18,21 +18,36 @@ KDL provides clean block nesting similar to `sway`/`niri`, with a battle-tested 
 general {
     focus-follows-mouse #false
     floating-modifier "Mod4"
-    automatic-scheme "longest-side" // or "spiral"
+    quasi-modifier "Mod4"            // Hold to enter `quasi-mode` (or "none" to disable)
+    quasi-mode "layout"              // Mode entered while `quasi-modifier` is held
+    automatic-scheme "longest-side"  // or "spiral"
     smart-borders #true
     smart-gaps #true
     inner-gap 0
     outer-gap 0
     background "#161920"
+    default-floating-size width=960 height=640
 }
 
-// Minimalist borders & preselection indicator
+// Minimalist borders, preselection & interaction-model indicators
 theme {
     border-width 2
     focused-border "#28303D"
     focused-inactive-border "#161920"
     unfocused-border "#161920"
     preselect-color "#4C566A80"
+    mark-border "#EBCB8B"
+    resize-edge-color "#BF616A"
+    mode-layout-border "#88C0D0"
+    mode-visual-border "#B48EAD"
+    mode-resize-border "#D08770"
+    mode-unfocused-border "#434C5E"
+}
+
+// Cursor theme & size (exported via XCURSOR_THEME / XCURSOR_SIZE)
+cursor {
+    theme "Adwaita"
+    size 24
 }
 
 // Input devices
@@ -58,6 +73,7 @@ output "DP-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
+    vrr "on-demand" // "off", "on", or "on-demand"
 }
 
 output "HDMI-A-1" {
@@ -143,23 +159,21 @@ binds {
 
 ---
 
-## 3. Keybinding Engine (Deferred Ergonomics: Chords vs. Modal vs. Leader)
+## 3. Keybinding Engine & Interaction Model
 
-The ergonomic question of **modifier chords** vs. **vim-style persistent modes** vs. **tmux-style one-shot leader keys** is intentionally deferred until `leaf` is usable enough to experiment with in practice.
-
-To keep all three options effortless without rewriting input handling later, the keybinding engine is built around **named modes** with an optional `one-shot=#true` flag:
+The keybinding engine is built around **named modes** with optional `one-shot=#true`, **quasi-mode** (`quasi-modifier` + `quasi-mode`), and **latched modes** (`latch-normal`, `step-back-mode`):
 - **Standard chords**: Live in the `"default"` mode (`Mod4+h`, `Mod4+Shift+1`, etc.).
-- **Vim-style modal**: `Mod4+p { enter-mode "preselect" }` enters a persistent mode until `Escape` returns to `"default"`.
-- **Tmux-style leader**: `mode "leader" one-shot=#true { ... }` executes a single matching action and automatically returns to `"default"`.
+- **Quasi-mode & Latched Layout / Visual / Resize**: Holding `quasi-modifier` (`Mod4`) temporarily enters `quasi-mode` (`layout`); pressing `Escape` latches modifier-free Layout mode, while `step-back-mode` steps out one level (`visual`/`resize` → `layout` → `default`). See [docs/interaction-model.md](interaction-model.md) for the complete interaction specification.
+- **One-shot leader**: `mode "leader" one-shot=#true { ... }` executes a single matching action and automatically returns to `"default"`.
 
-Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping `leaf_core::CoreAction`), internal bindings execute with **zero fork/exec latency**.
+Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping `leaf_core::CoreAction`), internal bindings execute with **zero fork/exec latency** using a pre-compiled `CompiledKeymap`.
 
 ---
 
 ## 4. `leafctl` Subcommand CLI & IPC Protocol
 
 ### Transport & Framing
-- Unix domain socket at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` (exported to child processes as `$LEAF_SOCKET`).
+- Unix domain socket at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` (`0o600`, peer-UID verified via `SO_PEERCRED`, exported to child processes as `$LEAF_SOCKET`).
 - **Newline-delimited JSON** (NDJSON) framing:
   - Request: one JSON line → Response: one JSON line (`{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`).
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
@@ -168,7 +182,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
 - **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `monitor`, `rule`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
-Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and `waybar` integration.
+Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and status bar integration.
 
 ```text
 # State interrogation
@@ -178,16 +192,20 @@ leafctl query windows [--workspace <name>] [--floating] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 
-# Tree & window manipulation (all accept optional --node <id> or --window <id>)
+# Tree & window manipulation (all targetable ops accept optional --node <id> or --window <id>)
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
+leafctl node focus-mru
+leafctl node collapse
 leafctl node select-extend <west|south|north|east>
 leafctl node select-shrink
 leafctl node preselect <west|south|north|east> [--ratio <0.05..0.95>]
 leafctl node preselect cancel
+leafctl node open-receptacle <west|south|north|east>
 leafctl node insert-receptacle
 leafctl node kill-receptacles
-leafctl node swap <west|south|north|east|biggest|last>
-leafctl node move <west|south|north|east>
+leafctl node mark [--clear]
+leafctl node swap <west|south|north|east|biggest|last|--mark>
+leafctl node move <west|south|north|east|--mark>
 leafctl node rotate <90|180|270>
 leafctl node flip <horizontal|vertical>
 leafctl node balance
@@ -204,7 +222,7 @@ leafctl workspace layout <tiled|monocle|toggle>
 leafctl monitor focus <west|south|north|east|next|prev|name>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--floating] [--fullscreen] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 
@@ -215,7 +233,7 @@ leafctl layout restore [--workspace <name>] [--spawn] [--replace]   # Reads JSON
 # Session & config
 leafctl reload
 leafctl exit
-leafctl subscribe <event-types...>   # Streams NDJSON events for waybar/scripts
+leafctl subscribe <event-types...>   # Streams NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)
 
 # Offline config validation (zero-Smithay, no running compositor needed)
 leafctl validate [--config <path>]
