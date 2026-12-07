@@ -1,6 +1,6 @@
 # `leaf` Phased Roadmap
 
-The roadmap is structured to prove out the pure canonical alternating N-ary tiling/workspace core first, then get a working nested Wayland compositor quickly, and then close the gap to replacing `sway` as a daily driver on desktop (NVIDIA RTX 4070 Ti) and laptop (`eDP-1` HiDPI).
+The roadmap is structured to prove out the pure canonical alternating N-ary tiling/workspace core first, then get a working nested Wayland compositor quickly, close the gap to replacing `sway` as a personal daily driver on desktop (NVIDIA RTX 4070 Ti) and laptop (`eDP-1` HiDPI), and finally harden `leaf` for a public GitHub release and broad community use.
 
 ---
 
@@ -73,4 +73,89 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 - [x] Integrate Smithay's XWayland manager (`xwayland_shell_v1` + `X11Wm` window adapter emitting normalized `WindowMeta` into `leaf-core`, logical scale 1.0, override-redirect popups, bidirectional clipboard/primary selection sync, and crash-respawn policy).
 - [x] Verify X11 window rules (`instance`, `class`, `role`, `window_type`, `is-xwayland` for `feh`, dialogs, etc.).
 - [x] Multi-monitor polish, damage tracking optimizations, layout save/restore (`leafctl layout save/restore`), and post-roadmap audit hardening.
-- [ ] Optional future explorations (non-blocking): packaging and modal/popup backdrop blur.
+
+---
+
+## Phase 5: Public Release Readiness (Public Beta Gate) — **Planned**
+**Goal:** Close the day-1 usability, protocol, packaging, and CI gaps needed to publish `leaf` publicly on GitHub so outside users can install and try it safely.
+
+### First-Run UX, Config & Session Plumbing
+- [ ] **Safe built-in fallback config:** Ship sane default keybindings (open terminal, close window, focus/navigate, reload, exit) when `~/.config/leaf/config.kdl` is absent so new users launching from GDM/SDDM are never trapped on a blank screen.
+- [ ] **Config `include` directives:** Allow splitting outputs, themes, rules, and keybinds across multiple KDL files (validated atomically on reload).
+- [ ] **Session integration & install layout:** Add `leaf-portals.conf` (`xdg-desktop-portal` routing), optional `systemd --user` `leaf-session.target`, install targets (`leaf`, `leafctl`, `contrib/leaf.desktop`, default config), and `clap_complete` shell completions for `leafctl`.
+
+### Day-1 Input & Wayland Protocols
+- [ ] **Richer per-device `libinput` configuration:**
+  - Mouse/pointer/trackpoint settings: `accel_profile` (`flat` / `adaptive`), `accel_speed`, `natural_scroll`, `left_handed`, `scroll_method`, `scroll_button`, `scroll_factor`.
+  - Expanded touchpad settings: `click_method` (`buttonareas` / `clickfinger`), `tap_button_map` (`lrm` / `lmr`), `drag`, `drag_lock`, `disable_while_trackpointing`.
+  - Per-device / per-type matching rules and multi-layout XKB switching (including IPC layout toggle).
+- [ ] **`zwp_keyboard_shortcuts_inhibit_v1`:** Allow VMs (`virt-manager`/QEMU), remote desktop clients (Moonlight, Parsec, VNC), and nested compositors to inhibit compositor keybinds while focused.
+- [ ] **`zwlr_gamma_control_manager_v1`:** DRM CRTC gamma LUT control for night-light tools (`gammastep`, `wlsunset`).
+- [ ] **`zwlr_foreign_toplevel_management_v1` & `ext_foreign_toplevel_list_v1`:** Expose window lists and actions for taskbars (`waybar`'s `wlr/taskbar`), window switchers (`rofi`/`wofi`), and per-window portal pickers.
+- [ ] **Drag-and-drop (DnD) polish:** Render client drag-icon surfaces in `WaylandDndGrabHandler` and bridge Wayland ↔ XWayland DnD.
+
+### Packaging, CI, Releases & Public Docs
+- [ ] **GitHub Actions CI:** Automated `just presubmit`, headless `wayland-client` integration tests, and offscreen `llvmpipe` pixel-assertion render tests on every push/PR.
+- [ ] **Debian/Ubuntu `.deb` packaging:** Configure `cargo-deb` (bundling `leaf`, `leafctl`, `leaf.desktop`, `leaf-portals.conf`, default config, and shell completions with declared runtime shared-library dependencies) built automatically in CI.
+- [ ] **Versioning & release process:** Define SemVer versioning, changelog/release-notes workflow, and tag-triggered GitHub Releases publishing `.deb` packages and release artifacts (with optional static APT repo on GitHub Pages).
+- [ ] **Public documentation & repo hygiene:** Add a transparent "Current Status / Supported vs. Missing" matrix to `README.md`, quick-start & troubleshooting guides (NVIDIA, portals, polkit), `CONTRIBUTING.md`, and issue templates.
+
+**Exit criteria:** A new user can install `leaf` via a GitHub Release `.deb` (or `just install` from source), boot from a display manager without pre-writing a config, configure mouse/touchpad/night-light/VMs cleanly, and report issues against a CI-verified public repo with a repeatable tag-driven release pipeline.
+
+---
+
+## Phase 6: Broader Ecosystem, Input & Desktop Parity — **Planned**
+**Goal:** Close the remaining day-to-day feature gaps with mature `wlroots + sway` setups for international users, laptop workflows, Flatpak apps, and WM power users.
+
+### Internationalization & Rich Input
+- [ ] **Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`):** Full `fcitx5` / `ibus` support for CJK input, emoji pickers, and compose workflows, including IME popup placement and keyboard-grab coordination with compositor keybinds.
+- [ ] **Touchscreen & Touchpad Gestures (`wl_touch`, `zwp_pointer_gestures_v1`):** Wire `InputEvent::Touch*` to `wl_touch` surfaces; forward pinch/hold/swipe gestures to clients (browser/PDF pinch-to-zoom) and support configurable compositor swipe bindings (e.g. 3-finger workspace switching).
+- [ ] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool and pad events through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++).
+
+### Modern Wayland & Flatpak Protocols
+- [ ] **`xdg_foreign_v2` & `xdg_dialog_v1`:** Proper cross-process modal dialog parenting (Flatpak file pickers, portals) and modal dialog hints.
+- [ ] **Modern client efficiency & sandboxing:** `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1` (Flatpak sandbox isolation), and `ext_data_control_v1` (standardized successor to `zwlr_data_control_manager_v1`).
+
+### Window Management Quality-of-Life
+- [ ] **Scratchpad:** Persistent hidden drawer for toggling floating or tiled utility windows across workspaces.
+- [ ] **Urgency hints:** Track window urgency from `xdg_activation_v1` and X11 `WM_HINTS` and surface it on window borders and IPC/bar events.
+- [ ] **Output mirroring / cloning:** Mirror one output onto another for projectors and presentations.
+
+**Exit criteria:** Comfortable daily-driver parity for international, laptop-gesture, Flatpak, and Sway/bspwm-migrating users.
+
+---
+
+## Phase 7: Gaming, Capture, Remote Desktop & Hardware Diversity — **Planned**
+**Goal:** Harden `leaf` across diverse GPU topologies, HiDPI X11 apps, high-FPS screen capture, and gaming/remote-desktop tooling.
+
+### Multi-GPU & Hardware Matrix
+- [ ] **Hybrid & Multi-GPU rendering:** Complete `MultiRenderer` cross-GPU buffer import/copy paths for hybrid laptops (Intel/AMD iGPU + NVIDIA dGPU with dGPU-wired outputs, USB-C/DisplayLink docks) and validate across `amdgpu`, `i915`/`xe`, and NVIDIA drivers.
+
+### HiDPI XWayland Scaling
+- [ ] **Crisp HiDPI X11 apps:** Eliminate 1.0x upscaling blur on fractional/2x displays via `Xft.dpi` + unscaled XWayland surface scaling (or `xwayland-satellite`-style integration).
+
+### Zero-Copy Capture & Gaming Protocols
+- [ ] **GPU-accelerated screen capture:** Implement `wlr-export-dmabuf-v1` and `ext-image-copy-capture-v1` to avoid CPU readback overhead during 4K OBS/WebRTC screen sharing.
+- [ ] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`.
+
+### Remote Desktop, Automation & Expanded Packaging
+- [ ] **Virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`):** Enable `wayvnc`, `wtype`, `espanso`, and `deskflow`/`input-leap` KVM sharing.
+- [ ] **Expanded distro packaging & man pages:** AUR `PKGBUILD`, Nix `flake.nix`, Fedora Copr spec, and generated `leaf(1)` / `leafctl(1)` / `leaf-config(5)` man pages.
+
+**Exit criteria:** Verified reliability across multi-GPU hardware, crisp HiDPI XWayland, low-overhead 4K capture, and remote-desktop/gaming workflows.
+
+---
+
+## Phase 8: Long-Term / Next-Gen Explorations (Post-1.0) — **Backlog**
+**Goal:** Track high-complexity next-generation Wayland features without blocking public releases.
+
+- [ ] **HDR & Color Management:** `wp_color_management_v1`, 10-bit/16-bit scanout pipelines, and ICC profile support.
+- [ ] **VR DRM Leasing:** `wp_drm_lease_v1` for direct HMD output leasing.
+- [ ] **Accessibility:** AT-SPI / `accesskit` integration as Wayland accessibility protocols mature.
+
+---
+
+## Explicit Non-Goals
+
+- **Visual eye candy (backdrop blur, rounded corners, drop shadows, window animations):** `leaf` intentionally prioritizes instant, minimalist, zero-distraction tiling in the spirit of `bspwm` and `sway`.
+
