@@ -6,3 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
+| [phase7-plan.md](phase7-plan.md) | Phase 7: Gaming, Capture, Remote Desktop & Hardware Diversity | Active |
