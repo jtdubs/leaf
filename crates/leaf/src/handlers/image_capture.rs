@@ -1,0 +1,682 @@
+//! `ext_image_capture_source_v1` & `ext_image_copy_capture_v1` zero-copy GPU and SHM capture
+//! handlers for outputs and foreign toplevels.
+//!
+//! Security & lifecycle invariants:
+//! - All capture globals (`ext_output_image_capture_source_manager_v1`,
+//!   `ext_foreign_toplevel_image_capture_source_manager_v1`, `ext_image_copy_capture_manager_v1`)
+//!   are hidden from `wp_security_context_v1` sandboxed clients via
+//!   `!ClientState::is_client_sandboxed(client)`.
+//! - While `SessionLockState != Unlocked`, desktop and toplevel pixels are never exported:
+//!   pending frames are immediately failed on lock and new frame requests are rejected until
+//!   the session is unlocked.
+//! - Removing an output or unmapping a window stops all active capture sessions targeting it
+//!   (sending `ext_image_copy_capture_session_v1.stopped` and failing any active frame).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use leaf_core::{MonitorId, WindowId};
+use smithay::backend::allocator::{Buffer as AllocBuffer, Format, Fourcc, Modifier};
+use smithay::backend::drm::DrmNode;
+use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
+use smithay::backend::renderer::{Bind, BufferType, Color32F, ExportMem, Offscreen, buffer_type};
+use smithay::desktop::utils as desktop_utils;
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::utils::{
+    Buffer as BufferCoords, IsAlive, Physical, Rectangle, Scale, Size, Transform,
+};
+use smithay::wayland::compositor;
+use smithay::wayland::dmabuf::get_dmabuf;
+use smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle;
+use smithay::wayland::image_capture_source::{
+    ImageCaptureSource, ImageCaptureSourceHandler, OutputCaptureSourceHandler,
+    OutputCaptureSourceState, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
+};
+use smithay::wayland::image_copy_capture::{
+    BufferConstraints, CaptureFailureReason, DmabufConstraints, Frame, FrameRef,
+    ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef,
+};
+use smithay::wayland::shell::xdg::SurfaceCachedState;
+use smithay::wayland::shm;
+use tracing::{debug, warn};
+
+use crate::handlers::screencopy;
+use crate::render;
+use crate::render::cursor::CursorThemeCache;
+use crate::render::geometry::sanitize_scale;
+use crate::state::{LeafState, ManagedWindow};
+
+const SUPPORTED_SHM_FORMATS: &[wl_shm::Format] = &[
+    wl_shm::Format::Xbgr8888,
+    wl_shm::Format::Abgr8888,
+    wl_shm::Format::Argb8888,
+    wl_shm::Format::Xrgb8888,
+];
+
+const SUPPORTED_DMABUF_FOURCCS: &[Fourcc] = &[
+    Fourcc::Abgr8888,
+    Fourcc::Xbgr8888,
+    Fourcc::Argb8888,
+    Fourcc::Xrgb8888,
+];
+
+/// Identifies the compositor object referenced by an [`ImageCaptureSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSourceKind {
+    Output(MonitorId),
+    Toplevel(WindowId),
+}
+
+/// A validated `ext_image_copy_capture_frame_v1` queued for rendering on the next render pass.
+#[derive(Debug)]
+pub struct PendingImageCopyFrame {
+    pub session: SessionRef,
+    pub frame: Frame,
+    pub source: CaptureSourceKind,
+}
+
+/// Compositor-side tracking for active `ext_image_copy_capture_v1` sessions, pending frames,
+/// and advertised GPU DMA-BUF capture constraints.
+#[derive(Debug, Default)]
+pub struct ImageCaptureManagerState {
+    sessions: Vec<Session>,
+    pending_frames: Vec<PendingImageCopyFrame>,
+    dmabuf_constraints: Option<DmabufConstraints>,
+}
+
+impl ImageCaptureManagerState {
+    /// Returns `true` if there is at least one queued `ext_image_copy_capture_frame_v1`.
+    #[must_use]
+    pub fn has_pending_frames(&self) -> bool {
+        !self.pending_frames.is_empty()
+    }
+
+    /// Number of currently active owned `ext_image_copy_capture_session_v1` sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Number of currently queued `ext_image_copy_capture_frame_v1` requests.
+    #[must_use]
+    pub fn pending_frame_count(&self) -> usize {
+        self.pending_frames.len()
+    }
+
+    /// Update the advertised DMA-BUF constraints (e.g. on DRM GPU init or hotplug).
+    pub fn set_dmabuf_constraints(&mut self, constraints: Option<DmabufConstraints>) {
+        self.dmabuf_constraints = constraints;
+    }
+
+    /// Current advertised DMA-BUF constraints, if backed by a DRM render node.
+    #[must_use]
+    pub fn dmabuf_constraints(&self) -> Option<&DmabufConstraints> {
+        self.dmabuf_constraints.as_ref()
+    }
+
+    /// Collect the distinct [`MonitorId`]s that have pending output capture frames.
+    #[must_use]
+    pub fn pending_output_monitors(&self) -> Vec<MonitorId> {
+        let mut monitors = Vec::new();
+        for pending in &self.pending_frames {
+            if let CaptureSourceKind::Output(mid) = pending.source
+                && !monitors.contains(&mid)
+            {
+                monitors.push(mid);
+            }
+        }
+        monitors
+    }
+
+    /// Returns `true` if there is at least one pending toplevel capture frame.
+    #[must_use]
+    pub fn has_pending_toplevel_frames(&self) -> bool {
+        self.pending_frames
+            .iter()
+            .any(|p| matches!(p.source, CaptureSourceKind::Toplevel(_)))
+    }
+}
+
+/// Build [`DmabufConstraints`] for `render_node` from the renderer's supported DMA-BUF render
+/// formats (filtered to 32-bit RGBA/BGRA formats suitable for `ext_image_copy_capture_v1`).
+#[must_use]
+pub fn build_dmabuf_constraints<'a>(
+    render_node: DrmNode,
+    render_formats: impl IntoIterator<Item = &'a Format>,
+) -> Option<DmabufConstraints> {
+    let mut by_code: HashMap<Fourcc, Vec<Modifier>> = HashMap::new();
+    for fmt in render_formats {
+        if SUPPORTED_DMABUF_FOURCCS.contains(&fmt.code) {
+            let entry = by_code.entry(fmt.code).or_default();
+            if !entry.contains(&fmt.modifier) {
+                entry.push(fmt.modifier);
+            }
+        }
+    }
+    let formats: Vec<(Fourcc, Vec<Modifier>)> = SUPPORTED_DMABUF_FOURCCS
+        .iter()
+        .filter_map(|&code| {
+            let mods = by_code.remove(&code)?;
+            (!mods.is_empty()).then_some((code, mods))
+        })
+        .collect();
+    if formats.is_empty() {
+        return None;
+    }
+    Some(DmabufConstraints {
+        node: render_node,
+        formats,
+    })
+}
+
+impl ImageCaptureSourceHandler for LeafState {
+    fn source_destroyed(&mut self, _source: ImageCaptureSource) {
+        // Per `ext-image-capture-source-v1`, destroying the source object does not stop
+        // existing capture sessions created from it.
+    }
+}
+
+impl OutputCaptureSourceHandler for LeafState {
+    fn output_capture_source_state(&mut self) -> &mut OutputCaptureSourceState {
+        &mut self.output_capture_source_state
+    }
+
+    fn output_source_created(&mut self, source: ImageCaptureSource, output: &Output) {
+        if let Some((&monitor_id, _)) = self.outputs.iter().find(|(_, out)| **out == *output) {
+            source
+                .user_data()
+                .insert_if_missing(|| CaptureSourceKind::Output(monitor_id));
+            debug!(
+                "created ext-image-capture-source for output '{}' ({monitor_id:?})",
+                output.name()
+            );
+        }
+    }
+}
+
+impl ToplevelCaptureSourceHandler for LeafState {
+    fn toplevel_capture_source_state(&mut self) -> &mut ToplevelCaptureSourceState {
+        &mut self.toplevel_capture_source_state
+    }
+
+    fn toplevel_source_created(
+        &mut self,
+        source: ImageCaptureSource,
+        toplevel: ForeignToplevelHandle,
+    ) {
+        if let Some(window_id) = self
+            .wlr_foreign_toplevel_state
+            .window_id_for_ext_handle(&toplevel)
+        {
+            source
+                .user_data()
+                .insert_if_missing(|| CaptureSourceKind::Toplevel(window_id));
+            debug!("created ext-image-capture-source for toplevel {window_id:?}");
+        }
+    }
+}
+
+impl ImageCopyCaptureHandler for LeafState {
+    fn image_copy_capture_state(&mut self) -> &mut ImageCopyCaptureState {
+        &mut self.image_copy_capture_state
+    }
+
+    fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
+        let &kind = source.user_data().get::<CaptureSourceKind>()?;
+        compute_constraints_for_kind(self, kind)
+    }
+
+    fn new_session(&mut self, session: Session) {
+        self.image_capture_manager_state.sessions.push(session);
+    }
+
+    fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        if self.is_session_locked() {
+            frame.fail(CaptureFailureReason::Unknown);
+            return;
+        }
+
+        let source_obj = session.source();
+        let Some(&kind) = source_obj.user_data().get::<CaptureSourceKind>() else {
+            frame.fail(CaptureFailureReason::Stopped);
+            return;
+        };
+
+        let Some(latest_constraints) = compute_constraints_for_kind(self, kind) else {
+            frame.fail(CaptureFailureReason::Stopped);
+            return;
+        };
+
+        if session
+            .current_constraints()
+            .is_some_and(|cur| cur.size != latest_constraints.size)
+        {
+            session.update_constraints(latest_constraints);
+            frame.fail(CaptureFailureReason::BufferConstraints);
+            return;
+        }
+
+        self.image_capture_manager_state
+            .pending_frames
+            .push(PendingImageCopyFrame {
+                session: session.clone(),
+                frame,
+                source: kind,
+            });
+
+        match kind {
+            CaptureSourceKind::Output(monitor_id) => {
+                self.redraw_requested.insert(monitor_id);
+            }
+            CaptureSourceKind::Toplevel(window_id) => {
+                if let Some(mid) = monitor_for_window(self, window_id)
+                    .or_else(|| self.outputs.keys().next().copied())
+                {
+                    self.redraw_requested.insert(mid);
+                }
+            }
+        }
+    }
+
+    fn frame_aborted(&mut self, frame: FrameRef) {
+        self.image_capture_manager_state
+            .pending_frames
+            .retain(|pending| pending.frame != frame);
+    }
+
+    fn session_destroyed(&mut self, session: SessionRef) {
+        self.image_capture_manager_state
+            .pending_frames
+            .retain(|pending| pending.session != session);
+        self.image_capture_manager_state
+            .sessions
+            .retain(|owned| *owned != session);
+    }
+}
+
+/// Fail all queued `ext_image_copy_capture_frame_v1` requests with `reason` (e.g. when the
+/// session locks or when no renderer is available).
+pub fn fail_all_pending_frames(state: &mut LeafState, reason: CaptureFailureReason) {
+    for pending in state.image_capture_manager_state.pending_frames.drain(..) {
+        pending.frame.fail(reason);
+    }
+}
+
+/// Stop all active `ext_image_copy_capture_v1` sessions targeting `monitor_id` and fail any
+/// queued frames for that output.
+pub fn stop_sessions_for_output(state: &mut LeafState, monitor_id: MonitorId) {
+    stop_sessions_matching(state, CaptureSourceKind::Output(monitor_id));
+}
+
+/// Stop all active `ext_image_copy_capture_v1` sessions targeting `window_id` and fail any
+/// queued frames for that toplevel.
+pub fn stop_sessions_for_toplevel(state: &mut LeafState, window_id: WindowId) {
+    stop_sessions_matching(state, CaptureSourceKind::Toplevel(window_id));
+}
+
+fn stop_sessions_matching(state: &mut LeafState, target: CaptureSourceKind) {
+    let mut remaining_frames = Vec::new();
+    for pending in state.image_capture_manager_state.pending_frames.drain(..) {
+        if pending.source == target {
+            pending.frame.fail(CaptureFailureReason::Stopped);
+        } else {
+            remaining_frames.push(pending);
+        }
+    }
+    state.image_capture_manager_state.pending_frames = remaining_frames;
+
+    // Dropping an owned `Session` sends `ext_image_copy_capture_session_v1.stopped` and fails
+    // any active frame on the protocol object.
+    state
+        .image_capture_manager_state
+        .sessions
+        .retain(|session| {
+            let src = session.source();
+            src.user_data().get::<CaptureSourceKind>() != Some(&target)
+        });
+    state.image_copy_capture_state.cleanup();
+}
+
+/// Recompute and push updated [`BufferConstraints`] to active sessions targeting `monitor_id`
+/// (e.g. after an output mode change).
+pub fn refresh_output_constraints(state: &mut LeafState, monitor_id: MonitorId) {
+    let Some(constraints) =
+        compute_constraints_for_kind(state, CaptureSourceKind::Output(monitor_id))
+    else {
+        return;
+    };
+    for session in &state.image_capture_manager_state.sessions {
+        let src = session.source();
+        if src.user_data().get::<CaptureSourceKind>()
+            == Some(&CaptureSourceKind::Output(monitor_id))
+        {
+            session.update_constraints(constraints.clone());
+        }
+    }
+}
+
+/// Recompute and push updated [`BufferConstraints`] to all active capture sessions (e.g. when
+/// DRM DMA-BUF constraints change after GPU hotplug).
+pub fn refresh_all_session_constraints(state: &mut LeafState) {
+    let updates: Vec<(SessionRef, BufferConstraints)> = state
+        .image_capture_manager_state
+        .sessions
+        .iter()
+        .filter_map(|session| {
+            let src = session.source();
+            let &kind = src.user_data().get::<CaptureSourceKind>()?;
+            let constraints = compute_constraints_for_kind(state, kind)?;
+            Some((session.as_ref(), constraints))
+        })
+        .collect();
+    for (session, constraints) in updates {
+        session.update_constraints(constraints);
+    }
+}
+
+/// Service queued `ext_image_copy_capture_frame_v1` requests using `renderer`.
+///
+/// - When `monitor_filter` is `Some(mid)`, services pending frames for `Output(mid)` (and
+///   if `include_toplevels` is `true`, also services pending `Toplevel(_)` frames).
+/// - When `monitor_filter` is `None`, services all pending frames (outputs and toplevels).
+///
+/// Supports both zero-copy GPU DMA-BUF targets (`Bind<Dmabuf>`) and `wl_shm` targets (via
+/// offscreen `GlesRenderbuffer` readback). Strictly honors `SessionLockState`: if locked,
+/// all drained frames are failed without rendering any desktop or toplevel content.
+pub fn process_pending_image_captures(
+    state: &mut LeafState,
+    renderer: &mut GlesRenderer,
+    cursor_cache: &mut CursorThemeCache,
+    monitor_filter: Option<MonitorId>,
+    include_toplevels: bool,
+    timestamp: Duration,
+) {
+    let mut matching = Vec::new();
+    let mut remaining = Vec::new();
+    for pending in state.image_capture_manager_state.pending_frames.drain(..) {
+        if !pending.session.alive() || pending.frame.has_failed() {
+            continue;
+        }
+        let selected = match (monitor_filter, pending.source) {
+            (None, _) => true,
+            (Some(mid), CaptureSourceKind::Output(src_mid)) => src_mid == mid,
+            (Some(_), CaptureSourceKind::Toplevel(_)) => include_toplevels,
+        };
+        if selected {
+            matching.push(pending);
+        } else {
+            remaining.push(pending);
+        }
+    }
+    state.image_capture_manager_state.pending_frames = remaining;
+
+    if matching.is_empty() {
+        return;
+    }
+
+    if state.is_session_locked() {
+        for req in matching {
+            req.frame.fail(CaptureFailureReason::Unknown);
+        }
+        return;
+    }
+
+    for req in matching {
+        fulfill_frame(state, renderer, cursor_cache, req, timestamp);
+    }
+}
+
+fn fulfill_frame(
+    state: &mut LeafState,
+    renderer: &mut GlesRenderer,
+    cursor_cache: &mut CursorThemeCache,
+    req: PendingImageCopyFrame,
+    timestamp: Duration,
+) {
+    let (phys_size, scale, transform, clear_color, elements) = match req.source {
+        CaptureSourceKind::Output(monitor_id) => {
+            let Some(output) = state.outputs.get(&monitor_id) else {
+                req.frame.fail(CaptureFailureReason::Stopped);
+                return;
+            };
+            let Some(mode) = output.current_mode() else {
+                req.frame.fail(CaptureFailureReason::Stopped);
+                return;
+            };
+            if mode.size.w <= 0 || mode.size.h <= 0 {
+                req.frame.fail(CaptureFailureReason::Stopped);
+                return;
+            }
+            let phys_size = mode.size;
+            let transform = output.current_transform();
+            let scale = sanitize_scale(output.current_scale().fractional_scale());
+            let layout = state.cached_layout(monitor_id);
+            let clear_color = render::output_clear_color(
+                &state.config.general,
+                layout.as_deref().is_some_and(|l| l.fullscreen.is_some()),
+            );
+            let elements = if req.session.draw_cursor() {
+                render::assemble_output_elements_with_cursor(
+                    renderer,
+                    state,
+                    monitor_id,
+                    layout.as_deref(),
+                    cursor_cache,
+                )
+            } else {
+                render::assemble_output_elements(renderer, state, monitor_id, layout.as_deref())
+            };
+            (phys_size, scale, transform, clear_color, elements)
+        }
+        CaptureSourceKind::Toplevel(window_id) => {
+            let Some((phys_size, scale)) = toplevel_capture_geometry(state, window_id) else {
+                req.frame.fail(CaptureFailureReason::Stopped);
+                return;
+            };
+            let elements =
+                render::assemble_toplevel_elements(renderer, state, window_id, scale, phys_size);
+            (
+                phys_size,
+                scale,
+                Transform::Normal,
+                Color32F::new(0.0, 0.0, 0.0, 0.0),
+                elements,
+            )
+        }
+    };
+
+    let buffer = req.frame.buffer();
+    let buf_size: Size<i32, BufferCoords> = Size::from((phys_size.w, phys_size.h));
+    let full_damage = Rectangle::from_size(buf_size);
+
+    let fail_constraints = |state: &LeafState, req: PendingImageCopyFrame| {
+        if req
+            .session
+            .current_constraints()
+            .is_none_or(|c| c.size != buf_size)
+            && let Some(updated) = compute_constraints_for_kind(state, req.source)
+        {
+            req.session.update_constraints(updated);
+        }
+        req.frame.fail(CaptureFailureReason::BufferConstraints);
+    };
+
+    match buffer_type(&buffer) {
+        Some(BufferType::Dma) => {
+            let Ok(mut dmabuf) = get_dmabuf(&buffer).cloned() else {
+                fail_constraints(state, req);
+                return;
+            };
+            if dmabuf.size() != buf_size {
+                fail_constraints(state, req);
+                return;
+            }
+            let mut fb = match renderer.bind(&mut dmabuf) {
+                Ok(fb) => fb,
+                Err(err) => {
+                    warn!("ext-image-copy-capture dmabuf bind failed: {err}");
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                    return;
+                }
+            };
+            let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), transform);
+            match tracker.render_output(renderer, &mut fb, 0, &elements, clear_color) {
+                Ok(res) => {
+                    drop(fb);
+                    if let Err(err) = res.sync.wait() {
+                        warn!("ext-image-copy-capture dmabuf sync wait interrupted: {err}");
+                    }
+                    req.frame
+                        .success(transform, Some(vec![full_damage]), timestamp);
+                }
+                Err(err) => {
+                    warn!("ext-image-copy-capture dmabuf render_output failed: {err}");
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                }
+            }
+        }
+        Some(BufferType::Shm) => {
+            let dims_match = shm::with_buffer_contents(&buffer, |_, _, d| {
+                d.width == buf_size.w && d.height == buf_size.h
+            })
+            .unwrap_or(false);
+            if !dims_match {
+                fail_constraints(state, req);
+                return;
+            }
+            let mut renderbuffer: GlesRenderbuffer =
+                match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
+                    Ok(rb) => rb,
+                    Err(err) => {
+                        warn!("ext-image-copy-capture create_buffer failed: {err}");
+                        req.frame.fail(CaptureFailureReason::Unknown);
+                        return;
+                    }
+                };
+            let mut fb = match renderer.bind(&mut renderbuffer) {
+                Ok(fb) => fb,
+                Err(err) => {
+                    warn!("ext-image-copy-capture bind failed: {err}");
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                    return;
+                }
+            };
+            let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), transform);
+            if let Err(err) = tracker.render_output(renderer, &mut fb, 0, &elements, clear_color) {
+                warn!("ext-image-copy-capture render_output failed: {err}");
+                req.frame.fail(CaptureFailureReason::Unknown);
+                return;
+            }
+            let mapping = match renderer.copy_framebuffer(&fb, full_damage, Fourcc::Abgr8888) {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!("ext-image-copy-capture copy_framebuffer failed: {err}");
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                    return;
+                }
+            };
+            let rgba_bytes = match renderer.map_texture(&mapping) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!("ext-image-copy-capture map_texture failed: {err}");
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                    return;
+                }
+            };
+            if !screencopy::write_rgba_to_shm_buffer(&buffer, rgba_bytes) {
+                warn!("ext-image-copy-capture failed to write pixels into wl_shm buffer");
+                req.frame.fail(CaptureFailureReason::BufferConstraints);
+                return;
+            }
+            req.frame
+                .success(transform, Some(vec![full_damage]), timestamp);
+        }
+        _ => {
+            req.frame.fail(CaptureFailureReason::BufferConstraints);
+        }
+    }
+}
+
+fn compute_constraints_for_kind(
+    state: &LeafState,
+    kind: CaptureSourceKind,
+) -> Option<BufferConstraints> {
+    let size: Size<i32, BufferCoords> = match kind {
+        CaptureSourceKind::Output(monitor_id) => {
+            let output = state.outputs.get(&monitor_id)?;
+            let mode = output.current_mode()?;
+            if mode.size.w <= 0 || mode.size.h <= 0 {
+                return None;
+            }
+            Size::from((mode.size.w, mode.size.h))
+        }
+        CaptureSourceKind::Toplevel(window_id) => {
+            let (phys_size, _) = toplevel_capture_geometry(state, window_id)?;
+            Size::from((phys_size.w, phys_size.h))
+        }
+    };
+
+    Some(BufferConstraints {
+        size,
+        shm: SUPPORTED_SHM_FORMATS.to_vec(),
+        dma: state.image_capture_manager_state.dmabuf_constraints.clone(),
+    })
+}
+
+fn monitor_for_window(state: &LeafState, window_id: WindowId) -> Option<MonitorId> {
+    let win = state.core.windows.get(window_id)?;
+    let ws_id = win.workspace?;
+    state.core.monitor_for_workspace(ws_id)
+}
+
+/// Resolve `(physical_size, scale)` for capturing a mapped toplevel window.
+fn toplevel_capture_geometry(
+    state: &LeafState,
+    window_id: WindowId,
+) -> Option<(Size<i32, Physical>, f64)> {
+    let managed = state.mapped_windows.get(&window_id)?;
+    let scale = monitor_for_window(state, window_id)
+        .and_then(|mid| state.outputs.get(&mid))
+        .map_or(1.0, |out| {
+            sanitize_scale(out.current_scale().fractional_scale())
+        });
+
+    let logical_size = match managed {
+        ManagedWindow::Wayland(toplevel) => {
+            let surface = toplevel.wl_surface();
+            let geo_size = compositor::with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .geometry
+                    .map(|g| g.size)
+            });
+            if let Some(size) = geo_size
+                && size.w > 0
+                && size.h > 0
+            {
+                size
+            } else {
+                let bbox = desktop_utils::bbox_from_surface_tree(surface, (0, 0));
+                if bbox.size.w > 0 && bbox.size.h > 0 {
+                    bbox.size
+                } else {
+                    let rect = state.core.windows.get(window_id).map(|w| w.floating_rect)?;
+                    Size::from((rect.width, rect.height))
+                }
+            }
+        }
+        ManagedWindow::X11(x11) => x11.geometry().size,
+    };
+
+    if logical_size.w <= 0 || logical_size.h <= 0 {
+        return None;
+    }
+
+    let phys_w = (f64::from(logical_size.w) * scale).round().max(1.0) as i32;
+    let phys_h = (f64::from(logical_size.h) * scale).round().max(1.0) as i32;
+    Some((Size::from((phys_w, phys_h)), scale))
+}

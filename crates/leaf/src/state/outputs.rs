@@ -6,6 +6,7 @@ use leaf_core::{CoreEvent, MonitorId, Rect, WindowId};
 use smithay::desktop::{self, LayerMap, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
@@ -13,7 +14,9 @@ use smithay::wayland::compositor::{self, SurfaceData, TraversalAction};
 use smithay::wayland::fractional_scale;
 
 use crate::backend::output_config;
+use crate::handlers::export_dmabuf;
 use crate::handlers::gamma_control::GammaLut;
+use crate::handlers::image_capture;
 use crate::handlers::output_management;
 use crate::handlers::output_power;
 use crate::handlers::screencopy;
@@ -227,6 +230,8 @@ impl LeafState {
         output_power::notify_output_power_removed(self, &output_name);
         self.gamma_control_state.notify_output_removed(monitor_id);
         screencopy::fail_pending_screencopies(self, monitor_id);
+        image_capture::stop_sessions_for_output(self, monitor_id);
+        export_dmabuf::cancel_pending_for_output(self, monitor_id, CancelReason::Permanent);
         if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
             surfaces.remove(&output);
         }
@@ -304,15 +309,20 @@ impl LeafState {
         position: (i32, i32),
         transform: Transform,
     ) {
+        let prev_mode_size = self
+            .outputs
+            .get(&monitor_id)
+            .and_then(|out| out.current_mode().map(|m| m.size));
         let prev_scale_and_transform = self.outputs.get(&monitor_id).map(|out| {
             (
                 out.current_scale().fractional_scale().to_bits(),
                 out.current_transform(),
             )
         });
+        let new_mode_size = (physical_size.0.max(1), physical_size.1.max(1)).into();
         if let Some(output) = self.outputs.get(&monitor_id) {
             let mode = Mode {
-                size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
+                size: new_mode_size,
                 refresh: refresh_mhz.max(1),
             };
             output.change_current_state(
@@ -322,6 +332,10 @@ impl LeafState {
                 Some(position.into()),
             );
             output.set_preferred(mode);
+        }
+        if prev_mode_size != Some(new_mode_size) {
+            image_capture::refresh_output_constraints(self, monitor_id);
+            export_dmabuf::cancel_pending_for_output(self, monitor_id, CancelReason::Resizing);
         }
         let transformed_phys = output_config::transformed_physical_size(physical_size, transform);
         let (logical_w, logical_h) = Self::logical_output_size(transformed_phys, scale);

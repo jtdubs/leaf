@@ -34,9 +34,11 @@ use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{DeviceFd, Scale};
 use smithay::wayland::dmabuf::DmabufFeedback;
+use smithay::wayland::image_copy_capture::CaptureFailureReason;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{
@@ -46,7 +48,7 @@ use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
     DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, VBlankState, VrrPolicy,
 };
-use crate::handlers::screencopy;
+use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
 use crate::state::LeafState;
 
@@ -289,10 +291,14 @@ impl DrmManager {
             for gpu in self.devices.values_mut() {
                 gpu.surface_dmabuf_feedback = None;
             }
+            state
+                .image_capture_manager_state
+                .set_dmabuf_constraints(None);
+            image_capture::refresh_all_session_constraints(state);
             return;
         };
 
-        let primary_render_formats = {
+        let (primary_render_formats, capture_dmabuf_constraints) = {
             let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn) else {
                 return;
             };
@@ -302,8 +308,21 @@ impl DrmManager {
                     Err(err) => debug!("EGL wl_display binding unavailable (non-fatal): {err}"),
                 }
             }
-            renderer.dmabuf_formats()
+            let render_formats = renderer.dmabuf_formats();
+            let capture_constraints = image_capture::build_dmabuf_constraints(
+                primary_rn,
+                renderer
+                    .as_ref()
+                    .egl_context()
+                    .dmabuf_render_formats()
+                    .iter(),
+            );
+            (render_formats, capture_constraints)
         };
+        state
+            .image_capture_manager_state
+            .set_dmabuf_constraints(capture_dmabuf_constraints);
+        image_capture::refresh_all_session_constraints(state);
 
         let primary_scanout = self.gpu_scanout_formats(self.primary_gpu, &primary_render_formats);
         let default_spec = build_dmabuf_feedback_spec(
@@ -1464,59 +1483,130 @@ impl DrmManager {
         }
     }
 
-    /// Service any queued `zwlr_screencopy_frame_v1` requests using the primary GPU's renderer.
+    /// Service any queued `zwlr_screencopy_frame_v1`, `ext_image_copy_capture_frame_v1`, and
+    /// `zwlr_export_dmabuf_frame_v1` requests using the GPU renderer / GBM allocator.
     pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
         state
             .pending_screencopies
             .retain(|req| req.frame.is_alive());
-        if state.pending_screencopies.is_empty() {
-            self.damaged_monitors.clear();
-            return;
-        }
-        let monitor_ids: Vec<MonitorId> = state
-            .pending_screencopies
-            .iter()
-            .map(|req| req.monitor_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        state
+            .pending_export_dmabufs
+            .retain(|req| req.frame.is_alive());
 
-        for mid in monitor_ids {
-            let damaged = self.damaged_monitors.contains(&mid);
-            let has_actionable = state
+        if !state.pending_screencopies.is_empty() {
+            let monitor_ids: Vec<MonitorId> = state
                 .pending_screencopies
                 .iter()
-                .any(|req| req.monitor_id == mid && (!req.with_damage || damaged));
-            if !has_actionable {
-                continue;
+                .map(|req| req.monitor_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            for mid in monitor_ids {
+                let damaged = self.damaged_monitors.contains(&mid);
+                let has_actionable = state
+                    .pending_screencopies
+                    .iter()
+                    .any(|req| req.monitor_id == mid && (!req.with_damage || damaged));
+                if !has_actionable {
+                    continue;
+                }
+
+                let render_node = self
+                    .monitor_to_crtc
+                    .get(&mid)
+                    .and_then(|(node, _)| self.devices.get(node))
+                    .and_then(|gpu| gpu.render_node)
+                    .or(self.primary_render_node);
+
+                let Some(render_node) = render_node else {
+                    warn!("no render node available for screencopy; failing queued frames");
+                    screencopy::fail_pending_screencopies(state, mid);
+                    continue;
+                };
+                let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+                    warn!("failed to acquire renderer for screencopy on {render_node}");
+                    screencopy::fail_pending_screencopies(state, mid);
+                    continue;
+                };
+                screencopy::process_pending_screencopies(
+                    state,
+                    renderer.as_mut(),
+                    &mut self.cursor_cache,
+                    mid,
+                    elapsed,
+                    damaged,
+                );
             }
-
-            let render_node = self
-                .monitor_to_crtc
-                .get(&mid)
-                .and_then(|(node, _)| self.devices.get(node))
-                .and_then(|gpu| gpu.render_node)
-                .or(self.primary_render_node);
-
-            let Some(render_node) = render_node else {
-                warn!("no render node available for screencopy; failing queued frames");
-                screencopy::fail_pending_screencopies(state, mid);
-                continue;
-            };
-            let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
-                warn!("failed to acquire renderer for screencopy on {render_node}");
-                screencopy::fail_pending_screencopies(state, mid);
-                continue;
-            };
-            screencopy::process_pending_screencopies(
-                state,
-                renderer.as_mut(),
-                &mut self.cursor_cache,
-                mid,
-                elapsed,
-                damaged,
-            );
         }
+
+        if state.image_capture_manager_state.has_pending_frames() {
+            // Always service `ext_image_copy_capture_v1` (both output and toplevel frames) on
+            // `primary_render_node` so the rendering GPU matches the advertised
+            // `DmabufConstraints.node` and primary-GPU client textures.
+            if let Some(primary_rn) = self.primary_render_node
+                && let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn)
+            {
+                image_capture::process_pending_image_captures(
+                    state,
+                    renderer.as_mut(),
+                    &mut self.cursor_cache,
+                    None,
+                    true,
+                    elapsed,
+                );
+            } else {
+                warn!(
+                    "no primary renderer available for ext-image-copy-capture; failing queued frames"
+                );
+                image_capture::fail_all_pending_frames(state, CaptureFailureReason::Unknown);
+            }
+        }
+
+        if !state.pending_export_dmabufs.is_empty() {
+            let monitor_ids: Vec<MonitorId> = state
+                .pending_export_dmabufs
+                .iter()
+                .map(|req| req.monitor_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            for mid in monitor_ids {
+                let render_node = self
+                    .monitor_to_crtc
+                    .get(&mid)
+                    .and_then(|(node, _)| self.devices.get(node))
+                    .and_then(|gpu| gpu.render_node)
+                    .or(self.primary_render_node);
+
+                let Some(render_node) = render_node else {
+                    warn!("no render node available for export-dmabuf; cancelling queued frames");
+                    export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Permanent);
+                    continue;
+                };
+                let Some(mut allocator) = self.allocator_for_render_node(render_node) else {
+                    warn!("no GBM allocator available for export-dmabuf on {render_node}");
+                    export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Permanent);
+                    continue;
+                };
+                let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+                    warn!("failed to acquire renderer for export-dmabuf on {render_node}");
+                    export_dmabuf::cancel_pending_for_output(state, mid, CancelReason::Temporary);
+                    continue;
+                };
+                export_dmabuf::process_pending_export_dmabufs(
+                    state,
+                    renderer.as_mut(),
+                    &mut allocator,
+                    render_node,
+                    &mut self.cursor_cache,
+                    mid,
+                    elapsed,
+                );
+            }
+        }
+
         self.damaged_monitors.clear();
     }
 

@@ -52,7 +52,7 @@ This plan decomposes **Phase 7** of [`docs/roadmap.md`](../roadmap.md) into 6 co
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/phase7-xwayland-hidpi`
 
-- [ ] **Batch 3: GPU-Accelerated Screen Capture (`ext_image_copy_capture_v1` & `zwlr_export_dmabuf_manager_v1`)**
+- [x] **Batch 3: GPU-Accelerated Screen Capture (`ext_image_copy_capture_v1` & `zwlr_export_dmabuf_manager_v1`)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/image_capture.rs` (new) & `crates/leaf/src/handlers/mod.rs`, `crates/leaf/src/state/mod.rs`:
       - Register Smithay's `ImageCaptureSourceState`, `OutputCaptureSourceState` (`ext_output_image_capture_source_manager_v1`), `ToplevelCaptureSourceState` (`ext_foreign_toplevel_image_capture_source_manager_v1`, wired to existing `ForeignToplevelListState` handles), and `ImageCopyCaptureState` (`ext_image_copy_capture_manager_v1`).

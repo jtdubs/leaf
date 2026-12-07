@@ -644,75 +644,7 @@ fn render_and_fulfill_group(
                 }
             };
 
-            let write_ok = shm::with_buffer_contents_mut(&req.buffer, |ptr, len, buf_data| {
-                let Ok(offset) = usize::try_from(buf_data.offset) else {
-                    return false;
-                };
-                let Ok(width) = usize::try_from(buf_data.width) else {
-                    return false;
-                };
-                let Ok(height) = usize::try_from(buf_data.height) else {
-                    return false;
-                };
-                let Ok(stride) = usize::try_from(buf_data.stride) else {
-                    return false;
-                };
-                let Some(row_bytes) = width.checked_mul(4) else {
-                    return false;
-                };
-                let Some(dst_len) = stride.checked_mul(height) else {
-                    return false;
-                };
-                let Some(dst_end) = offset.checked_add(dst_len) else {
-                    return false;
-                };
-                let Some(src_len) = row_bytes.checked_mul(height) else {
-                    return false;
-                };
-                if row_bytes > stride || dst_end > len || rgba_bytes.len() < src_len {
-                    return false;
-                }
-                // SAFETY: `with_buffer_contents_mut` guarantees `ptr` is valid for `len` bytes
-                // and exclusively accessible for the duration of this closure; `offset + dst_len <= len`
-                // was checked with overflow-safe arithmetic above.
-                let dst = unsafe { slice::from_raw_parts_mut(ptr.add(offset), dst_len) };
-                match buf_data.format {
-                    wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888 => {
-                        // Zero-swizzle copy: GL_RGBA (Abgr8888) matches little-endian RGBA directly.
-                        if row_bytes == stride {
-                            dst[..src_len].copy_from_slice(&rgba_bytes[..src_len]);
-                        } else {
-                            for row in 0..height {
-                                let src_row = &rgba_bytes[row * row_bytes..(row + 1) * row_bytes];
-                                let dst_row = &mut dst[row * stride..row * stride + row_bytes];
-                                dst_row.copy_from_slice(src_row);
-                            }
-                        }
-                    }
-                    wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 => {
-                        let force_opaque = buf_data.format == wl_shm::Format::Xrgb8888;
-                        for row in 0..height {
-                            let src_row = &rgba_bytes[row * row_bytes..(row + 1) * row_bytes];
-                            let dst_row = &mut dst[row * stride..row * stride + row_bytes];
-                            for (src_px, dst_px) in src_row
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                            {
-                                // GL_RGBA (Abgr8888) -> wl_shm Argb8888/Xrgb8888 (little-endian BGRA).
-                                dst_px[0] = src_px[2];
-                                dst_px[1] = src_px[1];
-                                dst_px[2] = src_px[0];
-                                dst_px[3] = if force_opaque { 0xff } else { src_px[3] };
-                            }
-                        }
-                    }
-                    _ => return false,
-                }
-                true
-            })
-            .unwrap_or(false);
+            let write_ok = write_rgba_to_shm_buffer(&req.buffer, rgba_bytes);
 
             if !write_ok {
                 warn!("screencopy failed to write pixels into client wl_shm buffer");
@@ -741,4 +673,78 @@ fn render_and_fulfill_group(
             .cache
             .insert(cache_key, target);
     }
+}
+
+/// Copy packed `GL_RGBA` (`Fourcc::Abgr8888`, tightly packed `width * 4` bytes per row) pixels into
+/// a client `wl_shm` buffer, swizzling to BGRA when the target format is `Argb8888`/`Xrgb8888`.
+pub(crate) fn write_rgba_to_shm_buffer(buffer: &WlBuffer, rgba_bytes: &[u8]) -> bool {
+    shm::with_buffer_contents_mut(buffer, |ptr, len, buf_data| {
+        let Ok(offset) = usize::try_from(buf_data.offset) else {
+            return false;
+        };
+        let Ok(width) = usize::try_from(buf_data.width) else {
+            return false;
+        };
+        let Ok(height) = usize::try_from(buf_data.height) else {
+            return false;
+        };
+        let Ok(stride) = usize::try_from(buf_data.stride) else {
+            return false;
+        };
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return false;
+        };
+        let Some(dst_len) = stride.checked_mul(height) else {
+            return false;
+        };
+        let Some(dst_end) = offset.checked_add(dst_len) else {
+            return false;
+        };
+        let Some(src_len) = row_bytes.checked_mul(height) else {
+            return false;
+        };
+        if row_bytes > stride || dst_end > len || rgba_bytes.len() != src_len {
+            return false;
+        }
+        // SAFETY: `with_buffer_contents_mut` guarantees `ptr` is valid for `len` bytes
+        // and exclusively accessible for the duration of this closure; `offset + dst_len <= len`
+        // was checked with overflow-safe arithmetic above.
+        let dst = unsafe { slice::from_raw_parts_mut(ptr.add(offset), dst_len) };
+        match buf_data.format {
+            wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888 => {
+                // Zero-swizzle copy: GL_RGBA (Abgr8888) matches little-endian RGBA directly.
+                if row_bytes == stride {
+                    dst[..src_len].copy_from_slice(&rgba_bytes[..src_len]);
+                } else {
+                    for row in 0..height {
+                        let src_row = &rgba_bytes[row * row_bytes..(row + 1) * row_bytes];
+                        let dst_row = &mut dst[row * stride..row * stride + row_bytes];
+                        dst_row.copy_from_slice(src_row);
+                    }
+                }
+            }
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 => {
+                let force_opaque = buf_data.format == wl_shm::Format::Xrgb8888;
+                for row in 0..height {
+                    let src_row = &rgba_bytes[row * row_bytes..(row + 1) * row_bytes];
+                    let dst_row = &mut dst[row * stride..row * stride + row_bytes];
+                    for (src_px, dst_px) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        // GL_RGBA (Abgr8888) -> wl_shm Argb8888/Xrgb8888 (little-endian BGRA).
+                        dst_px[0] = src_px[2];
+                        dst_px[1] = src_px[1];
+                        dst_px[2] = src_px[0];
+                        dst_px[3] = if force_opaque { 0xff } else { src_px[3] };
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    })
+    .unwrap_or(false)
 }

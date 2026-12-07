@@ -96,6 +96,14 @@ impl WlrForeignToplevelManagerState {
     pub fn global(&self) -> GlobalId {
         self.global.clone()
     }
+
+    /// Look up the [`WindowId`] associated with an `ext_foreign_toplevel_list_v1` handle.
+    #[must_use]
+    pub fn window_id_for_ext_handle(&self, handle: &ForeignToplevelHandle) -> Option<WindowId> {
+        self.ext_handles
+            .iter()
+            .find_map(|(&win_id, h)| (h.identifier() == handle.identifier()).then_some(win_id))
+    }
 }
 
 /// User data attached to each `zwlr_foreign_toplevel_handle_v1` resource.

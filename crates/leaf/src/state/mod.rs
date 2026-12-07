@@ -53,6 +53,10 @@ use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::image_capture_source::{
+    ImageCaptureSourceState, OutputCaptureSourceState, ToplevelCaptureSourceState,
+};
+use smithay::wayland::image_copy_capture::ImageCopyCaptureState;
 use smithay::wayland::input_method::{
     InputMethodManagerState, InputMethodSeat, PopupSurface as ImePopupSurface,
 };
@@ -89,9 +93,11 @@ use tracing::{debug, info, warn};
 
 use crate::backend::output_config::RuntimeOutputOverride;
 use crate::config_reload::ConfigSource;
+use crate::handlers::export_dmabuf::{ExportDmabufManagerState, PendingExportDmabuf};
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
 use crate::handlers::gamma_control::GammaControlManagerState;
+use crate::handlers::image_capture::{self, ImageCaptureManagerState};
 use crate::handlers::output_management::{OutputManagementState, PendingOutputConfig};
 use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
@@ -345,6 +351,12 @@ pub struct LeafState {
     pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub wlr_foreign_toplevel_state: WlrForeignToplevelManagerState,
     pub screencopy_manager_state: ScreencopyManagerState,
+    pub image_capture_source_state: ImageCaptureSourceState,
+    pub output_capture_source_state: OutputCaptureSourceState,
+    pub toplevel_capture_source_state: ToplevelCaptureSourceState,
+    pub image_copy_capture_state: ImageCopyCaptureState,
+    pub image_capture_manager_state: ImageCaptureManagerState,
+    pub export_dmabuf_manager_state: ExportDmabufManagerState,
     pub ext_workspace_state: ExtWorkspaceManagerState,
     pub output_management_state: OutputManagementState,
     pub output_power_manager_state: OutputPowerManagerState,
@@ -382,9 +394,10 @@ pub struct LeafState {
     pub xwayland_xrdb_tx: Option<Sender<(u32, u32)>>,
     pub override_redirect_windows: Vec<X11Surface>,
 
-    // Idle inhibition & queued screencopy frames
+    // Idle inhibition & queued capture frames
     pub idle_inhibiting_surfaces: Vec<WlSurface>,
     pub pending_screencopies: Vec<PendingScreencopy>,
+    pub pending_export_dmabufs: Vec<PendingExportDmabuf>,
 
     // Top-level session lock state (`ext-session-lock-v1`)
     pub session_lock: SessionLockState,
@@ -554,6 +567,20 @@ impl LeafState {
             });
         let wlr_foreign_toplevel_state = WlrForeignToplevelManagerState::new(&display_handle);
         let screencopy_manager_state = ScreencopyManagerState::new(&display_handle);
+        let image_capture_source_state = ImageCaptureSourceState::new();
+        let output_capture_source_state =
+            OutputCaptureSourceState::new_with_filter::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
+        let toplevel_capture_source_state =
+            ToplevelCaptureSourceState::new_with_filter::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
+        let image_copy_capture_state =
+            ImageCopyCaptureState::new_with_filter::<Self, _>(&display_handle, |client| {
+                !ClientState::is_client_sandboxed(client)
+            });
+        let export_dmabuf_manager_state = ExportDmabufManagerState::new(&display_handle);
         let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
         let output_management_state = OutputManagementState::new(&display_handle);
         let output_power_manager_state = OutputPowerManagerState::new(&display_handle);
@@ -637,6 +664,12 @@ impl LeafState {
             foreign_toplevel_list_state,
             wlr_foreign_toplevel_state,
             screencopy_manager_state,
+            image_capture_source_state,
+            output_capture_source_state,
+            toplevel_capture_source_state,
+            image_copy_capture_state,
+            image_capture_manager_state: ImageCaptureManagerState::default(),
+            export_dmabuf_manager_state,
             ext_workspace_state,
             output_management_state,
             output_power_manager_state,
@@ -671,6 +704,7 @@ impl LeafState {
             override_redirect_windows: Vec::new(),
             idle_inhibiting_surfaces: Vec::new(),
             pending_screencopies: Vec::new(),
+            pending_export_dmabufs: Vec::new(),
             session_lock: SessionLockState::Unlocked,
             session_lock_ping,
             pending_toplevels: HashMap::new(),
@@ -906,6 +940,7 @@ impl LeafState {
         self.in_flight_configures.remove(&win_id);
         self.coalesced_configures.remove(&win_id);
         self.window_synced_output.remove(&win_id);
+        image_capture::stop_sessions_for_toplevel(self, win_id);
         self.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
         pointer::cancel_grab_if_invalidated(self);
         window

@@ -154,6 +154,57 @@ where
     elements
 }
 
+/// Assemble render elements for a single mapped toplevel window (its root surface tree and
+/// subsurfaces) positioned at `(0, 0)` in its own window-geometry coordinate space and cropped
+/// to `phys_size`.
+pub fn assemble_toplevel_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    scale: f64,
+    phys_size: Size<i32, Physical>,
+) -> Vec<LeafRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    let Some(window) = state.mapped_windows.get(&window_id) else {
+        return Vec::new();
+    };
+    let Some(surface) = window.wl_surface() else {
+        return Vec::new();
+    };
+    if phys_size.w <= 0 || phys_size.h <= 0 {
+        return Vec::new();
+    }
+
+    let geo_loc = if window.is_x11() {
+        Point::from((0, 0))
+    } else {
+        window_geometry_loc(&surface)
+    };
+    let render_loc = surface_render_location(Point::from((0, 0)), geo_loc, scale);
+    let clip_rect = Rectangle::from_size(phys_size);
+
+    let surface_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        renderer,
+        &surface,
+        render_loc,
+        Scale::from(scale),
+        1.0,
+        Kind::Unspecified,
+    );
+
+    let mut out = Vec::with_capacity(surface_elements.len());
+    for elem in surface_elements {
+        if let Some(cropped) = CropRenderElement::from_element(elem, Scale::from(scale), clip_rect)
+        {
+            out.push(LeafRenderElement::CroppedSurface(cropped));
+        }
+    }
+    out
+}
+
 /// Compute the centered, aspect-ratio-preserving destination rectangle inside `mirror_phys`
 /// for scaling a source output of `source_phys` physical pixels (letterboxing or pillarboxing
 /// symmetrically when aspect ratios differ).

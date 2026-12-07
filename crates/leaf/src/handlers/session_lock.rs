@@ -5,17 +5,19 @@ use std::collections::HashMap;
 use leaf_core::MonitorId;
 use smithay::backend::input::InputTime;
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::image_copy_capture::CaptureFailureReason;
 use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
 use tracing::{debug, info, warn};
 
-use crate::handlers::{pointer_constraints, shortcuts_inhibit};
+use crate::handlers::{export_dmabuf, image_capture, pointer_constraints, shortcuts_inhibit};
 use crate::input::{pointer, tablet};
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
@@ -67,6 +69,11 @@ impl SessionLockHandler for LeafState {
         self.keybinds.clear_suppressed();
         self.reset_interaction_mode();
         self.clear_pointer_focus();
+
+        // Suppress any in-flight GPU/SHM screen capture frames so unlocked desktop/toplevel
+        // pixels can never be exported after the session locks.
+        image_capture::fail_all_pending_frames(self, CaptureFailureReason::Unknown);
+        export_dmabuf::cancel_all_pending(self, CancelReason::Temporary);
 
         let lock = confirmation.ext_session_lock().clone();
         if let Some(client) = lock.client()

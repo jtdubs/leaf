@@ -3,9 +3,11 @@
 pub mod compositor;
 pub mod desktop_protocols;
 pub mod dmabuf;
+pub mod export_dmabuf;
 pub mod ext_workspace;
 pub mod foreign_toplevel;
 pub mod gamma_control;
+pub mod image_capture;
 pub mod input_method;
 pub mod layer_shell;
 pub mod output;

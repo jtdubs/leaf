@@ -14,6 +14,7 @@ use smithay::backend::winit::{self, WinitEvent};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
@@ -23,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend;
 use crate::config_reload::ConfigSource;
-use crate::handlers::{pointer_constraints, screencopy};
+use crate::handlers::{export_dmabuf, image_capture, pointer_constraints, screencopy};
 use crate::input;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
@@ -221,6 +222,26 @@ pub fn run_winit(
                 start_time.elapsed(),
                 frame_damaged,
             );
+        }
+
+        if state.image_capture_manager_state.has_pending_frames() {
+            image_capture::process_pending_image_captures(
+                &mut state,
+                backend.renderer(),
+                &mut cursor_cache,
+                None,
+                true,
+                start_time.elapsed(),
+            );
+        }
+
+        if !state.pending_export_dmabufs.is_empty() {
+            let reason = if state.is_session_locked() {
+                CancelReason::Temporary
+            } else {
+                CancelReason::Permanent
+            };
+            export_dmabuf::cancel_all_pending(&mut state, reason);
         }
 
         display.flush_clients()?;
