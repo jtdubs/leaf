@@ -6,9 +6,9 @@ use leaf_core::{
     SwapTarget,
 };
 use leaf_ipc::ShellAction;
-use miette::SourceSpan;
 
 use crate::schema::{KeyChord, Keybind};
+use crate::validate::LocatedSpan;
 
 use super::{
     ParseCtx, entry_as_bool, entry_as_f64, entry_as_i32, entry_as_str, expect_children,
@@ -19,7 +19,7 @@ use super::{
 pub(super) fn parse_binds_block(
     node: &KdlNode,
     ctx: &mut ParseCtx,
-) -> (Vec<Keybind>, Vec<SourceSpan>) {
+) -> (Vec<Keybind>, Vec<LocatedSpan>) {
     let Some(children) = expect_children(node, node.name().value(), ctx) else {
         return (Vec::new(), Vec::new());
     };
@@ -67,7 +67,7 @@ pub(super) fn parse_binds_block(
                 action,
                 allow_when_locked,
             });
-            spans.push(bind_node.span());
+            spans.push(ctx.loc(bind_node.span()));
         }
     }
 
@@ -191,7 +191,8 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
     match name {
         "spawn" => {
             let argv = parse_string_args(node, "spawn", ctx);
-            ctx.spans.spawns.push((argv.clone(), node.span()));
+            let loc = ctx.loc(node.span());
+            ctx.spans.spawns.push((argv.clone(), loc));
             Some(ShellAction::Spawn { argv })
         }
         "set-layout" => {
@@ -214,25 +215,28 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
         }
         "enter-mode" => {
             let (name, span) = expect_single_str(node, ctx)?;
-            ctx.spans.mode_references.push((name.to_string(), span));
+            let loc = ctx.loc(span);
+            ctx.spans.mode_references.push((name.to_string(), loc));
             Some(ShellAction::EnterMode {
                 name: name.to_string(),
             })
         }
         "output-enable" => {
             let (name, span) = expect_single_str(node, ctx)?;
+            let loc = ctx.loc(span);
             ctx.spans
                 .non_empty_action_args
-                .push(("output-enable", name.to_string(), span));
+                .push(("output-enable", name.to_string(), loc));
             Some(ShellAction::OutputEnable {
                 name: name.to_string(),
             })
         }
         "output-disable" => {
             let (name, span) = expect_single_str(node, ctx)?;
+            let loc = ctx.loc(span);
             ctx.spans
                 .non_empty_action_args
-                .push(("output-disable", name.to_string(), span));
+                .push(("output-disable", name.to_string(), loc));
             Some(ShellAction::OutputDisable {
                 name: name.to_string(),
             })
@@ -293,7 +297,8 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                         if let Some(r) = entry_as_f64(entry, ctx) {
                             let r32 = r as f32;
                             ratio = Some(r32);
-                            ctx.spans.preselect_ratios.push((r32, entry.span()));
+                            let loc = ctx.loc(entry.span());
+                            ctx.spans.preselect_ratios.push((r32, loc));
                         }
                     }
                     Some(other) => ctx.error(
@@ -417,18 +422,20 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
         }
         "workspace" => {
             let (name, span) = expect_single_str(node, ctx)?;
+            let loc = ctx.loc(span);
             ctx.spans
                 .non_empty_action_args
-                .push(("workspace", name.to_string(), span));
+                .push(("workspace", name.to_string(), loc));
             Some(ShellAction::Core(CoreAction::FocusWorkspace {
                 name: name.to_string(),
             }))
         }
         "move-to-workspace" => {
             let (name, span) = expect_single_str(node, ctx)?;
+            let loc = ctx.loc(span);
             ctx.spans
                 .non_empty_action_args
-                .push(("move-to-workspace", name.to_string(), span));
+                .push(("move-to-workspace", name.to_string(), loc));
             Some(ShellAction::Core(CoreAction::MoveToWorkspace {
                 name: name.to_string(),
                 target: None,

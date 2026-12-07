@@ -3,7 +3,6 @@
 
 use std::error::Error;
 use std::mem;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use calloop::EventLoop;
@@ -23,6 +22,7 @@ use smithay::wayland::presentation::Refresh;
 use tracing::{debug, info, warn};
 
 use crate::backend;
+use crate::config_reload::ConfigSource;
 use crate::handlers::{pointer_constraints, screencopy};
 use crate::input;
 use crate::render;
@@ -32,7 +32,7 @@ use crate::state::LeafState;
 /// Run `leaf` nested inside an existing Wayland/X11 session using the `winit` backend.
 pub fn run_winit(
     config: Config,
-    config_path: Option<PathBuf>,
+    config_source: Option<ConfigSource>,
     nested_mod: Option<Modifier>,
 ) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
@@ -40,7 +40,7 @@ pub fn run_winit(
     let display_handle = display.handle();
 
     let mut state = LeafState::new(display_handle, event_loop.handle(), config);
-    state.config_path = config_path;
+    state.config_source = config_source;
     state.nested_mod = nested_mod;
 
     let socket_name = backend::bind_wayland_and_ipc(&event_loop, &mut display, &mut state)?;

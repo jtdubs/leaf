@@ -22,7 +22,7 @@ Batch 1 (Fallback Config & `include`)
 
 ## Batches
 
-- [ ] **Batch 1: Built-In Fallback Config & Config `include` Directives**
+- [x] **Batch 1: Built-In Fallback Config & Config `include` Directives**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/parser/mod.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`, `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/lib.rs`:
       - Add top-level `include "<path>"` directive (with optional `optional=#true` property) resolved relative to the including file's parent directory (supporting `~/` expansion).

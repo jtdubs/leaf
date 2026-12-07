@@ -3,14 +3,13 @@
 
 use kdl::KdlNode;
 use leaf_core::{AutomaticScheme, Point, RuleAction, RuleMatcher, WindowRule};
-use miette::SourceSpan;
 
 use crate::schema::{
-    CursorConfig, GeneralConfig, InputConfig, KeyboardConfig, ModeConfig, Modifier, OutputConfig,
+    CursorConfig, GeneralConfig, InputConfig, Keybind, KeyboardConfig, Modifier, OutputConfig,
     OutputMode, OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, VrrMode,
     WorkspaceConfig,
 };
-use crate::validate::{OutputSpans, WindowRuleSpans};
+use crate::validate::{LocatedSpan, OutputSpans, WindowRuleSpans};
 
 use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
@@ -18,6 +17,13 @@ use super::{
     expect_single_color, expect_single_f64, expect_single_i32, expect_single_str, parse_size_node,
     parse_window_type,
 };
+
+pub(super) struct ParsedMode {
+    pub(super) name: String,
+    pub(super) one_shot: Option<bool>,
+    pub(super) binds: Vec<Keybind>,
+    pub(super) bind_spans: Vec<LocatedSpan>,
+}
 
 pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &mut ParseCtx) {
     let Some(children) = expect_children(node, "general", ctx) else {
@@ -63,7 +69,7 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
             "quasi-mode" => {
                 if let Some((s, span)) = expect_single_str(child, ctx) {
                     general.quasi_mode = s.to_string();
-                    ctx.spans.quasi_mode = Some(span);
+                    ctx.spans.quasi_mode = Some(ctx.loc(span));
                 }
             }
             "automatic-scheme" => {
@@ -93,13 +99,13 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
             "inner-gap" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     general.inner_gap = v;
-                    ctx.spans.inner_gap = Some(span);
+                    ctx.spans.inner_gap = Some(ctx.loc(span));
                 }
             }
             "outer-gap" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     general.outer_gap = v;
-                    ctx.spans.outer_gap = Some(span);
+                    ctx.spans.outer_gap = Some(ctx.loc(span));
                 }
             }
             "background" => {
@@ -110,7 +116,7 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
             "default-floating-size" => {
                 if let Some(size) = parse_size_node(child, ctx) {
                     general.default_floating_size = size;
-                    ctx.spans.default_floating_size = Some(child.span());
+                    ctx.spans.default_floating_size = Some(ctx.loc(child.span()));
                 }
             }
             other => {
@@ -133,7 +139,7 @@ pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut Par
             "border-width" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     theme.border_width = v;
-                    ctx.spans.border_width = Some(span);
+                    ctx.spans.border_width = Some(ctx.loc(span));
                 }
                 continue;
             }
@@ -171,14 +177,14 @@ pub(super) fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut 
             "theme" => {
                 if let Some((s, span)) = expect_single_str(child, ctx) {
                     cursor.theme = Some(s.to_string());
-                    ctx.spans.cursor_theme = Some(span);
+                    ctx.spans.cursor_theme = Some(ctx.loc(span));
                 }
             }
             "size" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     if let Ok(sz) = u32::try_from(v) {
                         cursor.size = Some(sz);
-                        ctx.spans.cursor_size = Some(span);
+                        ctx.spans.cursor_size = Some(ctx.loc(span));
                     } else {
                         ctx.error_with_help(
                             format!("cursor size must be within 8..=128 (got {v})"),
@@ -253,13 +259,13 @@ fn parse_keyboard(node: &KdlNode, kb: &mut KeyboardConfig, ctx: &mut ParseCtx) {
             "repeat-delay" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     kb.repeat_delay = v;
-                    ctx.spans.repeat_delay = Some(span);
+                    ctx.spans.repeat_delay = Some(ctx.loc(span));
                 }
             }
             "repeat-rate" => {
                 if let Some((v, span)) = expect_single_i32(child, ctx) {
                     kb.repeat_rate = v;
-                    ctx.spans.repeat_rate = Some(span);
+                    ctx.spans.repeat_rate = Some(ctx.loc(span));
                 }
             }
             other => {
@@ -297,7 +303,7 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
             "accel-speed" => {
                 if let Some((v, span)) = expect_single_f64(child, ctx) {
                     tp.accel_speed = Some(v);
-                    ctx.spans.accel_speed = Some(span);
+                    ctx.spans.accel_speed = Some(ctx.loc(span));
                 }
             }
             "middle-emulation" => {
@@ -323,7 +329,7 @@ pub(super) fn parse_output(
     let (name, _) = expect_single_str(node, ctx)?;
     let mut cfg = OutputConfig::new(name.to_string());
     let mut spans = OutputSpans {
-        node: node.span(),
+        node: ctx.loc(node.span()),
         scale: None,
     };
 
@@ -369,7 +375,7 @@ pub(super) fn parse_output(
                 "scale" => {
                     if let Some((s, span)) = expect_single_f64(child, ctx) {
                         cfg.scale = Some(s);
-                        spans.scale = Some(span);
+                        spans.scale = Some(ctx.loc(span));
                     }
                 }
                 "enabled" => {
@@ -503,7 +509,7 @@ pub(super) fn parse_window_rule(
 ) -> (WindowRule, WindowRuleSpans) {
     let mut matcher = RuleMatcher::default();
     let mut action = RuleAction::default();
-    let mut spans = WindowRuleSpans::new(node.span());
+    let mut spans = WindowRuleSpans::new(ctx.loc(node.span()));
 
     if let Some(children) = expect_children(node, "window-rule", ctx) {
         for child in children.nodes() {
@@ -514,31 +520,31 @@ pub(super) fn parse_window_rule(
                             Some("app-id") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     matcher.app_id = Some(s.to_string());
-                                    spans.app_id = Some(entry.span());
+                                    spans.app_id = Some(ctx.loc(entry.span()));
                                 }
                             }
                             Some("title") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     matcher.title = Some(s.to_string());
-                                    spans.title = Some(entry.span());
+                                    spans.title = Some(ctx.loc(entry.span()));
                                 }
                             }
                             Some("class") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     matcher.class = Some(s.to_string());
-                                    spans.class = Some(entry.span());
+                                    spans.class = Some(ctx.loc(entry.span()));
                                 }
                             }
                             Some("instance") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     matcher.instance = Some(s.to_string());
-                                    spans.instance = Some(entry.span());
+                                    spans.instance = Some(ctx.loc(entry.span()));
                                 }
                             }
                             Some("role") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     matcher.role = Some(s.to_string());
-                                    spans.role = Some(entry.span());
+                                    spans.role = Some(ctx.loc(entry.span()));
                                 }
                             }
                             Some("window-type") => {
@@ -590,13 +596,13 @@ pub(super) fn parse_window_rule(
                 "workspace" => {
                     if let Some((s, span)) = expect_single_str(child, ctx) {
                         action.workspace = Some(s.to_string());
-                        spans.workspace = Some(span);
+                        spans.workspace = Some(ctx.loc(span));
                     }
                 }
                 "size" => {
                     if let Some(size) = parse_size_node(child, ctx) {
                         action.size = Some(size);
-                        spans.size = Some(child.span());
+                        spans.size = Some(ctx.loc(child.span()));
                     }
                 }
                 other => {
@@ -620,12 +626,9 @@ pub(super) fn parse_window_rule(
     )
 }
 
-pub(super) fn parse_mode(
-    node: &KdlNode,
-    ctx: &mut ParseCtx,
-) -> Option<(ModeConfig, Vec<SourceSpan>)> {
+pub(super) fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ParsedMode> {
     let mut name: Option<String> = None;
-    let mut one_shot = false;
+    let mut one_shot: Option<bool> = None;
 
     for entry in node.entries() {
         match entry.name().map(|n| n.value()) {
@@ -648,7 +651,7 @@ pub(super) fn parse_mode(
             }
             Some("one-shot") => {
                 if let Some(b) = entry_as_bool(entry, ctx) {
-                    one_shot = b;
+                    one_shot = Some(b);
                 }
             }
             Some(other) => {
@@ -679,12 +682,10 @@ pub(super) fn parse_mode(
     }
 
     let (binds, bind_spans) = parse_binds_block(node, ctx);
-    Some((
-        ModeConfig {
-            name,
-            one_shot,
-            binds,
-        },
+    Some(ParsedMode {
+        name,
+        one_shot,
+        binds,
         bind_spans,
-    ))
+    })
 }

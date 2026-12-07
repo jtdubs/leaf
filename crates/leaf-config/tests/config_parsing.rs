@@ -346,7 +346,7 @@ fn parses_all_shell_action_bind_syntaxes() {
 #[test]
 fn rejects_syntax_and_io_errors() {
     let err = parse_and_validate("bad.kdl", "general { inner-gap ").unwrap_err();
-    assert!(matches!(err, ConfigError::Syntax(_)));
+    assert!(matches!(err, ConfigError::Syntax { ref file, .. } if file == "bad.kdl"));
 
     let io_err = load_from_path(Path::new("/nonexistent/leaf-missing-config.kdl")).unwrap_err();
     assert!(matches!(io_err, ConfigError::Io { .. }));
@@ -531,7 +531,6 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
         "window-rule workspace name cannot be empty",
         "window-rule size must have positive dimensions",
         "duplicate keybinding 'h' in mode 'dup'",
-        "duplicate mode block 'dup'",
         "enter-mode references unknown mode 'missing-mode'",
         "preselect ratio",
         "spawn action requires a non-empty command",
@@ -616,4 +615,377 @@ fn standalone_validation_catches_programmatic_action_errors() {
             "expected standalone validation error {needle:?}, got {errs:?}"
         );
     }
+}
+
+fn temp_config_dir(prefix: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "leaf-config-test-{prefix}-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn fallback_default_config_is_valid_and_usable() {
+    let cfg = Config::fallback_default();
+    validate_config_standalone(&cfg).expect("Config::fallback_default() must pass validation");
+
+    assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
+    assert_eq!(cfg.general.quasi_mode, "layout");
+    assert!(cfg.modes.contains_key("default"));
+    assert!(cfg.modes.contains_key("layout"));
+    assert!(cfg.modes.contains_key("visual"));
+    assert!(cfg.modes.contains_key("resize"));
+
+    let layout = &cfg.modes["layout"];
+    // Terminal launcher on Return probing $TERMINAL and common terminals.
+    assert!(layout.binds.iter().any(|b| {
+        b.chord.key == "Return"
+            && b.chord.modifiers.is_empty()
+            && matches!(&b.action, ShellAction::Spawn { argv } if argv.len() >= 3 && argv[2].contains("TERMINAL") && argv[2].contains("alacritty"))
+    }));
+    // Close window (x).
+    assert!(layout.binds.iter().any(|b| {
+        b.chord.key == "x"
+            && b.chord.modifiers.is_empty()
+            && b.action == ShellAction::Core(CoreAction::Close { target: None })
+    }));
+    // Directional focus (h/j/k/l + arrows).
+    for (key, dir) in [
+        ("h", FocusDirection::West),
+        ("j", FocusDirection::South),
+        ("k", FocusDirection::North),
+        ("l", FocusDirection::East),
+        ("Left", FocusDirection::West),
+        ("Down", FocusDirection::South),
+        ("Up", FocusDirection::North),
+        ("Right", FocusDirection::East),
+    ] {
+        assert!(
+            layout.binds.iter().any(|b| {
+                b.chord.key == key
+                    && b.chord.modifiers.is_empty()
+                    && b.action == ShellAction::Core(CoreAction::Focus { direction: dir })
+            }),
+            "missing layout focus bind for {key}"
+        );
+    }
+    // Workspaces 1..=10.
+    for ws in 1..=10 {
+        let ws_str = ws.to_string();
+        assert!(
+            layout.binds.iter().any(|b| {
+                b.action
+                    == ShellAction::Core(CoreAction::FocusWorkspace {
+                        name: ws_str.clone(),
+                    })
+            }),
+            "missing workspace {ws} bind"
+        );
+    }
+    // Reload config and exit.
+    assert!(
+        layout
+            .binds
+            .iter()
+            .any(|b| b.action == ShellAction::ReloadConfig)
+    );
+    assert!(layout.binds.iter().any(|b| b.action == ShellAction::Exit));
+}
+
+#[test]
+fn include_merges_multi_file_tree_with_overrides_and_optional_missing() {
+    let dir = temp_config_dir("include-merge");
+    let sub = dir.join("conf.d");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    std::fs::write(
+        dir.join("config.kdl"),
+        r##"
+        general {
+            inner-gap 4
+            outer-gap 2
+            quasi-modifier "Mod4"
+            quasi-mode "layout"
+        }
+        theme {
+            border-width 2
+            focused-border "#112233"
+        }
+        cursor {
+            theme "Adwaita"
+            size 24
+        }
+        input {
+            keyboard {
+                xkb-layout "us"
+                numlock #true
+            }
+        }
+        switches {
+            lid-close { output-disable "eDP-1" }
+        }
+        output "DP-1" {
+            scale 2.0
+        }
+        workspace "1" output="DP-1"
+        spawn-at-startup "waybar"
+        window-rule {
+            match window-type="dialog"
+            floating #true
+        }
+        binds {
+            Mod4+Return { spawn "foot" }
+        }
+        mode "layout" {
+            h { focus-direction "west" }
+        }
+        mode "leader" one-shot=#true {
+            a { reload-config }
+        }
+
+        include "conf.d/overrides.kdl"
+        include "conf.d/does-not-exist.kdl" optional=#true
+        "##,
+    )
+    .unwrap();
+
+    std::fs::write(
+        sub.join("overrides.kdl"),
+        r##"
+        general {
+            inner-gap 10
+        }
+        theme {
+            border-width 4
+        }
+        cursor {
+            size 32
+        }
+        input {
+            touchpad {
+                natural-scroll #true
+            }
+        }
+        switches {
+            lid-open { output-enable "eDP-1" }
+        }
+        output "eDP-1" {
+            scale 1.5
+        }
+        workspace "2" output="eDP-1"
+        spawn-at-startup "mako"
+        window-rule {
+            match app-id="pavucontrol"
+            floating #true
+        }
+        include "../extra-binds.kdl"
+        "##,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("extra-binds.kdl"),
+        r##"
+        binds {
+            Mod4+q { exit }
+        }
+        mode "layout" {
+            l { focus-direction "east" }
+        }
+        mode "leader" {
+            b { exit }
+        }
+        "##,
+    )
+    .unwrap();
+
+    let cfg = load_from_path(&dir.join("config.kdl")).expect("multi-file include should succeed");
+    // Last-wins scalar overrides while preserving non-overridden fields.
+    assert_eq!(cfg.general.inner_gap, 10);
+    assert_eq!(cfg.general.outer_gap, 2);
+    assert_eq!(cfg.theme.border_width, 4);
+    assert_eq!(
+        cfg.theme.focused_border,
+        Color::from_rgba(0x11, 0x22, 0x33, 0xFF)
+    );
+    assert_eq!(cfg.cursor.theme.as_deref(), Some("Adwaita"));
+    assert_eq!(cfg.cursor.size, Some(32));
+    assert_eq!(cfg.input.keyboard.xkb_layout.as_deref(), Some("us"));
+    assert!(cfg.input.keyboard.numlock);
+    assert!(cfg.input.touchpad.natural_scroll);
+    assert!(cfg.switches.lid_close.is_some());
+    assert!(cfg.switches.lid_open.is_some());
+
+    // Appended collections.
+    assert_eq!(cfg.outputs.len(), 2);
+    assert_eq!(cfg.workspaces.len(), 2);
+    assert_eq!(cfg.spawn_at_startup.len(), 2);
+    assert_eq!(cfg.window_rules.len(), 2);
+
+    // Merged default binds and named modes (preserving one-shot on "leader").
+    assert_eq!(cfg.modes["default"].binds.len(), 2);
+    assert_eq!(cfg.modes["layout"].binds.len(), 2);
+    assert!(cfg.modes["leader"].one_shot);
+    assert_eq!(cfg.modes["leader"].binds.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn include_rejects_missing_required_file_cycles_and_depth_limit() {
+    let dir = temp_config_dir("include-errors");
+
+    // 1. Missing required include.
+    let missing_root = dir.join("missing-root.kdl");
+    std::fs::write(&missing_root, r#"include "nope.kdl""#).unwrap();
+    let err = load_from_path(&missing_root).unwrap_err();
+    let ConfigError::Validation { errors, .. } = &err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    assert!(
+        errors[0]
+            .message
+            .contains("failed to read included config file")
+    );
+    assert!(errors[0].src.name().ends_with("missing-root.kdl"));
+
+    // 2. Direct self-cycle.
+    let self_cycle = dir.join("self.kdl");
+    std::fs::write(&self_cycle, r#"include "self.kdl""#).unwrap();
+    let err = load_from_path(&self_cycle).unwrap_err();
+    let ConfigError::Validation { errors, .. } = &err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    assert!(errors[0].message.contains("include cycle detected"));
+
+    // 3. Indirect cycle (a.kdl -> b.kdl -> a.kdl).
+    let a = dir.join("a.kdl");
+    let b = dir.join("b.kdl");
+    std::fs::write(&a, r#"include "b.kdl""#).unwrap();
+    std::fs::write(&b, r#"include "a.kdl""#).unwrap();
+    let err = load_from_path(&a).unwrap_err();
+    let ConfigError::Validation { errors, .. } = &err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    assert!(errors[0].message.contains("include cycle detected"));
+    assert!(errors[0].src.name().ends_with("b.kdl"));
+
+    // 4. Recursion depth limit.
+    for i in 0..=(leaf_config::MAX_INCLUDE_DEPTH + 1) {
+        let p = dir.join(format!("depth-{i}.kdl"));
+        if i <= leaf_config::MAX_INCLUDE_DEPTH {
+            std::fs::write(&p, format!(r#"include "depth-{}.kdl""#, i + 1)).unwrap();
+        } else {
+            std::fs::write(&p, "general { inner-gap 1 }").unwrap();
+        }
+    }
+    let err = load_from_path(&dir.join("depth-0.kdl")).unwrap_err();
+    let ConfigError::Validation { errors, .. } = &err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    assert!(errors[0].message.contains("maximum include depth"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn include_reports_file_accurate_miette_diagnostics_for_syntax_and_semantic_errors() {
+    let dir = temp_config_dir("include-diags");
+
+    // 1. Syntax error inside included file points to the included file.
+    let root_syn = dir.join("root-syn.kdl");
+    let bad_syn = dir.join("bad-syntax.kdl");
+    std::fs::write(&root_syn, r#"include "bad-syntax.kdl""#).unwrap();
+    std::fs::write(&bad_syn, "general {\n    inner-gap 10\n").unwrap();
+    let err = load_from_path(&root_syn).unwrap_err();
+    match &err {
+        ConfigError::Syntax { file, errors } => {
+            assert!(file.ends_with("bad-syntax.kdl"), "got file={file}");
+            assert!(!errors.is_empty());
+            assert!(errors[0].src.name().ends_with("bad-syntax.kdl"));
+        }
+        other => panic!("expected ConfigError::Syntax, got {other:?}"),
+    }
+    let rendered = format!("{:?}", leaf_config::miette::Report::new(err));
+    assert!(rendered.contains("bad-syntax.kdl"));
+
+    // 2. Semantic errors (bad gap, duplicate output, duplicate workspace, duplicate bind across files)
+    //    each point to the exact included file that introduced the error.
+    let root_sem = dir.join("root-sem.kdl");
+    let bad_sem = dir.join("bad-semantic.kdl");
+    std::fs::write(
+        &root_sem,
+        r#"
+        output "DP-1" { scale 2.0 }
+        workspace "1" output="DP-1"
+        mode "layout" {
+            h { focus-direction "west" }
+        }
+        include "bad-semantic.kdl"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bad_sem,
+        r#"
+        general {
+            inner-gap -7
+        }
+        output "DP-1" { scale 1.5 }
+        workspace "1" output="eDP-1"
+        mode "layout" {
+            h { focus-direction "east" }
+        }
+        "#,
+    )
+    .unwrap();
+
+    let err = load_from_path(&root_sem).unwrap_err();
+    let ConfigError::Validation { errors, .. } = &err else {
+        panic!("expected Validation error, got {err:?}");
+    };
+    assert_eq!(errors.len(), 4, "expected 4 errors, got {errors:?}");
+    for diag in errors {
+        assert!(
+            diag.src.name().ends_with("bad-semantic.kdl"),
+            "expected diagnostic to point to bad-semantic.kdl, got {} ({})",
+            diag.src.name(),
+            diag.message
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn include_rejects_malformed_directive_syntax() {
+    let msgs = expect_validation_errors(
+        r#"
+        include
+        include ""
+        include "a.kdl" bogus=#true
+        include "a.kdl" optional=#true { child }
+        "#,
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`include` requires a file path argument"))
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`include` path cannot be empty"))
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown property 'bogus' on `include`"))
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`include` does not accept a child block"))
+    );
 }

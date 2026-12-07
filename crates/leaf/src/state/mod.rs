@@ -71,6 +71,7 @@ use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
 
 use crate::backend::output_config::RuntimeOutputOverride;
+use crate::config_reload::ConfigSource;
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::output_management::{OutputManagementState, PendingOutputConfig};
 use crate::handlers::output_power::OutputPowerManagerState;
@@ -360,7 +361,7 @@ pub struct LeafState {
     pub ipc_server: Option<IpcServer>,
     pub wayland_display: Option<String>,
     pub leaf_socket: Option<String>,
-    pub config_path: Option<PathBuf>,
+    pub config_source: Option<ConfigSource>,
     pub nested_mod: Option<Modifier>,
     /// When `true` (active GL backend), `zwp_linux_dmabuf_v1` imports are queued in
     /// `pending_dmabuf_imports` so the backend can validate them via `GlesRenderer::import_dmabuf`.
@@ -564,7 +565,7 @@ impl LeafState {
             ipc_server: None,
             wayland_display: None,
             leaf_socket: None,
-            config_path: None,
+            config_source: None,
             nested_mod: None,
             defer_dmabuf_import: false,
             pending_dmabuf_imports: Vec::new(),

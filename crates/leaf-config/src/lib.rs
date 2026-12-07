@@ -9,7 +9,7 @@ pub mod validate;
 pub use leaf_core;
 pub use leaf_ipc;
 pub use miette;
-pub use parser::{load_from_path, parse_and_validate};
+pub use parser::{MAX_INCLUDE_DEPTH, load_from_path, parse_and_validate};
 pub use schema::{
     Color, ColorParseError, Config, CursorConfig, GeneralConfig, InputConfig, KeyChord,
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
@@ -17,8 +17,8 @@ pub use schema::{
     WorkspaceConfig,
 };
 pub use validate::{
-    ConfigDiagnostic, ConfigError, SpanTable, ValidationIssue, validate_config,
-    validate_config_standalone,
+    ConfigDiagnostic, ConfigError, LocatedSpan, SourceId, SpanTable, ValidationIssue,
+    validate_config, validate_config_standalone,
 };
 
 #[cfg(test)]
@@ -244,9 +244,9 @@ mod tests {
     fn invalid_kdl_syntax_produces_miette_diagnostic() {
         let bad_kdl = "general {\n    inner-gap 10\n";
         let err = parse_and_validate("broken.kdl", bad_kdl).unwrap_err();
-        assert!(matches!(err, ConfigError::Syntax(_)));
+        assert!(matches!(err, ConfigError::Syntax { ref file, .. } if file == "broken.kdl"));
         let rendered = format!("{:?}", Report::new(err));
-        assert!(!rendered.is_empty());
+        assert!(rendered.contains("broken.kdl"));
     }
 
     #[test]

@@ -497,6 +497,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Built-in safe day-1 fallback configuration used when neither a user config
+    /// (`~/.config/leaf/config.kdl`) nor a system config (`/etc/leaf/config.kdl`) exists.
+    ///
+    /// Provides `Mod4` quasi-mode (`layout`), `visual`, and `resize` modes, a terminal launcher
+    /// probing `$TERMINAL` and common Wayland/X11 terminals, directional focus (`h/j/k/l` and
+    /// arrow keys), close window (`x`), workspaces `1`..`10`, `reload-config`, and `exit`.
+    #[must_use]
+    pub fn fallback_default() -> Self {
+        crate::parser::parse_and_validate("<built-in-fallback>", FALLBACK_CONFIG_KDL)
+            .expect("built-in fallback configuration must be valid")
+    }
+
     /// Convert general & theme layout fields into `leaf_core::CoreConfig`.
     #[must_use]
     pub fn to_core_config(&self) -> CoreConfig {
@@ -523,3 +535,156 @@ impl Config {
         self.modes.get("default")
     }
 }
+
+const FALLBACK_CONFIG_KDL: &str = r##"
+general {
+    focus-follows-mouse #false
+    floating-modifier "Mod4"
+    quasi-modifier "Mod4"
+    quasi-mode "layout"
+    automatic-scheme "longest-side"
+    smart-borders #true
+    smart-gaps #true
+    inner-gap 0
+    outer-gap 0
+    background "#161920"
+}
+
+theme {
+    border-width 2
+    focused-border "#28303D"
+    focused-inactive-border "#161920"
+    unfocused-border "#161920"
+    preselect-color "#4C566A80"
+    mark-border "#EBCB8B"
+    resize-edge-color "#88C0D0"
+    mode-layout-border "#81A1C1"
+    mode-visual-border "#B48EAD"
+    mode-resize-border "#D08770"
+    mode-unfocused-border "#4C566A"
+}
+
+input {
+    keyboard {
+        numlock #true
+    }
+    touchpad {
+        tap #true
+        dwt #false
+    }
+}
+
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+
+binds {
+    XF86MonBrightnessDown allow-when-locked=#true { spawn "brightnessctl" "set" "5%-" }
+    XF86MonBrightnessUp   allow-when-locked=#true { spawn "brightnessctl" "set" "5%+" }
+    XF86AudioMute         allow-when-locked=#true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle" }
+    XF86AudioRaiseVolume  allow-when-locked=#true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%+" }
+    XF86AudioLowerVolume  allow-when-locked=#true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-" }
+}
+
+mode "layout" {
+    h { focus-direction "west" }
+    j { focus-direction "south" }
+    k { focus-direction "north" }
+    l { focus-direction "east" }
+    Left  { focus-direction "west" }
+    Down  { focus-direction "south" }
+    Up    { focus-direction "north" }
+    Right { focus-direction "east" }
+    u { focus-parent }
+    d { focus-child }
+    Tab { focus-mru }
+
+    Shift+h { swap "west" }
+    Shift+j { swap "south" }
+    Shift+k { swap "north" }
+    Shift+l { swap "east" }
+    Shift+Left  { swap "west" }
+    Shift+Down  { swap "south" }
+    Shift+Up    { swap "north" }
+    Shift+Right { swap "east" }
+
+    v       { enter-mode "visual" }
+    Shift+v { enter-mode "visual" }
+    Space   { toggle-mark }
+
+    i { open-receptacle "west" }
+    a { open-receptacle "east" }
+    Shift+o { open-receptacle "north" }
+    o { open-receptacle "south" }
+
+    s { swap-mark }
+    m { move-mark }
+    slash { rotate 90 }
+    equal { equalize }
+
+    z       { enter-mode "resize" }
+    Shift+z { enter-mode "resize" }
+
+    x { close-window }
+    F11 { toggle-fullscreen }
+    f { toggle-monocle }
+    t { focus-layer-toggle }
+    Shift+t { toggle-floating }
+
+    "1" { workspace "1" }
+    Shift+1 { move-to-workspace "1" }
+    "2" { workspace "2" }
+    Shift+2 { move-to-workspace "2" }
+    "3" { workspace "3" }
+    Shift+3 { move-to-workspace "3" }
+    "4" { workspace "4" }
+    Shift+4 { move-to-workspace "4" }
+    "5" { workspace "5" }
+    Shift+5 { move-to-workspace "5" }
+    "6" { workspace "6" }
+    Shift+6 { move-to-workspace "6" }
+    "7" { workspace "7" }
+    Shift+7 { move-to-workspace "7" }
+    "8" { workspace "8" }
+    Shift+8 { move-to-workspace "8" }
+    "9" { workspace "9" }
+    Shift+9 { move-to-workspace "9" }
+    "0" { workspace "10" }
+    Shift+0 { move-to-workspace "10" }
+
+    Return { spawn "sh" "-c" "if [ -n \"${TERMINAL:-}\" ] && command -v \"$TERMINAL\" >/dev/null 2>&1; then exec \"$TERMINAL\"; fi; for t in alacritty foot kitty wezterm ghostty gnome-terminal xterm; do if command -v \"$t\" >/dev/null 2>&1; then exec \"$t\"; fi; done" }
+    Shift+c { reload-config }
+    Shift+q { exit }
+
+    Escape { step-back-mode }
+}
+
+mode "visual" {
+    h { visual-move "west" }
+    j { visual-move "south" }
+    k { visual-move "north" }
+    l { visual-move "east" }
+    Space { toggle-mark }
+    i { open-receptacle "west" }
+    a { open-receptacle "east" }
+    Shift+o { open-receptacle "north" }
+    o { open-receptacle "south" }
+    s { swap-mark }
+    slash { rotate 90 }
+    equal { equalize }
+    Escape { step-back-mode }
+}
+
+mode "resize" {
+    h { resize-select-edge "west" }
+    j { resize-select-edge "south" }
+    k { resize-select-edge "north" }
+    l { resize-select-edge "east" }
+    Shift+h { resize-push-edge "west" 40 }
+    Shift+j { resize-push-edge "south" 40 }
+    Shift+k { resize-push-edge "north" 40 }
+    Shift+l { resize-push-edge "east" 40 }
+    Escape { step-back-mode }
+}
+"##;

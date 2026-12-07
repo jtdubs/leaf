@@ -30,6 +30,7 @@ use tracing::{debug, error, info, warn};
 use crate::backend;
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
+use crate::config_reload::ConfigSource;
 use crate::handlers::pointer_constraints;
 use crate::input as leaf_input;
 use crate::logging;
@@ -55,13 +56,13 @@ pub enum UdevLoopEvent {
 }
 
 /// Run `leaf` directly on a bare-metal TTY using `libseat`, `udev`, `drm`/`gbm`, and `libinput`.
-pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
     let mut display: Display<LeafState> = Display::new()?;
     let display_handle = display.handle();
 
     let mut state = LeafState::new(display_handle, event_loop.handle(), config);
-    state.config_path = config_path;
+    state.config_source = config_source;
     state.udev_backend_active = true;
 
     // 1. Open `libseat` session and register crash-safe TTY teardown callback.

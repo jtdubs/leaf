@@ -11,6 +11,33 @@ use thiserror::Error;
 
 use crate::schema::{Config, Modifier};
 
+/// Identifier for a source file in a multi-file configuration (root + `include`d files).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SourceId(pub usize);
+
+/// A byte span paired with the [`SourceId`] of the file it originated from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocatedSpan {
+    pub source: SourceId,
+    pub span: SourceSpan,
+}
+
+impl Default for LocatedSpan {
+    fn default() -> Self {
+        Self {
+            source: SourceId(0),
+            span: (0usize, 0usize).into(),
+        }
+    }
+}
+
+impl LocatedSpan {
+    #[must_use]
+    pub const fn new(source: SourceId, span: SourceSpan) -> Self {
+        Self { source, span }
+    }
+}
+
 /// A single diagnostic pointing to a specific span in the KDL source.
 #[derive(Debug, Error, Diagnostic)]
 #[error("{message}")]
@@ -35,9 +62,12 @@ pub enum ConfigError {
         source: io::Error,
     },
 
-    #[error("KDL syntax error in config")]
-    #[diagnostic(transparent)]
-    Syntax(#[from] kdl::KdlError),
+    #[error("KDL syntax error in '{file}'")]
+    Syntax {
+        file: String,
+        #[related]
+        errors: Vec<ConfigDiagnostic>,
+    },
 
     #[error("configuration contains {count} error(s)")]
     Validation {
@@ -47,12 +77,54 @@ pub enum ConfigError {
     },
 }
 
+/// Convert a [`kdl::KdlError`] into a file-attributed [`ConfigError::Syntax`].
+#[must_use]
+pub(crate) fn syntax_error_from_kdl(
+    source_name: &str,
+    input: &str,
+    kdl_err: kdl::KdlError,
+) -> ConfigError {
+    let src = NamedSource::new(source_name, input.to_string());
+    let errors = if kdl_err.diagnostics.is_empty() {
+        vec![ConfigDiagnostic {
+            src,
+            span: (0usize, 0usize).into(),
+            message: kdl_err.to_string(),
+            label: "syntax error".to_string(),
+            help: None,
+        }]
+    } else {
+        kdl_err
+            .diagnostics
+            .into_iter()
+            .map(|diag| {
+                let message = diag
+                    .message
+                    .or_else(|| diag.label.clone())
+                    .unwrap_or_else(|| "KDL syntax error".to_string());
+                let label = diag.label.unwrap_or_else(|| "syntax error".to_string());
+                ConfigDiagnostic {
+                    src: src.clone(),
+                    span: diag.span,
+                    message,
+                    label,
+                    help: diag.help,
+                }
+            })
+            .collect()
+    };
+    ConfigError::Syntax {
+        file: source_name.to_string(),
+        errors,
+    }
+}
+
 /// Span-carrying issue collected during parsing or semantic validation before attaching source text.
 #[derive(Debug, Clone)]
 pub struct ValidationIssue {
     pub message: String,
     pub label: String,
-    pub span: SourceSpan,
+    pub span: LocatedSpan,
     pub help: Option<String>,
 }
 
@@ -61,7 +133,7 @@ impl ValidationIssue {
     pub fn new(
         message: impl Into<String>,
         label: impl Into<String>,
-        span: SourceSpan,
+        span: LocatedSpan,
         help: Option<String>,
     ) -> Self {
         Self {
@@ -73,10 +145,14 @@ impl ValidationIssue {
     }
 
     #[must_use]
-    pub fn into_diagnostic(self, src: NamedSource<String>) -> ConfigDiagnostic {
+    pub fn into_diagnostic(self, sources: &[NamedSource<String>]) -> ConfigDiagnostic {
+        let src = sources
+            .get(self.span.source.0)
+            .cloned()
+            .unwrap_or_else(|| NamedSource::new("<config>", String::new()));
         ConfigDiagnostic {
             src,
-            span: self.span,
+            span: self.span.span,
             message: self.message,
             label: self.label,
             help: self.help,
@@ -84,51 +160,52 @@ impl ValidationIssue {
     }
 }
 
-/// Optional source spans recorded by the parser so semantic checks can point to exact KDL tokens.
+/// Optional source spans recorded by the parser so semantic checks can point to exact KDL tokens
+/// across root and `include`d files.
 #[derive(Debug, Default)]
 pub struct SpanTable {
-    pub inner_gap: Option<SourceSpan>,
-    pub outer_gap: Option<SourceSpan>,
-    pub quasi_mode: Option<SourceSpan>,
-    pub default_floating_size: Option<SourceSpan>,
-    pub border_width: Option<SourceSpan>,
-    pub cursor_theme: Option<SourceSpan>,
-    pub cursor_size: Option<SourceSpan>,
-    pub repeat_delay: Option<SourceSpan>,
-    pub repeat_rate: Option<SourceSpan>,
-    pub accel_speed: Option<SourceSpan>,
+    pub inner_gap: Option<LocatedSpan>,
+    pub outer_gap: Option<LocatedSpan>,
+    pub quasi_mode: Option<LocatedSpan>,
+    pub default_floating_size: Option<LocatedSpan>,
+    pub border_width: Option<LocatedSpan>,
+    pub cursor_theme: Option<LocatedSpan>,
+    pub cursor_size: Option<LocatedSpan>,
+    pub repeat_delay: Option<LocatedSpan>,
+    pub repeat_rate: Option<LocatedSpan>,
+    pub accel_speed: Option<LocatedSpan>,
     pub outputs: Vec<OutputSpans>,
-    pub workspaces: Vec<SourceSpan>,
-    pub spawn_at_startup: Vec<SourceSpan>,
+    pub workspaces: Vec<LocatedSpan>,
+    pub spawn_at_startup: Vec<LocatedSpan>,
     pub window_rules: Vec<WindowRuleSpans>,
-    pub mode_bind_spans: HashMap<String, Vec<SourceSpan>>,
-    pub mode_references: Vec<(String, SourceSpan)>,
-    pub preselect_ratios: Vec<(f32, SourceSpan)>,
-    pub spawns: Vec<(Vec<String>, SourceSpan)>,
-    pub non_empty_action_args: Vec<(&'static str, String, SourceSpan)>,
+    pub mode_bind_spans: HashMap<String, Vec<LocatedSpan>>,
+    pub mode_references: Vec<(String, LocatedSpan)>,
+    pub preselect_ratios: Vec<(f32, LocatedSpan)>,
+    pub spawns: Vec<(Vec<String>, LocatedSpan)>,
+    pub non_empty_action_args: Vec<(&'static str, String, LocatedSpan)>,
 }
 
 #[derive(Debug)]
 pub struct OutputSpans {
-    pub node: SourceSpan,
-    pub scale: Option<SourceSpan>,
+    pub node: LocatedSpan,
+    pub scale: Option<LocatedSpan>,
 }
 
 #[derive(Debug)]
 pub struct WindowRuleSpans {
-    pub node: SourceSpan,
-    pub app_id: Option<SourceSpan>,
-    pub title: Option<SourceSpan>,
-    pub class: Option<SourceSpan>,
-    pub instance: Option<SourceSpan>,
-    pub role: Option<SourceSpan>,
-    pub workspace: Option<SourceSpan>,
-    pub size: Option<SourceSpan>,
+    pub node: LocatedSpan,
+    pub app_id: Option<LocatedSpan>,
+    pub title: Option<LocatedSpan>,
+    pub class: Option<LocatedSpan>,
+    pub instance: Option<LocatedSpan>,
+    pub role: Option<LocatedSpan>,
+    pub workspace: Option<LocatedSpan>,
+    pub size: Option<LocatedSpan>,
 }
 
 impl WindowRuleSpans {
     #[must_use]
-    pub const fn new(node: SourceSpan) -> Self {
+    pub const fn new(node: LocatedSpan) -> Self {
         Self {
             node,
             app_id: None,
@@ -146,7 +223,7 @@ impl WindowRuleSpans {
 #[must_use]
 pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
-    let fallback_span: SourceSpan = (0usize, 0usize).into();
+    let fallback_span = LocatedSpan::default();
 
     // General numeric bounds.
     if config.general.inner_gap < 0 {
@@ -329,7 +406,7 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
     for (idx, rule) in config.window_rules.iter().enumerate() {
         let rule_spans = spans.window_rules.get(idx);
         let node_span = rule_spans.map_or(fallback_span, |s| s.node);
-        let regex_fields: [(&str, Option<&String>, Option<SourceSpan>); 5] = [
+        let regex_fields: [(&str, Option<&String>, Option<LocatedSpan>); 5] = [
             (
                 "app-id",
                 rule.matcher.app_id.as_ref(),

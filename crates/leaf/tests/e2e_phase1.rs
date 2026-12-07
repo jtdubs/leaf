@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{SimpleTestClient as TestClient, ipc_request, unique_temp_path};
 use leaf::HeadlessCompositor;
-use leaf::config_reload;
+use leaf::config_reload::{self, ConfigSource};
 use leaf::input::keybinds::handle_key_event;
 use leaf_config::{Color, Config, KeyChord, Keybind, ModeConfig};
 use leaf_core::{
@@ -131,7 +131,7 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
     let startup_sentinel = unique_temp_path("startup-sentinel", "txt");
 
     let mut comp = HeadlessCompositor::new(cfg);
-    comp.state_mut().config_path = Some(config_path.clone());
+    comp.state_mut().config_source = Some(ConfigSource::Explicit(config_path.clone()));
     comp.start_ipc(socket_path.clone())
         .expect("start IPC server");
     assert!(socket_path.exists());
@@ -1038,7 +1038,7 @@ fn e2e_config_reload_preserves_kdl_syntax_diagnostics_and_rejects_invalid_rule_r
 
     let initial = leaf_config::load_from_path(&cfg_path).expect("load initial config");
     let mut comp = HeadlessCompositor::new(initial);
-    comp.state_mut().config_path = Some(cfg_path.clone());
+    comp.state_mut().config_source = Some(ConfigSource::Explicit(cfg_path.clone()));
     comp.start_ipc(socket_path.clone())
         .expect("start IPC server");
     let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
@@ -1138,8 +1138,8 @@ fn config_reload_edge_cases_none_missing_and_removed_ws_hints() {
     let mut comp = HeadlessCompositor::new(cfg);
     comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
 
-    // 1. `config_path == None` returns an error without mutating state.
-    comp.state_mut().config_path = None;
+    // 1. `config_source == None` returns an error without mutating state.
+    comp.state_mut().config_source = None;
     let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
     assert!(
         err.contains("no configuration file path configured"),
@@ -1149,7 +1149,7 @@ fn config_reload_edge_cases_none_missing_and_removed_ws_hints() {
     // 2. Missing/unreadable config path returns an IO error without mutating state.
     let missing_path = unique_temp_path("missing-reload", "kdl");
     let _ = fs::remove_file(&missing_path);
-    comp.state_mut().config_path = Some(missing_path.clone());
+    comp.state_mut().config_source = Some(ConfigSource::Explicit(missing_path.clone()));
     let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
     assert!(
         err.contains("failed to read config file"),
@@ -1177,7 +1177,7 @@ fn config_reload_edge_cases_none_missing_and_removed_ws_hints() {
         "#,
     )
     .expect("write reload config");
-    comp.state_mut().config_path = Some(cfg_path.clone());
+    comp.state_mut().config_source = Some(ConfigSource::Explicit(cfg_path.clone()));
     config_reload::reload_config(comp.state_mut()).expect("reload should succeed");
 
     assert_eq!(
@@ -1186,4 +1186,80 @@ fn config_reload_edge_cases_none_missing_and_removed_ws_hints() {
         "removed workspace output hint must be cleared on reload"
     );
     let _ = fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn startup_fallback_and_reload_default_lookup_chain_with_includes() {
+    let dir = unique_temp_path("lookup-chain", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let user_cfg = dir.join("user-config.kdl");
+    let sys_cfg = dir.join("sys-config.kdl");
+    let extra_inc = dir.join("extra.kdl");
+
+    let source = ConfigSource::DefaultLookup {
+        user_path: Some(user_cfg.clone()),
+        system_path: sys_cfg.clone(),
+    };
+
+    // 1. Neither user nor system config exists -> falls back to Config::fallback_default().
+    let initial = config_reload::load_startup_config(&source).expect("fallback startup config");
+    assert_eq!(
+        initial.general.quasi_modifier,
+        Some(leaf_config::Modifier::Super)
+    );
+    assert!(initial.modes.contains_key("layout"));
+
+    let mut comp = HeadlessCompositor::new(initial);
+    comp.state_mut().config_source = Some(source.clone());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // Reloading while no file exists on disk returns an error and leaves live state untouched.
+    let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
+    assert!(err.contains("no configuration file found"), "got: {err}");
+
+    // 2. Creating system config -> reload picks it up.
+    fs::write(&sys_cfg, "general { inner-gap 4 }").expect("write sys config");
+    config_reload::reload_config(comp.state_mut()).expect("reload from system config");
+    assert_eq!(comp.state().config.general.inner_gap, 4);
+
+    // 3. Creating user config (with an include) -> reload picks up user config over system config.
+    fs::write(&extra_inc, "general { inner-gap 12 }").expect("write extra include");
+    fs::write(
+        &user_cfg,
+        r#"
+        general { inner-gap 6 }
+        include "extra.kdl"
+        "#,
+    )
+    .expect("write user config");
+    config_reload::reload_config(comp.state_mut()).expect("reload from user config + include");
+    assert_eq!(comp.state().config.general.inner_gap, 12);
+
+    // 4. Syntax error in included file -> reload fails naming extra.kdl and leaves live state untouched.
+    fs::write(&extra_inc, "general {\n    inner-gap 99\n").expect("write broken include");
+    let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
+    assert!(
+        err.contains("extra.kdl"),
+        "expected error to identify offending included file, got: {err}"
+    );
+    assert_eq!(
+        comp.state().config.general.inner_gap,
+        12,
+        "live state must remain untouched after syntax error in included file"
+    );
+
+    // 5. Semantic error in included file -> reload fails naming extra.kdl and leaves live state untouched.
+    fs::write(&extra_inc, "general { inner-gap -9 }").expect("write invalid include");
+    let err = config_reload::reload_config(comp.state_mut()).unwrap_err();
+    assert!(
+        err.contains("extra.kdl") && err.contains("inner-gap"),
+        "expected error to identify offending included file and issue, got: {err}"
+    );
+    assert_eq!(
+        comp.state().config.general.inner_gap,
+        12,
+        "live state must remain untouched after validation error in included file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

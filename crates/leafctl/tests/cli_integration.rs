@@ -201,6 +201,124 @@ binds {
 }
 
 #[test]
+fn validate_supports_include_hierarchy_tilde_expansion_and_optional_missing() {
+    let dir = temp_dir("validate-include-ok");
+    let _guard = TempDirGuard(dir.clone());
+    let home_dir = dir.join("fake-home");
+    let sub_dir = dir.join("conf.d");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    fs::write(
+        dir.join("config.kdl"),
+        r##"
+        general {
+            inner-gap 4
+        }
+        include "conf.d/theme.kdl"
+        include "~/home-extra.kdl"
+        include "conf.d/optional-missing.kdl" optional=#true
+        "##,
+    )
+    .unwrap();
+    fs::write(
+        sub_dir.join("theme.kdl"),
+        r##"
+        theme {
+            border-width 3
+        }
+        "##,
+    )
+    .unwrap();
+    fs::write(
+        home_dir.join("home-extra.kdl"),
+        r##"
+        binds {
+            Mod4+q { exit }
+        }
+        "##,
+    )
+    .unwrap();
+
+    let output = leafctl_cmd()
+        .env("HOME", &home_dir)
+        .args([
+            "validate",
+            "--config",
+            dir.join("config.kdl").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run leafctl validate");
+    assert!(
+        output.status.success(),
+        "expected success, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn validate_reports_included_file_on_syntax_missing_cycle_and_semantic_errors() {
+    let dir = temp_dir("validate-include-err");
+    let _guard = TempDirGuard(dir.clone());
+
+    // 1. Missing required include.
+    let missing_root = dir.join("missing-root.kdl");
+    fs::write(&missing_root, r#"include "missing.kdl""#).unwrap();
+    let out = leafctl_cmd()
+        .args(["validate", "--config", missing_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing.kdl"), "stderr: {stderr}");
+    assert!(stderr.contains("missing-root.kdl"), "stderr: {stderr}");
+
+    // 2. Syntax error in included file.
+    let syn_root = dir.join("syn-root.kdl");
+    let syn_bad = dir.join("syn-bad.kdl");
+    fs::write(&syn_root, r#"include "syn-bad.kdl""#).unwrap();
+    fs::write(&syn_bad, "general {\n    inner-gap 5\n").unwrap();
+    let out = leafctl_cmd()
+        .args(["validate", "--config", syn_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("syn-bad.kdl"), "stderr: {stderr}");
+
+    // 3. Semantic error in included file.
+    let sem_root = dir.join("sem-root.kdl");
+    let sem_bad = dir.join("sem-bad.kdl");
+    fs::write(&sem_root, r#"include "sem-bad.kdl""#).unwrap();
+    fs::write(&sem_bad, "general { inner-gap -3 }").unwrap();
+    let out = leafctl_cmd()
+        .args(["validate", "--config", sem_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("sem-bad.kdl"), "stderr: {stderr}");
+    assert!(stderr.contains("inner-gap"), "stderr: {stderr}");
+
+    // 4. Include cycle.
+    let cyc_a = dir.join("cyc-a.kdl");
+    let cyc_b = dir.join("cyc-b.kdl");
+    fs::write(&cyc_a, r#"include "cyc-b.kdl""#).unwrap();
+    fs::write(&cyc_b, r#"include "cyc-a.kdl""#).unwrap();
+    let out = leafctl_cmd()
+        .args(["validate", "--config", cyc_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("include cycle detected"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("cyc-b.kdl"), "stderr: {stderr}");
+}
+
+#[test]
 fn query_commands_human_and_json_formats() {
     let dir = temp_dir("query");
     let _guard = TempDirGuard(dir.clone());

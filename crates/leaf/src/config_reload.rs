@@ -2,6 +2,7 @@
 //! execution.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread};
@@ -14,14 +15,119 @@ use crate::input::{self, keybinds};
 use crate::render::cursor;
 use crate::state::LeafState;
 
-/// Atomically reload configuration from `state.config_path`.
+/// System-wide fallback configuration path checked when no user config exists.
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/leaf/config.kdl";
+
+/// How `leaf` resolves its configuration file on startup and `leafctl reload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// Explicit `--config <path>` provided on the CLI (or configured in tests).
+    Explicit(PathBuf),
+    /// Default lookup chain when `--config` is omitted:
+    /// user config (`$XDG_CONFIG_HOME/leaf/config.kdl` or `~/.config/leaf/config.kdl`)
+    /// → system config (`/etc/leaf/config.kdl`)
+    /// → built-in [`Config::fallback_default()`].
+    DefaultLookup {
+        user_path: Option<PathBuf>,
+        system_path: PathBuf,
+    },
+}
+
+impl ConfigSource {
+    /// Build the standard default lookup chain from the current process environment.
+    #[must_use]
+    pub fn default_lookup() -> Self {
+        Self::DefaultLookup {
+            user_path: default_user_config_path(),
+            system_path: PathBuf::from(SYSTEM_CONFIG_PATH),
+        }
+    }
+
+    /// Resolve the active configuration file path on disk, if any exists.
+    #[must_use]
+    pub fn resolve_existing_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Explicit(path) => Some(path.clone()),
+            Self::DefaultLookup {
+                user_path,
+                system_path,
+            } => {
+                if let Some(path) = user_path
+                    && path.exists()
+                {
+                    return Some(path.clone());
+                }
+                if system_path.exists() {
+                    return Some(system_path.clone());
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Resolve the user's default configuration path (`$XDG_CONFIG_HOME/leaf/config.kdl` or
+/// `$HOME/.config/leaf/config.kdl`).
+#[must_use]
+pub fn default_user_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("leaf").join("config.kdl"));
+    }
+    env::var("HOME").ok().filter(|h| !h.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("leaf")
+            .join("config.kdl")
+    })
+}
+
+/// Load the startup configuration from a [`ConfigSource`].
 ///
-/// Parses and semantically validates the entire KDL configuration before mutating any live
-/// state. On failure, live state is left completely untouched and a diagnostic error string is
-/// returned (logged and surfaced to `leafctl reload`).
+/// For [`ConfigSource::DefaultLookup`], falls back to [`Config::fallback_default()`] when neither
+/// the user config nor the system config exists on disk.
+pub fn load_startup_config(source: &ConfigSource) -> Result<Config, ConfigError> {
+    match source {
+        ConfigSource::Explicit(path) => {
+            info!("loading config from {}", path.display());
+            load_from_path(path)
+        }
+        ConfigSource::DefaultLookup { .. } => {
+            if let Some(path) = source.resolve_existing_path() {
+                info!("loading config from {}", path.display());
+                load_from_path(&path)
+            } else {
+                info!(
+                    "no config file found at user or system default paths; \
+                     using built-in Config::fallback_default()"
+                );
+                Ok(Config::fallback_default())
+            }
+        }
+    }
+}
+
+/// Atomically reload configuration from `state.config_source`.
+///
+/// When started without `--config`, re-evaluates the default lookup chain
+/// (`$XDG_CONFIG_HOME/leaf/config.kdl` / `~/.config/leaf/config.kdl` → `/etc/leaf/config.kdl`)
+/// so creating a user config and reloading picks it up immediately.
+///
+/// Parses and semantically validates the entire KDL configuration (root + all `include`d files)
+/// before mutating any live state. On failure, live state is left completely untouched and a
+/// diagnostic error string identifying the offending file is returned.
 pub fn reload_config(state: &mut LeafState) -> Result<(), String> {
-    let Some(path) = state.config_path.clone() else {
+    let Some(source) = state.config_source.clone() else {
         let msg = "no configuration file path configured".to_string();
+        warn!("config reload failed: {msg}");
+        return Err(msg);
+    };
+
+    let Some(path) = source.resolve_existing_path() else {
+        let msg = format!(
+            "no configuration file found at default paths (~/.config/leaf/config.kdl or {SYSTEM_CONFIG_PATH})"
+        );
         warn!("config reload failed: {msg}");
         return Err(msg);
     };
@@ -302,28 +408,25 @@ fn offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
 
 fn format_config_error(err: &ConfigError) -> String {
     match err {
-        ConfigError::Syntax(kdl_err) => {
-            if kdl_err.diagnostics.is_empty() {
-                format!("KDL syntax error in config: {kdl_err}")
+        ConfigError::Syntax { file, errors } => {
+            if errors.is_empty() {
+                format!("KDL syntax error in '{file}'")
             } else {
-                let details: Vec<String> = kdl_err
-                    .diagnostics
+                let details: Vec<String> = errors
                     .iter()
                     .map(|diag| {
-                        let (line, col) = offset_to_line_col(&kdl_err.input, diag.span.offset());
-                        let msg = diag
-                            .message
-                            .as_deref()
-                            .or(diag.label.as_deref())
-                            .unwrap_or("syntax error");
-                        format!("line {line}, col {col}: {msg}")
+                        let (line, col) = offset_to_line_col(diag.src.inner(), diag.span.offset());
+                        format!("line {line}, col {col}: {}", diag.message)
                     })
                     .collect();
-                format!("KDL syntax error in config: {}", details.join("; "))
+                format!("KDL syntax error in '{file}': {}", details.join("; "))
             }
         }
         ConfigError::Validation { count, errors } => {
-            let details: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+            let details: Vec<String> = errors
+                .iter()
+                .map(|e| format!("{}: {}", e.src.name(), e.message))
+                .collect();
             format!(
                 "configuration validation failed ({count} error(s)): {}",
                 details.join("; ")

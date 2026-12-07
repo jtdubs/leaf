@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use leaf::backend::{udev, winit};
+use leaf::config_reload::{self, ConfigSource};
 use leaf::logging;
-use leaf_config::{Config, Modifier, load_from_path};
+use leaf_config::{Config, Modifier};
 use miette::Report;
 use tracing::{error, info};
 
@@ -66,7 +67,8 @@ fn resolve_backend(
 #[derive(Debug, Parser)]
 #[command(name = "leaf", version, about = "BSP Wayland tiling compositor")]
 struct Cli {
-    /// Path to a KDL configuration file (defaults to $XDG_CONFIG_HOME/leaf/config.kdl).
+    /// Path to a KDL configuration file (defaults to $XDG_CONFIG_HOME/leaf/config.kdl,
+    /// then /etc/leaf/config.kdl, then built-in fallback defaults).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -80,40 +82,15 @@ struct Cli {
     nested_mod: Option<NestedMod>,
 }
 
-fn default_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("leaf").join("config.kdl"));
-    }
-    env::var("HOME").ok().filter(|h| !h.is_empty()).map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("leaf")
-            .join("config.kdl")
-    })
-}
-
 fn load_startup_config(
     explicit_path: Option<PathBuf>,
-) -> Result<(Config, Option<PathBuf>), Report> {
-    if let Some(path) = explicit_path {
-        info!("loading config from {}", path.display());
-        let cfg = load_from_path(&path).map_err(Report::new)?;
-        return Ok((cfg, Some(path)));
-    }
-
-    let default_path = default_config_path();
-    if let Some(ref path) = default_path
-        && path.exists()
-    {
-        info!("loading config from {}", path.display());
-        let cfg = load_from_path(path).map_err(Report::new)?;
-        return Ok((cfg, default_path));
-    }
-
-    info!("no config file found at default path; using built-in Config::default()");
-    Ok((Config::default(), default_path))
+) -> Result<(Config, Option<ConfigSource>), Report> {
+    let source = match explicit_path {
+        Some(path) => ConfigSource::Explicit(path),
+        None => ConfigSource::default_lookup(),
+    };
+    let cfg = config_reload::load_startup_config(&source).map_err(Report::new)?;
+    Ok((cfg, Some(source)))
 }
 
 fn main() -> ExitCode {
@@ -126,7 +103,7 @@ fn main() -> ExitCode {
     }
 
     let cli = Cli::parse();
-    let (config, config_path) = match load_startup_config(cli.config) {
+    let (config, config_source) = match load_startup_config(cli.config) {
         Ok(res) => res,
         Err(report) => {
             eprintln!("{report:?}");
@@ -145,14 +122,14 @@ fn main() -> ExitCode {
     match selected {
         SelectedBackend::Winit => {
             let nested_mod = cli.nested_mod.map(Modifier::from);
-            if let Err(err) = winit::run_winit(config, config_path, nested_mod) {
+            if let Err(err) = winit::run_winit(config, config_source, nested_mod) {
                 error!("leaf winit backend exited with error: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
         SelectedBackend::Drm => {
-            if let Err(err) = udev::run_udev(config, config_path) {
+            if let Err(err) = udev::run_udev(config, config_source) {
                 error!("leaf DRM/udev backend exited with error: {err}");
                 return ExitCode::FAILURE;
             }

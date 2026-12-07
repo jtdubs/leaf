@@ -3,15 +3,18 @@
 mod actions;
 mod blocks;
 
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
 
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use leaf_core::{Direction, FocusDirection, Size, WindowType};
 use miette::{NamedSource, SourceSpan};
 
 use crate::schema::{Color, Config, ModeConfig};
-use crate::validate::{ConfigError, SpanTable, ValidationIssue, validate_config};
+use crate::validate::{
+    ConfigError, LocatedSpan, SourceId, SpanTable, ValidationIssue, syntax_error_from_kdl,
+    validate_config,
+};
 
 use self::actions::parse_binds_block;
 use self::blocks::{
@@ -19,11 +22,35 @@ use self::blocks::{
     parse_theme, parse_window_rule, parse_workspace,
 };
 
+/// Maximum allowed nesting depth for `include` directives (root file is depth 0).
+pub const MAX_INCLUDE_DEPTH: usize = 16;
+
 /// Parse and semantically validate a KDL configuration string.
 pub fn parse_and_validate(source_name: &str, input: &str) -> Result<Config, ConfigError> {
-    let doc = KdlDocument::parse(input)?;
-    let mut ctx = ParseCtx::default();
-    let config = parse_document(&doc, &mut ctx);
+    parse_and_validate_inner(source_name, input, None)
+}
+
+/// Read, parse, and semantically validate a KDL configuration file from disk, resolving any
+/// top-level `include` directives relative to the including file's parent directory.
+pub fn load_from_path(path: &Path) -> Result<Config, ConfigError> {
+    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    parse_and_validate_inner(&path.display().to_string(), &contents, Some(path))
+}
+
+fn parse_and_validate_inner(
+    source_name: &str,
+    input: &str,
+    root_path: Option<&Path>,
+) -> Result<Config, ConfigError> {
+    let doc = KdlDocument::parse(input)
+        .map_err(|kdl_err| syntax_error_from_kdl(source_name, input, kdl_err))?;
+    let mut ctx = ParseCtx::new(source_name, input, root_path);
+    let mut config = Config::default();
+    let base_dir = root_path.and_then(Path::parent);
+    parse_document_into(&doc, base_dir, &mut config, &mut ctx)?;
 
     let mut issues = ctx.issues;
     issues.extend(validate_config(&config, &ctx.spans));
@@ -31,10 +58,9 @@ pub fn parse_and_validate(source_name: &str, input: &str) -> Result<Config, Conf
     if issues.is_empty() {
         Ok(config)
     } else {
-        let src = NamedSource::new(source_name, input.to_string());
         let errors = issues
             .into_iter()
-            .map(|issue| issue.into_diagnostic(src.clone()))
+            .map(|issue| issue.into_diagnostic(&ctx.sources))
             .collect::<Vec<_>>();
         Err(ConfigError::Validation {
             count: errors.len(),
@@ -43,22 +69,37 @@ pub fn parse_and_validate(source_name: &str, input: &str) -> Result<Config, Conf
     }
 }
 
-/// Read, parse, and semantically validate a KDL configuration file from disk.
-pub fn load_from_path(path: &Path) -> Result<Config, ConfigError> {
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    parse_and_validate(&path.display().to_string(), &contents)
-}
-
-#[derive(Default)]
 pub(super) struct ParseCtx {
+    pub(super) sources: Vec<NamedSource<String>>,
+    pub(super) current_source: SourceId,
     pub(super) spans: SpanTable,
     pub(super) issues: Vec<ValidationIssue>,
+    pub(super) include_stack: Vec<PathBuf>,
+    pub(super) include_depth: usize,
 }
 
 impl ParseCtx {
+    fn new(source_name: &str, input: &str, root_path: Option<&Path>) -> Self {
+        let src = NamedSource::new(source_name, input.to_string());
+        let mut include_stack = Vec::new();
+        if let Some(path) = root_path {
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            include_stack.push(canonical);
+        }
+        Self {
+            sources: vec![src],
+            current_source: SourceId(0),
+            spans: SpanTable::default(),
+            issues: Vec::new(),
+            include_stack,
+            include_depth: 0,
+        }
+    }
+
+    pub(super) fn loc(&self, span: SourceSpan) -> LocatedSpan {
+        LocatedSpan::new(self.current_source, span)
+    }
+
     pub(super) fn error(
         &mut self,
         message: impl Into<String>,
@@ -66,7 +107,7 @@ impl ParseCtx {
         span: SourceSpan,
     ) {
         self.issues
-            .push(ValidationIssue::new(message, label, span, None));
+            .push(ValidationIssue::new(message, label, self.loc(span), None));
     }
 
     pub(super) fn error_with_help(
@@ -79,17 +120,21 @@ impl ParseCtx {
         self.issues.push(ValidationIssue::new(
             message,
             label,
-            span,
+            self.loc(span),
             Some(help.into()),
         ));
     }
 }
 
-fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
-    let mut config = Config::default();
-
+fn parse_document_into(
+    doc: &KdlDocument,
+    base_dir: Option<&Path>,
+    config: &mut Config,
+    ctx: &mut ParseCtx,
+) -> Result<(), ConfigError> {
     for node in doc.nodes() {
         match node.name().value() {
+            "include" => parse_include(node, base_dir, config, ctx)?,
             "general" => parse_general(node, &mut config.general, ctx),
             "theme" => parse_theme(node, &mut config.theme, ctx),
             "cursor" => parse_cursor(node, &mut config.cursor, ctx),
@@ -103,13 +148,13 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
             "workspace" => {
                 if let Some(ws_cfg) = parse_workspace(node, ctx) {
                     config.workspaces.push(ws_cfg);
-                    ctx.spans.workspaces.push(node.span());
+                    ctx.spans.workspaces.push(ctx.loc(node.span()));
                 }
             }
             "spawn-at-startup" => {
                 let argv = parse_string_args(node, "spawn-at-startup", ctx);
                 config.spawn_at_startup.push(argv);
-                ctx.spans.spawn_at_startup.push(node.span());
+                ctx.spans.spawn_at_startup.push(ctx.loc(node.span()));
             }
             "switches" => parse_switches(node, &mut config.switches, ctx),
             "window-rule" => {
@@ -135,36 +180,25 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
                     .extend(bind_spans);
             }
             "mode" => {
-                if let Some((mode_cfg, bind_spans)) = parse_mode(node, ctx) {
-                    if mode_cfg.name != "default" && config.modes.contains_key(&mode_cfg.name) {
-                        ctx.error(
-                            format!("duplicate mode block '{}'", mode_cfg.name),
-                            "duplicate mode declaration",
-                            node.span(),
-                        );
-                    } else if mode_cfg.name == "default" {
-                        let entry =
-                            config
-                                .modes
-                                .entry("default".to_string())
-                                .or_insert_with(|| ModeConfig {
-                                    name: "default".to_string(),
-                                    one_shot: false,
-                                    binds: Vec::new(),
-                                });
-                        entry.one_shot = mode_cfg.one_shot;
-                        entry.binds.extend(mode_cfg.binds);
-                        ctx.spans
-                            .mode_bind_spans
-                            .entry("default".to_string())
-                            .or_default()
-                            .extend(bind_spans);
-                    } else {
-                        ctx.spans
-                            .mode_bind_spans
-                            .insert(mode_cfg.name.clone(), bind_spans);
-                        config.modes.insert(mode_cfg.name.clone(), mode_cfg);
+                if let Some(parsed) = parse_mode(node, ctx) {
+                    let entry =
+                        config
+                            .modes
+                            .entry(parsed.name.clone())
+                            .or_insert_with(|| ModeConfig {
+                                name: parsed.name.clone(),
+                                one_shot: parsed.one_shot.unwrap_or(false),
+                                binds: Vec::new(),
+                            });
+                    if let Some(flag) = parsed.one_shot {
+                        entry.one_shot = flag;
                     }
+                    entry.binds.extend(parsed.binds);
+                    ctx.spans
+                        .mode_bind_spans
+                        .entry(parsed.name)
+                        .or_default()
+                        .extend(parsed.bind_spans);
                 }
             }
             other => {
@@ -177,7 +211,194 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
         }
     }
 
-    config
+    Ok(())
+}
+
+fn parse_include(
+    node: &KdlNode,
+    base_dir: Option<&Path>,
+    config: &mut Config,
+    ctx: &mut ParseCtx,
+) -> Result<(), ConfigError> {
+    if node.children().is_some() {
+        ctx.error(
+            "`include` does not accept a child block",
+            "unexpected child block",
+            node.span(),
+        );
+    }
+
+    let mut raw_path: Option<(String, SourceSpan)> = None;
+    let mut optional = false;
+
+    for entry in node.entries() {
+        match entry.name().map(|n| n.value()) {
+            None => {
+                if raw_path.is_some() {
+                    ctx.error(
+                        "`include` accepts only one positional path argument",
+                        "extra positional argument",
+                        entry.span(),
+                    );
+                } else if let Some(s) = entry.value().as_string() {
+                    raw_path = Some((s.to_string(), entry.span()));
+                } else {
+                    ctx.error(
+                        "`include` path must be a string",
+                        "expected string",
+                        entry.span(),
+                    );
+                }
+            }
+            Some("optional") => {
+                if let Some(b) = entry_as_bool(entry, ctx) {
+                    optional = b;
+                }
+            }
+            Some(other) => {
+                ctx.error(
+                    format!("unknown property '{other}' on `include`"),
+                    "unknown property",
+                    entry.span(),
+                );
+            }
+        }
+    }
+
+    let Some((raw_path, path_span)) = raw_path else {
+        ctx.error(
+            "`include` requires a file path argument",
+            "missing include path",
+            node.span(),
+        );
+        return Ok(());
+    };
+    if raw_path.trim().is_empty() {
+        ctx.error(
+            "`include` path cannot be empty",
+            "empty include path",
+            path_span,
+        );
+        return Ok(());
+    }
+
+    let Some(resolved) = resolve_include_path(&raw_path, base_dir, path_span, ctx) else {
+        return Ok(());
+    };
+
+    if ctx.include_depth >= MAX_INCLUDE_DEPTH {
+        ctx.error(
+            format!(
+                "maximum include depth ({MAX_INCLUDE_DEPTH}) exceeded while including '{}'",
+                resolved.display()
+            ),
+            "include nesting too deep",
+            path_span,
+        );
+        return Ok(());
+    }
+
+    let canonical = match fs::canonicalize(&resolved) {
+        Ok(c) => c,
+        Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => {
+            ctx.error(
+                format!(
+                    "failed to read included config file '{}': {err}",
+                    resolved.display()
+                ),
+                "cannot read included file",
+                path_span,
+            );
+            return Ok(());
+        }
+    };
+
+    if let Some(cycle_start) = ctx.include_stack.iter().position(|p| p == &canonical) {
+        let mut chain: Vec<String> = ctx.include_stack[cycle_start..]
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        chain.push(canonical.display().to_string());
+        ctx.error(
+            format!("include cycle detected: {}", chain.join(" -> ")),
+            "cyclic include",
+            path_span,
+        );
+        return Ok(());
+    }
+
+    let contents = match fs::read_to_string(&canonical) {
+        Ok(c) => c,
+        Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => {
+            ctx.error(
+                format!(
+                    "failed to read included config file '{}': {err}",
+                    resolved.display()
+                ),
+                "cannot read included file",
+                path_span,
+            );
+            return Ok(());
+        }
+    };
+
+    let display_name = resolved.display().to_string();
+    let child_doc = KdlDocument::parse(&contents)
+        .map_err(|kdl_err| syntax_error_from_kdl(&display_name, &contents, kdl_err))?;
+
+    let child_source_id = SourceId(ctx.sources.len());
+    ctx.sources.push(NamedSource::new(display_name, contents));
+    let prev_source = ctx.current_source;
+    ctx.current_source = child_source_id;
+    ctx.include_stack.push(canonical);
+    ctx.include_depth += 1;
+
+    let res = parse_document_into(&child_doc, resolved.parent(), config, ctx);
+
+    ctx.include_depth -= 1;
+    ctx.include_stack.pop();
+    ctx.current_source = prev_source;
+
+    res
+}
+
+fn resolve_include_path(
+    raw: &str,
+    base_dir: Option<&Path>,
+    path_span: SourceSpan,
+    ctx: &mut ParseCtx,
+) -> Option<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let Some(home) = env::var("HOME").ok().filter(|h| !h.is_empty()) else {
+            ctx.error(
+                "cannot expand '~/' in `include` path because $HOME is not set",
+                "$HOME is unset",
+                path_span,
+            );
+            return None;
+        };
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        let mut expanded = PathBuf::from(home);
+        if !rest.is_empty() {
+            expanded.push(rest);
+        }
+        return Some(expanded);
+    }
+
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else if let Some(dir) = base_dir {
+        Some(dir.join(path))
+    } else {
+        Some(path)
+    }
 }
 
 pub(super) fn parse_size_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<Size> {
