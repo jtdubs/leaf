@@ -19,7 +19,7 @@ use crate::validate::{
 use self::actions::parse_binds_block;
 use self::blocks::{
     parse_cursor, parse_general, parse_gestures, parse_input, parse_mode, parse_output,
-    parse_switches, parse_theme, parse_window_rule, parse_workspace,
+    parse_switches, parse_theme, parse_window_rule, parse_workspace, parse_xwayland,
 };
 
 /// Maximum allowed nesting depth for `include` directives (root file is depth 0).
@@ -152,6 +152,7 @@ fn parse_document_into(
                     ctx.spans.workspaces.push(ctx.loc(node.span()));
                 }
             }
+            "xwayland" => parse_xwayland(node, &mut config.xwayland, ctx),
             "spawn-at-startup" => {
                 let argv = parse_string_args(node, "spawn-at-startup", ctx);
                 config.spawn_at_startup.push(argv);

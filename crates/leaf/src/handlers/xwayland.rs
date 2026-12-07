@@ -3,22 +3,29 @@
 
 use std::os::unix::io::OwnedFd;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::Duration;
-use std::{io, iter};
+use std::{io, iter, thread};
 
 use calloop::timer::{TimeoutAction, Timer};
+use leaf_config::XWaylandScale;
 use leaf_core::{CoreAction, CoreEvent, NodeSelector, Rect, WindowId, WindowMeta, WindowType};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::selection::{SelectionTarget, data_device, primary_selection};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::xwm::settings::Value as XSettingsValue;
 use smithay::xwayland::xwm::{
     Reorder, ResizeEdge as X11ResizeEdge, WmWindowProperty, WmWindowType, XwmId,
 };
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 use tracing::{debug, error, info, warn};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config_reload;
 use crate::handlers::pointer_constraints;
@@ -173,6 +180,297 @@ pub fn x11_configure_request_to_local_floating_rect(
     Rect::new(local_x, local_y, frame_w, frame_h)
 }
 
+/// Computed X11 DPI and scaling hints derived from an effective XWayland `client_scale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XWaylandDpiSettings {
+    /// Logical DPI value written to root-window `RESOURCE_MANAGER` (`Xft.dpi`, e.g. `96`, `144`, `192`).
+    pub resource_dpi: u32,
+    /// `Xft/DPI` XSETTINGS value in 1/1024th DPI units (`round(96 * scale * 1024)`).
+    pub xft_dpi: i32,
+    /// `Gdk/WindowScalingFactor` XSETTINGS integer scale (`floor(scale).max(1)`).
+    pub gdk_window_scaling_factor: i32,
+    /// `Gdk/UnscaledDPI` XSETTINGS value in 1/1024th DPI units (`round(xft_dpi / window_scale)`).
+    pub gdk_unscaled_dpi: i32,
+}
+
+/// Resolve the effective XWayland `client_scale` from the configured [`XWaylandScale`] policy
+/// and the active output scale factors.
+///
+/// - [`XWaylandScale::Auto`]: maximum active output scale, clamped to `>= 1.0` (defaults to `1.0`
+///   when no outputs are connected).
+/// - [`XWaylandScale::Integer`]: `ceil(max_active_output_scale)`, clamped to `>= 1.0`.
+/// - [`XWaylandScale::Fixed`]: explicit positive finite scale factor (falls back to `1.0` if
+///   non-finite or `<= 0.0`).
+#[must_use]
+pub fn resolve_xwayland_scale(
+    policy: XWaylandScale,
+    output_scales: impl IntoIterator<Item = f64>,
+) -> f64 {
+    let max_output_scale = output_scales
+        .into_iter()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .fold(1.0_f64, f64::max);
+    match policy {
+        XWaylandScale::Auto => max_output_scale.max(1.0),
+        XWaylandScale::Integer => max_output_scale.ceil().max(1.0),
+        XWaylandScale::Fixed(scale) => {
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+/// Compute `Xft/DPI`, `Gdk/WindowScalingFactor`, `Gdk/UnscaledDPI`, and `RESOURCE_MANAGER`
+/// `Xft.dpi` values for an effective XWayland `scale`.
+#[must_use]
+pub fn compute_xsettings_dpi(scale: f64) -> XWaylandDpiSettings {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let resource_dpi = (96.0 * safe_scale).round().max(1.0) as u32;
+    let xft_dpi = (96.0 * safe_scale * 1024.0).round().max(1024.0) as i32;
+    let gdk_window_scaling_factor = safe_scale.floor().max(1.0) as i32;
+    let gdk_unscaled_dpi = (f64::from(xft_dpi) / f64::from(gdk_window_scaling_factor))
+        .round()
+        .max(1024.0) as i32;
+    XWaylandDpiSettings {
+        resource_dpi,
+        xft_dpi,
+        gdk_window_scaling_factor,
+        gdk_unscaled_dpi,
+    }
+}
+
+/// Update or insert `Xft.dpi:\t<dpi>` in an X11 root-window `RESOURCE_MANAGER` string while
+/// preserving all unrelated keys, values, and comments verbatim.
+#[must_use]
+pub fn merge_resource_manager_xft_dpi(existing: &str, dpi: u32) -> String {
+    let mut out = String::with_capacity(existing.len() + 24);
+    let mut replaced = false;
+    for line in existing.lines() {
+        let trimmed = line.trim_start();
+        let is_xft_dpi = trimmed
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim() == "Xft.dpi");
+        if is_xft_dpi {
+            if !replaced {
+                out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
+                replaced = true;
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
+    }
+    out
+}
+
+/// Compute the effective XWayland scale from `state.config.xwayland.scale` and active outputs.
+#[must_use]
+pub fn compute_effective_xwayland_scale(state: &LeafState) -> f64 {
+    resolve_xwayland_scale(
+        state.config.xwayland.scale,
+        state
+            .outputs
+            .values()
+            .map(|out| out.current_scale().fractional_scale()),
+    )
+}
+
+/// Enqueue an asynchronous root-window `RESOURCE_MANAGER` `Xft.dpi` update on a dedicated
+/// background thread so the main Wayland `calloop` thread can never deadlock waiting on
+/// synchronous X11 replies from `Xwayland`.
+fn enqueue_x11_resource_manager_dpi(state: &mut LeafState, display_number: u32, dpi: u32) {
+    if let Some(ref tx) = state.xwayland_xrdb_tx
+        && tx.send((display_number, dpi)).is_ok()
+    {
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel::<(u32, u32)>();
+    if let Err(err) = thread::Builder::new()
+        .name("leaf-x11-xrdb".into())
+        .spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                // Coalesce rapid scale/output updates to the latest `(display_number, dpi)`.
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let (display_num, target_dpi) = latest;
+                if let Err(err) = apply_resource_manager_dpi(display_num, target_dpi) {
+                    debug!(
+                        "best-effort X11 RESOURCE_MANAGER update for :{display_num} (Xft.dpi={target_dpi}) failed: {err}"
+                    );
+                }
+            }
+        })
+    {
+        warn!("failed to spawn leaf-x11-xrdb worker thread: {err}");
+        return;
+    }
+
+    let _ = tx.send((display_number, dpi));
+    state.xwayland_xrdb_tx = Some(tx);
+}
+
+fn apply_resource_manager_dpi(display_number: u32, dpi: u32) -> Result<(), String> {
+    let display_name = format!(":{display_number}");
+    let (conn, screen_num) = x11rb::connect(Some(&display_name))
+        .map_err(|err| format!("failed to connect to X11 {display_name}: {err}"))?;
+    let root = conn.setup().roots[screen_num].root;
+    let reply = conn
+        .get_property(
+            false,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            u32::MAX / 4,
+        )
+        .map_err(|err| format!("get_property(RESOURCE_MANAGER) send failed: {err}"))?
+        .reply()
+        .map_err(|err| format!("get_property(RESOURCE_MANAGER) reply failed: {err}"))?;
+    let existing = String::from_utf8_lossy(&reply.value);
+    let updated = merge_resource_manager_xft_dpi(&existing, dpi);
+    conn.change_property8(
+        PropMode::REPLACE,
+        root,
+        AtomEnum::RESOURCE_MANAGER,
+        AtomEnum::STRING,
+        updated.as_bytes(),
+    )
+    .map_err(|err| format!("change_property8(RESOURCE_MANAGER) failed: {err}"))?;
+    conn.flush()
+        .map_err(|err| format!("X11 flush failed: {err}"))?;
+    // Roundtrip sync so Xwayland commits the property update before this helper connection closes.
+    let _ = conn
+        .get_input_focus()
+        .map_err(|err| format!("X11 sync send failed: {err}"))?
+        .reply()
+        .map_err(|err| format!("X11 sync reply failed: {err}"))?;
+    Ok(())
+}
+
+/// Synchronize XWayland `client_scale`, `wl_output`/`xdg_output` client-scaled geometry,
+/// mapped `X11Surface` configures, `XSettings`, and off-thread `RESOURCE_MANAGER` `Xft.dpi`
+/// whenever outputs change scale/hotplug, config reloads, or XWayland becomes ready.
+pub fn sync_xwayland_scale_and_dpi(state: &mut LeafState, force: bool) {
+    let new_scale = compute_effective_xwayland_scale(state);
+    let prev_effective = state.xwayland_effective_scale;
+    state.xwayland_effective_scale = new_scale;
+
+    let mut scale_changed = (prev_effective - new_scale).abs() > f64::EPSILON;
+
+    if let Some(client) = state.xwayland_client.clone() {
+        let prev_client_scale = state.client_compositor_state(&client).client_scale();
+        if (prev_client_scale - new_scale).abs() > f64::EPSILON {
+            scale_changed = true;
+            state
+                .client_compositor_state(&client)
+                .set_client_scale(new_scale);
+        }
+
+        if force || scale_changed {
+            // Re-notify active `wl_output` / `xdg_output` globals so Smithay sends updated
+            // client-scaled logical sizes, positions, and output scales to XWayland.
+            for output in state.outputs.values() {
+                output.change_current_state(None, None, None, None);
+            }
+        }
+    }
+
+    if !force && !scale_changed {
+        return;
+    }
+
+    if scale_changed {
+        // Re-configure mapped X11 windows so they receive updated client-scaled dimensions.
+        let x11_windows: Vec<(WindowId, X11Surface)> = state
+            .mapped_windows
+            .iter()
+            .filter_map(|(&wid, win)| match win {
+                ManagedWindow::X11(x11) => Some((wid, (**x11).clone())),
+                ManagedWindow::Wayland(_) => None,
+            })
+            .collect();
+        for (wid, x11) in x11_windows {
+            if let Some((_, rect)) = state.window_content_rect(wid) {
+                let _ = x11.configure(Rectangle::new(
+                    (rect.x, rect.y).into(),
+                    (rect.width, rect.height).into(),
+                ));
+            }
+        }
+        request_redraw_all(state);
+    }
+
+    let dpi = compute_xsettings_dpi(new_scale);
+    if let Some(xwm) = state.xwm.as_mut() {
+        let settings = [
+            ("Xft/DPI".to_string(), XSettingsValue::Integer(dpi.xft_dpi)),
+            (
+                "Gdk/WindowScalingFactor".to_string(),
+                XSettingsValue::Integer(dpi.gdk_window_scaling_factor),
+            ),
+            (
+                "Gdk/UnscaledDPI".to_string(),
+                XSettingsValue::Integer(dpi.gdk_unscaled_dpi),
+            ),
+        ];
+        if let Err(err) = xwm.set_xsettings(settings.into_iter()) {
+            warn!("failed to update XWayland XSETTINGS for scale {new_scale}: {err}");
+        }
+    }
+
+    if let Some(display_number) = state.xwayland_display
+        && state.xwayland_status == XWaylandStatus::Running
+    {
+        enqueue_x11_resource_manager_dpi(state, display_number, dpi.resource_dpi);
+    }
+
+    if force {
+        sync_xwayland_primary_output(state);
+    }
+}
+
+/// Keep XWayland's RandR primary output synchronized with the focused (or first active) output.
+pub fn sync_xwayland_primary_output(state: &mut LeafState) {
+    if state.xwm.is_none() {
+        return;
+    }
+
+    let desired_output: Option<Output> = state
+        .core
+        .focused_monitor
+        .and_then(|mid| state.outputs.get(&mid).cloned())
+        .or_else(|| state.outputs.values().min_by_key(|out| out.name()).cloned());
+    let desired_name = desired_output.as_ref().map(Output::name);
+    if state.xwayland_primary_output == desired_name {
+        return;
+    }
+
+    let _ = state.display_handle.flush_clients();
+    if let Some(xwm) = state.xwm.as_mut() {
+        match xwm.set_randr_primary_output(desired_output.as_ref()) {
+            Ok(()) => {
+                debug!("updated XWayland RandR primary output to {desired_name:?}");
+                state.xwayland_primary_output = desired_name;
+            }
+            Err(err) => {
+                debug!("deferred XWayland RandR primary output sync to {desired_name:?}: {err}");
+            }
+        }
+    }
+}
+
 /// Eagerly spawn `/usr/bin/Xwayland` in rootless mode and attach its readiness source to
 /// `state.loop_handle`. Returns the synchronously allocated X11 display number (e.g. `0` for `:0`).
 pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
@@ -211,6 +509,12 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
     state.xwayland_display = Some(display_number);
     state.xwayland_client = Some(client.clone());
 
+    let initial_scale = compute_effective_xwayland_scale(state);
+    state.xwayland_effective_scale = initial_scale;
+    state
+        .client_compositor_state(&client)
+        .set_client_scale(initial_scale);
+
     let display_handle = state.display_handle.clone();
     if let Err(err) = state
         .loop_handle
@@ -223,9 +527,10 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
                 data.xwayland_display = Some(display_number);
                 data.xwayland_client = Some(client.clone());
 
-                // Keep XWayland in 1.0 logical coordinate space so multi-output HiDPI
-                // (`scale 1.5` / `scale 2`) and `leaf-core` global logical coordinates match 1:1.
-                data.client_compositor_state(&client).set_client_scale(1.0);
+                let effective_scale = compute_effective_xwayland_scale(data);
+                data.xwayland_effective_scale = effective_scale;
+                data.client_compositor_state(&client)
+                    .set_client_scale(effective_scale);
 
                 match X11Wm::start_wm(
                     data.loop_handle.clone(),
@@ -236,7 +541,10 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
                     Ok(wm) => {
                         data.xwm = Some(wm);
                         data.xwayland_status = XWaylandStatus::Running;
-                        info!("XWayland ready on DISPLAY=:{display_number}");
+                        sync_xwayland_scale_and_dpi(data, true);
+                        info!(
+                            "XWayland ready on DISPLAY=:{display_number} (scale={effective_scale})"
+                        );
                         config_reload::export_session_environment(data);
                     }
                     Err(err) => {
@@ -273,6 +581,7 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
     state.xwayland_display = None;
     state.xwayland_client = None;
     state.xwayland_status = XWaylandStatus::Stopped;
+    state.xwayland_primary_output = None;
     state.override_redirect_windows.clear();
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
@@ -1134,5 +1443,101 @@ mod tests {
         assert_eq!(comp.state().core.derived_focused_window(), Some(w1));
         let ws_now = comp.state().core.windows[w1].workspace.unwrap();
         assert_eq!(comp.state().core.workspaces[ws_now].name, "2");
+    }
+
+    #[test]
+    fn resolve_xwayland_scale_policies() {
+        // Empty output list defaults to 1.0 for Auto and Integer.
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Auto, []), 1.0);
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Integer, []), 1.0);
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Fixed(1.5), []), 1.5);
+
+        // Single 1.0x output remains 1.0.
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Auto, [1.0]), 1.0);
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Integer, [1.0]), 1.0);
+
+        // Mixed 1.0x + 1.5x outputs: Auto picks max (1.5), Integer ceils to 2.0.
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Auto, [1.0, 1.5]), 1.5);
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Integer, [1.0, 1.5]),
+            2.0
+        );
+
+        // Mixed 1.25x + 2.0x outputs.
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Auto, [1.25, 2.0]),
+            2.0
+        );
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Integer, [1.25, 2.0]),
+            2.0
+        );
+
+        // Sub-1.0 output scale is clamped to 1.0.
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Auto, [0.5]), 1.0);
+        assert_eq!(resolve_xwayland_scale(XWaylandScale::Integer, [0.5]), 1.0);
+
+        // Fixed overrides output scales; invalid Fixed falls back to 1.0.
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Fixed(1.0), [2.0]),
+            1.0
+        );
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Fixed(1.75), [1.0]),
+            1.75
+        );
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Fixed(0.0), [2.0]),
+            1.0
+        );
+        assert_eq!(
+            resolve_xwayland_scale(XWaylandScale::Fixed(f64::NAN), [2.0]),
+            1.0
+        );
+    }
+
+    #[test]
+    fn compute_xsettings_dpi_values() {
+        let s1 = compute_xsettings_dpi(1.0);
+        assert_eq!(s1.resource_dpi, 96);
+        assert_eq!(s1.xft_dpi, 98_304);
+        assert_eq!(s1.gdk_window_scaling_factor, 1);
+        assert_eq!(s1.gdk_unscaled_dpi, 98_304);
+
+        let s15 = compute_xsettings_dpi(1.5);
+        assert_eq!(s15.resource_dpi, 144);
+        assert_eq!(s15.xft_dpi, 147_456);
+        assert_eq!(s15.gdk_window_scaling_factor, 1);
+        assert_eq!(s15.gdk_unscaled_dpi, 147_456);
+
+        let s2 = compute_xsettings_dpi(2.0);
+        assert_eq!(s2.resource_dpi, 192);
+        assert_eq!(s2.xft_dpi, 196_608);
+        assert_eq!(s2.gdk_window_scaling_factor, 2);
+        assert_eq!(s2.gdk_unscaled_dpi, 98_304);
+
+        // Non-finite or non-positive falls back cleanly to 1.0 (96 DPI).
+        assert_eq!(compute_xsettings_dpi(0.0), s1);
+        assert_eq!(compute_xsettings_dpi(f64::NAN), s1);
+    }
+
+    #[test]
+    fn merge_resource_manager_xft_dpi_preserves_unrelated_keys() {
+        assert_eq!(merge_resource_manager_xft_dpi("", 144), "Xft.dpi:\t144\n");
+
+        let existing = "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\n";
+        let merged = merge_resource_manager_xft_dpi(existing, 192);
+        assert_eq!(
+            merged,
+            "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\nXft.dpi:\t192\n"
+        );
+
+        // Replaces in-place and deduplicates duplicate Xft.dpi entries.
+        let with_dup = "Xcursor.size: 24\nXft.dpi: 96\nXft.antialias: 1\n  Xft.dpi :\t120\n";
+        let replaced = merge_resource_manager_xft_dpi(with_dup, 144);
+        assert_eq!(
+            replaced,
+            "Xcursor.size: 24\nXft.dpi:\t144\nXft.antialias: 1\n"
+        );
     }
 }

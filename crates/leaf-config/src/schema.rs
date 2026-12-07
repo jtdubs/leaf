@@ -890,6 +890,25 @@ impl GesturesConfig {
     }
 }
 
+/// XWayland client scaling policy (`xwayland { scale ... }`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum XWaylandScale {
+    /// Resolve to the maximum active output scale, clamped to `>= 1.0`.
+    #[default]
+    Auto,
+    /// Resolve to `ceil(max_active_output_scale)`, clamped to `>= 1.0`.
+    Integer,
+    /// Explicit positive finite scale factor (e.g. `1.0`, `1.5`, `2.0`).
+    Fixed(f64),
+}
+
+/// XWayland server configuration (`xwayland { ... }`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct XWaylandConfig {
+    pub scale: XWaylandScale,
+}
+
 /// Top-level validated `leaf` configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -900,6 +919,7 @@ pub struct Config {
     pub gestures: GesturesConfig,
     pub outputs: Vec<OutputConfig>,
     pub workspaces: Vec<WorkspaceConfig>,
+    pub xwayland: XWaylandConfig,
     pub spawn_at_startup: Vec<Vec<String>>,
     pub switches: SwitchConfig,
     pub window_rules: Vec<WindowRule>,
@@ -925,6 +945,7 @@ impl Default for Config {
             gestures: GesturesConfig::default(),
             outputs: Vec::new(),
             workspaces: Vec::new(),
+            xwayland: XWaylandConfig::default(),
             spawn_at_startup: Vec::new(),
             switches: SwitchConfig::default(),
             window_rules: Vec::new(),

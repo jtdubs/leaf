@@ -33,7 +33,7 @@ This plan decomposes **Phase 7** of [`docs/roadmap.md`](../roadmap.md) into 6 co
   - **Verification Tier**: `Tier 3: Bare-Metal TTY Hardware Gate`
   - **Suggested Worktree Name**: `.worktrees/phase7-multi-gpu`
 
-- [ ] **Batch 2: HiDPI XWayland Scaling (`client_scale`, `XSettings` & `RESOURCE_MANAGER`)**
+- [x] **Batch 2: HiDPI XWayland Scaling (`client_scale`, `XSettings` & `RESOURCE_MANAGER`)**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`, `crates/leaf-config/tests/config_parsing.rs`:
       - Add `xwayland { scale ... }` config block supporting `"auto"` (default: resolves to the max active output scale, clamped to `>= 1.0`, so 1.0x setups remain 1.0 and 1.5x/2.0x HiDPI setups render natively), `"integer"` (ceil of max active output scale), or an explicit positive finite `f64` scale factor (e.g. `1.0`, `1.5`, `2.0`).

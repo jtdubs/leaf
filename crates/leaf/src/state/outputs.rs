@@ -17,6 +17,7 @@ use crate::handlers::gamma_control::GammaLut;
 use crate::handlers::output_management;
 use crate::handlers::output_power;
 use crate::handlers::screencopy;
+use crate::handlers::xwayland;
 use crate::input::pointer;
 use crate::state::{LeafState, SessionLockState, root_surface_of};
 
@@ -193,6 +194,8 @@ impl LeafState {
             self.redraw_requested.insert(monitor_id);
             self.reevaluate_focus();
         }
+        xwayland::sync_xwayland_scale_and_dpi(self, false);
+        xwayland::sync_xwayland_primary_output(self);
         monitor_id
     }
 
@@ -249,7 +252,9 @@ impl LeafState {
         self.apply_core_event(CoreEvent::MonitorRemoved { monitor_id });
         pointer::cancel_grab_if_invalidated(self);
         self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
+        xwayland::sync_xwayland_scale_and_dpi(self, false);
         self.reevaluate_focus();
+        xwayland::sync_xwayland_primary_output(self);
         true
     }
 
@@ -386,6 +391,7 @@ impl LeafState {
             {
                 self.sync_surface_output(&dnd_icon.surface, Some(monitor_id));
             }
+            xwayland::sync_xwayland_scale_and_dpi(self, false);
         }
 
         self.reevaluate_focus();

@@ -9,7 +9,7 @@ use crate::schema::{
     DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
     KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
     ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap,
-    ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig,
+    ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig, XWaylandConfig, XWaylandScale,
 };
 use crate::validate::{
     DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
@@ -1218,4 +1218,80 @@ pub(super) fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ParsedMod
         binds,
         bind_spans,
     })
+}
+
+pub(super) fn parse_xwayland(node: &KdlNode, xwayland: &mut XWaylandConfig, ctx: &mut ParseCtx) {
+    let Some(children) = expect_children(node, "xwayland", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "scale" => {
+                if child.children().is_some() {
+                    ctx.error(
+                        "`scale` in `xwayland` does not accept a child block",
+                        "unexpected child block",
+                        child.span(),
+                    );
+                    continue;
+                }
+                let entries: Vec<_> = child.entries().iter().collect();
+                if entries.len() != 1 || entries[0].name().is_some() {
+                    ctx.error_with_help(
+                        "`scale` in `xwayland` expects a single positional value",
+                        "expected one positional argument",
+                        child.span(),
+                        "use \"auto\", \"integer\", \"none\", or a positive number (e.g. 1.0, 1.5, 2.0)",
+                    );
+                    continue;
+                }
+                let entry = entries[0];
+                let val = entry.value();
+                if let Some(s) = val.as_string() {
+                    match s {
+                        "auto" => {
+                            xwayland.scale = XWaylandScale::Auto;
+                            ctx.spans.xwayland_scale = Some(ctx.loc(entry.span()));
+                        }
+                        "integer" => {
+                            xwayland.scale = XWaylandScale::Integer;
+                            ctx.spans.xwayland_scale = Some(ctx.loc(entry.span()));
+                        }
+                        "none" => {
+                            xwayland.scale = XWaylandScale::Fixed(1.0);
+                            ctx.spans.xwayland_scale = Some(ctx.loc(entry.span()));
+                        }
+                        other => {
+                            ctx.error_with_help(
+                                format!("unknown xwayland scale mode '{other}'"),
+                                "invalid xwayland scale",
+                                entry.span(),
+                                "expected \"auto\", \"integer\", \"none\", or a positive number (e.g. 1.0, 1.5, 2.0)",
+                            );
+                        }
+                    }
+                } else if let Some(f) = val.as_float() {
+                    xwayland.scale = XWaylandScale::Fixed(f);
+                    ctx.spans.xwayland_scale = Some(ctx.loc(entry.span()));
+                } else if let Some(i) = val.as_integer() {
+                    xwayland.scale = XWaylandScale::Fixed(i as f64);
+                    ctx.spans.xwayland_scale = Some(ctx.loc(entry.span()));
+                } else {
+                    ctx.error_with_help(
+                        "`scale` in `xwayland` must be \"auto\", \"integer\", \"none\", or a positive number",
+                        "expected string or number",
+                        entry.span(),
+                        "use \"auto\", \"integer\", \"none\", or a positive number (e.g. 1.0, 1.5, 2.0)",
+                    );
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `xwayland` block"),
+                    "unknown xwayland option",
+                    child.span(),
+                );
+            }
+        }
+    }
 }

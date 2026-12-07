@@ -17,7 +17,7 @@ pub use schema::{
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
     OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
     SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
-    WorkspaceConfig,
+    WorkspaceConfig, XWaylandConfig, XWaylandScale,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,

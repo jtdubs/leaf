@@ -370,12 +370,52 @@ fn xwayland_bringup_smoke_test() {
         .client_compositor_state(client)
         .client_scale();
     assert!(
-        (client_scale - 1.0).abs() < f64::EPSILON,
-        "XWayland client_scale must be 1.0 logical space (got {client_scale})"
+        (client_scale - 1.5).abs() < f64::EPSILON,
+        "XWayland Auto client_scale on 1.5x output must be 1.5 (got {client_scale})"
+    );
+
+    // Off-main-thread RESOURCE_MANAGER updater must write Xft.dpi: 144 without blocking.
+    let dpi_deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed_rm = String::new();
+    while Instant::now() < dpi_deadline {
+        compositor.dispatch();
+        if let Some(rm) = read_x11_resource_manager(display_num) {
+            observed_rm = rm;
+            if observed_rm.contains("Xft.dpi:\t144") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_rm.contains("Xft.dpi:\t144"),
+        "expected Xft.dpi:\\t144 in RESOURCE_MANAGER, got {observed_rm:?}"
     );
 
     // Disable respawn before teardown so dropping compositor cleanly shuts down XWayland.
     compositor.state_mut().xwayland_enabled = false;
+}
+
+fn read_x11_resource_manager(display_num: u32) -> Option<String> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    use x11rb::rust_connection::RustConnection;
+
+    let (conn, screen_num) = RustConnection::connect(Some(&format!(":{display_num}"))).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let reply = conn
+        .get_property(
+            false,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            u32::MAX / 4,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(String::from_utf8_lossy(&reply.value).into_owned())
 }
 
 #[test]
@@ -503,6 +543,8 @@ fn xwayland_override_redirect_position_and_hit_test() {
         .expect("connect X11 client to XWayland");
     let screen = &x11_conn.setup().roots[screen_num];
 
+    // Output is at 1.5x scale with Auto policy, so XWayland runs at client_scale = 1.5.
+    // X11 coordinates (780, 345) size (300, 240) correspond to logical (520, 230) size (200, 160).
     let xid = x11_conn.generate_id().expect("allocate X11 window ID");
     let gc = x11_conn.generate_id().expect("allocate X11 GC ID");
     x11_conn
@@ -510,10 +552,10 @@ fn xwayland_override_redirect_position_and_hit_test() {
             COPY_DEPTH_FROM_PARENT,
             xid,
             screen.root,
-            520,
-            230,
-            200,
-            160,
+            780,
+            345,
+            300,
+            240,
             0,
             WindowClass::INPUT_OUTPUT,
             0,
@@ -533,8 +575,8 @@ fn xwayland_override_redirect_position_and_hit_test() {
             &[X11Rect {
                 x: 0,
                 y: 0,
-                width: 200,
-                height: 160,
+                width: 300,
+                height: 240,
             }],
         )
         .expect("draw into OR window");
@@ -571,7 +613,7 @@ fn xwayland_override_redirect_position_and_hit_test() {
     assert_eq!(cfg_geo.loc, Point::from((520, 230)));
     assert_eq!(cfg_geo.size, (200, 160).into());
 
-    // Hit-testing at the popup's global coordinates must hit it; monitor top-left must NOT.
+    // Hit-testing at the popup's global logical coordinates must hit it; monitor top-left must NOT.
     let hit_inside = pointer::hit_test(compositor.state(), Point::from((530.0, 240.0)))
         .expect("hit_test inside OR popup");
     assert!(hit_inside.is_popup);
@@ -586,8 +628,9 @@ fn xwayland_override_redirect_position_and_hit_test() {
         "OR popup must not be hit-tested at monitor top-left"
     );
 
-    // If offscreen EGL/GLES is available, verify render element placement at 1.5x scale:
-    // physical origin = ((520 - 100) * 1.5, (230 - 50) * 1.5) = (630, 270).
+    // If offscreen EGL/GLES is available, verify render element placement & native 1:1 physical
+    // size at 1.5x scale:
+    // physical origin = ((520 - 100) * 1.5, (230 - 50) * 1.5) = (630, 270), size = (300, 240).
     let egl_renderer = EGLDevice::enumerate().ok().and_then(|mut devs| {
         devs.find_map(|dev| {
             let display = unsafe { EGLDisplay::new(dev).ok()? };
@@ -603,20 +646,26 @@ fn xwayland_override_redirect_position_and_hit_test() {
             mid,
             Some(&layout),
         );
-        let or_elem_loc = elements.iter().find_map(|elem| match elem {
-            LeafRenderElement::Surface(surf) => Some(surf.geometry(Scale::from(1.5)).loc),
+        let or_elem_geo = elements.iter().find_map(|elem| match elem {
+            LeafRenderElement::Surface(surf) => Some(surf.geometry(Scale::from(1.5))),
             _ => None,
         });
         assert_eq!(
-            or_elem_loc,
+            or_elem_geo.map(|g| g.loc),
             Some(Point::from((630, 270))),
             "OR popup must render at output-relative scaled position (630, 270), not top-left (0, 0)"
         );
+        assert_eq!(
+            or_elem_geo.map(|g| g.size),
+            Some((300, 240).into()),
+            "OR popup must render at native 1:1 physical size (300, 240) under client_scale=1.5"
+        );
     }
 
-    // Reposition the override-redirect popup and verify hit-testing follows the new coordinates.
+    // Reposition the override-redirect popup to X11 (1110, 465) -> logical (740, 310)
+    // and verify hit-testing follows the new coordinates.
     x11_conn
-        .configure_window(xid, &ConfigureWindowAux::new().x(740).y(310))
+        .configure_window(xid, &ConfigureWindowAux::new().x(1110).y(465))
         .expect("move OR window");
     x11_conn.flush().expect("flush X11 configure");
 
@@ -754,4 +803,331 @@ fn xwayland_pointer_focus_target_routes_managed_x11_window() {
     );
 
     compositor.state_mut().xwayland_enabled = false;
+}
+
+fn wait_for_resource_manager_dpi(
+    compositor: &mut HeadlessCompositor,
+    display_num: u32,
+    expected_dpi: u32,
+) {
+    let needle = format!("Xft.dpi:\t{expected_dpi}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(rm) = read_x11_resource_manager(display_num) {
+            last = rm;
+            if last.contains(&needle) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for `{needle}` in RESOURCE_MANAGER; last observed: {last:?}");
+}
+
+#[test]
+fn xwayland_hidpi_scale_updates_on_output_change_and_config_reload() {
+    use leaf::config_reload;
+    use smithay::utils::Transform;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_hidpi_scale_updates_on_output_change_and_config_reload: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    let dp1 = compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let client_scale = |comp: &HeadlessCompositor| {
+        let client = comp.state().xwayland_client.as_ref().unwrap();
+        comp.state().client_compositor_state(client).client_scale()
+    };
+
+    // Initial 1.0x output with Auto policy -> client_scale = 1.0, Xft.dpi = 96.
+    assert!((client_scale(&compositor) - 1.0).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 96);
+
+    // Updating DP-1 scale to 2.0x -> client_scale = 2.0, Xft.dpi = 192.
+    compositor.state_mut().update_output_geometry(
+        dp1,
+        (3840, 2160),
+        60_000,
+        2.0,
+        (0, 0),
+        Transform::Normal,
+    );
+    assert!((client_scale(&compositor) - 2.0).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 192);
+
+    // Adding a 1.5x output and removing the 2.0x output -> client_scale = 1.5, Xft.dpi = 144.
+    let _edp1 = compositor.add_output("eDP-1", (2256, 1504), 1.5, (1920, 0));
+    assert!((client_scale(&compositor) - 2.0).abs() < f64::EPSILON);
+    assert!(compositor.state_mut().remove_output(dp1));
+    assert!((client_scale(&compositor) - 1.5).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 144);
+
+    // Live config reload to `xwayland { scale "integer" }` -> ceil(1.5) = 2.0, Xft.dpi = 192.
+    let cfg_integer = parse_and_validate("reload-int.kdl", r#"xwayland { scale "integer" }"#)
+        .expect("parse integer scale config");
+    config_reload::apply_config(compositor.state_mut(), cfg_integer)
+        .expect("apply integer scale config");
+    assert!((client_scale(&compositor) - 2.0).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 192);
+
+    // Live config reload to `xwayland { scale "none" }` -> 1.0, Xft.dpi = 96.
+    let cfg_none = parse_and_validate("reload-none.kdl", r#"xwayland { scale "none" }"#)
+        .expect("parse none scale config");
+    config_reload::apply_config(compositor.state_mut(), cfg_none).expect("apply none scale config");
+    assert!((client_scale(&compositor) - 1.0).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 96);
+
+    // Live config reload to `xwayland { scale 1.5 }` -> 1.5, Xft.dpi = 144.
+    let cfg_fixed = parse_and_validate("reload-fixed.kdl", "xwayland { scale 1.5 }")
+        .expect("parse fixed scale config");
+    config_reload::apply_config(compositor.state_mut(), cfg_fixed)
+        .expect("apply fixed scale config");
+    assert!((client_scale(&compositor) - 1.5).abs() < f64::EPSILON);
+    wait_for_resource_manager_dpi(&mut compositor, display_num, 144);
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x() {
+    use leaf::input::pointer;
+    use leaf::render;
+    use leaf_config::Color;
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::egl::EGLDevice;
+    use smithay::backend::egl::context::EGLContext;
+    use smithay::backend::egl::display::EGLDisplay;
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
+    use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+    use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, CreateGCAux, CreateWindowAux, Rectangle as X11Rect, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let egl_renderer = EGLDevice::enumerate().ok().and_then(|mut devs| {
+        devs.find_map(|dev| {
+            let display = unsafe { EGLDisplay::new(dev).ok()? };
+            let context = EGLContext::new(&display).ok()?;
+            unsafe { GlesRenderer::new(context).ok() }
+        })
+    });
+    let Some(mut renderer) = egl_renderer else {
+        eprintln!(
+            "skipping xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x: no offscreen EGL device available"
+        );
+        return;
+    };
+
+    for (scale, phys_w, phys_h) in [(1.5_f64, 900_i32, 600_i32), (2.0_f64, 800_i32, 600_i32)] {
+        let mut cfg = leaf_config::Config::default();
+        cfg.general.smart_borders = false;
+        cfg.theme.border_width = 4;
+        cfg.theme.focused_border = Color::from_rgba(0x00, 0x00, 0xFF, 0xFF);
+        cfg.general.background = Color::from_rgba(0x10, 0x10, 0x10, 0xFF);
+
+        let mut compositor = HeadlessCompositor::new(cfg);
+        let mid = compositor.add_output("HEADLESS-1", (phys_w, phys_h), scale, (0, 0));
+
+        let display_num = compositor
+            .state_mut()
+            .start_xwayland()
+            .expect("XWayland::spawn must succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while compositor.state().xwm.is_none() && Instant::now() < deadline {
+            compositor.dispatch();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(compositor.state().xwm.is_some());
+
+        let (x11_conn, screen_num) =
+            RustConnection::connect(Some(&format!(":{display_num}"))).expect("connect X11 client");
+        let screen = &x11_conn.setup().roots[screen_num];
+        let xid = x11_conn.generate_id().expect("alloc xid");
+        let gc = x11_conn.generate_id().expect("alloc gc");
+        x11_conn
+            .create_window(
+                COPY_DEPTH_FROM_PARENT,
+                xid,
+                screen.root,
+                0,
+                0,
+                phys_w as u16,
+                phys_h as u16,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(screen.white_pixel),
+            )
+            .expect("create X11 window");
+        x11_conn
+            .create_gc(gc, xid, &CreateGCAux::new().foreground(screen.white_pixel))
+            .expect("create GC");
+        x11_conn.map_window(xid).expect("map X11 window");
+        x11_conn
+            .poly_fill_rectangle(
+                xid,
+                gc,
+                &[X11Rect {
+                    x: 0,
+                    y: 0,
+                    width: phys_w as u16,
+                    height: phys_h as u16,
+                }],
+            )
+            .expect("paint X11 window");
+        x11_conn.flush().expect("flush X11");
+
+        // Wait until X11 window is mapped, associated with wl_surface, and has committed a buffer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_wid = None;
+        while Instant::now() < deadline {
+            compositor.dispatch();
+            if let Some(&wid) = compositor.state().x11_window_to_window.get(&xid)
+                && let Some(surface) = compositor
+                    .state()
+                    .mapped_windows
+                    .get(&wid)
+                    .and_then(ManagedWindow::wl_surface)
+            {
+                let has_buf = smithay::wayland::compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                        .is_some_and(|d| d.lock().unwrap().buffer_size().is_some())
+                });
+                if has_buf {
+                    ready_wid = Some(wid);
+                    break;
+                }
+            }
+            // Repaint after configure so Xwayland commits the resized native-resolution buffer.
+            let _ = x11_conn.poly_fill_rectangle(
+                xid,
+                gc,
+                &[X11Rect {
+                    x: 0,
+                    y: 0,
+                    width: phys_w as u16,
+                    height: phys_h as u16,
+                }],
+            );
+            let _ = x11_conn.flush();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let wid = ready_wid.expect("X11 window must commit a buffer");
+
+        // Verify pointer hit-test at logical center hits PointerFocusTarget::X11.
+        let logical_w = (f64::from(phys_w) / scale).round();
+        let logical_h = (f64::from(phys_h) / scale).round();
+        let hit = pointer::hit_test(
+            compositor.state(),
+            Point::from((logical_w / 2.0, logical_h / 2.0)),
+        )
+        .expect("hit_test at logical center");
+        assert_eq!(hit.window_id, Some(wid));
+        assert!(matches!(hit.surface, Some((PointerFocusTarget::X11(_), _))));
+
+        // Render offscreen at physical resolution and assert crisp border + full white content.
+        let layout = compute_layout(&compositor.state().core, mid).unwrap();
+        let elements = render::assemble_output_elements(
+            &mut renderer,
+            compositor.state_mut(),
+            mid,
+            Some(&layout),
+        );
+        let fb_size: Size<i32, Buffer> = (phys_w, phys_h).into();
+        let mut rbo: GlesRenderbuffer = renderer
+            .create_buffer(Fourcc::Abgr8888, fb_size)
+            .expect("create offscreen renderbuffer");
+        let mut target = renderer
+            .bind(&mut rbo)
+            .expect("bind offscreen renderbuffer");
+        let mut tracker = OutputDamageTracker::new(
+            Size::<i32, Physical>::from((phys_w, phys_h)),
+            scale,
+            Transform::Normal,
+        );
+        tracker
+            .render_output(
+                &mut renderer,
+                &mut target,
+                0,
+                &elements,
+                [0.0, 0.0, 0.0, 1.0],
+            )
+            .expect("render offscreen XWayland frame");
+        let region = Rectangle::from_size(fb_size);
+        let mapping = renderer
+            .copy_framebuffer(&target, region, Fourcc::Abgr8888)
+            .expect("copy framebuffer");
+        let pixels = renderer.map_texture(&mapping).expect("map texture");
+
+        let pixel_at = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y * phys_w + x) * 4) as usize;
+            [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]
+        };
+
+        // Top-left border pixel (1, 1) must be focused border blue (#0000FF).
+        let border_px = pixel_at(1, 1);
+        assert_eq!(
+            border_px,
+            [0x00, 0x00, 0xFF, 0xFF],
+            "scale={scale}: expected blue border at (1, 1), got {border_px:?}"
+        );
+
+        // Center and near-bottom-right interior pixels must be white (0xFF, 0xFF, 0xFF) —
+        // proving the X11 buffer rendered at full native HiDPI resolution without 1/scale shrink!
+        let center_px = pixel_at(phys_w / 2, phys_h / 2);
+        assert_eq!(
+            center_px,
+            [0xFF, 0xFF, 0xFF, 0xFF],
+            "scale={scale}: expected white X11 content at center, got {center_px:?}"
+        );
+        let border_phys = (4.0 * scale).round() as i32;
+        let far_px = pixel_at(phys_w - border_phys - 4, phys_h - border_phys - 4);
+        assert_eq!(
+            far_px,
+            [0xFF, 0xFF, 0xFF, 0xFF],
+            "scale={scale}: expected white X11 content near bottom-right corner ({}, {}), got {far_px:?}",
+            phys_w - border_phys - 4,
+            phys_h - border_phys - 4
+        );
+
+        compositor.state_mut().xwayland_enabled = false;
+    }
 }

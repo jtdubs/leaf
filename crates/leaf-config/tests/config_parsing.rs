@@ -4,8 +4,8 @@ use std::path::Path;
 
 use leaf_config::{
     AccelProfile, ClickMethod, Color, Config, ConfigError, InputDeviceType, KeyChord, Keybind,
-    ModeConfig, Modifier, OutputTransform, ScrollMethod, TapButtonMap, VrrMode, load_from_path,
-    parse_and_validate, validate_config_standalone,
+    ModeConfig, Modifier, OutputTransform, ScrollMethod, TapButtonMap, VrrMode, XWaylandScale,
+    load_from_path, parse_and_validate, validate_config_standalone,
 };
 use leaf_core::{
     AutomaticScheme, CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection,
@@ -1544,4 +1544,59 @@ fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
             .any(|m| m.contains("mirror target cannot be empty")),
         "empty_errs: {empty_errs:?}"
     );
+}
+
+#[test]
+fn parses_xwayland_scale_modes_and_fixed_values() {
+    // Default is Auto.
+    let default_cfg = parse_and_validate("default.kdl", "").unwrap();
+    assert_eq!(default_cfg.xwayland.scale, XWaylandScale::Auto);
+
+    let auto_cfg = parse_and_validate("auto.kdl", r#"xwayland { scale "auto" }"#).unwrap();
+    assert_eq!(auto_cfg.xwayland.scale, XWaylandScale::Auto);
+
+    let int_cfg = parse_and_validate("int.kdl", r#"xwayland { scale "integer" }"#).unwrap();
+    assert_eq!(int_cfg.xwayland.scale, XWaylandScale::Integer);
+
+    let none_cfg = parse_and_validate("none.kdl", r#"xwayland { scale "none" }"#).unwrap();
+    assert_eq!(none_cfg.xwayland.scale, XWaylandScale::Fixed(1.0));
+
+    let frac_cfg = parse_and_validate("frac.kdl", "xwayland { scale 1.5 }").unwrap();
+    assert_eq!(frac_cfg.xwayland.scale, XWaylandScale::Fixed(1.5));
+
+    let whole_cfg = parse_and_validate("whole.kdl", "xwayland { scale 2 }").unwrap();
+    assert_eq!(whole_cfg.xwayland.scale, XWaylandScale::Fixed(2.0));
+}
+
+#[test]
+fn rejects_invalid_xwayland_scale_values() {
+    for (kdl, expected) in [
+        (
+            r#"xwayland { scale "bogus" }"#,
+            "unknown xwayland scale mode",
+        ),
+        ("xwayland { scale 0 }", "positive finite number"),
+        ("xwayland { scale 0.0 }", "positive finite number"),
+        ("xwayland { scale -1.5 }", "positive finite number"),
+        ("xwayland { scale #true }", "must be"),
+        ("xwayland { scale }", "single positional value"),
+        ("xwayland { unknown-opt 1 }", "unknown option 'unknown-opt'"),
+    ] {
+        let errs = expect_validation_errors(kdl);
+        assert!(
+            errs.iter().any(|m| m.contains(expected)),
+            "for `{kdl}` expected error containing `{expected}`, got {errs:?}"
+        );
+    }
+
+    // Standalone validation catches non-finite programmatic scales (NaN / Inf).
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = Config::default();
+        cfg.xwayland.scale = XWaylandScale::Fixed(bad_scale);
+        let errs = validate_config_standalone(&cfg).unwrap_err();
+        assert!(
+            errs.iter().any(|m| m.contains("positive finite number")),
+            "expected error for scale {bad_scale}, got {errs:?}"
+        );
+    }
 }

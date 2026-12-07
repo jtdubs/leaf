@@ -16,6 +16,7 @@ use std::process::{Child, Command};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::mpsc::Sender;
 
 use calloop::LoopHandle;
 use calloop::ping::{self, Ping};
@@ -376,6 +377,9 @@ pub struct LeafState {
     pub xwayland_enabled: bool,
     pub xwayland_status: XWaylandStatus,
     pub xwayland_respawn_attempts: u32,
+    pub xwayland_effective_scale: f64,
+    pub xwayland_primary_output: Option<String>,
+    pub xwayland_xrdb_tx: Option<Sender<(u32, u32)>>,
     pub override_redirect_windows: Vec<X11Surface>,
 
     // Idle inhibition & queued screencopy frames
@@ -661,6 +665,9 @@ impl LeafState {
             xwayland_enabled: false,
             xwayland_status: XWaylandStatus::Stopped,
             xwayland_respawn_attempts: 0,
+            xwayland_effective_scale: 1.0,
+            xwayland_primary_output: None,
+            xwayland_xrdb_tx: None,
             override_redirect_windows: Vec::new(),
             idle_inhibiting_surfaces: Vec::new(),
             pending_screencopies: Vec::new(),

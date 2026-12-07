@@ -11,6 +11,7 @@ use leaf_config::{Config, ConfigError, load_from_path};
 use leaf_core::{CoreEvent, MonitorId};
 use tracing::{debug, info, warn};
 
+use crate::handlers::xwayland;
 use crate::input::{self, keybinds};
 use crate::render::cursor;
 use crate::state::LeafState;
@@ -211,9 +212,10 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
         });
     }
 
-    // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `switches`, `modes`).
+    // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `xwayland`, `switches`, `modes`).
     state.config = new_config;
     state.keybinds.recompile(&state.config.modes);
+    xwayland::sync_xwayland_scale_and_dpi(state, false);
 
     // 4. Mark backend output, input, and cursor reconciliation dirty so DRM/libinput/winit
     //    backends apply updated connector, touchpad, and cursor theme settings on the next tick.

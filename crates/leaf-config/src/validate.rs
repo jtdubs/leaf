@@ -9,7 +9,7 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
 use thiserror::Error;
 
-use crate::schema::{Config, Modifier};
+use crate::schema::{Config, Modifier, XWaylandScale};
 
 /// Identifier for a source file in a multi-file configuration (root + `include`d files).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -185,6 +185,7 @@ pub struct SpanTable {
     pub gesture_swipes: Vec<GestureSwipeSpans>,
     pub outputs: Vec<OutputSpans>,
     pub workspaces: Vec<LocatedSpan>,
+    pub xwayland_scale: Option<LocatedSpan>,
     pub spawn_at_startup: Vec<LocatedSpan>,
     pub window_rules: Vec<WindowRuleSpans>,
     pub mode_bind_spans: HashMap<String, Vec<LocatedSpan>>,
@@ -461,6 +462,21 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 None,
             ));
         }
+    }
+
+    // XWayland scaling bounds.
+    if let XWaylandScale::Fixed(scale) = config.xwayland.scale
+        && (!scale.is_finite() || scale <= 0.0)
+    {
+        issues.push(ValidationIssue::new(
+            format!("xwayland scale must be a positive finite number (got {scale})"),
+            "must be > 0",
+            spans.xwayland_scale.unwrap_or(fallback_span),
+            Some(
+                "use \"auto\", \"integer\", \"none\", or a positive scale factor such as 1.0, 1.5, or 2.0"
+                    .to_string(),
+            ),
+        ));
     }
 
     // Output mirrors: reject empty targets, self-mirroring, cycles, and chains.
