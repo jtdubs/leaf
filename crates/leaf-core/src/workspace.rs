@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::{NodeId, WindowId, WorkspaceId};
+use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{Preselect, PreselectTarget};
 use crate::types::{Direction, FocusTarget, LayoutMode, LayoutSelection, VisualAnchor};
@@ -114,7 +114,10 @@ impl State {
     /// Switch `focused_monitor` to display workspace `name`, swapping if another monitor
     /// currently displays it (maintaining viewport bijection), and pruning empty unviewed
     /// ad-hoc workspaces on switch-away.
-    pub(crate) fn focus_workspace_by_name(&mut self, name: &str) -> Option<(WorkspaceId, bool)> {
+    pub(crate) fn focus_workspace_by_name(
+        &mut self,
+        name: &str,
+    ) -> Option<(WorkspaceId, bool, Option<MonitorId>)> {
         let _ = self.focused_monitor?;
         let target_ws = self.get_or_create_workspace(name);
         self.focus_workspace_by_id(target_ws)
@@ -122,7 +125,10 @@ impl State {
 
     /// Cycle `focused_monitor` to the next (`forward = true`) or previous (`forward = false`)
     /// workspace in `workspace_order`, wrapping around at the ends.
-    pub(crate) fn focus_workspace_cycle(&mut self, forward: bool) -> Option<(WorkspaceId, bool)> {
+    pub(crate) fn focus_workspace_cycle(
+        &mut self,
+        forward: bool,
+    ) -> Option<(WorkspaceId, bool, Option<MonitorId>)> {
         let mon_id = self.focused_monitor?;
         let len = self.workspace_order.len();
         if len <= 1 {
@@ -142,12 +148,17 @@ impl State {
     /// Switch `focused_monitor` to display `target_ws`, swapping if another monitor currently
     /// displays it (maintaining viewport bijection), and pruning empty unviewed ad-hoc
     /// workspaces on switch-away.
-    fn focus_workspace_by_id(&mut self, target_ws: WorkspaceId) -> Option<(WorkspaceId, bool)> {
+    ///
+    /// Returns `Some((target_ws, changed, swapped_monitor))`.
+    fn focus_workspace_by_id(
+        &mut self,
+        target_ws: WorkspaceId,
+    ) -> Option<(WorkspaceId, bool, Option<MonitorId>)> {
         let mon_id = self.focused_monitor?;
         let cur_ws = self.monitors.get(mon_id)?.active_workspace;
 
         if target_ws == cur_ws {
-            return Some((target_ws, false));
+            return Some((target_ws, false, None));
         }
 
         if let Some(other_mon) = self.monitor_for_workspace(target_ws) {
@@ -158,14 +169,14 @@ impl State {
             if let Some(m) = self.monitors.get_mut(other_mon) {
                 m.active_workspace = cur_ws;
             }
+            Some((target_ws, true, Some(other_mon)))
         } else {
             if let Some(m) = self.monitors.get_mut(mon_id) {
                 m.active_workspace = target_ws;
             }
             self.gc_workspace_if_eligible(cur_ws);
+            Some((target_ws, true, None))
         }
-
-        Some((target_ws, true))
     }
 
     /// Prune an ad-hoc workspace if it is non-persistent, unviewed, and completely empty.

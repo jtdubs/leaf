@@ -4,8 +4,9 @@
 //! Visual slice mode, Resize edge mode, and Marquee LCA selection.
 
 use leaf_core::{
-    CoreAction, CoreConfig, CoreEvent, Direction, FocusDirection, FocusTarget, NodeKind,
-    PreselectTarget, Rect, RotationAngle, SplitAxis, State, WindowId, WindowMeta,
+    CoreAction, CoreConfig, CoreEvent, Direction, DropPlacement, FlipAxis, FocusDirection,
+    FocusTarget, NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, SplitAxis, State,
+    WindowId, WindowMeta,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -806,4 +807,199 @@ fn move_mark_to_focused_preserves_valid_source_workspace_focus() {
         state.workspaces[ws1].focused_target,
         Some(FocusTarget::TiledNode(rec_on_ws1))
     );
+}
+
+#[test]
+fn modal_state_cleared_across_focus_layer_cycle_float_move_reposition_rotate_flip() {
+    let (mut state, mid, [a, b, c, _d]) = setup_horizontal_strip_4();
+    let ws_id = state.monitors[mid].active_workspace;
+
+    // Helper: set navigation_depth, visual_anchor, and resize_edge via normal actions.
+    let arm_modal = |s: &mut State| {
+        let nid_b = s.window_node(b).unwrap();
+        s.apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledNode(nid_b),
+        })
+        .unwrap();
+        s.apply(CoreAction::VisualStart).unwrap();
+        s.apply(CoreAction::VisualMove {
+            direction: Direction::East,
+        })
+        .unwrap();
+        s.apply(CoreAction::ResizeAutoEdge).unwrap();
+        // Also set navigation_depth via parent/child or directly by focusing parent after visual.
+        assert!(s.workspaces[ws_id].visual_anchor.is_some());
+        assert!(s.workspaces[ws_id].resize_edge.is_some());
+    };
+
+    // 1. focus_cycle_tiled clears modal state.
+    arm_modal(&mut state);
+    state
+        .apply(CoreAction::Focus {
+            direction: FocusDirection::Next,
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].navigation_depth, None);
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+
+    // 2. focus_window_in_workspace (via PointerFocusWindow) clears modal state.
+    arm_modal(&mut state);
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: a });
+    assert_eq!(state.workspaces[ws_id].navigation_depth, None);
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+
+    // 3. toggle_window_floating clears modal state, and focus_tiled_layer clears modal state.
+    arm_modal(&mut state);
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(a)),
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].navigation_depth, None);
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+
+    // Arm resize_edge on floating window, then switch to tiled layer -> cleared.
+    state.apply(CoreAction::ResizeAutoEdge).unwrap();
+    assert!(state.workspaces[ws_id].resize_edge.is_some());
+    state
+        .apply(CoreAction::Focus {
+            direction: FocusDirection::Tiled,
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].navigation_depth, None);
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+
+    // Re-tile `a` so we have 4 tiled windows again.
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(a)),
+        })
+        .unwrap();
+
+    // 4. flip_subtree clears visual_anchor when va.parent is in subtree.
+    arm_modal(&mut state);
+    state
+        .apply(CoreAction::Flip {
+            axis: FlipAxis::Horizontal,
+            target: None,
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    state.check_invariants().unwrap();
+
+    // 5. rotate_subtree clears visual_anchor when va.parent is in subtree.
+    arm_modal(&mut state);
+    state
+        .apply(CoreAction::Rotate {
+            angle: RotationAngle::Deg90,
+            target: None,
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    state.check_invariants().unwrap();
+
+    // 6. reposition_node clears modal state.
+    let nb = state.window_node(b).unwrap();
+    let nc = state.window_node(c).unwrap();
+    state
+        .apply(CoreAction::SetFocusTarget {
+            target: FocusTarget::TiledNode(nb),
+        })
+        .unwrap();
+    state.apply(CoreAction::ResizeAutoEdge).unwrap();
+    state
+        .apply(CoreAction::RepositionNode {
+            source: nb,
+            target: nc,
+            placement: DropPlacement::Swap,
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws_id].navigation_depth, None);
+    assert_eq!(state.workspaces[ws_id].visual_anchor, None);
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+
+    // 7. move_leaf_in_direction (receptacle branch) clears modal state.
+    let (mut s2, mid2) = setup_single_monitor();
+    let ws2 = s2.monitors[mid2].active_workspace;
+    let w1 = spawn_active_window(&mut s2, "w1");
+    s2.apply(CoreAction::OpenReceptacle {
+        direction: Direction::East,
+    })
+    .unwrap();
+    let n1 = s2.window_node(w1).unwrap();
+    s2.apply(CoreAction::SetFocusTarget {
+        target: FocusTarget::TiledNode(n1),
+    })
+    .unwrap();
+    s2.apply(CoreAction::VisualStart).unwrap();
+    s2.apply(CoreAction::ResizeAutoEdge).unwrap();
+    assert!(s2.workspaces[ws2].visual_anchor.is_some());
+    assert!(s2.workspaces[ws2].resize_edge.is_some());
+    s2.apply(CoreAction::Move {
+        direction: Direction::East,
+        target: Some(NodeSelector::Node(n1)),
+    })
+    .unwrap();
+    assert_eq!(s2.workspaces[ws2].navigation_depth, None);
+    assert_eq!(s2.workspaces[ws2].visual_anchor, None);
+    assert_eq!(s2.workspaces[ws2].resize_edge, None);
+    s2.check_invariants().unwrap();
+}
+
+#[test]
+fn move_mark_to_focused_exits_fullscreen_and_updates_focus_history() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws1 = state.monitors[mid].active_workspace;
+
+    // Create w1 on ws1 and mark it.
+    let w1 = spawn_active_window(&mut state, "marked-win");
+    state.apply(CoreAction::ToggleMark).unwrap();
+    assert!(state.mark.is_some());
+
+    // Switch to ws2, open w2, fullscreen w2, then open a receptacle (which focuses the receptacle
+    // while leaving w2 fullscreen, or fullscreen w2 explicitly by Window selector).
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let ws2 = state.workspace_by_name("2").unwrap();
+    let w2 = spawn_active_window(&mut state, "fs-win");
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws2].fullscreen, Some(w2));
+
+    // Move marked w1 into the focused receptacle on ws2.
+    state.apply(CoreAction::MoveMarkToFocused).unwrap();
+    state.check_invariants().unwrap();
+
+    // Fullscreen on ws2 must have exited and w1 must be most recent in focus_history.
+    assert_eq!(
+        state.workspaces[ws2].fullscreen, None,
+        "moving marked window onto workspace with active fullscreen must exit fullscreen"
+    );
+    assert_eq!(
+        state.workspaces[ws2].focus_history.last().copied(),
+        Some(w1),
+        "moved window must be promoted to top of destination focus_history"
+    );
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    let _ = ws1;
 }

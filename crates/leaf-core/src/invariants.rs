@@ -302,6 +302,23 @@ impl State {
                 }
             }
 
+            if ws.navigation_depth.is_some()
+                && (ws.root.is_none()
+                    || matches!(ws.focused_target, None | Some(FocusTarget::Floating(_))))
+            {
+                return Err(format!(
+                    "Invariant 5 violated: navigation_depth {:?} set on {ws_id:?} with root={:?}, focused_target={:?}",
+                    ws.navigation_depth, ws.root, ws.focused_target
+                ));
+            }
+
+            if ws.resize_edge.is_some() && ws.focused_target.is_none() {
+                return Err(format!(
+                    "Invariant 5 violated: resize_edge {:?} set on {ws_id:?} with focused_target None",
+                    ws.resize_edge
+                ));
+            }
+
             if let Some(fs_wid) = ws.fullscreen {
                 match window_locations.get(&fs_wid) {
                     Some(&WindowLocation::Workspace { ws_id: w_ws, .. }) if w_ws == ws_id => {}

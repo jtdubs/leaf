@@ -22,6 +22,9 @@ use crate::types::{FocusTarget, LayoutMode, SplitAxis};
 /// Current [`LayoutTemplate`] schema version.
 pub const LAYOUT_TEMPLATE_VERSION: u32 = 1;
 
+/// Maximum allowed nesting depth for a [`TreeNodeTemplate`].
+pub const MAX_TEMPLATE_DEPTH: usize = 64;
+
 const fn default_layout_version() -> u32 {
     LAYOUT_TEMPLATE_VERSION
 }
@@ -277,7 +280,7 @@ impl State {
                 )));
             }
             if let Some(ref root_tpl) = ws_tpl.root {
-                validate_tree_template(root_tpl)?;
+                validate_tree_template(root_tpl, 0)?;
             }
             for fl in &ws_tpl.floating {
                 if fl.rect.width <= 0 || fl.rect.height <= 0 {
@@ -405,7 +408,7 @@ impl State {
         let mut notified_ws = HashSet::new();
         let mut redraw_monitors = HashSet::new();
         for ws_id in restored_ws_ids {
-            if notified_ws.insert(ws_id) {
+            if self.workspaces.contains_key(ws_id) && notified_ws.insert(ws_id) {
                 self.emit_workspace_configures(ws_id, &mut effects);
                 effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
                     workspace_id: ws_id,
@@ -580,7 +583,12 @@ struct RestoredLeafBinding {
     cwd: Option<String>,
 }
 
-fn validate_tree_template(node: &TreeNodeTemplate) -> Result<(), CoreError> {
+fn validate_tree_template(node: &TreeNodeTemplate, depth: usize) -> Result<(), CoreError> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(CoreError::InvalidLayout(format!(
+            "layout tree exceeds maximum nesting depth of {MAX_TEMPLATE_DEPTH}"
+        )));
+    }
     match node {
         TreeNodeTemplate::Split { children, .. } => {
             if children.is_empty() {
@@ -595,7 +603,7 @@ fn validate_tree_template(node: &TreeNodeTemplate) -> Result<(), CoreError> {
                         ch.weight
                     )));
                 }
-                validate_tree_template(&ch.node)?;
+                validate_tree_template(&ch.node, depth + 1)?;
             }
             Ok(())
         }
@@ -1036,5 +1044,82 @@ mod tests {
             let exported2 = s2.export_layout(Some("1")).unwrap();
             prop_assert_eq!(exported1, exported2);
         }
+    }
+
+    #[test]
+    fn restore_layout_rejects_excessive_nesting_depth() {
+        let mut state = state_with_monitor();
+        // Build a tree nested deeper than MAX_TEMPLATE_DEPTH.
+        let mut node = TreeNodeTemplate::Receptacle;
+        for depth in 0..=MAX_TEMPLATE_DEPTH {
+            let axis = if depth % 2 == 0 {
+                SplitAxis::Horizontal
+            } else {
+                SplitAxis::Vertical
+            };
+            node = TreeNodeTemplate::Split {
+                axis,
+                children: vec![SplitChildTemplate { weight: 1.0, node }],
+            };
+        }
+        let tpl = LayoutTemplate {
+            version: LAYOUT_TEMPLATE_VERSION,
+            focused_workspace: None,
+            workspaces: vec![WorkspaceTemplate {
+                name: "deep".to_string(),
+                layout: LayoutMode::Tiled,
+                root: Some(node),
+                floating: vec![],
+            }],
+        };
+        let err = state.restore_layout(&tpl, None, false).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidLayout(msg) if msg.contains("nesting depth")));
+        assert!(state.workspace_by_name("deep").is_none());
+        state.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn restore_layout_skips_workspace_changed_for_pruned_adhoc_workspace() {
+        let mut state = state_with_monitor();
+        // Switch focused monitor to an empty ad-hoc workspace "ephemeral".
+        state
+            .apply(CoreAction::FocusWorkspace {
+                name: "ephemeral".to_string(),
+            })
+            .unwrap();
+        let ephemeral_id = state.workspace_by_name("ephemeral").unwrap();
+
+        // Restore a template containing both "ephemeral" (empty) and "target" (with a receptacle),
+        // with focused_workspace = "target". Switching focus to "target" prunes "ephemeral".
+        let tpl = LayoutTemplate {
+            version: LAYOUT_TEMPLATE_VERSION,
+            focused_workspace: Some("target".to_string()),
+            workspaces: vec![
+                WorkspaceTemplate {
+                    name: "ephemeral".to_string(),
+                    layout: LayoutMode::Tiled,
+                    root: None,
+                    floating: vec![],
+                },
+                WorkspaceTemplate {
+                    name: "target".to_string(),
+                    layout: LayoutMode::Tiled,
+                    root: Some(TreeNodeTemplate::Receptacle),
+                    floating: vec![],
+                },
+            ],
+        };
+
+        let plan = state.restore_layout(&tpl, None, true).unwrap();
+        assert!(state.workspace_by_name("ephemeral").is_none());
+        assert!(
+            !plan
+                .effects
+                .contains(&Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                    workspace_id: ephemeral_id,
+                })),
+            "must not emit WorkspaceChanged for pruned ad-hoc workspace"
+        );
+        state.check_invariants().unwrap();
     }
 }

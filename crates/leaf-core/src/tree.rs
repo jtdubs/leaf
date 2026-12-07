@@ -186,6 +186,22 @@ pub fn collect_window_leaves(
         .collect()
 }
 
+/// Count all concrete window leaves in the subtree rooted at `root` with zero heap allocations.
+#[must_use]
+pub fn count_window_leaves(nodes: &SlotMap<NodeId, Node>, root: NodeId) -> usize {
+    let Some(node) = nodes.get(root) else {
+        return 0;
+    };
+    match &node.kind {
+        NodeKind::Leaf(LeafContent::Window(_)) => 1,
+        NodeKind::Leaf(LeafContent::Receptacle) => 0,
+        NodeKind::Split { children, .. } => children
+            .iter()
+            .map(|ch| count_window_leaves(nodes, ch.node))
+            .sum(),
+    }
+}
+
 /// Collect all receptacle leaf node IDs in the subtree rooted at `root`.
 #[must_use]
 pub fn collect_receptacles(nodes: &SlotMap<NodeId, Node>, root: NodeId) -> Vec<NodeId> {

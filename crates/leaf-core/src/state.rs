@@ -790,7 +790,12 @@ impl State {
                 }
             }
             CoreAction::Close { target } => {
-                if let Some((ws_id, ft)) = self.resolve_target(target)? {
+                if let Some(NodeSelector::Window(wid)) = target {
+                    if !self.windows.contains_key(wid) {
+                        return Err(CoreError::UnknownWindow(wid));
+                    }
+                    effects.push(Effect::CloseWindow { id: wid });
+                } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     match ft {
                         FocusTarget::Floating(wid) => {
                             effects.push(Effect::CloseWindow { id: wid });
@@ -849,24 +854,24 @@ impl State {
                 }
             }
             CoreAction::FocusWorkspace { name } => {
-                if let Some((ws_id, changed)) = self.focus_workspace_by_name(&name)
+                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_by_name(&name)
                     && changed
                 {
-                    self.emit_workspace_switch_effects(ws_id, &mut effects);
+                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
             CoreAction::FocusWorkspaceNext => {
-                if let Some((ws_id, changed)) = self.focus_workspace_cycle(true)
+                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_cycle(true)
                     && changed
                 {
-                    self.emit_workspace_switch_effects(ws_id, &mut effects);
+                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
             CoreAction::FocusWorkspacePrev => {
-                if let Some((ws_id, changed)) = self.focus_workspace_cycle(false)
+                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_cycle(false)
                     && changed
                 {
-                    self.emit_workspace_switch_effects(ws_id, &mut effects);
+                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
             CoreAction::MoveToWorkspace { name, target } => {
@@ -1419,16 +1424,26 @@ impl State {
     }
 
     /// Emit configure, redraw, focus, and IPC effects after switching `focused_monitor` to `ws_id`.
-    fn emit_workspace_switch_effects(&self, ws_id: WorkspaceId, effects: &mut Vec<Effect>) {
-        // Reconfigure all viewed workspaces involved (in case of monitor swap).
-        let viewed: Vec<(MonitorId, WorkspaceId)> = self
-            .monitors
-            .iter()
-            .map(|(mid, m)| (mid, m.active_workspace))
-            .collect();
-        for (mid, viewed_ws) in viewed {
-            self.emit_workspace_configures(viewed_ws, effects);
+    fn emit_workspace_switch_effects(
+        &self,
+        ws_id: WorkspaceId,
+        swapped_monitor: Option<MonitorId>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(mid) = self.focused_monitor
+            && let Some(mon) = self.monitors.get(mid)
+        {
+            self.emit_workspace_configures(mon.active_workspace, effects);
             effects.push(Effect::RequestRedraw { monitor_id: mid });
+        }
+        if let Some(other_mid) = swapped_monitor
+            && Some(other_mid) != self.focused_monitor
+            && let Some(mon) = self.monitors.get(other_mid)
+        {
+            self.emit_workspace_configures(mon.active_workspace, effects);
+            effects.push(Effect::RequestRedraw {
+                monitor_id: other_mid,
+            });
         }
         effects.push(Effect::ReevaluateFocus);
         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {

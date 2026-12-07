@@ -129,10 +129,12 @@ enum Op {
     },
     AddOneShotRule {
         floating: Option<bool>,
+        fullscreen: Option<bool>,
         focus: Option<bool>,
         scratchpad: Option<bool>,
         ws_idx: Option<u8>,
         target_receptacle_idx: Option<usize>,
+        floating_rect: Option<(i32, i32, i32, i32)>,
     },
     ClearOneShotRules,
     ToggleScheme,
@@ -169,6 +171,19 @@ enum Op {
     WindowUrgencyChanged {
         idx: usize,
         urgent: bool,
+    },
+    WindowMetaUpdated {
+        idx: usize,
+        app_idx: u8,
+        title_idx: u8,
+    },
+    WorkspacePreferredOutputUpdated {
+        name_idx: u8,
+        output_idx: Option<u8>,
+    },
+    RestoreLayout {
+        target_ws_idx: Option<u8>,
+        replace: bool,
     },
 }
 
@@ -281,18 +296,32 @@ fn arb_op() -> impl Strategy<Value = Op> {
             option::of(any::<bool>()),
             option::of(any::<bool>()),
             option::of(any::<bool>()),
+            option::of(any::<bool>()),
             option::of(0u8..5),
             option::of(0usize..16),
+            option::of((0i32..800, 0i32..600, 1i32..800, 1i32..600)),
         )
-            .prop_map(|(floating, focus, scratchpad, ws_idx, target_receptacle_idx)| {
-                Op::AddOneShotRule {
+            .prop_map(
+                |(
                     floating,
+                    fullscreen,
                     focus,
                     scratchpad,
                     ws_idx,
                     target_receptacle_idx,
-                }
-            }),
+                    floating_rect,
+                )| {
+                    Op::AddOneShotRule {
+                        floating,
+                        fullscreen,
+                        focus,
+                        scratchpad,
+                        ws_idx,
+                        target_receptacle_idx,
+                        floating_rect,
+                    }
+                },
+            ),
         1 => Just(Op::ClearOneShotRules),
         1 => Just(Op::ToggleScheme),
         3 => Just(Op::ToggleMark),
@@ -315,6 +344,12 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => Just(Op::ScratchpadToggle),
         2 => option::of(0usize..6).prop_map(|index| Op::ScratchpadShow { index }),
         4 => (0usize..12, any::<bool>()).prop_map(|(idx, urgent)| Op::WindowUrgencyChanged { idx, urgent }),
+        2 => (0usize..12, 0u8..4, 0u8..4)
+            .prop_map(|(idx, app_idx, title_idx)| Op::WindowMetaUpdated { idx, app_idx, title_idx }),
+        2 => (0u8..6, option::of(0u8..4))
+            .prop_map(|(name_idx, output_idx)| Op::WorkspacePreferredOutputUpdated { name_idx, output_idx }),
+        1 => (option::of(0u8..6), any::<bool>())
+            .prop_map(|(target_ws_idx, replace)| Op::RestoreLayout { target_ws_idx, replace }),
     ]
 }
 
@@ -592,10 +627,12 @@ fn apply_op(state: &mut State, op: Op) {
         }
         Op::AddOneShotRule {
             floating,
+            fullscreen,
             focus,
             scratchpad,
             ws_idx,
             target_receptacle_idx,
+            floating_rect,
         } => {
             let target_receptacle = target_receptacle_idx.and_then(|idx| {
                 let recs: Vec<_> = state
@@ -616,10 +653,12 @@ fn apply_op(state: &mut State, op: Op) {
                     matcher: RuleMatcher::default(),
                     action: RuleAction {
                         floating,
+                        fullscreen,
                         focus,
                         scratchpad,
                         workspace: ws_idx.map(ws_name),
                         target_receptacle,
+                        floating_rect: floating_rect.map(|(x, y, w, h)| Rect::new(x, y, w, h)),
                         ..Default::default()
                     },
                     one_shot: true,
@@ -711,6 +750,43 @@ fn apply_op(state: &mut State, op: Op) {
                     window_id: wid,
                     urgent,
                 });
+            }
+        }
+        Op::WindowMetaUpdated {
+            idx,
+            app_idx,
+            title_idx,
+        } => {
+            if !window_ids.is_empty() {
+                let wid = window_ids[idx % window_ids.len()];
+                let mut meta = state.windows[wid].meta.clone();
+                meta.app_id = Some(format!("app-{app_idx}"));
+                meta.title = Some(format!("title-{title_idx}"));
+                state.apply_event(CoreEvent::WindowMetaUpdated {
+                    window_id: wid,
+                    meta,
+                });
+            }
+        }
+        Op::WorkspacePreferredOutputUpdated {
+            name_idx,
+            output_idx,
+        } => {
+            state.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+                name: ws_name(name_idx),
+                preferred_output: output_idx.map(monitor_name),
+            });
+        }
+        Op::RestoreLayout {
+            target_ws_idx,
+            replace,
+        } => {
+            let active_ws_name = state.workspaces[state.active_or_fallback_workspace()]
+                .name
+                .clone();
+            if let Ok(tpl) = state.export_layout(Some(&active_ws_name)) {
+                let target_ws = target_ws_idx.map(ws_name);
+                let _ = state.restore_layout(&tpl, target_ws.as_deref(), replace);
             }
         }
     }

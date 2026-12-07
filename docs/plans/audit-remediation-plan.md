@@ -6,7 +6,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
 
 ## Batches
 
-- [ ] **Batch 1: Pure Core Hardening & Invariants**
+- [x] **Batch 1: Pure Core Hardening & Invariants**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/tree_ops.rs`
     - `crates/leaf-core/src/focus.rs`

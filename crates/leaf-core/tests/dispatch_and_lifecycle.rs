@@ -1286,3 +1286,204 @@ fn workspace_cycle_next_prev_wraps_swaps_and_clears_urgency() {
         state.check_invariants().unwrap();
     }
 }
+
+#[test]
+fn set_split_dividers_rejects_usize_max_without_panicking() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws_id = state.monitors[mid].active_workspace;
+    let _w1 = map_active_window(&mut state, "w1");
+    let _w2 = map_active_window(&mut state, "w2");
+    let root = state.workspaces[ws_id].root.unwrap();
+
+    let err = state.apply_action(CoreAction::SetSplitDividers {
+        primary: SplitDividerUpdate {
+            split_id: root,
+            divider_index: usize::MAX,
+            ratio: 0.5,
+        },
+        secondary: None,
+    });
+    assert_eq!(err, Err(CoreError::InvalidDividerIndex(root, usize::MAX)));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn pointer_focus_window_is_noop_when_already_focused() {
+    let (mut state, _mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "w1");
+    let w2 = map_active_window(&mut state, "w2");
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Repeated PointerFocusWindow on already-focused tiled window is a strict no-op.
+    let gen_before = state.layout_generation();
+    let eff = state.apply_event(CoreEvent::PointerFocusWindow { window_id: w2 });
+    assert!(eff.is_empty(), "expected no effects on no-op pointer focus");
+    assert_eq!(state.layout_generation(), gen_before);
+
+    // Same for an already-focused top floating window.
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(w1)),
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    let gen_float = state.layout_generation();
+    let eff_float = state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    assert!(
+        eff_float.is_empty(),
+        "expected no effects on no-op floating pointer focus"
+    );
+    assert_eq!(state.layout_generation(), gen_float);
+
+    // However, if modal state (e.g. resize_edge) is active on the focused window,
+    // PointerFocusWindow clears it and emits effects.
+    state.apply(CoreAction::ResizeAutoEdge).unwrap();
+    let ws_id = state.active_or_fallback_workspace();
+    assert!(state.workspaces[ws_id].resize_edge.is_some());
+    let eff_modal = state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    assert!(!eff_modal.is_empty());
+    assert_eq!(state.workspaces[ws_id].resize_edge, None);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn close_explicit_window_selector_works_on_hidden_scratchpad_window() {
+    let (mut state, _mid) = setup_single_monitor();
+    let _w1 = map_active_window(&mut state, "w1");
+    let w2 = map_active_window(&mut state, "w2");
+
+    state
+        .apply(CoreAction::ScratchpadMove {
+            target: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    assert_eq!(state.windows[w2].workspace, None);
+    assert_eq!(state.scratchpad, vec![w2]);
+
+    let eff = state
+        .apply(CoreAction::Close {
+            target: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    assert!(
+        eff.contains(&Effect::CloseWindow { id: w2 }),
+        "explicit Close must emit CloseWindow for hidden scratchpad window"
+    );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn workspace_switch_effects_scoped_to_affected_monitors() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let (m3, _) = state.on_monitor_added(
+        "DP-3".to_string(),
+        Rect::new(3840, 0, 1920, 1080),
+        Rect::new(3840, 0, 1920, 1080),
+    );
+    assert_eq!(state.focused_monitor, Some(m1));
+
+    // Switch m1 to an unviewed workspace "9": only m1 should be redrawn.
+    let eff = state
+        .apply(CoreAction::FocusWorkspace {
+            name: "9".to_string(),
+        })
+        .unwrap();
+    assert!(eff.contains(&Effect::RequestRedraw { monitor_id: m1 }));
+    assert!(!eff.contains(&Effect::RequestRedraw { monitor_id: m2 }));
+    assert!(!eff.contains(&Effect::RequestRedraw { monitor_id: m3 }));
+
+    // Switch m1 to m2's active workspace (swap m1 <-> m2): m1 and m2 redrawn, m3 untouched.
+    let m2_ws_name = state.workspaces[state.monitors[m2].active_workspace]
+        .name
+        .clone();
+    let eff_swap = state
+        .apply(CoreAction::FocusWorkspace { name: m2_ws_name })
+        .unwrap();
+    assert!(eff_swap.contains(&Effect::RequestRedraw { monitor_id: m1 }));
+    assert!(eff_swap.contains(&Effect::RequestRedraw { monitor_id: m2 }));
+    assert!(!eff_swap.contains(&Effect::RequestRedraw { monitor_id: m3 }));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn directional_navigation_prefers_perpendicular_overlap_at_4k_plus() {
+    let mut state = State::new(CoreConfig::default());
+    state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 3840, 2160),
+        Rect::new(0, 0, 3840, 2160),
+    );
+
+    // Three floating windows on a 4K display:
+    // - src at x=0..400, y=0..400
+    // - non_overlap slightly east (x=450..850) but far south (y=1200..1600, no Y overlap)
+    // - overlap far east (x=2500..2900, primary_gap=2100 > 1000) sharing Y span (y=0..400)
+    // With the old scalar penalty (100_000 vs primary_gap * 100), primary_gap=2100 scored
+    // 210_000 > 100_000 and wrongly preferred non_overlap. Lexicographic tuple must pick overlap.
+    let src = map_active_window(&mut state, "src");
+    let non_overlap = map_active_window(&mut state, "non-overlap");
+    let overlap = map_active_window(&mut state, "overlap");
+    for (wid, rect) in [
+        (src, Rect::new(0, 0, 400, 400)),
+        (non_overlap, Rect::new(450, 1200, 400, 400)),
+        (overlap, Rect::new(2500, 0, 400, 400)),
+    ] {
+        state
+            .apply(CoreAction::ToggleFloating {
+                target: Some(NodeSelector::Window(wid)),
+            })
+            .unwrap();
+        state
+            .apply(CoreAction::SetFloatingRect {
+                window_id: wid,
+                rect,
+            })
+            .unwrap();
+    }
+
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: src });
+    assert_eq!(state.derived_focused_window(), Some(src));
+
+    state
+        .apply(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(
+        state.derived_focused_window(),
+        Some(overlap),
+        "perpendicular-overlapping window must strictly outrank non-overlapping window at 4K+"
+    );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn count_window_leaves_matches_collect_window_leaves() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws_id = state.monitors[mid].active_workspace;
+    let _w1 = map_active_window(&mut state, "w1");
+    let _w2 = map_active_window(&mut state, "w2");
+    state.apply(CoreAction::InsertReceptacle).unwrap();
+    let _w3 = map_active_window(&mut state, "w3");
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::South,
+        })
+        .unwrap();
+
+    let root = state.workspaces[ws_id].root.unwrap();
+    let collected = leaf_core::tree::collect_window_leaves(&state.nodes, root);
+    let counted = leaf_core::tree::count_window_leaves(&state.nodes, root);
+    assert_eq!(counted, 3);
+    assert_eq!(counted, collected.len());
+}

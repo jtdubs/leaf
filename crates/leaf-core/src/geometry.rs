@@ -141,15 +141,15 @@ impl Rect {
     #[must_use]
     pub fn inset_clamped(self, margin: i32) -> Self {
         let m = margin.max(0);
-        let max_mx = ((self.width - 1) / 2).max(0);
-        let max_my = ((self.height - 1) / 2).max(0);
+        let max_mx = (self.width.saturating_sub(1) / 2).max(0);
+        let max_my = (self.height.saturating_sub(1) / 2).max(0);
         let mx = m.min(max_mx);
         let my = m.min(max_my);
         Self {
             x: self.x.saturating_add(mx),
             y: self.y.saturating_add(my),
-            width: (self.width - 2 * mx).max(1),
-            height: (self.height - 2 * my).max(1),
+            width: self.width.saturating_sub(2 * mx).max(1),
+            height: self.height.saturating_sub(2 * my).max(1),
         }
     }
 
@@ -285,5 +285,8 @@ mod tests {
         let neg = Rect::new(i32::MIN + 10, i32::MIN + 10, 100, 100);
         let u = neg.union(huge);
         assert!(u.width >= 0 && u.height >= 0);
+        let min_dim = Rect::new(0, 0, i32::MIN, i32::MIN).inset_clamped(10);
+        assert_eq!(min_dim.width, 1);
+        assert_eq!(min_dim.height, 1);
     }
 }

@@ -40,6 +40,9 @@ impl State {
             }
             if let Some(ws) = self.workspaces.get_mut(ws_id) {
                 ws.focused_target = Some(FocusTarget::TiledNode(nid));
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
             }
         } else {
             // Detach from BSP tree, restore or center floating rect, push onto floating stack.
@@ -58,6 +61,9 @@ impl State {
             if let Some(ws) = self.workspaces.get_mut(ws_id) {
                 ws.floating.push(wid);
                 ws.focused_target = Some(FocusTarget::Floating(wid));
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
             }
         }
         true

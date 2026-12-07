@@ -181,7 +181,9 @@ impl State {
     }
 
     /// Set focus on `ws_id` to a concrete window (tiled or floating), updating `focus_history`,
-    /// raising floating z-order if floating, and enforcing fullscreen auto-exit.
+    /// raising floating z-order if floating, clearing stale modal state, and enforcing fullscreen
+    /// auto-exit. Returns `false` if focus, z-order, fullscreen, history, and modal state are
+    /// already unchanged.
     pub(crate) fn focus_window_in_workspace(&mut self, ws_id: WorkspaceId, wid: WindowId) -> bool {
         let Some(win) = self.windows.get(wid) else {
             return false;
@@ -193,11 +195,6 @@ impl State {
         let is_active = win.is_active();
 
         let new_target = if is_floating {
-            // Raise floating window to top of z-order.
-            if let Some(ws) = self.workspaces.get_mut(ws_id) {
-                ws.floating.retain(|&id| id != wid);
-                ws.floating.push(wid);
-            }
             FocusTarget::Floating(wid)
         } else {
             let Some(nid) = self.window_node(wid) else {
@@ -206,14 +203,47 @@ impl State {
             FocusTarget::TiledNode(nid)
         };
 
+        let Some(ws) = self.workspaces.get(ws_id) else {
+            return false;
+        };
+        let target_changed = ws.focused_target != Some(new_target);
+        let z_order_changed = is_floating && ws.floating.last().copied() != Some(wid);
+        let history_changed = is_active && ws.focus_history.last().copied() != Some(wid);
+        let modal_changed =
+            ws.navigation_depth.is_some() || ws.visual_anchor.is_some() || ws.resize_edge.is_some();
+        let fullscreen_before = ws.fullscreen;
+
+        if z_order_changed && let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.floating.retain(|&id| id != wid);
+            ws.floating.push(wid);
+        }
+
         if is_active {
             self.maybe_exit_fullscreen_for_focus(ws_id, wid);
-            self.push_focus_history(ws_id, wid);
+            if history_changed {
+                self.push_focus_history(ws_id, wid);
+            }
         }
-        if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.focused_target = Some(new_target);
+
+        let fullscreen_changed =
+            self.workspaces.get(ws_id).and_then(|ws| ws.fullscreen) != fullscreen_before;
+
+        if target_changed
+            || modal_changed
+            || z_order_changed
+            || history_changed
+            || fullscreen_changed
+        {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.focused_target = Some(new_target);
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
+            }
+            true
+        } else {
+            false
         }
-        true
     }
 
     /// Set focus on `ws_id` to a specific `FocusTarget`, updating `focus_history` and fullscreen
@@ -320,6 +350,13 @@ impl State {
 
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.focused_target = chosen;
+            if matches!(chosen, None | Some(FocusTarget::Floating(_))) {
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+            }
+            if chosen.is_none() {
+                ws.resize_edge = None;
+            }
         }
     }
 
@@ -595,14 +632,25 @@ impl State {
             return false;
         };
         // Pick most-recent tiled window in focus_history, else root.
-        for &wid in ws.focus_history.iter().rev() {
-            if let Some(nid) = self.window_node(wid)
-                && is_ancestor(&self.nodes, root, nid)
-            {
-                return self.set_focus_target(ws_id, FocusTarget::TiledNode(nid));
+        let target_nid = ws
+            .focus_history
+            .iter()
+            .rev()
+            .find_map(|&wid| {
+                self.window_node(wid)
+                    .filter(|&nid| is_ancestor(&self.nodes, root, nid))
+            })
+            .unwrap_or(root);
+        if self.set_focus_target(ws_id, FocusTarget::TiledNode(target_nid)) {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
             }
+            true
+        } else {
+            false
         }
-        self.set_focus_target(ws_id, FocusTarget::TiledNode(root))
     }
 
     fn focus_floating_layer(&mut self, ws_id: WorkspaceId) -> bool {
@@ -681,7 +729,16 @@ impl State {
             (pos + candidates.len() - 1) % candidates.len()
         };
         let next_nid = candidates[next_pos];
-        self.set_focus_target(ws_id, FocusTarget::TiledNode(next_nid))
+        if self.set_focus_target(ws_id, FocusTarget::TiledNode(next_nid)) {
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Depth of `nid` from its workspace root (`root` has depth `0`).
@@ -1110,7 +1167,7 @@ impl State {
         let src_rect = target_rect_in_tree(&self.nodes, root, workarea, source)?;
         let leaf_rects = collect_leaf_rects(&self.nodes, root, workarea);
 
-        let mut best: Option<(i64, usize, NodeId)> = None;
+        let mut best: Option<((bool, i64, i64), usize, NodeId)> = None;
         for (cand_nid, cand_rect) in leaf_rects {
             // Exclude any leaf inside source's subtree / slice.
             if is_node_in_target(&self.nodes, source, cand_nid) {
@@ -1144,7 +1201,7 @@ impl State {
     ) -> Option<WindowId> {
         let ws = self.workspaces.get(ws_id)?;
         let src_rect = self.windows.get(source_wid)?.floating_rect;
-        let mut best: Option<(i64, usize, WindowId)> = None;
+        let mut best: Option<((bool, i64, i64), usize, WindowId)> = None;
         for &cand_wid in &ws.floating {
             if cand_wid == source_wid {
                 continue;
@@ -1172,7 +1229,11 @@ impl State {
 
 /// Compute a directional distance score from `src` to `cand` along `dir`.
 /// Returns `None` if `cand` is not strictly in `dir` from `src`.
-fn directional_distance(src: Rect, cand: Rect, dir: Direction) -> Option<i64> {
+///
+/// The returned tuple `(no_perp_overlap, primary_gap, perp_dist)` is compared
+/// lexicographically so candidates sharing a perpendicular span strictly outrank
+/// non-overlapping candidates at any resolution (including 4K+ monitors).
+fn directional_distance(src: Rect, cand: Rect, dir: Direction) -> Option<(bool, i64, i64)> {
     let sc = src.center();
     let cc = cand.center();
     let sx = i64::from(src.x);
@@ -1227,11 +1288,5 @@ fn directional_distance(src: Rect, cand: Rect, dir: Direction) -> Option<i64> {
         }
     };
 
-    // Strongly prefer candidates that share a perpendicular span (adjacent tiles) and have minimal gap.
-    let no_overlap_penalty: i64 = if perp_overlap > 0 { 0 } else { 100_000 };
-    Some(
-        no_overlap_penalty
-            .saturating_add(primary_gap.saturating_mul(100))
-            .saturating_add(perp_dist),
-    )
+    Some((perp_overlap == 0, primary_gap, perp_dist))
 }

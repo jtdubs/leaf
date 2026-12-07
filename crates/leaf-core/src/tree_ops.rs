@@ -272,6 +272,9 @@ impl State {
             }
             if let Some(ws) = self.workspaces.get_mut(ws_id) {
                 ws.focused_target = Some(FocusTarget::TiledNode(target_nid));
+                ws.navigation_depth = None;
+                ws.visual_anchor = None;
+                ws.resize_edge = None;
             }
             return true;
         }
@@ -305,7 +308,17 @@ impl State {
         }
 
         match placement {
-            DropPlacement::Swap => self.swap_nodes(source_nid, target_nid),
+            DropPlacement::Swap => {
+                let res = self.swap_nodes(source_nid, target_nid)?;
+                for ws_id in [ws_src, ws_dst] {
+                    if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                        ws.navigation_depth = None;
+                        ws.visual_anchor = None;
+                        ws.resize_edge = None;
+                    }
+                }
+                Ok(res)
+            }
             DropPlacement::Split(dir) => {
                 // Detach source_nid (collapsing/normalizing its source workspace) without deleting source_nid.
                 self.detach_subtree_for_reposition(ws_src, source_nid);
@@ -339,6 +352,14 @@ impl State {
                 // Focus the repositioned node on destination workspace (if it wasn't spliced).
                 if self.node_belongs_to_workspace(ws_dst, source_nid) {
                     self.set_focus_target(ws_dst, FocusTarget::TiledNode(source_nid));
+                }
+
+                for ws_id in [ws_src, ws_dst] {
+                    if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                        ws.navigation_depth = None;
+                        ws.visual_anchor = None;
+                        ws.resize_edge = None;
+                    }
                 }
 
                 if ws_src != ws_dst {
@@ -565,6 +586,13 @@ impl State {
             }
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
+        if let Some(ws) = self.workspaces.get_mut(ws_id)
+            && ws
+                .visual_anchor
+                .is_some_and(|va| subtree.contains(&va.parent))
+        {
+            ws.visual_anchor = None;
+        }
         self.normalize_workspace(ws_id);
         self.validate_or_clear_mark();
         true
@@ -607,6 +635,13 @@ impl State {
             }
         }
         self.cancel_preselect_in_subtree(ws_id, split_root);
+        if let Some(ws) = self.workspaces.get_mut(ws_id)
+            && ws
+                .visual_anchor
+                .is_some_and(|va| subtree.contains(&va.parent))
+        {
+            ws.visual_anchor = None;
+        }
         self.normalize_workspace(ws_id);
         self.validate_or_clear_mark();
         true
@@ -913,7 +948,11 @@ impl State {
             .ok_or(CoreError::UnknownNode(update.split_id))?;
         match &node.kind {
             NodeKind::Split { children, .. } => {
-                if update.divider_index + 1 >= children.len() {
+                if update
+                    .divider_index
+                    .checked_add(1)
+                    .is_none_or(|right_idx| right_idx >= children.len())
+                {
                     return Err(CoreError::InvalidDividerIndex(
                         update.split_id,
                         update.divider_index,
@@ -930,13 +969,13 @@ impl State {
             kind: NodeKind::Split { children, .. },
             ..
         }) = self.nodes.get_mut(update.split_id)
-            && update.divider_index + 1 < children.len()
+            && let Some(right_idx) = update.divider_index.checked_add(1)
+            && right_idx < children.len()
         {
-            let pair_weight =
-                children[update.divider_index].weight + children[update.divider_index + 1].weight;
+            let pair_weight = children[update.divider_index].weight + children[right_idx].weight;
             let r = clamp_ratio(update.ratio);
             children[update.divider_index].weight = pair_weight * r;
-            children[update.divider_index + 1].weight = pair_weight * (1.0 - r);
+            children[right_idx].weight = pair_weight * (1.0 - r);
             stabilize_weights(children);
         }
     }
@@ -1244,6 +1283,12 @@ impl State {
         }
         self.normalize_workspace(ws_id);
         self.validate_or_clear_visual_anchor(ws_id);
+
+        // Route resulting focus through set_focus_target to enforce fullscreen auto-exit
+        // and focus_history promotion.
+        if let Some(target) = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target) {
+            self.set_focus_target(ws_id, target);
+        }
 
         // Update navigation_depth based on resulting focused target.
         let new_depth = match self.workspaces.get(ws_id).and_then(|ws| ws.focused_target) {
