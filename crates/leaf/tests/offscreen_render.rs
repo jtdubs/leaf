@@ -11,7 +11,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
 
-use common::{create_shm_buffer_fn, roundtrip_client, unique_temp_path};
+use common::{
+    RgbaImage, assert_rgb_near, create_offscreen_renderer, create_shm_buffer_fn,
+    read_shm_bgra_as_rgba, roundtrip_client, unique_temp_path,
+};
 
 use leaf::handlers::screencopy;
 use leaf::input::pointer;
@@ -25,9 +28,6 @@ use leaf_core::{
     compute_layout,
 };
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::egl::EGLDevice;
-use smithay::backend::egl::context::EGLContext;
-use smithay::backend::egl::display::EGLDisplay;
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
@@ -550,72 +550,11 @@ struct MappedWindow {
     _buffer: WlBuffer,
 }
 
-/// Create an offscreen `GlesRenderer` using EGL surfaceless/device enumeration
-/// (preferring software `llvmpipe` if present, otherwise any working EGL device).
-fn create_offscreen_renderer() -> GlesRenderer {
-    let mut devices: Vec<EGLDevice> = EGLDevice::enumerate()
-        .expect("EGLDevice::enumerate failed")
-        .collect();
-    // Prefer software (llvmpipe) first for deterministic headless pixel readback.
-    devices.sort_by_key(|d| !d.is_software());
-
-    let mut errors = Vec::new();
-    for device in devices {
-        let display = match unsafe { EGLDisplay::new(device) } {
-            Ok(d) => d,
-            Err(err) => {
-                errors.push(format!("EGLDisplay::new: {err}"));
-                continue;
-            }
-        };
-        let context = match EGLContext::new(&display) {
-            Ok(c) => c,
-            Err(err) => {
-                errors.push(format!("EGLContext::new: {err}"));
-                continue;
-            }
-        };
-        match unsafe { GlesRenderer::new(context) } {
-            Ok(renderer) => return renderer,
-            Err(err) => errors.push(format!("GlesRenderer::new: {err}")),
-        }
-    }
-
-    panic!(
-        "failed to create offscreen GlesRenderer on any EGL device: {}",
-        errors.join("; ")
-    );
-}
-
-struct FramebufferImage {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
-impl FramebufferImage {
-    fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
-        assert!(
-            x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height,
-            "pixel ({x}, {y}) out of bounds ({}x{})",
-            self.width,
-            self.height
-        );
-        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
-        [
-            self.rgba[idx],
-            self.rgba[idx + 1],
-            self.rgba[idx + 2],
-            self.rgba[idx + 3],
-        ]
-    }
-}
-
 fn render_output_to_rgba(
     renderer: &mut GlesRenderer,
     compositor: &mut HeadlessCompositor,
     monitor_id: leaf_core::MonitorId,
-) -> FramebufferImage {
+) -> RgbaImage {
     let state = compositor.state_mut();
     let output = state
         .outputs
@@ -655,20 +594,10 @@ fn render_output_to_rgba(
         .expect("map_texture failed")
         .to_vec();
 
-    FramebufferImage {
+    RgbaImage {
         width: phys_size.w as u32,
         height: phys_size.h as u32,
         rgba,
-    }
-}
-
-fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tolerance: u8, context: &str) {
-    for c in 0..3 {
-        let diff = actual[c].abs_diff(expected[c]);
-        assert!(
-            diff <= tolerance,
-            "{context}: channel {c} mismatch: actual={actual:?}, expected={expected:?} (tol={tolerance})"
-        );
     }
 }
 
@@ -1362,7 +1291,7 @@ fn render_output_with_cursor_to_rgba(
     compositor: &mut HeadlessCompositor,
     monitor_id: leaf_core::MonitorId,
     cursor_cache: &mut CursorThemeCache,
-) -> FramebufferImage {
+) -> RgbaImage {
     let state = compositor.state_mut();
     let output = state
         .outputs
@@ -1405,7 +1334,7 @@ fn render_output_with_cursor_to_rgba(
         .expect("map_texture failed")
         .to_vec();
 
-    FramebufferImage {
+    RgbaImage {
         width: phys_size.w as u32,
         height: phys_size.h as u32,
         rgba,
@@ -2071,24 +2000,6 @@ fn create_readable_shm_buffer(
         (),
     );
     (file, pool, buffer)
-}
-
-fn read_shm_bgra_as_rgba(file: &mut File, width: u32, height: u32) -> FramebufferImage {
-    file.seek(SeekFrom::Start(0))
-        .expect("seek screencopy shm file failed");
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    file.read_to_end(&mut bgra)
-        .expect("read screencopy shm file failed");
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.as_chunks::<4>().0 {
-        // wl_shm Argb8888 (little-endian BGRA) -> RGBA for FramebufferImage helpers.
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    FramebufferImage {
-        width,
-        height,
-        rgba,
-    }
 }
 
 #[test]
@@ -3059,7 +2970,7 @@ fn offscreen_screencopy_rotated_outputs_region_xbgr_and_cache_reuse() {
         file_full.seek(SeekFrom::Start(0)).unwrap();
         let mut raw_full = vec![0u8; 240 * 120 * 4];
         file_full.read_exact(&mut raw_full).unwrap();
-        let img_full = FramebufferImage {
+        let img_full = RgbaImage {
             width: 240,
             height: 120,
             rgba: raw_full,
@@ -3127,7 +3038,7 @@ fn offscreen_screencopy_rotated_outputs_region_xbgr_and_cache_reuse() {
         file_reg.seek(SeekFrom::Start(0)).unwrap();
         let mut raw_reg = vec![0u8; (rw * rh * 4) as usize];
         file_reg.read_exact(&mut raw_reg).unwrap();
-        let img_reg = FramebufferImage {
+        let img_reg = RgbaImage {
             width: rw,
             height: rh,
             rgba: raw_reg,
@@ -4031,7 +3942,7 @@ fn render_mirror_output_to_rgba_cached(
     mirror_size: (i32, i32),
     cursor_cache: &mut CursorThemeCache,
     cache: &mut Option<render::MirrorRenderCache>,
-) -> FramebufferImage {
+) -> RgbaImage {
     let mirror_phys: Size<i32, Physical> = Size::from(mirror_size);
     let elements = render::assemble_mirror_output_elements(
         renderer,
@@ -4067,7 +3978,7 @@ fn render_mirror_output_to_rgba_cached(
         .expect("map mirror framebuffer")
         .to_vec();
 
-    FramebufferImage {
+    RgbaImage {
         width: mirror_size.0 as u32,
         height: mirror_size.1 as u32,
         rgba,
@@ -4079,7 +3990,7 @@ fn render_mirror_output_to_rgba(
     comp: &mut HeadlessCompositor,
     source_mid: leaf_core::MonitorId,
     mirror_size: (i32, i32),
-) -> FramebufferImage {
+) -> RgbaImage {
     let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
     let mut cache = None;
     render_mirror_output_to_rgba_cached(

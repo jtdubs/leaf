@@ -20,17 +20,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify tag matches workspace Cargo.toml version
+      - name: Verify tag matches workspace Cargo.toml and packaging versions
         run: |
           set -euo pipefail
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          echo "Tag version:   $TAG_VERSION"
-          echo "Cargo version: $CARGO_VERSION"
-          if [[ "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
-            echo "error: git tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO_VERSION" >&2
-            exit 1
-          fi
+          PKGBUILD_VERSION="$(sed -n 's/^pkgver=//p' packaging/aur/PKGBUILD)"
+          SPEC_VERSION="$(awk '/^Version:/ { print $2 }' packaging/fedora/leaf.spec)"
+          FLAKE_VERSION="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' flake.nix | head -n1)"
+          echo "Tag version:      $TAG_VERSION"
+          echo "Cargo version:    $CARGO_VERSION"
+          echo "PKGBUILD version: $PKGBUILD_VERSION"
+          echo "Spec version:     $SPEC_VERSION"
+          echo "Flake version:    $FLAKE_VERSION"
+          for pair in \
+            "Cargo.toml:$CARGO_VERSION" \
+            "packaging/aur/PKGBUILD:$PKGBUILD_VERSION" \
+            "packaging/fedora/leaf.spec:$SPEC_VERSION" \
+            "flake.nix:$FLAKE_VERSION"
+          do
+            file="${pair%%:*}"
+            ver="${pair#*:}"
+            if [[ "$TAG_VERSION" != "$ver" ]]; then
+              echo "error: git tag $GITHUB_REF_NAME does not match $file version '$ver'" >&2
+              exit 1
+            fi
+          done
 
       - name: Install native dependencies
         run: |
@@ -86,8 +101,35 @@ jobs:
           set -euo pipefail
           cargo deb -p leaf --no-build
           DEB_FILE="$(ls target/debian/leaf_*.deb)"
+          echo "Inspecting $DEB_FILE"
           dpkg-deb --info "$DEB_FILE"
-          dpkg-deb --contents "$DEB_FILE"
+          CONTENTS="$(dpkg-deb --contents "$DEB_FILE")"
+          echo "$CONTENTS"
+
+          for expected in \
+            "./usr/bin/leaf" \
+            "./usr/bin/leafctl" \
+            "./usr/share/wayland-sessions/leaf.desktop" \
+            "./usr/share/xdg-desktop-portal/leaf-portals.conf" \
+            "./usr/lib/systemd/user/leaf-session.target" \
+            "./etc/leaf/config.kdl" \
+            "./usr/share/bash-completion/completions/leafctl" \
+            "./usr/share/zsh/vendor-completions/_leafctl" \
+            "./usr/share/fish/vendor_completions.d/leafctl.fish" \
+            "./usr/share/man/man1/leaf.1" \
+            "./usr/share/man/man1/leafctl.1" \
+            "./usr/share/man/man5/leaf-config.5"
+          do
+            if ! grep -Fq "$expected" <<< "$CONTENTS"; then
+              echo "error: missing expected file in .deb: $expected" >&2
+              exit 1
+            fi
+          done
+
+          CTRL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$CTRL_DIR"' EXIT
+          dpkg-deb --control "$DEB_FILE" "$CTRL_DIR"
+          grep -Fxq "/etc/leaf/config.kdl" "$CTRL_DIR/conffiles"
 
       - name: Assemble release artifacts and SHA256SUMS
         run: |

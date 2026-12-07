@@ -132,7 +132,7 @@ output "HDMI-A-1" {
     mirror "eDP-1"  // Mirror/clone eDP-1 (letterboxed/pillarboxed; falls back if eDP-1 disconnects)
 }
 
-// Integrated XWayland HiDPI scaling ("auto", "integer", or positive finite factor)
+// Integrated XWayland HiDPI scaling ("auto", "integer", "none" [= 1.0], or positive finite factor)
 xwayland {
     scale "auto"
 }
@@ -225,7 +225,7 @@ binds {
 3. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes, `accel-speed` in `-1.0..=1.0`, finite `scroll-factor > 0.0`, valid regexes, valid mode references).
 4. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leafctl reload`).
 5. If valid, apply updates with explicit reconciliation rules:
-   - **`general`, `theme`, `input`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
+   - **`general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
    - **`output` blocks**: Diffed and applied (mode/position/scale); outputs whose block was removed fall back to preferred/auto mode.
    - **`workspace ... output=...`**: Updates `preferred_output` metadata only; never forcibly shuffles currently viewed workspaces.
    - **`window-rule`**: Applies to newly mapped windows only; never retroactively moves/floats existing windows.
@@ -253,7 +253,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `monitor`, `input`, `rule`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and status bar integration.

@@ -1,7 +1,7 @@
 //! Shared headless Wayland, SHM, IPC, and polling test helpers for `leaf` integration tests.
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,10 @@ use std::{env, mem, process, thread};
 
 use leaf::HeadlessCompositor;
 use leaf_ipc::{Request, Response, decode_line, encode_line};
+use smithay::backend::egl::EGLDevice;
+use smithay::backend::egl::context::EGLContext;
+use smithay::backend::egl::display::EGLDisplay;
+use smithay::backend::renderer::gles::GlesRenderer;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
@@ -342,10 +346,10 @@ impl Dispatch<XdgToplevel, ()> for SimpleClientData {
             state.pending_width = width;
             state.pending_height = height;
             state.pending_states = states
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|&c| xdg_toplevel::State::try_from(u32::from_ne_bytes(c)).ok())
+                .chunks_exact(4)
+                .filter_map(|c| {
+                    xdg_toplevel::State::try_from(u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).ok()
+                })
                 .collect();
         }
     }
@@ -452,5 +456,103 @@ impl SimpleTestClient {
             pool,
             buffer,
         }
+    }
+}
+
+/// Create an offscreen `GlesRenderer` using EGL device enumeration, preferring software
+/// (`llvmpipe`) first for deterministic headless pixel readback. Panics if no EGL device works.
+#[allow(dead_code)]
+pub fn create_offscreen_renderer() -> GlesRenderer {
+    let mut devices: Vec<EGLDevice> = EGLDevice::enumerate()
+        .expect("EGLDevice::enumerate failed")
+        .collect();
+    // Prefer software (llvmpipe) first for deterministic headless pixel readback.
+    devices.sort_by_key(|d| !d.is_software());
+
+    let mut errors = Vec::new();
+    for device in devices {
+        let display = match unsafe { EGLDisplay::new(device) } {
+            Ok(d) => d,
+            Err(err) => {
+                errors.push(format!("EGLDisplay::new: {err}"));
+                continue;
+            }
+        };
+        let context = match EGLContext::new(&display) {
+            Ok(c) => c,
+            Err(err) => {
+                errors.push(format!("EGLContext::new: {err}"));
+                continue;
+            }
+        };
+        match unsafe { GlesRenderer::new(context) } {
+            Ok(renderer) => return renderer,
+            Err(err) => errors.push(format!("GlesRenderer::new: {err}")),
+        }
+    }
+
+    panic!(
+        "failed to create offscreen GlesRenderer on any EGL device: {}",
+        errors.join("; ")
+    );
+}
+
+/// Tightly packed 8-bit RGBA image captured from an offscreen framebuffer or SHM buffer.
+#[allow(dead_code)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl RgbaImage {
+    /// Read the `[R, G, B, A]` pixel at `(x, y)`, panicking if out of bounds.
+    #[allow(dead_code)]
+    pub fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
+        assert!(
+            x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height,
+            "pixel ({x}, {y}) out of bounds ({}x{})",
+            self.width,
+            self.height
+        );
+        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
+        [
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        ]
+    }
+}
+
+/// Read an `Argb8888` / `Xrgb8888` (little-endian BGRA) SHM buffer file into an [`RgbaImage`].
+#[allow(dead_code)]
+pub fn read_shm_bgra_as_rgba(file: &mut File, width: u32, height: u32) -> RgbaImage {
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut raw = vec![0u8; (width * height * 4) as usize];
+    file.read_exact(&mut raw).unwrap();
+    let mut rgba = vec![0u8; raw.len()];
+    for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    RgbaImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Assert that the RGB channels of `actual` are each within `tolerance` of `expected`.
+#[allow(dead_code)]
+pub fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tolerance: u8, context: &str) {
+    for c in 0..3 {
+        let diff = actual[c].abs_diff(expected[c]);
+        assert!(
+            diff <= tolerance,
+            "{context}: channel {c} mismatch: actual={actual:?}, expected={expected:?} (tol={tolerance})"
+        );
     }
 }

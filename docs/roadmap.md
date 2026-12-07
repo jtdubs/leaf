@@ -87,7 +87,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ### Day-1 Input & Wayland Protocols
 - [x] **Richer per-device `libinput` configuration:**
   - Mouse/pointer/trackpoint settings: `accel_profile` (`flat` / `adaptive`), `accel_speed`, `natural_scroll`, `left_handed`, `scroll_method`, `scroll_button`, `scroll_factor`.
-  - Expanded touchpad settings: `click_method` (`buttonareas` / `clickfinger`), `tap_button_map` (`lrm` / `lmr`), `drag`, `drag_lock`, `disable_while_trackpointing`.
+  - Expanded touchpad settings: `click_method` (`"button-areas"` / `"clickfinger"`), `tap_button_map` (`lrm` / `lmr`), `drag`, `drag_lock`, `disable_while_trackpointing`.
   - Per-device / per-type matching rules and multi-layout XKB switching (including IPC layout toggle).
 - [x] **`zwp_keyboard_shortcuts_inhibit_v1`:** Allow VMs (`virt-manager`/QEMU), remote desktop clients (Moonlight, Parsec, VNC), and nested compositors to inhibit compositor keybinds while focused.
 - [x] **`zwlr_gamma_control_manager_v1`:** DRM CRTC gamma LUT control for night-light tools (`gammastep`, `wlsunset`).

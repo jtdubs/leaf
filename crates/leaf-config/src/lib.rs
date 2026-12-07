@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(cfg.cursor.theme.as_deref(), Some("Adwaita"));
         assert_eq!(cfg.cursor.size, Some(24));
 
-        // Input
+        // Input & gestures
         assert_eq!(
             cfg.input.keyboard.xkb_options.as_deref(),
             Some("caps:escape")
@@ -102,8 +102,11 @@ mod tests {
         assert!(cfg.input.keyboard.numlock);
         assert!(cfg.input.touchpad.tap);
         assert!(!cfg.input.touchpad.dwt);
+        assert_eq!(cfg.input.tablet.output.as_deref(), Some("DP-1"));
+        assert_eq!(cfg.gestures.swipe_threshold, 120.0);
+        assert_eq!(cfg.gestures.swipes.len(), 2);
 
-        // Outputs
+        // Outputs & XWayland
         assert_eq!(cfg.outputs.len(), 3);
         assert_eq!(cfg.outputs[0].name, "eDP-1");
         assert_eq!(cfg.outputs[0].position, Some(Point::new(1920, 0)));
@@ -115,6 +118,10 @@ mod tests {
         assert!((edp_mode.refresh_hz.unwrap() - 59.999).abs() < 1e-6);
         assert_eq!(cfg.outputs[1].name, "DP-1");
         assert_eq!(cfg.outputs[1].vrr, VrrMode::OnDemand);
+        assert!(cfg.outputs[1].allow_tearing);
+        assert_eq!(cfg.outputs[2].name, "HDMI-A-1");
+        assert_eq!(cfg.outputs[2].mirror.as_deref(), Some("eDP-1"));
+        assert_eq!(cfg.xwayland.scale, XWaylandScale::Auto);
 
         // Workspaces
         assert_eq!(cfg.workspaces.len(), 2);
@@ -141,7 +148,7 @@ mod tests {
 
         // Static window rules
         let rules = cfg.static_window_rules();
-        assert_eq!(rules.len(), 2);
+        assert_eq!(rules.len(), 3);
         assert!(!rules[0].one_shot);
         assert_eq!(
             rules[0].matcher.app_id.as_deref(),
@@ -149,6 +156,7 @@ mod tests {
         );
         assert_eq!(rules[0].action.floating, Some(true));
         assert_eq!(rules[1].matcher.window_type, Some(WindowType::Dialog));
+        assert_eq!(rules[2].action.scratchpad, Some(true));
 
         // Quasi-mode config
         assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));

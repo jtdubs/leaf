@@ -203,18 +203,24 @@ pub fn cancel_all_pending(state: &mut LeafState, reason: CancelReason) {
     }
 }
 
-/// Service queued `zwlr_export_dmabuf_frame_v1` requests for `monitor_id` via zero-copy GPU
-/// rendering into a GBM-allocated `Dmabuf`.
-#[allow(clippy::too_many_arguments)]
-pub fn process_pending_export_dmabufs(
+/// Validated, cursor-grouped `zwlr_export_dmabuf_frame_v1` requests ready for GPU export.
+#[derive(Debug)]
+pub struct PreparedExportDmabufs {
+    pub phys_size: Size<i32, Physical>,
+    pub output_transform: Transform,
+    pub scale: f64,
+    pub clear_color: Color32F,
+    pub without_cursor: Vec<PendingExportDmabuf>,
+    pub with_cursor: Vec<PendingExportDmabuf>,
+}
+
+/// Drain pending `zwlr_export_dmabuf_frame_v1` requests for `monitor_id`, enforce session-lock
+/// and output-mode guards (cancelling frames with the appropriate [`CancelReason`]), and
+/// partition live requests by `overlay_cursor`.
+pub fn prepare_pending_export_dmabufs(
     state: &mut LeafState,
-    renderer: &mut GlesRenderer,
-    allocator: &mut GbmAllocator<DrmDeviceFd>,
-    render_node: DrmNode,
-    cursor_cache: &mut CursorThemeCache,
     monitor_id: MonitorId,
-    timestamp: Duration,
-) {
+) -> Option<PreparedExportDmabufs> {
     let mut matching = Vec::new();
     let mut remaining = Vec::new();
     for pending in state.pending_export_dmabufs.drain(..) {
@@ -229,33 +235,33 @@ pub fn process_pending_export_dmabufs(
     state.pending_export_dmabufs = remaining;
 
     if matching.is_empty() {
-        return;
+        return None;
     }
 
     if state.is_session_locked() {
         for req in matching {
             req.frame.cancel(CancelReason::Temporary);
         }
-        return;
+        return None;
     }
 
     let Some(output) = state.outputs.get(&monitor_id) else {
         for req in matching {
             req.frame.cancel(CancelReason::Permanent);
         }
-        return;
+        return None;
     };
     let Some(mode) = output.current_mode() else {
         for req in matching {
             req.frame.cancel(CancelReason::Permanent);
         }
-        return;
+        return None;
     };
     if mode.size.w <= 0 || mode.size.h <= 0 {
         for req in matching {
             req.frame.cancel(CancelReason::Permanent);
         }
-        return;
+        return None;
     }
 
     let phys_size = mode.size;
@@ -277,7 +283,33 @@ pub fn process_pending_export_dmabufs(
         }
     }
 
-    if !without_cursor.is_empty() {
+    Some(PreparedExportDmabufs {
+        phys_size,
+        output_transform,
+        scale,
+        clear_color,
+        without_cursor,
+        with_cursor,
+    })
+}
+
+/// Service queued `zwlr_export_dmabuf_frame_v1` requests for `monitor_id` via zero-copy GPU
+/// rendering into a GBM-allocated `Dmabuf`.
+#[allow(clippy::too_many_arguments)]
+pub fn process_pending_export_dmabufs(
+    state: &mut LeafState,
+    renderer: &mut GlesRenderer,
+    allocator: &mut GbmAllocator<DrmDeviceFd>,
+    render_node: DrmNode,
+    cursor_cache: &mut CursorThemeCache,
+    monitor_id: MonitorId,
+    timestamp: Duration,
+) {
+    let Some(prepared) = prepare_pending_export_dmabufs(state, monitor_id) else {
+        return;
+    };
+
+    if !prepared.without_cursor.is_empty() {
         export_group(
             state,
             renderer,
@@ -285,17 +317,17 @@ pub fn process_pending_export_dmabufs(
             render_node,
             cursor_cache,
             monitor_id,
-            phys_size,
-            output_transform,
-            scale,
-            clear_color,
+            prepared.phys_size,
+            prepared.output_transform,
+            prepared.scale,
+            prepared.clear_color,
             false,
             timestamp,
-            without_cursor,
+            prepared.without_cursor,
         );
     }
 
-    if !with_cursor.is_empty() {
+    if !prepared.with_cursor.is_empty() {
         export_group(
             state,
             renderer,
@@ -303,13 +335,13 @@ pub fn process_pending_export_dmabufs(
             render_node,
             cursor_cache,
             monitor_id,
-            phys_size,
-            output_transform,
-            scale,
-            clear_color,
+            prepared.phys_size,
+            prepared.output_transform,
+            prepared.scale,
+            prepared.clear_color,
             true,
             timestamp,
-            with_cursor,
+            prepared.with_cursor,
         );
     }
 }

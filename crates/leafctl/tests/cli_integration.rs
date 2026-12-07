@@ -16,8 +16,8 @@ use leaf_core::{
     CoreAction, CoreConfig, CoreEvent, Direction, NodeSelector, Rect, Size, State, WindowMeta,
 };
 use leaf_ipc::{
-    EventKind, IpcEvent, Query, Request, Response, ResponseData, ShellAction, decode_line,
-    encode_line, execute_query,
+    EventKind, InputsSnapshot, IpcEvent, KeyboardInputSnapshot, Query, Request, Response,
+    ResponseData, ShellAction, XkbLayoutTarget, decode_line, encode_line, execute_query,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -1124,4 +1124,133 @@ fn leafctl_man_generates_valid_roff_in_empty_env() {
     assert!(content.contains(".SH SYNOPSIS"));
     assert!(content.contains("validate"));
     assert!(content.contains("completions"));
+}
+
+#[test]
+fn output_mirror_and_input_switch_layout_cli_commands() {
+    let dir = temp_dir("output-mirror-input-layout");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 6);
+
+    for args in [
+        &["output", "mirror", "HDMI-A-1", "eDP-1"][..],
+        &["output", "mirror", "HDMI-A-1", "off"][..],
+        &["output", "mirror", "HDMI-A-1", "--off"][..],
+        &["input", "switch-layout", "next"][..],
+        &["input", "switch-layout", "prev"][..],
+        &["input", "switch-layout", "1"][..],
+    ] {
+        let out = run_leafctl_with_socket(&socket, args);
+        assert!(
+            out.status.success(),
+            "leafctl {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Invalid switch-layout argument fails client-side before contacting the server.
+    let bad = run_leafctl_with_socket(&socket, &["input", "switch-layout", "not-a-layout"]);
+    assert!(!bad.status.success());
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        *reqs,
+        vec![
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: Some("eDP-1".to_string()),
+            }),
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: None,
+            }),
+            Request::Action(ShellAction::OutputMirror {
+                output: "HDMI-A-1".to_string(),
+                source: None,
+            }),
+            Request::Action(ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Next,
+            }),
+            Request::Action(ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Prev,
+            }),
+            Request::Action(ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Index(1),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn query_inputs_human_and_json_output() {
+    let dir = temp_dir("query-inputs");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let expected = InputsSnapshot {
+        keyboard: KeyboardInputSnapshot {
+            active_layout_index: 1,
+            active_layout_name: "German".to_string(),
+            layouts: vec!["English (US)".to_string(), "German".to_string()],
+        },
+    };
+    let server_snapshot = expected.clone();
+    let listener = UnixListener::bind(&socket).expect("bind mock socket");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded);
+
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request");
+            let req: Request = decode_line(&line).expect("decode request");
+            recorded_clone.lock().unwrap().push(req);
+
+            let resp = Response::ok(ResponseData::Inputs(server_snapshot.clone()));
+            let encoded = encode_line(&resp).expect("encode response");
+            stream
+                .write_all(encoded.as_bytes())
+                .expect("write response");
+            stream.flush().expect("flush response");
+        }
+    });
+
+    // 1. Human-readable output.
+    let human = run_leafctl_with_socket(&socket, &["query", "inputs"]);
+    assert!(
+        human.status.success(),
+        "leafctl query inputs failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout.contains("keyboard:")
+            && human_stdout.contains("active-layout: German (1)")
+            && human_stdout.contains("English (US)")
+            && human_stdout.contains("German"),
+        "unexpected human output:\n{human_stdout}"
+    );
+
+    // 2. JSON output.
+    let json_out = run_leafctl_with_socket(&socket, &["query", "inputs", "--json"]);
+    assert!(
+        json_out.status.success(),
+        "leafctl query inputs --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: InputsSnapshot =
+        serde_json::from_slice(&json_out.stdout).expect("parse query inputs JSON");
+    assert_eq!(parsed, expected);
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        *reqs,
+        vec![Request::Query(Query::Inputs), Request::Query(Query::Inputs)]
+    );
 }

@@ -4,21 +4,19 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsFd;
 use std::time::Duration;
 
-use common::{create_shm_buffer_fn, roundtrip_client, unique_temp_path};
+use common::{
+    assert_rgb_near, create_offscreen_renderer, create_shm_buffer_fn, read_shm_bgra_as_rgba,
+    roundtrip_client, unique_temp_path,
+};
 
-use leaf::HeadlessCompositor;
 use leaf::handlers::export_dmabuf;
 use leaf::handlers::image_capture;
 use leaf::render::cursor::CursorThemeCache;
+use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::Config;
-use smithay::backend::egl::EGLDevice;
-use smithay::backend::egl::context::EGLContext;
-use smithay::backend::egl::display::EGLDisplay;
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason as ServerCancelReason;
 use smithay::utils::{Point, Transform};
@@ -94,8 +92,6 @@ struct FrameEvents {
 
 #[derive(Debug, Default, Clone)]
 struct ExportDmabufEvents {
-    frame_received: bool,
-    ready: bool,
     cancelled: Option<ClientCancelReason>,
 }
 
@@ -426,19 +422,11 @@ impl Dispatch<ZwlrExportDmabufFrameV1, usize> for CaptureClientData {
         let Some(rec) = state.export_frames.get_mut(idx) else {
             return;
         };
-        match event {
-            zwlr_export_dmabuf_frame_v1::Event::Frame { .. } => {
-                rec.frame_received = true;
-            }
-            zwlr_export_dmabuf_frame_v1::Event::Ready { .. } => {
-                rec.ready = true;
-            }
-            zwlr_export_dmabuf_frame_v1::Event::Cancel {
-                reason: WEnum::Value(r),
-            } => {
-                rec.cancelled = Some(r);
-            }
-            _ => {}
+        if let zwlr_export_dmabuf_frame_v1::Event::Cancel {
+            reason: WEnum::Value(r),
+        } = event
+        {
+            rec.cancelled = Some(r);
         }
     }
 }
@@ -565,85 +553,6 @@ fn create_readable_shm_buffer(
     let pool = shm.create_pool(file.as_fd(), size as i32, &client.qh, ());
     let buf = pool.create_buffer(0, width, height, stride, format, &client.qh, ());
     (file, pool, buf)
-}
-
-struct RgbaImage {
-    width: u32,
-    pixels: Vec<u8>,
-}
-
-impl RgbaImage {
-    fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let idx = ((y * self.width + x) * 4) as usize;
-        [
-            self.pixels[idx],
-            self.pixels[idx + 1],
-            self.pixels[idx + 2],
-            self.pixels[idx + 3],
-        ]
-    }
-}
-
-fn read_shm_bgra_as_rgba(file: &mut File, width: u32, height: u32) -> RgbaImage {
-    file.seek(SeekFrom::Start(0)).unwrap();
-    let mut raw = vec![0u8; (width * height * 4) as usize];
-    file.read_exact(&mut raw).unwrap();
-    let mut pixels = vec![0u8; raw.len()];
-    for (src, dst) in raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(pixels.as_chunks_mut::<4>().0.iter_mut())
-    {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = src[3];
-    }
-    RgbaImage { width, pixels }
-}
-
-fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tol: u8, msg: &str) {
-    for c in 0..3 {
-        assert!(
-            actual[c].abs_diff(expected[c]) <= tol,
-            "{msg}: channel {c} mismatch: actual={actual:?}, expected={expected:?} (tol={tol})"
-        );
-    }
-}
-
-fn create_offscreen_renderer() -> GlesRenderer {
-    let mut devices: Vec<EGLDevice> = EGLDevice::enumerate()
-        .expect("EGLDevice::enumerate failed")
-        .collect();
-    devices.sort_by_key(|d| !d.is_software());
-
-    let mut errors = Vec::new();
-    for device in devices {
-        let display = match unsafe { EGLDisplay::new(device) } {
-            Ok(d) => d,
-            Err(err) => {
-                errors.push(format!("EGLDisplay::new: {err}"));
-                continue;
-            }
-        };
-        let context = match EGLContext::new(&display) {
-            Ok(c) => c,
-            Err(err) => {
-                errors.push(format!("EGLContext::new: {err}"));
-                continue;
-            }
-        };
-        match unsafe { GlesRenderer::new(context) } {
-            Ok(renderer) => return renderer,
-            Err(err) => errors.push(format!("GlesRenderer::new: {err}")),
-        }
-    }
-
-    panic!(
-        "failed to create offscreen GlesRenderer on any EGL device: {}",
-        errors.join("; ")
-    );
 }
 
 #[test]
@@ -1219,4 +1128,71 @@ fn offscreen_ext_image_copy_capture_mid_flight_resize_fails_with_buffer_constrai
     frame.destroy();
     session.destroy();
     out_source.destroy();
+}
+
+#[test]
+fn zwlr_export_dmabuf_prepare_guards_session_lock_missing_output_and_cursor_grouping() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (640, 480), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (800, 600), 1.0, (640, 0));
+
+    let mut client = CaptureTestClient::connect(&mut comp);
+    assert_eq!(client.data.outputs.len(), 2);
+    let wl_dp1 = client.data.outputs[0].clone();
+    let wl_dp2 = client.data.outputs[1].clone();
+
+    // 1. `overlay_cursor` grouping and per-monitor isolation.
+    let (_no_cur_idx, f_no_cur) = client.capture_export_dmabuf(false, &wl_dp1);
+    let (_cur_idx, f_cur) = client.capture_export_dmabuf(true, &wl_dp1);
+    let (_other_idx, f_other) = client.capture_export_dmabuf(false, &wl_dp2);
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().pending_export_dmabufs.len(), 3);
+
+    let prepared = export_dmabuf::prepare_pending_export_dmabufs(comp.state_mut(), dp1)
+        .expect("DP-1 frames must prepare into cursor groups");
+    assert_eq!((prepared.phys_size.w, prepared.phys_size.h), (640, 480));
+    assert_eq!(prepared.without_cursor.len(), 1);
+    assert_eq!(prepared.with_cursor.len(), 1);
+    assert!(
+        !prepared.without_cursor[0].overlay_cursor && prepared.with_cursor[0].overlay_cursor,
+        "frames must be partitioned by overlay_cursor"
+    );
+    // DP-2's frame must remain untouched in `pending_export_dmabufs`.
+    assert_eq!(comp.state().pending_export_dmabufs.len(), 1);
+    assert_eq!(comp.state().pending_export_dmabufs[0].monitor_id, dp2);
+
+    // 2. Session-lock guard cancels queued frames with `CancelReason::Temporary`.
+    let (lock_idx, f_lock) = client.capture_export_dmabuf(false, &wl_dp1);
+    client.roundtrip(&mut comp);
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    assert!(
+        export_dmabuf::prepare_pending_export_dmabufs(comp.state_mut(), dp1).is_none(),
+        "locked session must not prepare export_dmabuf frames"
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.export_frames[lock_idx].cancelled,
+        Some(ClientCancelReason::Temporary)
+    );
+    comp.state_mut().session_lock = SessionLockState::Unlocked;
+
+    // 3. Missing-output guard cancels queued frames with `CancelReason::Permanent`.
+    let (missing_idx, f_missing) = client.capture_export_dmabuf(true, &wl_dp1);
+    client.roundtrip(&mut comp);
+    comp.state_mut().outputs.remove(&dp1);
+    assert!(
+        export_dmabuf::prepare_pending_export_dmabufs(comp.state_mut(), dp1).is_none(),
+        "missing output must cancel export_dmabuf frames"
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.export_frames[missing_idx].cancelled,
+        Some(ClientCancelReason::Permanent)
+    );
+
+    f_no_cur.destroy();
+    f_cur.destroy();
+    f_other.destroy();
+    f_lock.destroy();
+    f_missing.destroy();
 }

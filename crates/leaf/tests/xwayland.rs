@@ -1,6 +1,8 @@
 //! Unit and integration tests for XWayland metadata extraction, X11 KDL window rules,
 //! `ManagedWindow` dispatch, and automated rootless `XWayland` bring-up.
 
+mod common;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -500,11 +502,7 @@ fn floating_x11_configure_request_roundtrip_stability() {
 fn xwayland_override_redirect_position_and_hit_test() {
     use leaf::input::pointer;
     use leaf::render::{self, LeafRenderElement};
-    use smithay::backend::egl::EGLDevice;
-    use smithay::backend::egl::context::EGLContext;
-    use smithay::backend::egl::display::EGLDisplay;
     use smithay::backend::renderer::element::Element;
-    use smithay::backend::renderer::gles::GlesRenderer;
     use smithay::utils::{Point, Scale};
     use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::connection::Connection as X11Connection;
@@ -628,39 +626,26 @@ fn xwayland_override_redirect_position_and_hit_test() {
         "OR popup must not be hit-tested at monitor top-left"
     );
 
-    // If offscreen EGL/GLES is available, verify render element placement & native 1:1 physical
-    // size at 1.5x scale:
+    // Verify render element placement & native 1:1 physical size at 1.5x scale:
     // physical origin = ((520 - 100) * 1.5, (230 - 50) * 1.5) = (630, 270), size = (300, 240).
-    let egl_renderer = EGLDevice::enumerate().ok().and_then(|mut devs| {
-        devs.find_map(|dev| {
-            let display = unsafe { EGLDisplay::new(dev).ok()? };
-            let context = EGLContext::new(&display).ok()?;
-            unsafe { GlesRenderer::new(context).ok() }
-        })
+    let mut renderer = common::create_offscreen_renderer();
+    let layout = compute_layout(&compositor.state().core, mid).unwrap();
+    let elements =
+        render::assemble_output_elements(&mut renderer, compositor.state_mut(), mid, Some(&layout));
+    let or_elem_geo = elements.iter().find_map(|elem| match elem {
+        LeafRenderElement::Surface(surf) => Some(surf.geometry(Scale::from(1.5))),
+        _ => None,
     });
-    if let Some(mut renderer) = egl_renderer {
-        let layout = compute_layout(&compositor.state().core, mid).unwrap();
-        let elements = render::assemble_output_elements(
-            &mut renderer,
-            compositor.state_mut(),
-            mid,
-            Some(&layout),
-        );
-        let or_elem_geo = elements.iter().find_map(|elem| match elem {
-            LeafRenderElement::Surface(surf) => Some(surf.geometry(Scale::from(1.5))),
-            _ => None,
-        });
-        assert_eq!(
-            or_elem_geo.map(|g| g.loc),
-            Some(Point::from((630, 270))),
-            "OR popup must render at output-relative scaled position (630, 270), not top-left (0, 0)"
-        );
-        assert_eq!(
-            or_elem_geo.map(|g| g.size),
-            Some((300, 240).into()),
-            "OR popup must render at native 1:1 physical size (300, 240) under client_scale=1.5"
-        );
-    }
+    assert_eq!(
+        or_elem_geo.map(|g| g.loc),
+        Some(Point::from((630, 270))),
+        "OR popup must render at output-relative scaled position (630, 270), not top-left (0, 0)"
+    );
+    assert_eq!(
+        or_elem_geo.map(|g| g.size),
+        Some((300, 240).into()),
+        "OR popup must render at native 1:1 physical size (300, 240) under client_scale=1.5"
+    );
 
     // Reposition the override-redirect popup to X11 (1110, 465) -> logical (740, 310)
     // and verify hit-testing follows the new coordinates.
@@ -912,11 +897,8 @@ fn xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x() {
     use leaf::render;
     use leaf_config::Color;
     use smithay::backend::allocator::Fourcc;
-    use smithay::backend::egl::EGLDevice;
-    use smithay::backend::egl::context::EGLContext;
-    use smithay::backend::egl::display::EGLDisplay;
     use smithay::backend::renderer::damage::OutputDamageTracker;
-    use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
+    use smithay::backend::renderer::gles::GlesRenderbuffer;
     use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
     use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
     use x11rb::COPY_DEPTH_FROM_PARENT;
@@ -933,19 +915,7 @@ fn xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x() {
         return;
     }
 
-    let egl_renderer = EGLDevice::enumerate().ok().and_then(|mut devs| {
-        devs.find_map(|dev| {
-            let display = unsafe { EGLDisplay::new(dev).ok()? };
-            let context = EGLContext::new(&display).ok()?;
-            unsafe { GlesRenderer::new(context).ok() }
-        })
-    });
-    let Some(mut renderer) = egl_renderer else {
-        eprintln!(
-            "skipping xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x: no offscreen EGL device available"
-        );
-        return;
-    };
+    let mut renderer = common::create_offscreen_renderer();
 
     for (scale, phys_w, phys_h) in [(1.5_f64, 900_i32, 600_i32), (2.0_f64, 800_i32, 600_i32)] {
         let mut cfg = leaf_config::Config::default();

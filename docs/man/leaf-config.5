@@ -325,7 +325,7 @@ Workspaces remain freely movable between monitors.
 .SS xwayland
 Configure integrated XWayland HiDPI scaling:
 .TP
-.B scale \fI"auto"|"integer"|<factor>\fR
+.B scale \fI"auto"|"integer"|"none"|<factor>\fR
 Controls the XWayland client scale factor and synchronized X11 DPI hints
 .RB ( Xft/DPI ,
 .BR Gdk/WindowScalingFactor ,
@@ -337,6 +337,10 @@ and root\-window
 .B "integer"
 resolves to
 .IR ceil(max_scale) ;
+.B "none"
+is an alias for
+.BR 1.0
+(unscaled XWayland / 96 DPI);
 a positive finite number (e.g.,
 .BR 1.0 ,
 .BR 1.5 ,

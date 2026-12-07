@@ -714,11 +714,9 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
                 states,
             } => {
                 let parsed: Vec<xdg_toplevel::State> = states
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter_map(|&chunk| {
-                        let raw = u32::from_ne_bytes(chunk);
+                    .chunks_exact(4)
+                    .filter_map(|chunk| {
+                        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         xdg_toplevel::State::try_from(raw).ok()
                     })
                     .collect();
@@ -731,11 +729,9 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 state.wm_capabilities = capabilities
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter_map(|&chunk| {
-                        let raw = u32::from_ne_bytes(chunk);
+                    .chunks_exact(4)
+                    .filter_map(|chunk| {
+                        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         xdg_toplevel::WmCapabilities::try_from(raw).ok()
                     })
                     .collect();
@@ -6930,11 +6926,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ClientData {
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
                 entry.states = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter_map(|&chunk| {
-                        let code = u32::from_ne_bytes(chunk);
+                    .chunks_exact(4)
+                    .filter_map(|chunk| {
+                        let code = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         WlrForeignState::try_from(code).ok()
                     })
                     .collect();

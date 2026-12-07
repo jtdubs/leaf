@@ -42,6 +42,15 @@ input {
         tap #true
         dwt #false
     }
+    tablet {
+        output "DP-1"
+    }
+}
+
+gestures {
+    swipe-threshold 120
+    swipe fingers=3 direction="left"  { workspace-next }
+    swipe fingers=3 direction="right" { workspace-prev }
 }
 
 output "eDP-1" {
@@ -55,12 +64,18 @@ output "DP-1" {
     position x=0 y=0
     scale 2.0
     vrr "on-demand"
+    allow-tearing #true
 }
 
 output "HDMI-A-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 1.0
+    mirror "eDP-1"
+}
+
+xwayland {
+    scale "auto"
 }
 
 workspace "1" output="DP-1"
@@ -82,6 +97,11 @@ window-rule {
 window-rule {
     match window-type="dialog"
     floating #true
+}
+
+window-rule {
+    match app-id="^dropdown-term$"
+    scratchpad #true
 }
 
 // Passthrough ("default") bindings: locked-screen media, brightness, and screenshot keys.

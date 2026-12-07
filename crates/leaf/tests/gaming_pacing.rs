@@ -1200,3 +1200,116 @@ fn layer_popup_fifo_and_commit_timing_barriers_are_signaled() {
     );
     assert_eq!(committed_buffer_size(&server_popup), Some((130, 80)));
 }
+
+#[test]
+fn tearing_control_subsurface_async_hint_enables_fullscreen_tearing() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let (conn, mut queue, mut data) = connect_pacing_client(&mut comp);
+    let qh = queue.handle();
+    let tearing_mgr = data
+        .tearing_manager
+        .clone()
+        .expect("wp_tearing_control_manager_v1");
+    let subcompositor = data.subcompositor.clone().expect("wl_subcompositor");
+
+    let (surface, _xdg_surface, _toplevel, _pool, _buf, wid) =
+        map_toplevel(&mut comp, &conn, &mut queue, &mut data, 1920, 1080);
+    let server_surface = comp
+        .state()
+        .mapped_windows
+        .get(&wid)
+        .and_then(|w| w.wl_surface())
+        .expect("server wl_surface");
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .expect("toggle fullscreen");
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    // Baseline: root surface has default Vsync hint -> tearing not allowed.
+    assert!(!tearing::surface_requests_async_flip(&server_surface));
+    let baseline = OutputScanoutState::from_leaf_state(comp.state(), mid);
+    assert!(baseline.is_unoccluded_fullscreen());
+    assert!(!baseline.fullscreen_requests_async_flip);
+    assert!(!baseline.tearing_allowed(true));
+
+    // Attach a child wl_subsurface that requests `PresentationHint::Async`.
+    let sub_wl = data.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let _subsurface = subcompositor.get_subsurface(&sub_wl, &surface, &qh, ());
+    let (_sub_pool, sub_buf) = create_shm_buffer(data.shm.as_ref().unwrap(), &qh, 640, 480);
+    let sub_tc = tearing_mgr.get_tearing_control(&sub_wl, &qh, ());
+    sub_tc.set_presentation_hint(PresentationHint::Async);
+    sub_wl.attach(Some(&sub_buf), 0, 0);
+    sub_wl.commit();
+    surface.commit();
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    assert!(!tearing::surface_requests_async_flip(&server_surface));
+    assert!(tearing::surface_tree_requests_async_flip(&server_surface));
+    let scanout = OutputScanoutState::from_leaf_state(comp.state(), mid);
+    assert!(scanout.is_unoccluded_fullscreen());
+    assert!(scanout.fullscreen_requests_async_flip);
+    assert!(!scanout.tearing_allowed(false));
+    assert!(scanout.tearing_allowed(true));
+}
+
+#[test]
+fn overlay_layer_surface_occludes_fullscreen_and_forbids_tearing() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let (conn, mut queue, mut data) = connect_pacing_client(&mut comp);
+    let qh = queue.handle();
+    let tearing_mgr = data
+        .tearing_manager
+        .clone()
+        .expect("wp_tearing_control_manager_v1");
+
+    let (surface, _xdg_surface, _toplevel, _pool, _buf, _wid) =
+        map_toplevel(&mut comp, &conn, &mut queue, &mut data, 1920, 1080);
+    let tc = tearing_mgr.get_tearing_control(&surface, &qh, ());
+    tc.set_presentation_hint(PresentationHint::Async);
+    surface.commit();
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .expect("toggle fullscreen");
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    // Baseline: unoccluded fullscreen with Async hint allows tearing when opted in.
+    let baseline = OutputScanoutState::from_leaf_state(comp.state(), mid);
+    assert!(baseline.is_unoccluded_fullscreen());
+    assert!(baseline.tearing_allowed(true));
+
+    // Map an Overlay-layer surface (e.g. notification / launcher) on DP-1.
+    let layer_wl = data.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let layer_surf = data
+        .layer_shell
+        .as_ref()
+        .expect("zwlr_layer_shell_v1")
+        .get_layer_surface(
+            &layer_wl,
+            Some(&data.outputs[0]),
+            ClientLayer::Overlay,
+            "osd".to_string(),
+            &qh,
+            (),
+        );
+    layer_surf.set_size(300, 60);
+    layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Right);
+    layer_wl.commit();
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    let (_lpool, lbuf) = create_shm_buffer(data.shm.as_ref().unwrap(), &qh, 300, 60);
+    layer_wl.attach(Some(&lbuf), 0, 0);
+    layer_wl.commit();
+    pump(&mut comp, &conn, &mut queue, &mut data);
+
+    let occluded = OutputScanoutState::from_leaf_state(comp.state(), mid);
+    assert!(occluded.has_overlay_layer);
+    assert!(!occluded.is_unoccluded_fullscreen());
+    assert!(!occluded.tearing_allowed(true));
+}
