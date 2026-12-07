@@ -85,6 +85,7 @@ impl WlrLayerShellHandler for LeafState {
         if self.focus_arbiter.on_demand_layer_surface.as_ref() == Some(wl_surface) {
             self.focus_arbiter.on_demand_layer_surface = None;
         }
+        self.dismiss_popup_grabs_for_root(wl_surface);
 
         if let Some(mid) = affected_monitor {
             self.sync_workarea_for_monitor(mid);
@@ -93,13 +94,20 @@ impl WlrLayerShellHandler for LeafState {
         self.reevaluate_focus();
     }
 
-    fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
+    fn new_popup(&mut self, parent: LayerSurface, popup: PopupSurface) {
         let positioner = popup.with_pending_state(|state| state.positioner);
         xdg_shell::constrain_popup_geometry(self, &popup, positioner);
-        let popup_id = popup.wl_surface().id();
+        let popup_surface = popup.wl_surface().clone();
+        let popup_id = popup_surface.id();
         match self.popups.track_popup(PopupKind::Xdg(popup)) {
             Ok(()) => {
                 self.tracked_popups.insert(popup_id);
+                let mid = self
+                    .monitor_for_layer_surface(parent.wl_surface())
+                    .or_else(|| self.monitor_for_surface(&popup_surface));
+                if let Some(mid) = mid {
+                    self.sync_surface_output(&popup_surface, Some(mid));
+                }
             }
             Err(err) => {
                 warn!("failed to track layer-shell xdg_popup: {err}");

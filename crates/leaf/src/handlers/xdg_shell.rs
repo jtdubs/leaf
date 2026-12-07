@@ -4,12 +4,13 @@ use std::collections::HashSet;
 
 use leaf_core::{CoreAction, CoreEvent, Effect, NodeSelector, WindowMeta, WindowType};
 use smithay::desktop::{self, PopupKind};
+use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
-use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point, Rectangle, Serial};
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -18,7 +19,7 @@ use smithay::wayland::shell::xdg::{
 };
 use tracing::warn;
 
-use crate::state::{LeafState, ManagedWindow, PendingToplevel};
+use crate::state::{GrabbedPopup, LeafState, ManagedWindow, PendingToplevel};
 
 /// Buffer state committed on a `wl_surface.commit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,7 @@ impl XdgShellHandler for LeafState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
         self.pending_toplevels.remove(&id);
-        clear_popup_grab_for_root(self, surface.wl_surface());
+        self.dismiss_popup_grabs_for_root(surface.wl_surface());
         if let Some(&win_id) = self.surface_to_window.get(&id) {
             self.cleanup_unmapped_window(win_id);
         }
@@ -63,10 +64,14 @@ impl XdgShellHandler for LeafState {
         // `zwlr_layer_surface_v1.get_popup` assigns the layer parent and dispatches
         // `WlrLayerShellHandler::new_popup`.
         if surface.get_parent_surface().is_some() {
-            let popup_id = surface.wl_surface().id();
+            let popup_surface = surface.wl_surface().clone();
+            let popup_id = popup_surface.id();
             match self.popups.track_popup(PopupKind::Xdg(surface)) {
                 Ok(()) => {
                     self.tracked_popups.insert(popup_id);
+                    if let Some(mid) = self.monitor_for_surface(&popup_surface) {
+                        self.sync_surface_output(&popup_surface, Some(mid));
+                    }
                 }
                 Err(err) => {
                     warn!("failed to track xdg_popup: {err}");
@@ -91,8 +96,12 @@ impl XdgShellHandler for LeafState {
         }
     }
 
-    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
+    fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         if self.is_session_locked() {
+            surface.send_popup_done();
+            return;
+        }
+        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
             surface.send_popup_done();
             return;
         }
@@ -125,14 +134,93 @@ impl XdgShellHandler for LeafState {
             return;
         }
 
-        self.focus_arbiter.popup_grab_surface = Some(surface.wl_surface().clone());
+        let parent_surface = surface.get_parent_surface();
+        let root_client_id = root_client.as_ref().map(Client::id);
+        let serial_from_input = root_client_id.as_ref().is_some_and(|cid| {
+            self.recent_input_serials
+                .iter()
+                .any(|(recorded_cid, recorded_serial)| {
+                    recorded_cid == cid && *recorded_serial == serial
+                })
+        });
+        let serial_from_stack = root_client_id.as_ref().is_some_and(|cid| {
+            parent_surface.as_ref().is_some_and(|parent| {
+                self.focus_arbiter
+                    .popup_grab_stack
+                    .iter()
+                    .any(|entry| entry.popup.wl_surface() == parent)
+            }) && self.focus_arbiter.popup_grab_stack.iter().any(|entry| {
+                entry.serial == serial
+                    && entry.popup.wl_surface().client().map(|c| c.id()).as_ref() == Some(cid)
+            })
+        });
+        if !serial_from_input && !serial_from_stack {
+            surface.send_popup_done();
+            return;
+        }
+
+        // Guard against duplicate push if `surface` is already on the grab stack.
+        if self
+            .focus_arbiter
+            .popup_grab_stack
+            .iter()
+            .any(|entry| entry.popup.wl_surface() == surface.wl_surface())
+        {
+            self.reevaluate_focus();
+            return;
+        }
+
+        if self.focus_arbiter.popup_grab_stack.is_empty()
+            || parent_surface.as_ref()
+                == self
+                    .focus_arbiter
+                    .popup_grab_stack
+                    .last()
+                    .map(|entry| entry.popup.wl_surface())
+        {
+            self.focus_arbiter.popup_grab_stack.push(GrabbedPopup {
+                popup: surface,
+                serial,
+            });
+        } else if let Some(idx) = parent_surface.as_ref().and_then(|parent| {
+            self.focus_arbiter
+                .popup_grab_stack
+                .iter()
+                .position(|entry| entry.popup.wl_surface() == parent)
+        }) {
+            for entry in self.focus_arbiter.popup_grab_stack.drain((idx + 1)..).rev() {
+                if entry.popup.alive() {
+                    entry.popup.send_popup_done();
+                }
+            }
+            self.focus_arbiter.popup_grab_stack.push(GrabbedPopup {
+                popup: surface,
+                serial,
+            });
+        } else {
+            self.dismiss_popup_grabs_without_reevaluate();
+            self.focus_arbiter.popup_grab_stack.push(GrabbedPopup {
+                popup: surface,
+                serial,
+            });
+        }
+
         self.reevaluate_focus();
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         self.tracked_popups.remove(&surface.wl_surface().id());
-        if self.focus_arbiter.popup_grab_surface.as_ref() == Some(surface.wl_surface()) {
-            self.focus_arbiter.popup_grab_surface = None;
+        if let Some(idx) = self
+            .focus_arbiter
+            .popup_grab_stack
+            .iter()
+            .position(|entry| entry.popup.wl_surface() == surface.wl_surface())
+        {
+            for entry in self.focus_arbiter.popup_grab_stack.drain(idx..).rev() {
+                if entry.popup.wl_surface() != surface.wl_surface() && entry.popup.alive() {
+                    entry.popup.send_popup_done();
+                }
+            }
             self.reevaluate_focus();
         }
     }
@@ -304,7 +392,7 @@ pub fn handle_surface_commit(
             Some(ManagedWindow::Wayland(_))
         )
     {
-        clear_popup_grab_for_root(state, surface);
+        state.dismiss_popup_grabs_for_root(surface);
         if let Some(ManagedWindow::Wayland(toplevel)) = state.cleanup_unmapped_window(win_id) {
             state.pending_toplevels.insert(
                 surface_id,
@@ -324,26 +412,6 @@ pub fn handle_surface_commit(
         && let Err(err) = popup.send_configure()
     {
         warn!("failed to send initial xdg_popup configure: {err}");
-    }
-}
-
-/// Clear `focus_arbiter.popup_grab_surface` if the active popup grab belongs to `root_surface`
-/// (or is already dead).
-fn clear_popup_grab_for_root(state: &mut LeafState, root_surface: &WlSurface) {
-    let should_clear = state
-        .focus_arbiter
-        .popup_grab_surface
-        .as_ref()
-        .is_some_and(|popup_surf| {
-            !popup_surf.alive()
-                || state
-                    .popups
-                    .find_popup(popup_surf)
-                    .and_then(|popup| desktop::find_popup_root_surface(&popup).ok())
-                    .is_none_or(|root| root == *root_surface)
-        });
-    if should_clear {
-        state.focus_arbiter.popup_grab_surface = None;
     }
 }
 

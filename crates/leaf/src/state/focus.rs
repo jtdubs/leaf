@@ -1,17 +1,25 @@
 //! Shell-level keyboard focus arbitration, surface visibility, and window geometry lookup.
 
 use leaf_core::{LeafContent, MonitorId, Rect, WindowId};
-use smithay::desktop::{self, WindowSurfaceType};
+use smithay::desktop::{self, PopupKind, WindowSurfaceType};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, SERIAL_COUNTER, Serial};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
+use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::xwayland::X11Surface;
 use tracing::debug;
 
 use crate::handlers::pointer_constraints;
 use crate::state::{LeafState, ManagedWindow};
+
+/// An active `xdg_popup` grab entry stored in [`ShellFocusArbiter::popup_grab_stack`].
+#[derive(Debug, Clone)]
+pub struct GrabbedPopup {
+    pub popup: PopupSurface,
+    pub serial: Serial,
+}
 
 /// Unified keyboard focus target bridging native Wayland surfaces and XWayland windows.
 ///
@@ -39,19 +47,27 @@ impl KeyboardFocusTarget {
 ///
 /// Priority order (highest first, matching `docs/architecture.md` Section 4):
 /// 1. Active `ext-session-lock-v1` lock surface
-/// 2. Active `xdg_popup` keyboard grab
+/// 2. Active `xdg_popup` keyboard grab (top of `popup_grab_stack`)
 /// 3. Highest-layer `wlr-layer-shell` surface with `Exclusive` interactivity
 /// 4. Focused `wlr-layer-shell` surface with `OnDemand` interactivity
 /// 5. `leaf-core`'s derived `focused_window`
 #[derive(Debug, Clone, Default)]
 pub struct ShellFocusArbiter {
     pub session_lock_surface: Option<WlSurface>,
-    pub popup_grab_surface: Option<WlSurface>,
+    pub popup_grab_stack: Vec<GrabbedPopup>,
     pub exclusive_layer_surface: Option<WlSurface>,
     pub on_demand_layer_surface: Option<WlSurface>,
 }
 
 impl ShellFocusArbiter {
+    /// Return the `WlSurface` of the topmost active grabbed `xdg_popup`, if any.
+    #[must_use]
+    pub fn top_popup_grab_surface(&self) -> Option<WlSurface> {
+        self.popup_grab_stack
+            .last()
+            .map(|entry| entry.popup.wl_surface().clone())
+    }
+
     /// Resolve the effective keyboard focus target from all shell tiers.
     #[must_use]
     pub fn resolve(
@@ -60,7 +76,7 @@ impl ShellFocusArbiter {
     ) -> Option<KeyboardFocusTarget> {
         self.session_lock_surface
             .clone()
-            .or_else(|| self.popup_grab_surface.clone())
+            .or_else(|| self.top_popup_grab_surface())
             .or_else(|| self.exclusive_layer_surface.clone())
             .or_else(|| self.on_demand_layer_surface.clone())
             .map(KeyboardFocusTarget::Wayland)
@@ -69,6 +85,49 @@ impl ShellFocusArbiter {
 }
 
 impl LeafState {
+    /// Dismiss all active `xdg_popup` grabs in LIFO (top-to-bottom) order, sending
+    /// `xdg_popup.popup_done` to each alive popup, without calling `reevaluate_focus`.
+    ///
+    /// Returns `true` if at least one grab was dismissed.
+    pub(crate) fn dismiss_popup_grabs_without_reevaluate(&mut self) -> bool {
+        if self.focus_arbiter.popup_grab_stack.is_empty() {
+            return false;
+        }
+        for entry in self.focus_arbiter.popup_grab_stack.drain(..).rev() {
+            if entry.popup.alive() {
+                entry.popup.send_popup_done();
+            }
+        }
+        true
+    }
+
+    /// Dismiss all active `xdg_popup` grabs in LIFO order and re-evaluate keyboard focus
+    /// if any grab was dismissed.
+    pub fn dismiss_popup_grabs(&mut self) {
+        if self.dismiss_popup_grabs_without_reevaluate() {
+            self.reevaluate_focus();
+        }
+    }
+
+    /// Dismiss all active `xdg_popup` grabs in LIFO order if the bottom grabbed popup is dead,
+    /// has no resolvable root, or belongs to `root_surface`.
+    pub fn dismiss_popup_grabs_for_root(&mut self, root_surface: &WlSurface) {
+        let should_dismiss = self
+            .focus_arbiter
+            .popup_grab_stack
+            .first()
+            .is_some_and(|bottom| {
+                !bottom.popup.alive()
+                    || desktop::find_popup_root_surface(&PopupKind::Xdg(bottom.popup.clone()))
+                        .ok()
+                        .or_else(|| bottom.popup.get_parent_surface())
+                        .is_none_or(|root| root == *root_surface)
+            });
+        if should_dismiss && self.dismiss_popup_grabs_without_reevaluate() {
+            self.reevaluate_focus();
+        }
+    }
+
     /// Re-evaluate Wayland keyboard focus via [`ShellFocusArbiter`].
     pub fn reevaluate_focus(&mut self) {
         self.reconcile_session_lock();
@@ -77,7 +136,7 @@ impl LeafState {
         let target = if self.is_session_locked() {
             // Suppress all layer-shell & popup focus while locked; route keyboard strictly to
             // the focused output's lock surface (or `None` when missing / `LockedClientDied`).
-            self.focus_arbiter.popup_grab_surface = None;
+            self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
             self.focus_arbiter.session_lock_surface = self
@@ -92,15 +151,17 @@ impl LeafState {
                 .map(KeyboardFocusTarget::Wayland)
         } else {
             self.focus_arbiter.session_lock_surface = None;
-            if let Some(ref popup_surface) = self.focus_arbiter.popup_grab_surface {
-                let still_valid = popup_surface.alive()
-                    && self
-                        .popups
-                        .find_popup(popup_surface)
-                        .and_then(|popup| desktop::find_popup_root_surface(&popup).ok())
+            self.focus_arbiter
+                .popup_grab_stack
+                .retain(|entry| entry.popup.alive());
+            if let Some(bottom) = self.focus_arbiter.popup_grab_stack.first() {
+                let root_visible =
+                    desktop::find_popup_root_surface(&PopupKind::Xdg(bottom.popup.clone()))
+                        .ok()
+                        .or_else(|| bottom.popup.get_parent_surface())
                         .is_some_and(|root| self.is_surface_visible(&root));
-                if !still_valid {
-                    self.focus_arbiter.popup_grab_surface = None;
+                if !root_visible {
+                    self.dismiss_popup_grabs_without_reevaluate();
                 }
             }
             self.sync_layer_focus_arbiter();

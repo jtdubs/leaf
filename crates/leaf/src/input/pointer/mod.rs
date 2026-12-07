@@ -20,6 +20,7 @@ use smithay::backend::input::{
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
 };
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
@@ -427,6 +428,10 @@ pub fn handle_pointer_button_raw(
             None => (None, None),
         };
 
+        if !hit.as_ref().is_some_and(|h| h.is_popup) {
+            state.dismiss_popup_grabs();
+        }
+
         // 1. Unified Normal / Quasi-Normal pointer gestures (Mod4 held OR Latched Normal):
         //    - `Middle-click`: focus clicked leaf and toggle persistent `Mark` (`Space`)
         //    - `Shift + left-drag`: marquee range select (`select_marquee` LCA)
@@ -513,11 +518,6 @@ pub fn handle_pointer_button_raw(
 
         // 3. Normal click-to-focus.
         if let Some(hit) = hit {
-            if !hit.is_popup && state.focus_arbiter.popup_grab_surface.is_some() {
-                state.focus_arbiter.popup_grab_surface = None;
-                state.reevaluate_focus();
-            }
-
             if let Some((layer_surface, _layer, interactivity)) = hit.layer_surface {
                 if interactivity == KeyboardInteractivity::OnDemand {
                     state.focus_arbiter.on_demand_layer_surface = Some(layer_surface);
@@ -564,6 +564,8 @@ pub fn handle_pointer_button_raw(
     // Forward button event to the focused Wayland client pointer surface.
     if let Some(pointer) = state.seat.get_pointer() {
         let serial = SERIAL_COUNTER.next_serial();
+        let target_client = pointer.current_focus().and_then(|s| s.client());
+        state.record_input_serial(target_client, serial);
         pointer.button(
             state,
             &ButtonEvent {
@@ -602,16 +604,15 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
     };
 
     let source = event.source();
-    let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
-        event
-            .amount_v120(Axis::Horizontal)
-            .map_or(0.0, |v| v * 15.0 / 120.0)
-    });
-    let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
-        event
-            .amount_v120(Axis::Vertical)
-            .map_or(0.0, |v| v * 15.0 / 120.0)
-    });
+    let horizontal_continuous = event.amount(Axis::Horizontal);
+    let vertical_continuous = event.amount(Axis::Vertical);
+    let horizontal_discrete = event.amount_v120(Axis::Horizontal);
+    let vertical_discrete = event.amount_v120(Axis::Vertical);
+
+    let horizontal_amount = horizontal_continuous
+        .unwrap_or_else(|| horizontal_discrete.map_or(0.0, |v| v * 15.0 / 120.0));
+    let vertical_amount =
+        vertical_continuous.unwrap_or_else(|| vertical_discrete.map_or(0.0, |v| v * 15.0 / 120.0));
 
     // In Normal / Quasi-Normal mode, vertical scroll steps up/down the tiling tree,
     // and all scroll events (vertical & horizontal) are suppressed from Wayland clients.
@@ -620,21 +621,22 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
         return;
     }
 
+    let can_stop = matches!(source, AxisSource::Finger | AxisSource::Continuous);
     let mut frame = AxisFrame::new(event.time()).source(source);
     if horizontal_amount != 0.0 {
         frame = frame.value(Axis::Horizontal, horizontal_amount);
-        if let Some(discrete) = event.amount_v120(Axis::Horizontal) {
+        if let Some(discrete) = horizontal_discrete {
             frame = frame.v120(Axis::Horizontal, discrete.round() as i32);
         }
-    } else if source == AxisSource::Finger {
+    } else if can_stop && horizontal_continuous == Some(0.0) {
         frame = frame.stop(Axis::Horizontal);
     }
     if vertical_amount != 0.0 {
         frame = frame.value(Axis::Vertical, vertical_amount);
-        if let Some(discrete) = event.amount_v120(Axis::Vertical) {
+        if let Some(discrete) = vertical_discrete {
             frame = frame.v120(Axis::Vertical, discrete.round() as i32);
         }
-    } else if source == AxisSource::Finger {
+    } else if can_stop && vertical_continuous == Some(0.0) {
         frame = frame.stop(Axis::Vertical);
     }
 

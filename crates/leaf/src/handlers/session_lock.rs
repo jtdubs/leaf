@@ -36,7 +36,7 @@ impl SessionLockHandler for LeafState {
         // all non-lock focus tiers.
         pointer::cancel_active_grab(self);
         pointer_constraints::deactivate_active_constraint(self, false);
-        self.focus_arbiter.popup_grab_surface = None;
+        self.dismiss_popup_grabs_without_reevaluate();
         self.focus_arbiter.exclusive_layer_surface = None;
         self.focus_arbiter.on_demand_layer_surface = None;
         self.focus_arbiter.session_lock_surface = None;

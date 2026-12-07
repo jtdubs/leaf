@@ -187,6 +187,11 @@ impl CompositorHandler for LeafState {
             }
         }
     }
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        if let Some(mid) = self.monitor_for_surface(parent) {
+            self.sync_surface_output(surface, Some(mid));
+        }
+    }
 }
 
 impl BufferHandler for LeafState {
@@ -204,12 +209,7 @@ impl FractionalScaleHandler for LeafState {
         // Immediately notify the client of the preferred fractional scale for its host
         // monitor (or the focused monitor if not yet mapped).
         let monitor_id = self
-            .surface_to_window
-            .get(&surface.id())
-            .and_then(|&wid| self.core.windows.get(wid))
-            .and_then(|w| self.core.monitor_for_workspace(w.workspace))
-            .or_else(|| self.monitor_for_lock_surface(&surface))
-            .or_else(|| self.monitor_for_layer_surface(&surface))
+            .monitor_for_surface(&surface)
             .or(self.core.focused_monitor);
 
         if let Some(mid) = monitor_id

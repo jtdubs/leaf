@@ -1,12 +1,13 @@
 //! Output registration, removal, geometry reconciliation, DPMS power, and layer workarea sync.
 
-use leaf_core::{CoreEvent, MonitorId, Rect};
-use smithay::desktop::{self, LayerMap};
+use leaf_core::{CoreEvent, MonitorId, Rect, WindowId};
+use smithay::desktop::{self, LayerMap, PopupManager};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
-use smithay::wayland::compositor;
+use smithay::wayland::compositor::{self, SurfaceData, TraversalAction};
 use smithay::wayland::fractional_scale;
 
 use crate::backend::output_config;
@@ -162,7 +163,7 @@ impl LeafState {
         self.layer_surface_to_monitor
             .retain(|_, meta| meta.monitor_id != monitor_id);
         self.window_synced_output
-            .retain(|_, (mid, _)| *mid != Some(monitor_id));
+            .retain(|_, (mid, _, _)| *mid != Some(monitor_id));
         pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
         self.apply_core_event(CoreEvent::MonitorRemoved { monitor_id });
         pointer::cancel_grab_if_invalidated(self);
@@ -217,6 +218,12 @@ impl LeafState {
         position: (i32, i32),
         transform: Transform,
     ) {
+        let prev_scale_and_transform = self.outputs.get(&monitor_id).map(|out| {
+            (
+                out.current_scale().fractional_scale().to_bits(),
+                out.current_transform(),
+            )
+        });
         if let Some(output) = self.outputs.get(&monitor_id) {
             let mode = Mode {
                 size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
@@ -267,6 +274,34 @@ impl LeafState {
         self.execute_effects(effects);
         pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
         self.pointer.location = pointer::clamp_pointer_to_outputs(self, self.pointer.location);
+
+        let scale_or_transform_changed =
+            prev_scale_and_transform != Some((scale.to_bits(), transform));
+        if scale_or_transform_changed {
+            let sync_key = (Some(monitor_id), scale.to_bits(), transform);
+            let windows_on_monitor: Vec<(WindowId, WlSurface)> = self
+                .mapped_windows
+                .iter()
+                .filter_map(|(&wid, win)| {
+                    let ws = self.core.windows.get(wid)?.workspace;
+                    (self.core.monitor_for_workspace(ws) == Some(monitor_id))
+                        .then(|| win.wl_surface().map(|s| (wid, s)))
+                        .flatten()
+                })
+                .collect();
+            for (wid, surface) in windows_on_monitor {
+                if self.window_synced_output.get(&wid) != Some(&sync_key) {
+                    self.sync_surface_output(&surface, Some(monitor_id));
+                    self.window_synced_output.insert(wid, sync_key);
+                }
+            }
+            if let CursorImageStatus::Surface(ref cursor_surface) = self.client_cursor_status
+                && pointer::monitor_at(self, self.pointer.location) == Some(monitor_id)
+            {
+                self.sync_surface_output(cursor_surface, Some(monitor_id));
+            }
+        }
+
         self.reevaluate_focus();
     }
 
@@ -318,19 +353,101 @@ impl LeafState {
         None
     }
 
-    /// Update `wl_surface.enter`/`leave` and `wp_fractional_scale_v1` for a surface on `monitor_id`.
-    pub fn sync_surface_output(&self, surface: &WlSurface, monitor_id: Option<MonitorId>) {
+    /// Resolve the host [`MonitorId`] for any Wayland surface (toplevel window, lock surface,
+    /// layer surface, `xdg_popup`, subsurface, or client cursor surface).
+    #[must_use]
+    pub fn monitor_for_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
+        let root = root_surface_of(surface);
+        if let Some(&wid) = self.surface_to_window.get(&root.id()) {
+            return self
+                .core
+                .windows
+                .get(wid)
+                .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+        }
+        if let Some(mid) = self.monitor_for_lock_surface(&root) {
+            return Some(mid);
+        }
+        if let Some(mid) = self.monitor_for_layer_surface(&root) {
+            return Some(mid);
+        }
+        if self.has_active_popups()
+            && let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(popup_root) = desktop::find_popup_root_surface(&popup)
+        {
+            if let Some(&wid) = self.surface_to_window.get(&popup_root.id()) {
+                return self
+                    .core
+                    .windows
+                    .get(wid)
+                    .and_then(|w| self.core.monitor_for_workspace(w.workspace));
+            }
+            if let Some(mid) = self.monitor_for_layer_surface(&popup_root) {
+                return Some(mid);
+            }
+            if let Some(mid) = self.monitor_for_lock_surface(&popup_root) {
+                return Some(mid);
+            }
+        }
+        let is_cursor_surface = matches!(
+            &self.client_cursor_status,
+            CursorImageStatus::Surface(s) if s == surface || s == &root
+        ) || matches!(
+            &self.cursor_status,
+            CursorImageStatus::Surface(s) if s == surface || s == &root
+        );
+        if is_cursor_surface {
+            return pointer::monitor_at(self, self.pointer.location)
+                .or(self.pointer.last_cursor_monitor);
+        }
+        None
+    }
+
+    fn sync_single_surface_output(
+        &self,
+        surface: &WlSurface,
+        states: &SurfaceData,
+        monitor_id: Option<MonitorId>,
+    ) {
         for (&mid, output) in &self.outputs {
             if Some(mid) == monitor_id {
                 output.enter(surface);
-                let scale = output.current_scale().fractional_scale();
-                compositor::with_states(surface, |states| {
-                    fractional_scale::with_fractional_scale(states, |fs| {
-                        fs.set_preferred_scale(scale);
-                    });
+                let scale = output.current_scale();
+                fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(scale.fractional_scale());
                 });
+                compositor::send_surface_state(
+                    surface,
+                    states,
+                    scale.integer_scale(),
+                    output.current_transform(),
+                );
             } else {
                 output.leave(surface);
+            }
+        }
+    }
+
+    fn sync_surface_tree_output(&self, root: &WlSurface, monitor_id: Option<MonitorId>) {
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surface, states, &()| {
+                self.sync_single_surface_output(surface, states, monitor_id);
+            },
+            |_, _, &()| true,
+        );
+    }
+
+    /// Update `wl_surface.enter`/`leave`, `wp_fractional_scale_v1`, and `wl_surface` v6
+    /// preferred buffer scale/transform for `surface`, its subsurface tree, and any tracked
+    /// `xdg_popup`s rooted at `surface`.
+    pub fn sync_surface_output(&self, surface: &WlSurface, monitor_id: Option<MonitorId>) {
+        self.sync_surface_tree_output(surface, monitor_id);
+        if self.has_active_popups() {
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                self.sync_surface_tree_output(popup.wl_surface(), monitor_id);
             }
         }
     }

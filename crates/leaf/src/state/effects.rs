@@ -6,7 +6,7 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::Rectangle;
+use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::shell::xdg::Configure;
 use tracing::warn;
 
@@ -151,18 +151,24 @@ impl LeafState {
             .and_then(|mid| self.core.monitors.get(mid))
             .map(|m| m.workarea.clamp_min_one());
 
-        let scale_bits = host_monitor
-            .and_then(|mid| self.outputs.get(&mid))
-            .map_or(0u64, |out| out.current_scale().fractional_scale().to_bits());
-        let sync_key = (host_monitor, scale_bits);
+        let (scale_bits, transform) = host_monitor.and_then(|mid| self.outputs.get(&mid)).map_or(
+            (0u64, Transform::Normal),
+            |out| {
+                (
+                    out.current_scale().fractional_scale().to_bits(),
+                    out.current_transform(),
+                )
+            },
+        );
+        let sync_key = (host_monitor, scale_bits, transform);
         let needs_output_sync = self.window_synced_output.get(&id) != Some(&sync_key);
 
         let clamped = cfg.rect.clamp_min_one();
 
         match window {
             ManagedWindow::Wayland(toplevel) => {
-                // Sync output membership and `wp_fractional_scale_v1` preferred scale only when
-                // the host monitor or its fractional scale changed.
+                // Sync output membership, fractional scale, and v6 preferred buffer state only
+                // when the host monitor, fractional scale, or output transform changed.
                 if needs_output_sync {
                     self.sync_surface_output(toplevel.wl_surface(), host_monitor);
                     self.window_synced_output.insert(id, sync_key);

@@ -17,15 +17,15 @@ use leaf::{HeadlessCompositor, SessionLockState};
 use leaf_config::{Config, KeyChord, Keybind, Modifier};
 use leaf_core::{CoreAction, MonitorTarget, WindowLifecycle, WindowType, compute_layout};
 use leaf_ipc::{EventKind, Query, Request, ShellAction};
-use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::Keycode;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
-use smithay::utils::Point;
+use smithay::utils::{Point, Transform};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -34,7 +34,7 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
-use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
@@ -189,11 +189,13 @@ struct ClientData {
     outputs: Vec<WlOutput>,
 
     // Recorded protocol events
+    compositor_version: u32,
     last_toplevel_configure: ToplevelConfigure,
     toplevel_configures: Vec<ToplevelConfigure>,
     last_popup_configure: PopupConfigure,
     popup_configures: Vec<PopupConfigure>,
     popup_done_count: usize,
+    popup_done_order: Vec<u32>,
     screencopy_buffer: Option<(wl_shm::Format, u32, u32, u32)>,
     screencopy_failed: bool,
     layer_configures: Vec<(u32, u32, u32)>,
@@ -201,9 +203,17 @@ struct ClientData {
     lock_finished: bool,
     lock_surface_configures: Vec<(u32, u32, u32)>,
     preferred_scales: Vec<u32>,
+    preferred_scales_by_fs: HashMap<u32, Vec<u32>>,
     keyboard_focus: Option<WlSurface>,
+    last_keyboard_key_serial: Option<u32>,
     pointer_focus: Option<WlSurface>,
     pointer_enter_serial: Option<u32>,
+    last_pointer_button_serial: Option<u32>,
+    pointer_axis_values: Vec<(wl_pointer::Axis, f64)>,
+    pointer_axis_stops: Vec<wl_pointer::Axis>,
+    surface_outputs: HashMap<u32, HashSet<u32>>,
+    surface_preferred_scales: HashMap<u32, Vec<i32>>,
+    surface_preferred_transforms: HashMap<u32, Vec<wl_output::Transform>>,
     xdg_outputs: HashMap<u32, XdgOutputInfo>,
     data_control_offer: Option<ZwlrDataControlOfferV1>,
     data_control_offer_mimes: Vec<String>,
@@ -237,6 +247,7 @@ impl Dispatch<WlRegistry, ()> for ClientData {
             state.globals.insert(interface.clone());
             match interface.as_str() {
                 "wl_compositor" => {
+                    state.compositor_version = version;
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "wl_subcompositor" => {
@@ -351,6 +362,22 @@ impl Dispatch<WlPointer, ()> for ClientData {
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_focus = None;
             }
+            wl_pointer::Event::Button { serial, .. } => {
+                state.last_pointer_button_serial = Some(serial);
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                state.pointer_axis_values.push((axis, value));
+            }
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => {
+                state.pointer_axis_stops.push(axis);
+            }
             _ => {}
         }
     }
@@ -371,6 +398,9 @@ impl Dispatch<WlKeyboard, ()> for ClientData {
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.keyboard_focus = None;
+            }
+            wl_keyboard::Event::Key { serial, .. } => {
+                state.last_keyboard_key_serial = Some(serial);
             }
             _ => {}
         }
@@ -475,7 +505,7 @@ impl Dispatch<ZxdgToplevelDecorationV1, ()> for ClientData {
 impl Dispatch<XdgPopup, ()> for ClientData {
     fn event(
         state: &mut Self,
-        _: &XdgPopup,
+        popup: &XdgPopup,
         event: xdg_popup::Event,
         _: &(),
         _: &Connection,
@@ -495,6 +525,7 @@ impl Dispatch<XdgPopup, ()> for ClientData {
             }
             xdg_popup::Event::PopupDone => {
                 state.popup_done_count += 1;
+                state.popup_done_order.push(popup.id().protocol_id());
             }
             _ => {}
         }
@@ -504,7 +535,7 @@ impl Dispatch<XdgPopup, ()> for ClientData {
 impl Dispatch<WpFractionalScaleV1, ()> for ClientData {
     fn event(
         state: &mut Self,
-        _: &WpFractionalScaleV1,
+        fs: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         _: &(),
         _: &Connection,
@@ -512,6 +543,11 @@ impl Dispatch<WpFractionalScaleV1, ()> for ClientData {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             state.preferred_scales.push(scale);
+            state
+                .preferred_scales_by_fs
+                .entry(fs.id().protocol_id())
+                .or_default()
+                .push(scale);
         }
     }
 }
@@ -771,12 +807,55 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for ClientData {
     }
 }
 
+impl Dispatch<WlSurface, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        surface: &WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let sid = surface.id().protocol_id();
+        match event {
+            wl_surface::Event::Enter { output } => {
+                state
+                    .surface_outputs
+                    .entry(sid)
+                    .or_default()
+                    .insert(output.id().protocol_id());
+            }
+            wl_surface::Event::Leave { output } => {
+                if let Some(set) = state.surface_outputs.get_mut(&sid) {
+                    set.remove(&output.id().protocol_id());
+                }
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                state
+                    .surface_preferred_scales
+                    .entry(sid)
+                    .or_default()
+                    .push(factor);
+            }
+            wl_surface::Event::PreferredBufferTransform {
+                transform: WEnum::Value(transform),
+            } => {
+                state
+                    .surface_preferred_transforms
+                    .entry(sid)
+                    .or_default()
+                    .push(transform);
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(ClientData: ignore WlCompositor);
 delegate_noop!(ClientData: ignore WlSubcompositor);
 delegate_noop!(ClientData: ignore WlSubsurface);
 delegate_noop!(ClientData: ignore ZwlrScreencopyManagerV1);
 delegate_noop!(ClientData: ignore WlRegion);
-delegate_noop!(ClientData: ignore WlSurface);
 delegate_noop!(ClientData: ignore WlShm);
 delegate_noop!(ClientData: ignore WlShmPool);
 delegate_noop!(ClientData: ignore WlBuffer);
@@ -1215,6 +1294,19 @@ fn xdg_popup_constrained_against_full_monitor_geometry_not_parent_slot() {
     positioner
         .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::FlipX);
 
+    // Deliver a key event so the client receives a valid input serial for `xdg_popup.grab`.
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(38),
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+    let grab_serial = client
+        .data
+        .last_keyboard_key_serial
+        .expect("focused client must receive a keyboard key serial");
+
     let s_popup = client
         .data
         .compositor
@@ -1229,7 +1321,7 @@ fn xdg_popup_constrained_against_full_monitor_geometry_not_parent_slot() {
         .get_xdg_surface(&s_popup, &qh, true);
     let popup = x_popup.get_popup(Some(&x_left), &positioner, &qh, ());
     if let Some(seat) = client.data.seat.as_ref() {
-        popup.grab(seat, 1);
+        popup.grab(seat, grab_serial);
     }
     s_popup.commit();
     client.roundtrip(&mut comp);
@@ -4181,14 +4273,27 @@ fn popup_grab_validates_focus_and_clears_on_parent_toplevel_destroy() {
         client_a.data.popup_done_count, 1,
         "unfocused client's popup grab must be dismissed with popup_done"
     );
-    assert!(comp.state().focus_arbiter.popup_grab_surface.is_none());
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
     popup_a.destroy();
     x_popup_a.destroy();
     s_popup_a.destroy();
     client_a.roundtrip(&mut comp);
 
+    // Deliver a real key event to focused Client B so it receives a valid input serial.
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(38), // 'a' (evdev 30 + 8)
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    );
+    client_b.roundtrip(&mut comp);
+    let serial_b = client_b
+        .data
+        .last_keyboard_key_serial
+        .expect("focused client B must receive a keyboard key serial");
+
     // Focused Client B's popup grab succeeds, then destroying B's parent toplevel must clear
-    // `popup_grab_surface` and return keyboard focus to Client A's remaining window.
+    // `popup_grab_stack` and return keyboard focus to Client A's remaining window.
     let qh_b = client_b.qh();
     let pos_b = client_b
         .data
@@ -4211,11 +4316,11 @@ fn popup_grab_validates_focus_and_clears_on_parent_toplevel_destroy() {
         .unwrap()
         .get_xdg_surface(&s_popup_b, &qh_b, true);
     let _popup_b = x_popup_b.get_popup(Some(&x_b), &pos_b, &qh_b, ());
-    _popup_b.grab(client_b.data.seat.as_ref().unwrap(), 2);
+    _popup_b.grab(client_b.data.seat.as_ref().unwrap(), serial_b);
     s_popup_b.commit();
     client_b.roundtrip(&mut comp);
     assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&s_popup_b));
-    assert!(comp.state().focus_arbiter.popup_grab_surface.is_some());
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 1);
 
     // Destroy Client B's parent toplevel while popup still exists.
     t_b.destroy();
@@ -4225,8 +4330,8 @@ fn popup_grab_validates_focus_and_clears_on_parent_toplevel_destroy() {
     client_a.roundtrip(&mut comp);
 
     assert!(
-        comp.state().focus_arbiter.popup_grab_surface.is_none(),
-        "popup_grab_surface must be cleared when parent toplevel is destroyed"
+        comp.state().focus_arbiter.popup_grab_stack.is_empty(),
+        "popup_grab_stack must be cleared when parent toplevel is destroyed"
     );
     assert_eq!(
         client_a.data.keyboard_focus.as_ref(),
@@ -4465,5 +4570,653 @@ fn tracked_popups_tracks_active_xdg_popups() {
     assert!(
         !comp.state().has_active_popups(),
         "destroying the xdg_popup must return has_active_popups() == false"
+    );
+}
+
+#[test]
+fn popup_grab_stack_validates_serial_and_dismisses_lifo() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (toplevel_surf, toplevel_xdg, _toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.menu", "Menu App");
+    client.roundtrip(&mut comp);
+
+    let qh = client.qh();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let compositor = client.data.compositor.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+
+    // Helper to create a positioned xdg_popup.
+    let make_popup = |parent: &XdgSurface, x: i32, y: i32| {
+        let pos = wm_base.create_positioner(&qh, ());
+        pos.set_size(120, 80);
+        pos.set_anchor_rect(x, y, 20, 20);
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, true);
+        let popup = xdg.get_popup(Some(parent), &pos, &qh, ());
+        (surf, xdg, popup, pos)
+    };
+
+    // 1. Invalid serial is rejected immediately with `popup_done`.
+    let (bad_surf, bad_xdg, bad_popup, _bad_pos) = make_popup(&toplevel_xdg, 10, 10);
+    bad_popup.grab(&seat, 999_999);
+    bad_surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.popup_done_order,
+        vec![bad_popup.id().protocol_id()],
+        "invalid grab serial must be rejected with popup_done"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
+    bad_popup.destroy();
+    bad_xdg.destroy();
+    bad_surf.destroy();
+    client.roundtrip(&mut comp);
+    client.data.popup_done_order.clear();
+
+    // Move pointer into toplevel and click to obtain a real pointer button serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    client.roundtrip(&mut comp);
+    let btn_serial = client
+        .data
+        .last_pointer_button_serial
+        .expect("client must receive button serial");
+
+    // 2. Valid grab + nested child popup (reusing parent's grab serial) + outside click LIFO dismissal.
+    let (p1_surf, p1_xdg, p1, _p1_pos) = make_popup(&toplevel_xdg, 10, 10);
+    p1.grab(&seat, btn_serial);
+    p1_surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 1);
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&p1_surf));
+
+    let (p2_surf, p2_xdg, p2, _p2_pos) = make_popup(&p1_xdg, 20, 20);
+    p2.grab(&seat, btn_serial);
+    p2_surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 2);
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&p2_surf));
+
+    // Click outside both popups -> LIFO popup_done (p2 then p1) and focus returns to toplevel.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1500.0, 900.0)),
+        InputTime::from_millis(20),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(21),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(22),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.popup_done_order,
+        vec![p2.id().protocol_id(), p1.id().protocol_id()],
+        "outside click must dismiss nested popups in LIFO order"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&toplevel_surf));
+    p2.destroy();
+    p2_xdg.destroy();
+    p2_surf.destroy();
+    p1.destroy();
+    p1_xdg.destroy();
+    p1_surf.destroy();
+    client.roundtrip(&mut comp);
+    client.data.popup_done_order.clear();
+
+    // 3. Workspace switch dismissal (LIFO).
+    let ws_serial = client.data.last_pointer_button_serial.unwrap();
+    let (w1_surf, w1_xdg, w1, _w1_pos) = make_popup(&toplevel_xdg, 10, 10);
+    w1.grab(&seat, ws_serial);
+    w1_surf.commit();
+    client.roundtrip(&mut comp);
+    let (w2_surf, w2_xdg, w2, _w2_pos) = make_popup(&w1_xdg, 20, 20);
+    w2.grab(&seat, ws_serial);
+    w2_surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 2);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .expect("workspace switch should succeed");
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.popup_done_order,
+        vec![w2.id().protocol_id(), w1.id().protocol_id()],
+        "workspace switch must dismiss grabbed popups in LIFO order"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
+    w2.destroy();
+    w2_xdg.destroy();
+    w2_surf.destroy();
+    w1.destroy();
+    w1_xdg.destroy();
+    w1_surf.destroy();
+    // Return to workspace "1".
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .expect("switching back to workspace 1 should succeed");
+    client.roundtrip(&mut comp);
+    client.data.popup_done_order.clear();
+
+    // 4. Mid-stack `popup_destroyed`: 3-level stack [m1, m2, m3]; destroying m2 sends
+    // `popup_done` to m3 only, leaves m1 grabbed, and focuses m1.
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(38),
+        KeyState::Pressed,
+        InputTime::from_millis(30),
+    );
+    client.roundtrip(&mut comp);
+    let key_serial = client
+        .data
+        .last_keyboard_key_serial
+        .expect("keyboard serial must be recorded");
+
+    let (m1_surf, m1_xdg, m1, _m1_pos) = make_popup(&toplevel_xdg, 10, 10);
+    m1.grab(&seat, key_serial);
+    m1_surf.commit();
+    client.roundtrip(&mut comp);
+    let (m2_surf, m2_xdg, m2, _m2_pos) = make_popup(&m1_xdg, 20, 20);
+    m2.grab(&seat, key_serial);
+    m2_surf.commit();
+    client.roundtrip(&mut comp);
+    let (m3_surf, m3_xdg, m3, _m3_pos) = make_popup(&m2_xdg, 30, 30);
+    m3.grab(&seat, key_serial);
+    m3_surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 3);
+
+    m2.destroy();
+    m2_xdg.destroy();
+    m2_surf.destroy();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.popup_done_order,
+        vec![m3.id().protocol_id()],
+        "destroying mid-stack popup must send popup_done to popups strictly above it"
+    );
+    assert_eq!(comp.state().focus_arbiter.popup_grab_stack.len(), 1);
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&m1_surf));
+    m3.destroy();
+    m3_xdg.destroy();
+    m3_surf.destroy();
+    client.roundtrip(&mut comp);
+    client.data.popup_done_order.clear();
+
+    // 5. Session lock dismissal sends `popup_done` to remaining grabbed popup m1.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1 must be advertised");
+    let lock = lock_mgr.lock(&qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.popup_done_order,
+        vec![m1.id().protocol_id()],
+        "session lock must dismiss active popup grabs with popup_done"
+    );
+    assert!(comp.state().focus_arbiter.popup_grab_stack.is_empty());
+
+    lock.unlock_and_destroy();
+    m1.destroy();
+    m1_xdg.destroy();
+    m1_surf.destroy();
+    client.roundtrip(&mut comp);
+}
+
+#[test]
+fn compositor_v6_propagates_output_scale_transform_to_subsurfaces_popups_and_cursor() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.5, (0, 0));
+    let _dp2 = comp.add_output("DP-2", (3840, 2160), 2.0, (1280, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    assert!(
+        client.data.compositor_version >= 6,
+        "wl_compositor must be advertised at version >= 6 (got {})",
+        client.data.compositor_version
+    );
+    assert_eq!(client.data.outputs.len(), 2);
+    let out1_id = client.data.outputs[0].id().protocol_id();
+    let out2_id = client.data.outputs[1].id().protocol_id();
+
+    let qh = client.qh();
+    let compositor = client.data.compositor.clone().unwrap();
+    let subcompositor = client.data.subcompositor.clone().unwrap();
+    let fs_mgr = client.data.fractional_scale_manager.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+
+    // Create a toplevel with a subsurface attached BEFORE initial map/sync.
+    let top_surf = compositor.create_surface(&qh, ());
+    let sub_before_surf = compositor.create_surface(&qh, ());
+    let _sub_before = subcompositor.get_subsurface(&sub_before_surf, &top_surf, &qh, ());
+    let fs_sub_before = fs_mgr.get_fractional_scale(&sub_before_surf, &qh, ());
+
+    let top_xdg = wm_base.get_xdg_surface(&top_surf, &qh, false);
+    let top_tl = top_xdg.get_toplevel(&qh, ());
+    top_tl.set_app_id("v6.test".into());
+    top_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let (_pool, buf) = client.create_shm_buffer(200, 200);
+    top_surf.attach(Some(&buf), 0, 0);
+    top_surf.damage_buffer(0, 0, 200, 200);
+    top_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let top_id = top_surf.id().protocol_id();
+    let sub_before_id = sub_before_surf.id().protocol_id();
+
+    // Both parent and pre-attached subsurface must have entered DP-1 with scale 1.5 (180/120, int 2).
+    assert_eq!(
+        client.data.surface_outputs.get(&top_id),
+        Some(&HashSet::from([out1_id]))
+    );
+    assert_eq!(
+        client.data.surface_outputs.get(&sub_before_id),
+        Some(&HashSet::from([out1_id]))
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_sub_before.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(180)
+    );
+    assert_eq!(
+        client
+            .data
+            .surface_preferred_scales
+            .get(&sub_before_id)
+            .and_then(|v| v.last().copied()),
+        Some(2)
+    );
+
+    // Attach a second subsurface AFTER parent sync -> `new_subsurface` must sync immediately.
+    let sub_after_surf = compositor.create_surface(&qh, ());
+    let fs_sub_after = fs_mgr.get_fractional_scale(&sub_after_surf, &qh, ());
+    let _sub_after = subcompositor.get_subsurface(&sub_after_surf, &top_surf, &qh, ());
+    client.roundtrip(&mut comp);
+    let sub_after_id = sub_after_surf.id().protocol_id();
+    assert_eq!(
+        client.data.surface_outputs.get(&sub_after_id),
+        Some(&HashSet::from([out1_id]))
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_sub_after.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(180)
+    );
+    assert_eq!(
+        client
+            .data
+            .surface_preferred_scales
+            .get(&sub_after_id)
+            .and_then(|v| v.last().copied()),
+        Some(2)
+    );
+
+    // Create a popup + nested child popup -> both must receive DP-1 enter/scale/v6 state.
+    let pos1 = wm_base.create_positioner(&qh, ());
+    pos1.set_size(100, 80);
+    pos1.set_anchor_rect(10, 10, 20, 20);
+    let pop1_surf = compositor.create_surface(&qh, ());
+    let fs_pop1 = fs_mgr.get_fractional_scale(&pop1_surf, &qh, ());
+    let pop1_xdg = wm_base.get_xdg_surface(&pop1_surf, &qh, true);
+    let _pop1 = pop1_xdg.get_popup(Some(&top_xdg), &pos1, &qh, ());
+    pop1_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let pos2 = wm_base.create_positioner(&qh, ());
+    pos2.set_size(80, 60);
+    pos2.set_anchor_rect(10, 10, 10, 10);
+    let pop2_surf = compositor.create_surface(&qh, ());
+    let fs_pop2 = fs_mgr.get_fractional_scale(&pop2_surf, &qh, ());
+    let pop2_xdg = wm_base.get_xdg_surface(&pop2_surf, &qh, true);
+    let _pop2 = pop2_xdg.get_popup(Some(&pop1_xdg), &pos2, &qh, ());
+    pop2_surf.commit();
+    client.roundtrip(&mut comp);
+
+    let pop1_id = pop1_surf.id().protocol_id();
+    let pop2_id = pop2_surf.id().protocol_id();
+    assert_eq!(
+        client.data.surface_outputs.get(&pop1_id),
+        Some(&HashSet::from([out1_id]))
+    );
+    assert_eq!(
+        client.data.surface_outputs.get(&pop2_id),
+        Some(&HashSet::from([out1_id]))
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_pop1.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(180)
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_pop2.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(180)
+    );
+
+    // Transform-only change on DP-1 (180 degrees: logical size stays 1280x720) must propagate
+    // `preferred_buffer_transform` immediately to toplevel, subsurfaces, and popups!
+    comp.state_mut().update_output_geometry(
+        dp1,
+        (1920, 1080),
+        60_000,
+        1.5,
+        (0, 0),
+        Transform::_180,
+    );
+    client.roundtrip(&mut comp);
+    for sid in [top_id, sub_before_id, sub_after_id, pop1_id, pop2_id] {
+        assert_eq!(
+            client
+                .data
+                .surface_preferred_transforms
+                .get(&sid)
+                .and_then(|v| v.last().copied()),
+            Some(wl_output::Transform::_180),
+            "transform-only change must update preferred_buffer_transform on surface {sid}"
+        );
+    }
+
+    // Move window to workspace "2" (viewed on DP-2: scale 2.0 -> 240/120, transform Normal).
+    comp.state_mut()
+        .apply_core_action(CoreAction::MoveToWorkspace {
+            name: "2".to_string(),
+            target: None,
+        })
+        .expect("moving window to workspace 2 on DP-2 should succeed");
+    client.roundtrip(&mut comp);
+
+    for sid in [top_id, sub_before_id, sub_after_id, pop1_id, pop2_id] {
+        assert_eq!(
+            client.data.surface_outputs.get(&sid),
+            Some(&HashSet::from([out2_id])),
+            "surface {sid} must leave DP-1 and enter DP-2 on cross-monitor move"
+        );
+        assert_eq!(
+            client
+                .data
+                .surface_preferred_transforms
+                .get(&sid)
+                .and_then(|v| v.last().copied()),
+            Some(wl_output::Transform::Normal),
+            "surface {sid} must receive DP-2 transform Normal"
+        );
+    }
+    for fs_id in [
+        fs_sub_before.id().protocol_id(),
+        fs_sub_after.id().protocol_id(),
+        fs_pop1.id().protocol_id(),
+        fs_pop2.id().protocol_id(),
+    ] {
+        assert_eq!(
+            client
+                .data
+                .preferred_scales_by_fs
+                .get(&fs_id)
+                .and_then(|v| v.last().copied()),
+            Some(240),
+            "fractional scale object {fs_id} must update to 2.0 (240) on DP-2"
+        );
+    }
+
+    // Client cursor surface sync on `set_cursor` (on DP-2) and monitor crossing back to DP-1.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1400.0, 200.0)),
+        InputTime::from_millis(50),
+    );
+    client.roundtrip(&mut comp);
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("pointer must enter window on DP-2");
+
+    let cursor_surf = compositor.create_surface(&qh, ());
+    let fs_cursor = fs_mgr.get_fractional_scale(&cursor_surf, &qh, ());
+    let (_cpool, cbuf) = client.create_shm_buffer(32, 32);
+    cursor_surf.attach(Some(&cbuf), 0, 0);
+    cursor_surf.commit();
+    client
+        .data
+        .pointer
+        .as_ref()
+        .unwrap()
+        .set_cursor(enter_serial, Some(&cursor_surf), 0, 0);
+    client.roundtrip(&mut comp);
+
+    let cursor_id = cursor_surf.id().protocol_id();
+    assert_eq!(
+        client.data.surface_outputs.get(&cursor_id),
+        Some(&HashSet::from([out2_id])),
+        "cursor surface must enter DP-2 on set_cursor"
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_cursor.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(240)
+    );
+
+    // Move pointer across to DP-1 (scale 1.5, transform 180) -> cursor surface must re-sync.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((200.0, 200.0)),
+        InputTime::from_millis(60),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.surface_outputs.get(&cursor_id),
+        Some(&HashSet::from([out1_id])),
+        "cursor surface must leave DP-2 and enter DP-1 on monitor crossing"
+    );
+    assert_eq!(
+        client
+            .data
+            .preferred_scales_by_fs
+            .get(&fs_cursor.id().protocol_id())
+            .and_then(|v| v.last().copied()),
+        Some(180)
+    );
+    assert_eq!(
+        client
+            .data
+            .surface_preferred_transforms
+            .get(&cursor_id)
+            .and_then(|v| v.last().copied()),
+        Some(wl_output::Transform::_180)
+    );
+}
+
+#[test]
+fn touchpad_finger_scroll_only_emits_axis_stop_on_explicit_zero_stop() {
+    use smithay::backend::input::{
+        AxisRelativeDirection, Device, DeviceCapability, Event, InputBackend, PointerAxisEvent,
+        UnusedEvent,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct DummyDevice;
+    impl Device for DummyDevice {
+        fn id(&self) -> String {
+            "dummy".to_string()
+        }
+        fn name(&self) -> String {
+            "dummy".to_string()
+        }
+        fn has_capability(&self, _cap: DeviceCapability) -> bool {
+            true
+        }
+        fn usb_id(&self) -> Option<(u32, u32)> {
+            None
+        }
+        fn syspath(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    struct SyntheticAxisEvent {
+        time_ms: u32,
+        source: AxisSource,
+        horizontal: Option<f64>,
+        vertical: Option<f64>,
+    }
+
+    struct DummyBackend;
+    impl InputBackend for DummyBackend {
+        type Device = DummyDevice;
+        type KeyboardKeyEvent = UnusedEvent;
+        type PointerAxisEvent = SyntheticAxisEvent;
+        type PointerButtonEvent = UnusedEvent;
+        type PointerMotionEvent = UnusedEvent;
+        type PointerMotionAbsoluteEvent = UnusedEvent;
+        type GestureSwipeBeginEvent = UnusedEvent;
+        type GestureSwipeUpdateEvent = UnusedEvent;
+        type GestureSwipeEndEvent = UnusedEvent;
+        type GesturePinchBeginEvent = UnusedEvent;
+        type GesturePinchUpdateEvent = UnusedEvent;
+        type GesturePinchEndEvent = UnusedEvent;
+        type GestureHoldBeginEvent = UnusedEvent;
+        type GestureHoldEndEvent = UnusedEvent;
+        type TouchDownEvent = UnusedEvent;
+        type TouchUpEvent = UnusedEvent;
+        type TouchMotionEvent = UnusedEvent;
+        type TouchCancelEvent = UnusedEvent;
+        type TouchFrameEvent = UnusedEvent;
+        type TabletToolAxisEvent = UnusedEvent;
+        type TabletToolProximityEvent = UnusedEvent;
+        type TabletToolTipEvent = UnusedEvent;
+        type TabletToolButtonEvent = UnusedEvent;
+        type SwitchToggleEvent = UnusedEvent;
+        type SpecialEvent = UnusedEvent;
+    }
+
+    impl Event<DummyBackend> for SyntheticAxisEvent {
+        fn time(&self) -> InputTime {
+            InputTime::from_millis(self.time_ms)
+        }
+        fn device(&self) -> DummyDevice {
+            DummyDevice
+        }
+    }
+
+    impl PointerAxisEvent<DummyBackend> for SyntheticAxisEvent {
+        fn amount(&self, axis: Axis) -> Option<f64> {
+            match axis {
+                Axis::Horizontal => self.horizontal,
+                Axis::Vertical => self.vertical,
+            }
+        }
+        fn amount_v120(&self, _axis: Axis) -> Option<f64> {
+            None
+        }
+        fn source(&self) -> AxisSource {
+            self.source
+        }
+        fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
+            AxisRelativeDirection::Identical
+        }
+    }
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_s, _x, _tl, _d, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app.scroll", "Scroll");
+    client.roundtrip(&mut comp);
+
+    // Move pointer into the window so it receives pointer axis events.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((200.0, 200.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+
+    // 1. Vertical finger scroll with `horizontal: None` must NOT emit `axis_stop(Horizontal)`.
+    pointer::handle_pointer_axis::<DummyBackend>(
+        comp.state_mut(),
+        SyntheticAxisEvent {
+            time_ms: 20,
+            source: AxisSource::Finger,
+            horizontal: None,
+            vertical: Some(12.5),
+        },
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_axis_values,
+        vec![(wl_pointer::Axis::VerticalScroll, 12.5)]
+    );
+    assert!(
+        client.data.pointer_axis_stops.is_empty(),
+        "vertical finger scroll with horizontal == None must emit zero axis_stop events (got {:?})",
+        client.data.pointer_axis_stops
+    );
+
+    // 2. Explicit finger-lift `vertical: Some(0.0)` with `horizontal: None` must emit
+    // `axis_stop(VerticalScroll)` only.
+    pointer::handle_pointer_axis::<DummyBackend>(
+        comp.state_mut(),
+        SyntheticAxisEvent {
+            time_ms: 30,
+            source: AxisSource::Finger,
+            horizontal: None,
+            vertical: Some(0.0),
+        },
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_axis_stops,
+        vec![wl_pointer::Axis::VerticalScroll],
+        "explicit vertical finger-lift Some(0.0) must emit axis_stop(VerticalScroll) only"
     );
 }

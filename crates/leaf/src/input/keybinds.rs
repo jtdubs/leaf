@@ -9,6 +9,7 @@ use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, Keyboard
 use smithay::input::keyboard::{
     FilterResult, KeyboardHandle, Keycode, Keysym, ModifiersState, XkbConfig, keysyms, xkb,
 };
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, warn};
 
@@ -532,6 +533,14 @@ pub fn handle_key_event(
             FilterResult::Forward
         },
     );
+
+    if decision.is_none() {
+        let target_client = keyboard
+            .current_focus()
+            .and_then(|f| f.wl_surface())
+            .and_then(|s| s.client());
+        state.record_input_serial(target_client, serial);
+    }
 
     if let Some(transition) = quasi_transition {
         match transition {

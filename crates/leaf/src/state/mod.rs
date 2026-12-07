@@ -7,7 +7,7 @@ mod layout_io;
 mod outputs;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
@@ -40,7 +40,7 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{SERIAL_COUNTER, Serial};
+use smithay::utils::{SERIAL_COUNTER, Serial, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
@@ -80,7 +80,10 @@ use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::ipc::{self, IpcServer};
 use crate::render::{SolidElementCache, geometry};
 
-pub use self::focus::{KeyboardFocusTarget, ShellFocusArbiter, root_surface_of};
+pub use self::focus::{GrabbedPopup, KeyboardFocusTarget, ShellFocusArbiter, root_surface_of};
+
+/// Maximum number of recent client input serials retained for `xdg_popup.grab` validation.
+const MAX_RECENT_INPUT_SERIALS: usize = 16;
 
 /// Per-client Wayland state attached to every connected `wayland_server::Client`.
 #[derive(Debug, Default)]
@@ -312,8 +315,9 @@ pub struct LeafState {
     pub x11_window_to_window: HashMap<u32, WindowId>,
     /// O(1) index from mapped `wlr-layer-shell` root `wl_surface` ID to its host monitor & state.
     pub layer_surface_to_monitor: HashMap<ObjectId, LayerSurfaceMeta>,
-    /// Last synced `(host_monitor, scale_bits)` per window to skip redundant `sync_surface_output`.
-    pub window_synced_output: HashMap<WindowId, (Option<MonitorId>, u64)>,
+    /// Last synced `(host_monitor, scale_bits, transform)` per window to skip redundant
+    /// `sync_surface_output`.
+    pub window_synced_output: HashMap<WindowId, (Option<MonitorId>, u64, Transform)>,
 
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
@@ -328,6 +332,9 @@ pub struct LeafState {
     // Input, keybinding modes & pointer tracking
     pub keybinds: KeybindEngine,
     pub pointer: PointerState,
+    /// Bounded ring of recent `(client_id, serial)` pairs delivered via pointer button or
+    /// forwarded keyboard events, used to validate `xdg_popup.grab` serials.
+    pub recent_input_serials: VecDeque<(ClientId, Serial)>,
 
     // Interactive resize configure-coalescing (at most one pending configure in flight per window)
     pub interactive_resize_active: bool,
@@ -387,7 +394,7 @@ impl LeafState {
             });
         }
 
-        let compositor_state = CompositorState::new::<Self>(&display_handle);
+        let compositor_state = CompositorState::new_v6::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
@@ -524,6 +531,7 @@ impl LeafState {
             pending_output_configs: Vec::new(),
             keybinds,
             pointer: PointerState::default(),
+            recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
             interactive_resize_active: false,
             in_flight_configures: HashMap::new(),
             coalesced_configures: HashMap::new(),
@@ -550,6 +558,19 @@ impl LeafState {
             pending_children: Vec::new(),
             running: true,
         }
+    }
+
+    /// Record an input event serial delivered to `client` for validating subsequent
+    /// `xdg_popup.grab` requests.
+    pub fn record_input_serial(&mut self, client: Option<Client>, serial: Serial) {
+        let Some(client) = client else {
+            return;
+        };
+        let client_id = client.id();
+        if self.recent_input_serials.len() >= MAX_RECENT_INPUT_SERIALS {
+            self.recent_input_serials.pop_front();
+        }
+        self.recent_input_serials.push_back((client_id, serial));
     }
 
     /// Return the cached [`WorkspaceLayout`] for `monitor_id`, recomputing only when
@@ -680,7 +701,7 @@ impl LeafState {
             );
             self.session_lock = SessionLockState::LockedClientDied;
             self.focus_arbiter.session_lock_surface = None;
-            self.focus_arbiter.popup_grab_surface = None;
+            self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
             input::pointer::cancel_active_grab(self);
@@ -805,6 +826,11 @@ impl LeafState {
 
     /// Schedule a cursor redraw using a pre-resolved monitor under the pointer.
     pub fn request_cursor_redraw_on(&mut self, current: Option<MonitorId>) {
+        if current != self.pointer.last_cursor_monitor
+            && let CursorImageStatus::Surface(ref surface) = self.client_cursor_status
+        {
+            self.sync_surface_output(surface, current);
+        }
         if let Some(prev) = self.pointer.last_cursor_monitor
             && Some(prev) != current
         {
@@ -814,6 +840,7 @@ impl LeafState {
             self.redraw_requested.insert(mid);
             self.pointer.last_cursor_monitor = Some(mid);
         } else {
+            self.pointer.last_cursor_monitor = None;
             for &mid in self.outputs.keys() {
                 self.redraw_requested.insert(mid);
             }

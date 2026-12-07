@@ -21,6 +21,7 @@ use smithay::wayland::selection::{
 };
 use tracing::warn;
 
+use crate::input::pointer;
 use crate::state::{KeyboardFocusTarget, LeafState};
 
 impl IsAlive for KeyboardFocusTarget {
@@ -117,6 +118,11 @@ impl SeatHandler for LeafState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        if let CursorImageStatus::Surface(ref surface) = image {
+            let mid = pointer::monitor_at(self, self.pointer.location)
+                .or(self.pointer.last_cursor_monitor);
+            self.sync_surface_output(surface, mid);
+        }
         self.client_cursor_status = image.clone();
         if !self.pointer.compositor_cursor_override {
             self.cursor_status = image;

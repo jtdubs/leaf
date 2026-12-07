@@ -22,7 +22,7 @@ Batches are ordered so all **Tier 1/2** batches land first with full automated v
   - **Verification Tier**: Tier 1/2 (`just presubmit` including `proptest` invariants + headless `wayland-client` integration tests)
   - **Suggested Worktree Name**: `.worktrees/perf-batch-1-layout-cache`
 
-- [ ] **Batch 2: High-Impact Wayland & XWayland Standards Compliance**
+- [x] **Batch 2: High-Impact Wayland & XWayland Standards Compliance**
   - **Findings**: `S-H1`, `S-H2`, `S-H3`, `S-H5`, `S-M6`
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/xdg_shell.rs`, `crates/leaf/src/state/focus.rs`, `crates/leaf/src/input/pointer/mod.rs`, `crates/leaf/src/handlers/session_lock.rs` (`xdg_popup` grab stack `Vec<PopupSurface>`, `serial` validation in `grab()`, `dismiss_popup_grabs()` sending `popup_done` top-to-bottom on outside click, session lock, workspace switch, or parent unmap).

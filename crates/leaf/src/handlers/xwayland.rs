@@ -695,6 +695,16 @@ impl XwmHandler for LeafState {
         let _ = window.set_maximized(false);
     }
 
+    fn active_window_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _timestamp: u32,
+        _currently_active_window: Option<X11Surface>,
+    ) {
+        let _ = activate_x11_window_by_xid(self, window.window_id());
+    }
+
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
         if self.is_session_locked() || self.pointer.grab.is_some() {
             return;
@@ -857,6 +867,39 @@ impl XwmHandler for LeafState {
     }
 }
 
+/// Activate and focus a managed X11 window by its X11 window ID (`_NET_ACTIVE_WINDOW`),
+/// switching to its workspace if currently unviewed.
+///
+/// Returns `true` if the window was found and activated, or `false` if the session is locked
+/// or `xid` is not a managed X11 window.
+pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> bool {
+    if state.is_session_locked() {
+        debug!("ignoring X11 _NET_ACTIVE_WINDOW request while session is locked");
+        return false;
+    }
+
+    let Some(&win_id) = state.x11_window_to_window.get(&xid) else {
+        debug!(xid, "ignoring X11 _NET_ACTIVE_WINDOW for unmanaged window");
+        return false;
+    };
+
+    let Some(ws_id) = state.core.windows.get(win_id).map(|w| w.workspace) else {
+        return false;
+    };
+
+    if state.core.monitor_for_workspace(ws_id).is_none()
+        && let Some(ws_name) = state.core.workspaces.get(ws_id).map(|w| w.name.clone())
+    {
+        let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+    }
+
+    state.focus_arbiter.on_demand_layer_surface = None;
+    state.dismiss_popup_grabs_without_reevaluate();
+    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
+    state.reevaluate_focus();
+    true
+}
+
 /// Resolve the Linux evdev button code for an X11 `_NET_WM_MOVERESIZE` request, validating
 /// that the button is currently pressed on the seat. When `x11_button == 0`, selects the
 /// currently pressed button (preferring `BTN_LEFT`) so grab release always matches.
@@ -966,6 +1009,60 @@ mod tests {
         assert_eq!(
             comp.state().xwayland_respawn_attempts,
             MAX_XWAYLAND_RESPAWN_ATTEMPTS + 1
+        );
+    }
+
+    #[test]
+    fn activate_x11_window_by_xid_focuses_across_workspaces_and_blocks_when_locked() {
+        use crate::SessionLockState;
+
+        let mut comp = HeadlessCompositor::new(Config::default());
+        comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+        let xid: u32 = 0x0042_1337;
+        let meta1 = build_x11_window_meta(&X11MetaInput {
+            class: Some("Steam"),
+            title: Some("Steam"),
+            ..X11MetaInput::default()
+        });
+        let (w1, effects) = comp.state_mut().core.on_window_pending(meta1);
+        comp.state_mut().execute_effects(effects);
+        comp.state_mut()
+            .apply_core_event(CoreEvent::WindowActivated { window_id: w1 });
+        comp.state_mut().x11_window_to_window.insert(xid, w1);
+
+        // Switch to workspace "2" and open a second window so `w1` is on an unviewed workspace.
+        comp.state_mut()
+            .apply_core_action(CoreAction::FocusWorkspace {
+                name: "2".to_string(),
+            })
+            .expect("switching to workspace 2 should succeed");
+        let (w2, effects) = comp
+            .state_mut()
+            .core
+            .on_window_pending(WindowMeta::default());
+        comp.state_mut().execute_effects(effects);
+        comp.state_mut()
+            .apply_core_event(CoreEvent::WindowActivated { window_id: w2 });
+        assert_eq!(comp.state().core.derived_focused_window(), Some(w2));
+
+        // Unknown XID is ignored cleanly.
+        assert!(!activate_x11_window_by_xid(comp.state_mut(), 0xDEAD_BEEF));
+        assert_eq!(comp.state().core.derived_focused_window(), Some(w2));
+
+        // While session-locked, `_NET_ACTIVE_WINDOW` must be blocked.
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        assert!(!activate_x11_window_by_xid(comp.state_mut(), xid));
+        assert_eq!(comp.state().core.derived_focused_window(), Some(w2));
+
+        // Once unlocked, activating `xid` switches back to workspace "1" and focuses `w1`.
+        comp.state_mut().session_lock = SessionLockState::Unlocked;
+        assert!(activate_x11_window_by_xid(comp.state_mut(), xid));
+        assert_eq!(comp.state().core.derived_focused_window(), Some(w1));
+        let ws1 = comp.state().core.windows.get(w1).unwrap().workspace;
+        assert!(
+            comp.state().core.monitor_for_workspace(ws1).is_some(),
+            "activating X11 window on unviewed workspace must switch to its workspace"
         );
     }
 }
