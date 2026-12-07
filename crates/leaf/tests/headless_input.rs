@@ -6,23 +6,24 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{create_shm_buffer, poll_until, roundtrip_client, unique_temp_path};
+use common::{create_shm_buffer, ipc_request, poll_until, roundtrip_client, unique_temp_path};
 use leaf::HeadlessCompositor;
 use leaf::config_reload;
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_button_raw, handle_pointer_motion_at,
-    handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_axis_raw, handle_pointer_button_raw,
+    handle_pointer_motion_at, handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
+use leaf::ipc;
 use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier};
 use leaf_core::{
     CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, NodeKind, Rect, WindowId,
     compute_layout,
 };
-use leaf_ipc::{IpcEvent, ShellAction};
-use smithay::backend::input::{ButtonState, InputTime, KeyState, Switch, SwitchState};
-use smithay::input::keyboard::Keycode;
+use leaf_ipc::{IpcEvent, Query, Request, ResponseData, ShellAction, XkbLayoutTarget};
+use smithay::backend::input::{AxisSource, ButtonState, InputTime, KeyState, Switch, SwitchState};
+use smithay::input::keyboard::{Keycode, keysyms};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::{Logical, Point};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -98,9 +99,12 @@ struct InputClientData {
     pending_height: i32,
     configures: Vec<ToplevelConfigure>,
     received_keys: Vec<(u32, wl_keyboard::KeyState)>,
+    received_modifier_groups: Vec<u32>,
     pointer_enter_coords: Vec<(f64, f64)>,
     pointer_motion_coords: Vec<(f64, f64)>,
     pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pointer_axes: Vec<(wl_pointer::Axis, f64)>,
+    pointer_axis_v120: Vec<(wl_pointer::Axis, i32)>,
     relative_motions: Vec<(f64, f64, f64, f64)>,
     locked_events: usize,
     unlocked_events: usize,
@@ -185,13 +189,18 @@ impl Dispatch<WlKeyboard, ()> for InputClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(kstate),
-            ..
-        } = event
-        {
-            state.received_keys.push((key, kstate));
+        match event {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(kstate),
+                ..
+            } => {
+                state.received_keys.push((key, kstate));
+            }
+            wl_keyboard::Event::Modifiers { group, .. } => {
+                state.received_modifier_groups.push(group);
+            }
+            _ => {}
         }
     }
 }
@@ -226,6 +235,19 @@ impl Dispatch<WlPointer, ()> for InputClientData {
                 ..
             } => {
                 state.pointer_buttons.push((button, bstate));
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                state.pointer_axes.push((axis, value));
+            }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => {
+                state.pointer_axis_v120.push((axis, value120));
             }
             _ => {}
         }
@@ -2601,4 +2623,243 @@ fn tiled_resize_quantizes_subpixel_motion_and_combines_hv_dividers() {
     let layout = comp.state().cached_layout(mid).unwrap();
     assert_eq!(layout.leaves[0].raw_rect.width, 550);
     assert_eq!(layout.leaves[1].raw_rect.height, 440);
+}
+
+#[test]
+fn multi_layout_xkb_switching_via_keybind_and_ipc_updates_keysyms_and_respects_lock() {
+    let mut cfg = Config::default();
+    cfg.input.keyboard.xkb_layout = Some("us,de".to_string());
+    cfg.modes.get_mut("default").unwrap().binds.push(Keybind {
+        chord: KeyChord::parse("Mod4+space").unwrap(),
+        action: ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Next,
+        },
+        allow_when_locked: false,
+    });
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let sock_path = unique_temp_path("xkb-switch", "sock");
+    ipc::start_server(comp.state_mut(), sock_path.clone()).expect("start IPC server");
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let active_z_keysym = |comp: &mut HeadlessCompositor| -> u32 {
+        let kb = comp.state().seat.get_keyboard().expect("seat keyboard");
+        kb.with_xkb_state(comp.state_mut(), |xkb_ctx| {
+            let xkb = xkb_ctx.xkb().lock().unwrap();
+            let layout = xkb.active_layout();
+            xkb.raw_syms_for_key_in_layout(Keycode::new(KEY_Z), layout)[0].raw()
+        })
+    };
+
+    // Initial state: layout 0 (US), KEY_Z -> 'z'.
+    let resp = ipc_request(&mut comp, &sock_path, &Request::Query(Query::Inputs));
+    assert!(resp.is_ok(), "Query::Inputs failed: {resp:?}");
+    let Some(ResponseData::Inputs(inputs)) = resp.data else {
+        panic!("expected ResponseData::Inputs");
+    };
+    assert_eq!(inputs.keyboard.active_layout_index, 0);
+    assert_eq!(inputs.keyboard.layouts.len(), 2);
+    assert!(!inputs.keyboard.active_layout_name.is_empty());
+    assert_eq!(active_z_keysym(&mut comp), keysyms::KEY_z);
+
+    // Trigger keybind `Mod4+space` -> cycles to layout 1 (DE), KEY_Z -> 'y'.
+    client.data.received_modifier_groups.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_SPACE),
+        KeyState::Pressed,
+        ts(20),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_SPACE),
+        KeyState::Released,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(40),
+    );
+    client.roundtrip(&mut comp);
+
+    assert!(
+        client.data.received_modifier_groups.contains(&1),
+        "client wl_keyboard must receive modifiers group=1, got {:?}",
+        client.data.received_modifier_groups
+    );
+    assert_eq!(active_z_keysym(&mut comp), keysyms::KEY_y);
+
+    let resp = ipc_request(&mut comp, &sock_path, &Request::Query(Query::Inputs));
+    let Some(ResponseData::Inputs(inputs)) = resp.data else {
+        panic!("expected ResponseData::Inputs");
+    };
+    assert_eq!(inputs.keyboard.active_layout_index, 1);
+    assert_eq!(
+        inputs.keyboard.active_layout_name,
+        inputs.keyboard.layouts[1]
+    );
+
+    // Switch back via IPC `prev` -> layout 0 (US), KEY_Z -> 'z'.
+    client.data.received_modifier_groups.clear();
+    let resp = ipc_request(
+        &mut comp,
+        &sock_path,
+        &Request::Action(ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Prev,
+        }),
+    );
+    assert!(resp.is_ok(), "IPC SwitchXkbLayout prev failed: {resp:?}");
+    client.roundtrip(&mut comp);
+    assert!(client.data.received_modifier_groups.contains(&0));
+    assert_eq!(active_z_keysym(&mut comp), keysyms::KEY_z);
+
+    // Explicit index selection via IPC.
+    let resp = ipc_request(
+        &mut comp,
+        &sock_path,
+        &Request::Action(ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Index(1),
+        }),
+    );
+    assert!(resp.is_ok());
+    assert_eq!(active_z_keysym(&mut comp), keysyms::KEY_y);
+
+    // Out-of-range layout index returns a clear error.
+    let bad_resp = ipc_request(
+        &mut comp,
+        &sock_path,
+        &Request::Action(ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Index(5),
+        }),
+    );
+    assert!(!bad_resp.is_ok());
+    assert!(bad_resp.error.unwrap().contains("out of range"));
+
+    // Session lock: Query::Inputs still succeeds, mutating SwitchXkbLayout is rejected.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1 global")
+        .clone();
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    let query_while_locked = ipc_request(&mut comp, &sock_path, &Request::Query(Query::Inputs));
+    assert!(
+        query_while_locked.is_ok(),
+        "read-only Query::Inputs should work while locked"
+    );
+
+    let mutate_while_locked = ipc_request(
+        &mut comp,
+        &sock_path,
+        &Request::Action(ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Next,
+        }),
+    );
+    assert!(!mutate_while_locked.is_ok());
+    assert!(
+        mutate_while_locked
+            .error
+            .unwrap()
+            .contains("session is locked")
+    );
+    assert_eq!(active_z_keysym(&mut comp), keysyms::KEY_y);
+
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn pointer_scroll_factor_scales_continuous_and_discrete_axis_events() {
+    let mut cfg = Config::default();
+    cfg.input.pointer.scroll_factor = Some(2.0);
+    cfg.input.touchpad.scroll_factor = Some(0.5);
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    // Hover the window so `wl_pointer` has focus.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+    client.data.pointer_axes.clear();
+    client.data.pointer_axis_v120.clear();
+
+    // 1. Wheel scroll with pointer scroll_factor = 2.0: 120 v120 -> 240 v120, 15.0 -> 30.0.
+    let ptr_factor = comp.state().config.input.pointer.scroll_factor.unwrap();
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        None,
+        None,
+        Some(120.0),
+        ptr_factor,
+        ts(20),
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.pointer_axes.len(), 1);
+    assert_eq!(
+        client.data.pointer_axes[0].0,
+        wl_pointer::Axis::VerticalScroll
+    );
+    assert!(
+        (client.data.pointer_axes[0].1 - 30.0).abs() < 1e-3,
+        "expected 30.0 scaled vertical scroll, got {}",
+        client.data.pointer_axes[0].1
+    );
+    assert_eq!(
+        client.data.pointer_axis_v120,
+        vec![(wl_pointer::Axis::VerticalScroll, 240)]
+    );
+
+    // 2. Touchpad continuous scroll with touchpad scroll_factor = 0.5: (20.0, -10.0) -> (10.0, -5.0).
+    client.data.pointer_axes.clear();
+    client.data.pointer_axis_v120.clear();
+    let tp_factor = comp.state().config.input.touchpad.scroll_factor.unwrap();
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Finger,
+        Some(20.0),
+        Some(-10.0),
+        None,
+        None,
+        tp_factor,
+        ts(30),
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.pointer_axes.len(), 2);
+    assert_eq!(
+        client.data.pointer_axes[0].0,
+        wl_pointer::Axis::HorizontalScroll
+    );
+    assert!((client.data.pointer_axes[0].1 - 10.0).abs() < 1e-3);
+    assert_eq!(
+        client.data.pointer_axes[1].0,
+        wl_pointer::Axis::VerticalScroll
+    );
+    assert!((client.data.pointer_axes[1].1 - (-5.0)).abs() < 1e-3);
+    assert!(client.data.pointer_axis_v120.is_empty());
 }

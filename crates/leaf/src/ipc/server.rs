@@ -19,7 +19,7 @@ use calloop::{
     EventSource, Interest, Mode, Poll, PostAction, Readiness, RegistrationToken, Token,
     TokenFactory,
 };
-use leaf_ipc::{EventKind, IpcEvent, Request, Response, ResponseData};
+use leaf_ipc::{EventKind, IpcEvent, Query, Request, Response, ResponseData};
 use smithay::reexports::rustix::net::sockopt;
 use smithay::reexports::rustix::process as rustix_process;
 use tracing::{debug, info, warn};
@@ -752,6 +752,9 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
     }
 
     let response = match request {
+        Request::Query(Query::Inputs) => Response::ok(ResponseData::Inputs(
+            input::keybinds::snapshot_inputs(state),
+        )),
         Request::Query(query) => leaf_ipc::execute_query(&state.core, &query),
         Request::Action(action) => match input::dispatch_shell_action(state, action) {
             Ok(()) => Response::ok_empty(),

@@ -1,81 +1,207 @@
-//! `libinput` device tracking and live touchpad configuration (`tap`, `dwt`,
-//! `natural_scroll`, `accel_speed`, `middle_emulation`).
+//! `libinput` device tracking, classification (`touchpad`, `trackpoint`, `pointer`),
+//! per-device effective configuration resolution, and live reload application.
 
-use leaf_config::TouchpadConfig;
+use std::collections::HashMap;
+
+use leaf_config::{
+    AccelProfile, ClickMethod, EffectiveDeviceConfig, InputConfig, InputDeviceType, ScrollMethod,
+    TapButtonMap,
+};
 use smithay::reexports::input as libinput;
 use tracing::{debug, warn};
 
-/// Tracks attached `libinput` devices so touchpad settings can be applied on
-/// `DeviceAdded` and re-applied live whenever `leafctl reload` updates `Config.input.touchpad`.
+/// Tracks attached `libinput` devices so per-device settings (and `scroll_factor` overrides)
+/// are applied on `DeviceAdded` and re-applied live whenever `leafctl reload` updates
+/// `Config.input`.
 #[derive(Debug, Default)]
 pub struct LibinputDeviceTracker {
     devices: Vec<libinput::Device>,
 }
 
 impl LibinputDeviceTracker {
-    /// Register a newly attached `libinput` device and apply touchpad configuration if applicable.
-    pub fn on_device_added(&mut self, mut device: libinput::Device, touchpad: &TouchpadConfig) {
-        if is_touchpad(&device) {
-            debug!("configuring touchpad device '{}'", device.name());
-            apply_touchpad_settings(&mut device, touchpad);
+    /// Register a newly attached `libinput` device, apply its resolved configuration, and
+    /// record its effective `scroll_factor` for pointer axis scaling.
+    pub fn on_device_added(
+        &mut self,
+        mut device: libinput::Device,
+        input_cfg: &InputConfig,
+        scroll_factors: &mut HashMap<String, f64>,
+    ) {
+        if device.has_capability(libinput::DeviceCapability::Pointer) {
+            let dev_type = classify_device(&device);
+            let effective = input_cfg.resolve_device(&device.name(), dev_type);
+            debug!(
+                "configuring {:?} device '{}' (sysname={}, scroll_factor={})",
+                dev_type,
+                device.name(),
+                device.sysname(),
+                effective.scroll_factor
+            );
+            apply_device_settings(&mut device, &effective);
+            scroll_factors.insert(device.sysname().to_string(), effective.scroll_factor);
         }
         self.devices.push(device);
     }
 
-    /// Remove a detached `libinput` device from tracking.
-    pub fn on_device_removed(&mut self, device: &libinput::Device) {
+    /// Remove a detached `libinput` device from tracking and clear its cached `scroll_factor`.
+    pub fn on_device_removed(
+        &mut self,
+        device: &libinput::Device,
+        scroll_factors: &mut HashMap<String, f64>,
+    ) {
+        scroll_factors.remove(device.sysname());
         self.devices.retain(|d| d != device);
     }
 
-    /// Re-apply `TouchpadConfig` to all currently attached touchpad devices (on live config reload).
-    pub fn apply_touchpad_config(&mut self, touchpad: &TouchpadConfig) {
+    /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint devices
+    /// (called on live `leafctl reload`).
+    pub fn apply_input_config(
+        &mut self,
+        input_cfg: &InputConfig,
+        scroll_factors: &mut HashMap<String, f64>,
+    ) {
+        scroll_factors.clear();
         for device in &mut self.devices {
-            if is_touchpad(device) {
-                debug!("re-applying touchpad config to '{}'", device.name());
-                apply_touchpad_settings(device, touchpad);
+            if device.has_capability(libinput::DeviceCapability::Pointer) {
+                let dev_type = classify_device(device);
+                let effective = input_cfg.resolve_device(&device.name(), dev_type);
+                debug!(
+                    "re-applying {:?} config to '{}' (sysname={}, scroll_factor={})",
+                    dev_type,
+                    device.name(),
+                    device.sysname(),
+                    effective.scroll_factor
+                );
+                apply_device_settings(device, &effective);
+                scroll_factors.insert(device.sysname().to_string(), effective.scroll_factor);
             }
         }
     }
 }
 
-/// Returns `true` when `device` advertises tap-to-click fingers (standard `libinput`
-/// heuristic distinguishing touchpads from mice/trackpoints).
+/// Classify a `libinput::Device` into `Touchpad`, `Trackpoint`, or `Pointer`.
+///
+/// - Touchpads advertise tap-to-click fingers (`config_tap_finger_count() > 0`).
+/// - Trackpoints advertise the udev property `ID_INPUT_POINTINGSTICK == "1"`.
+/// - All other pointing devices default to `Pointer`.
 #[must_use]
-pub fn is_touchpad(device: &libinput::Device) -> bool {
-    device.config_tap_finger_count() > 0
+pub fn classify_device(device: &libinput::Device) -> InputDeviceType {
+    if device.config_tap_finger_count() > 0 {
+        InputDeviceType::Touchpad
+    } else if is_trackpoint(device) {
+        InputDeviceType::Trackpoint
+    } else {
+        InputDeviceType::Pointer
+    }
 }
 
-/// Apply declarative [`TouchpadConfig`] settings to a single `libinput::Device`.
-pub fn apply_touchpad_settings(device: &mut libinput::Device, cfg: &TouchpadConfig) {
-    if let Err(err) = device.config_tap_set_enabled(cfg.tap) {
-        warn!(
-            "failed to set tap={} on '{}': {err:?}",
-            cfg.tap,
-            device.name()
-        );
+fn is_trackpoint(device: &libinput::Device) -> bool {
+    // SAFETY: `device` belongs to a udev-backed `libinput::Libinput` context, and
+    // `input::Device::udev_device()` increments the underlying udev context refcount.
+    unsafe { device.udev_device() }.is_some_and(|udev_dev| {
+        udev_dev
+            .property_value("ID_INPUT_POINTINGSTICK")
+            .and_then(|v| v.to_str())
+            == Some("1")
+    })
+}
+
+/// Apply a resolved [`EffectiveDeviceConfig`] to a single `libinput::Device`.
+///
+/// Every capability is checked before invoking its setter so unsupported properties on a
+/// given device are skipped cleanly without aborting remaining settings.
+pub fn apply_device_settings(device: &mut libinput::Device, cfg: &EffectiveDeviceConfig) {
+    let has_tap = device.config_tap_finger_count() > 0;
+    if has_tap {
+        if let Some(tap) = cfg.tap
+            && let Err(err) = device.config_tap_set_enabled(tap)
+        {
+            warn!("failed to set tap={tap} on '{}': {err:?}", device.name());
+        }
+
+        let button_map = cfg
+            .tap_button_map
+            .map(to_li_tap_button_map)
+            .or_else(|| device.config_tap_default_button_map());
+        if let Some(map) = button_map
+            && let Err(err) = device.config_tap_set_button_map(map)
+        {
+            warn!(
+                "failed to set tap_button_map={map:?} on '{}': {err:?}",
+                device.name()
+            );
+        }
+
+        let drag = cfg
+            .drag
+            .unwrap_or_else(|| device.config_tap_default_drag_enabled());
+        if let Err(err) = device.config_tap_set_drag_enabled(drag) {
+            warn!("failed to set drag={drag} on '{}': {err:?}", device.name());
+        }
+
+        let drag_lock = match cfg.drag_lock {
+            Some(true) => libinput::DragLockState::EnabledTimeout,
+            Some(false) => libinput::DragLockState::Disabled,
+            None => device.config_tap_default_drag_lock_enabled(),
+        };
+        if let Err(err) = device.config_tap_set_drag_lock_enabled(drag_lock) {
+            warn!(
+                "failed to set drag_lock={drag_lock:?} on '{}': {err:?}",
+                device.name()
+            );
+        }
     }
 
-    if device.config_dwt_is_available()
-        && let Err(err) = device.config_dwt_set_enabled(cfg.dwt)
-    {
-        warn!(
-            "failed to set dwt={} on '{}': {err:?}",
-            cfg.dwt,
-            device.name()
-        );
+    if device.config_dwt_is_available() {
+        let dwt = cfg
+            .dwt
+            .unwrap_or_else(|| device.config_dwt_default_enabled());
+        if let Err(err) = device.config_dwt_set_enabled(dwt) {
+            warn!("failed to set dwt={dwt} on '{}': {err:?}", device.name());
+        }
     }
 
-    if device.config_scroll_has_natural_scroll()
-        && let Err(err) = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll)
+    if device.config_dwtp_is_available() {
+        let dwtp = cfg
+            .disable_while_trackpointing
+            .unwrap_or_else(|| device.config_dwtp_default_enabled());
+        if let Err(err) = device.config_dwtp_set_enabled(dwtp) {
+            warn!(
+                "failed to set disable_while_trackpointing={dwtp} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+
+    let click_method = cfg
+        .click_method
+        .map(to_li_click_method)
+        .or_else(|| device.config_click_default_method());
+    if let Some(method) = click_method
+        && device.config_click_methods().contains(&method)
+        && let Err(err) = device.config_click_set_method(method)
     {
         warn!(
-            "failed to set natural_scroll={} on '{}': {err:?}",
-            cfg.natural_scroll,
+            "failed to set click_method={method:?} on '{}': {err:?}",
             device.name()
         );
     }
 
     if device.config_accel_is_available() {
+        let profile = cfg
+            .accel_profile
+            .map(to_li_accel_profile)
+            .or_else(|| device.config_accel_default_profile());
+        if let Some(profile) = profile
+            && device.config_accel_profiles().contains(&profile)
+            && let Err(err) = device.config_accel_set_profile(profile)
+        {
+            warn!(
+                "failed to set accel_profile={profile:?} on '{}': {err:?}",
+                device.name()
+            );
+        }
+
         let speed = cfg.accel_speed.map_or_else(
             || device.config_accel_default_speed(),
             |s| s.clamp(-1.0, 1.0),
@@ -88,13 +214,96 @@ pub fn apply_touchpad_settings(device: &mut libinput::Device, cfg: &TouchpadConf
         }
     }
 
-    if device.config_middle_emulation_is_available()
-        && let Err(err) = device.config_middle_emulation_set_enabled(cfg.middle_emulation)
+    if device.config_scroll_has_natural_scroll() {
+        let natural = cfg
+            .natural_scroll
+            .unwrap_or_else(|| device.config_scroll_default_natural_scroll_enabled());
+        if let Err(err) = device.config_scroll_set_natural_scroll_enabled(natural) {
+            warn!(
+                "failed to set natural_scroll={natural} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+
+    if device.config_left_handed_is_available() {
+        let left_handed = cfg
+            .left_handed
+            .unwrap_or_else(|| device.config_left_handed_default());
+        if let Err(err) = device.config_left_handed_set(left_handed) {
+            warn!(
+                "failed to set left_handed={left_handed} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+
+    if device.config_middle_emulation_is_available() {
+        let middle = cfg
+            .middle_emulation
+            .unwrap_or_else(|| device.config_middle_emulation_default_enabled());
+        if let Err(err) = device.config_middle_emulation_set_enabled(middle) {
+            warn!(
+                "failed to set middle_emulation={middle} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+
+    let scroll_methods = device.config_scroll_methods();
+    let scroll_method = cfg
+        .scroll_method
+        .map(to_li_scroll_method)
+        .or_else(|| device.config_scroll_default_method());
+    if let Some(method) = scroll_method
+        && scroll_methods.contains(&method)
+        && let Err(err) = device.config_scroll_set_method(method)
     {
         warn!(
-            "failed to set middle_emulation={} on '{}': {err:?}",
-            cfg.middle_emulation,
+            "failed to set scroll_method={method:?} on '{}': {err:?}",
             device.name()
         );
+    }
+
+    if scroll_methods.contains(&libinput::ScrollMethod::OnButtonDown) {
+        let button = cfg
+            .scroll_button
+            .unwrap_or_else(|| device.config_scroll_default_button());
+        if let Err(err) = device.config_scroll_set_button(button) {
+            warn!(
+                "failed to set scroll_button={button} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+}
+
+const fn to_li_accel_profile(profile: AccelProfile) -> libinput::AccelProfile {
+    match profile {
+        AccelProfile::Flat => libinput::AccelProfile::Flat,
+        AccelProfile::Adaptive => libinput::AccelProfile::Adaptive,
+    }
+}
+
+const fn to_li_click_method(method: ClickMethod) -> libinput::ClickMethod {
+    match method {
+        ClickMethod::ButtonAreas => libinput::ClickMethod::ButtonAreas,
+        ClickMethod::ClickFinger => libinput::ClickMethod::Clickfinger,
+    }
+}
+
+const fn to_li_tap_button_map(map: TapButtonMap) -> libinput::TapButtonMap {
+    match map {
+        TapButtonMap::Lrm => libinput::TapButtonMap::LeftRightMiddle,
+        TapButtonMap::Lmr => libinput::TapButtonMap::LeftMiddleRight,
+    }
+}
+
+const fn to_li_scroll_method(method: ScrollMethod) -> libinput::ScrollMethod {
+    match method {
+        ScrollMethod::TwoFinger => libinput::ScrollMethod::TwoFinger,
+        ScrollMethod::Edge => libinput::ScrollMethod::Edge,
+        ScrollMethod::OnButtonDown => libinput::ScrollMethod::OnButtonDown,
+        ScrollMethod::NoScroll => libinput::ScrollMethod::NoScroll,
     }
 }

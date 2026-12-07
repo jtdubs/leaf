@@ -5,7 +5,7 @@ use leaf_core::{
     CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection, MonitorTarget, RotationAngle,
     SwapTarget,
 };
-use leaf_ipc::ShellAction;
+use leaf_ipc::{ShellAction, XkbLayoutTarget};
 
 use crate::schema::{KeyChord, Keybind};
 use crate::validate::LocatedSpan;
@@ -513,6 +513,41 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                 direction,
                 delta_px,
             }))
+        }
+        "switch-xkb-layout" => {
+            let pos = positional_entries(node, ctx);
+            if pos.len() != 1 {
+                ctx.error(
+                    "`switch-xkb-layout` expects a single target (\"next\", \"prev\", or a 0-based layout index)",
+                    "expected 1 argument",
+                    node.span(),
+                );
+                return None;
+            }
+            let entry = pos[0];
+            let target = if let Some(n) = entry.value().as_integer() {
+                u32::try_from(n).ok().map(XkbLayoutTarget::Index)
+            } else if let Some(s) = entry.value().as_string() {
+                match s {
+                    "next" => Some(XkbLayoutTarget::Next),
+                    "prev" => Some(XkbLayoutTarget::Prev),
+                    other => other.parse::<u32>().ok().map(XkbLayoutTarget::Index),
+                }
+            } else {
+                None
+            };
+            match target {
+                Some(target) => Some(ShellAction::SwitchXkbLayout { target }),
+                None => {
+                    ctx.error_with_help(
+                        "invalid switch-xkb-layout target",
+                        "invalid XKB layout target",
+                        entry.span(),
+                        "expected \"next\", \"prev\", or a non-negative 0-based layout index (e.g. 0, 1)",
+                    );
+                    None
+                }
+            }
         }
         other => {
             ctx.error(

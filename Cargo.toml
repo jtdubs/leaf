@@ -18,6 +18,7 @@ rust-version = "1.85"
 calloop = { version = "0.14", features = ["signals"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+input = { version = "0.10", default-features = false, features = ["libinput_1_21"] }
 kdl = "6"
 leaf-core = { path = "crates/leaf-core" }
 leaf-ipc = { path = "crates/leaf-ipc" }

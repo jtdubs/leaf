@@ -5,6 +5,7 @@ use std::fmt;
 
 use leaf_core::{AutomaticScheme, CoreConfig, Point, Size, WindowRule};
 use leaf_ipc::ShellAction;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -281,14 +282,127 @@ impl Default for KeyboardConfig {
     }
 }
 
+/// Pointer acceleration profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccelProfile {
+    Flat,
+    Adaptive,
+}
+
+impl AccelProfile {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "flat" => Some(Self::Flat),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+}
+
+/// Touchpad clickpad software button method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClickMethod {
+    ButtonAreas,
+    ClickFinger,
+}
+
+impl ClickMethod {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "button-areas" => Some(Self::ButtonAreas),
+            "clickfinger" => Some(Self::ClickFinger),
+            _ => None,
+        }
+    }
+}
+
+/// Touchpad tap-to-click finger-to-button mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TapButtonMap {
+    /// 1/2/3 finger tap -> left/right/middle.
+    Lrm,
+    /// 1/2/3 finger tap -> left/middle/right.
+    Lmr,
+}
+
+impl TapButtonMap {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lrm" => Some(Self::Lrm),
+            "lmr" => Some(Self::Lmr),
+            _ => None,
+        }
+    }
+}
+
+/// Pointer / touchpad scroll method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollMethod {
+    TwoFinger,
+    Edge,
+    OnButtonDown,
+    NoScroll,
+}
+
+impl ScrollMethod {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "two-finger" => Some(Self::TwoFinger),
+            "edge" => Some(Self::Edge),
+            "on-button-down" => Some(Self::OnButtonDown),
+            "no-scroll" => Some(Self::NoScroll),
+            _ => None,
+        }
+    }
+}
+
+/// Classification of a `libinput` pointing device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputDeviceType {
+    Touchpad,
+    Pointer,
+    Trackpoint,
+}
+
+impl InputDeviceType {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "touchpad" => Some(Self::Touchpad),
+            "pointer" => Some(Self::Pointer),
+            "trackpoint" => Some(Self::Trackpoint),
+            _ => None,
+        }
+    }
+}
+
 /// Touchpad input settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TouchpadConfig {
     pub tap: bool,
     pub dwt: bool,
-    pub natural_scroll: bool,
+    pub disable_while_trackpointing: Option<bool>,
+    pub tap_button_map: Option<TapButtonMap>,
+    pub drag: Option<bool>,
+    pub drag_lock: Option<bool>,
+    pub click_method: Option<ClickMethod>,
+    pub accel_profile: Option<AccelProfile>,
     pub accel_speed: Option<f64>,
+    pub natural_scroll: bool,
+    pub left_handed: bool,
     pub middle_emulation: bool,
+    pub scroll_method: Option<ScrollMethod>,
+    pub scroll_button: Option<u32>,
+    pub scroll_factor: Option<f64>,
 }
 
 impl Default for TouchpadConfig {
@@ -296,9 +410,134 @@ impl Default for TouchpadConfig {
         Self {
             tap: true,
             dwt: false,
-            natural_scroll: false,
+            disable_while_trackpointing: None,
+            tap_button_map: None,
+            drag: None,
+            drag_lock: None,
+            click_method: None,
+            accel_profile: None,
             accel_speed: None,
+            natural_scroll: false,
+            left_handed: false,
             middle_emulation: false,
+            scroll_method: None,
+            scroll_button: None,
+            scroll_factor: None,
+        }
+    }
+}
+
+/// Mouse / pointer / trackpoint input settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PointerConfig {
+    pub accel_profile: Option<AccelProfile>,
+    pub accel_speed: Option<f64>,
+    pub natural_scroll: bool,
+    pub left_handed: bool,
+    pub middle_emulation: bool,
+    pub scroll_method: Option<ScrollMethod>,
+    pub scroll_button: Option<u32>,
+    pub scroll_factor: Option<f64>,
+}
+
+/// Matching criteria for a per-device `libinput` override rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInputMatcher {
+    /// Regular expression matched against the `libinput` device name.
+    pub name: Option<String>,
+    /// Optional device classification filter (`touchpad`, `pointer`, or `trackpoint`).
+    pub device_type: Option<InputDeviceType>,
+}
+
+/// Optional per-device property overrides layered above type-level defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInputOverrides {
+    pub tap: Option<bool>,
+    pub dwt: Option<bool>,
+    pub disable_while_trackpointing: Option<bool>,
+    pub tap_button_map: Option<TapButtonMap>,
+    pub drag: Option<bool>,
+    pub drag_lock: Option<bool>,
+    pub click_method: Option<ClickMethod>,
+    pub accel_profile: Option<AccelProfile>,
+    pub accel_speed: Option<f64>,
+    pub natural_scroll: Option<bool>,
+    pub left_handed: Option<bool>,
+    pub middle_emulation: Option<bool>,
+    pub scroll_method: Option<ScrollMethod>,
+    pub scroll_button: Option<u32>,
+    pub scroll_factor: Option<f64>,
+}
+
+/// Per-device `libinput` override rule (`input { device { match ...; ... } }`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInputRule {
+    pub matcher: DeviceInputMatcher,
+    pub overrides: DeviceInputOverrides,
+}
+
+impl DeviceInputRule {
+    /// Returns `true` when this rule matches a device with `name` and `device_type`.
+    #[must_use]
+    pub fn matches(&self, name: &str, device_type: InputDeviceType) -> bool {
+        if let Some(expected_type) = self.matcher.device_type
+            && expected_type != device_type
+        {
+            return false;
+        }
+        if let Some(pattern) = &self.matcher.name {
+            match Regex::new(pattern) {
+                Ok(re) => {
+                    if !re.is_match(name) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Fully resolved effective `libinput` configuration for a single device after applying
+/// precedence: `device` rule overrides > type-level (`touchpad`/`trackpoint`/`pointer`) > defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveDeviceConfig {
+    pub tap: Option<bool>,
+    pub dwt: Option<bool>,
+    pub disable_while_trackpointing: Option<bool>,
+    pub tap_button_map: Option<TapButtonMap>,
+    pub drag: Option<bool>,
+    pub drag_lock: Option<bool>,
+    pub click_method: Option<ClickMethod>,
+    pub accel_profile: Option<AccelProfile>,
+    pub accel_speed: Option<f64>,
+    pub natural_scroll: Option<bool>,
+    pub left_handed: Option<bool>,
+    pub middle_emulation: Option<bool>,
+    pub scroll_method: Option<ScrollMethod>,
+    pub scroll_button: Option<u32>,
+    pub scroll_factor: f64,
+}
+
+impl Default for EffectiveDeviceConfig {
+    fn default() -> Self {
+        Self {
+            tap: None,
+            dwt: None,
+            disable_while_trackpointing: None,
+            tap_button_map: None,
+            drag: None,
+            drag_lock: None,
+            click_method: None,
+            accel_profile: None,
+            accel_speed: None,
+            natural_scroll: None,
+            left_handed: None,
+            middle_emulation: None,
+            scroll_method: None,
+            scroll_button: None,
+            scroll_factor: 1.0,
         }
     }
 }
@@ -308,6 +547,111 @@ impl Default for TouchpadConfig {
 pub struct InputConfig {
     pub keyboard: KeyboardConfig,
     pub touchpad: TouchpadConfig,
+    pub pointer: PointerConfig,
+    pub trackpoint: PointerConfig,
+    pub devices: Vec<DeviceInputRule>,
+}
+
+impl InputConfig {
+    /// Resolve the effective `libinput` settings for a device identified by `name` and
+    /// `device_type`, applying matching `device` rules in declaration order on top of the
+    /// type-level (`touchpad` / `trackpoint` / `pointer`) configuration.
+    #[must_use]
+    pub fn resolve_device(
+        &self,
+        name: &str,
+        device_type: InputDeviceType,
+    ) -> EffectiveDeviceConfig {
+        let mut effective = match device_type {
+            InputDeviceType::Touchpad => EffectiveDeviceConfig {
+                tap: Some(self.touchpad.tap),
+                dwt: Some(self.touchpad.dwt),
+                disable_while_trackpointing: self.touchpad.disable_while_trackpointing,
+                tap_button_map: self.touchpad.tap_button_map,
+                drag: self.touchpad.drag,
+                drag_lock: self.touchpad.drag_lock,
+                click_method: self.touchpad.click_method,
+                accel_profile: self.touchpad.accel_profile,
+                accel_speed: self.touchpad.accel_speed,
+                natural_scroll: Some(self.touchpad.natural_scroll),
+                left_handed: Some(self.touchpad.left_handed),
+                middle_emulation: Some(self.touchpad.middle_emulation),
+                scroll_method: self.touchpad.scroll_method,
+                scroll_button: self.touchpad.scroll_button,
+                scroll_factor: self.touchpad.scroll_factor.unwrap_or(1.0),
+            },
+            InputDeviceType::Pointer => effective_from_pointer(&self.pointer),
+            InputDeviceType::Trackpoint => effective_from_pointer(&self.trackpoint),
+        };
+
+        for rule in &self.devices {
+            if !rule.matches(name, device_type) {
+                continue;
+            }
+            let o = &rule.overrides;
+            if let Some(v) = o.tap {
+                effective.tap = Some(v);
+            }
+            if let Some(v) = o.dwt {
+                effective.dwt = Some(v);
+            }
+            if let Some(v) = o.disable_while_trackpointing {
+                effective.disable_while_trackpointing = Some(v);
+            }
+            if let Some(v) = o.tap_button_map {
+                effective.tap_button_map = Some(v);
+            }
+            if let Some(v) = o.drag {
+                effective.drag = Some(v);
+            }
+            if let Some(v) = o.drag_lock {
+                effective.drag_lock = Some(v);
+            }
+            if let Some(v) = o.click_method {
+                effective.click_method = Some(v);
+            }
+            if let Some(v) = o.accel_profile {
+                effective.accel_profile = Some(v);
+            }
+            if let Some(v) = o.accel_speed {
+                effective.accel_speed = Some(v);
+            }
+            if let Some(v) = o.natural_scroll {
+                effective.natural_scroll = Some(v);
+            }
+            if let Some(v) = o.left_handed {
+                effective.left_handed = Some(v);
+            }
+            if let Some(v) = o.middle_emulation {
+                effective.middle_emulation = Some(v);
+            }
+            if let Some(v) = o.scroll_method {
+                effective.scroll_method = Some(v);
+            }
+            if let Some(v) = o.scroll_button {
+                effective.scroll_button = Some(v);
+            }
+            if let Some(v) = o.scroll_factor {
+                effective.scroll_factor = v;
+            }
+        }
+
+        effective
+    }
+}
+
+fn effective_from_pointer(ptr: &PointerConfig) -> EffectiveDeviceConfig {
+    EffectiveDeviceConfig {
+        accel_profile: ptr.accel_profile,
+        accel_speed: ptr.accel_speed,
+        natural_scroll: Some(ptr.natural_scroll),
+        left_handed: Some(ptr.left_handed),
+        middle_emulation: Some(ptr.middle_emulation),
+        scroll_method: ptr.scroll_method,
+        scroll_button: ptr.scroll_button,
+        scroll_factor: ptr.scroll_factor.unwrap_or(1.0),
+        ..EffectiveDeviceConfig::default()
+    }
 }
 
 /// Output display mode (`WxH` or `WxH@Hz`).

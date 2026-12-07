@@ -3,14 +3,15 @@
 use std::path::Path;
 
 use leaf_config::{
-    Color, Config, ConfigError, KeyChord, Keybind, ModeConfig, Modifier, OutputTransform, VrrMode,
-    load_from_path, parse_and_validate, validate_config_standalone,
+    AccelProfile, ClickMethod, Color, Config, ConfigError, InputDeviceType, KeyChord, Keybind,
+    ModeConfig, Modifier, OutputTransform, ScrollMethod, TapButtonMap, VrrMode, load_from_path,
+    parse_and_validate, validate_config_standalone,
 };
 use leaf_core::{
     AutomaticScheme, CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection,
     MonitorTarget, Point, RotationAngle, Size, SwapTarget, WindowType,
 };
-use leaf_ipc::ShellAction;
+use leaf_ipc::{ShellAction, XkbLayoutTarget};
 
 fn expect_validation_errors(kdl: &str) -> Vec<String> {
     match parse_and_validate("test.kdl", kdl) {
@@ -987,5 +988,231 @@ fn include_rejects_malformed_directive_syntax() {
     assert!(
         msgs.iter()
             .any(|m| m.contains("`include` does not accept a child block"))
+    );
+}
+
+#[test]
+fn parses_expanded_libinput_sections_device_rules_and_switch_xkb_layout() {
+    let kdl = r#"
+        input {
+            keyboard {
+                xkb-layout "us,de,fr"
+            }
+            touchpad {
+                tap #true
+                dwt #true
+                disable-while-trackpointing #true
+                tap-button-map "lmr"
+                drag #true
+                drag-lock #true
+                click-method "clickfinger"
+                accel-profile "adaptive"
+                accel-speed 0.25
+                natural-scroll #true
+                left-handed #true
+                middle-emulation #true
+                scroll-method "two-finger"
+                scroll-button 274
+                scroll-factor 0.75
+            }
+            pointer {
+                accel-profile "flat"
+                accel-speed -0.2
+                natural-scroll #false
+                left-handed #false
+                middle-emulation #true
+                scroll-method "on-button-down"
+                scroll-button 274
+                scroll-factor 1.5
+            }
+            trackpoint {
+                accel-profile "adaptive"
+                accel-speed 0.4
+                natural-scroll #false
+                left-handed #false
+                middle-emulation #false
+                scroll-method "on-button-down"
+                scroll-button 274
+                scroll-factor 1.25
+            }
+            device {
+                match name="Logitech.*G Pro" type="pointer"
+                accel-profile "flat"
+                accel-speed 0.0
+                scroll-factor 2.0
+            }
+            device {
+                match name="SYNA.*" type="touchpad"
+                click-method "button-areas"
+                tap #false
+                scroll-factor 0.5
+            }
+        }
+
+        binds {
+            Mod4+Space { switch-xkb-layout "next" }
+            Mod4+Shift+Space { switch-xkb-layout "prev" }
+            Mod4+1 { switch-xkb-layout 0 }
+            Mod4+2 { switch-xkb-layout "1" }
+        }
+    "#;
+
+    let cfg = parse_and_validate("libinput-xkb.kdl", kdl).expect("valid config");
+
+    // Touchpad fields
+    let tp = &cfg.input.touchpad;
+    assert!(tp.tap);
+    assert!(tp.dwt);
+    assert_eq!(tp.disable_while_trackpointing, Some(true));
+    assert_eq!(tp.tap_button_map, Some(TapButtonMap::Lmr));
+    assert_eq!(tp.drag, Some(true));
+    assert_eq!(tp.drag_lock, Some(true));
+    assert_eq!(tp.click_method, Some(ClickMethod::ClickFinger));
+    assert_eq!(tp.accel_profile, Some(AccelProfile::Adaptive));
+    assert_eq!(tp.accel_speed, Some(0.25));
+    assert!(tp.natural_scroll);
+    assert!(tp.left_handed);
+    assert!(tp.middle_emulation);
+    assert_eq!(tp.scroll_method, Some(ScrollMethod::TwoFinger));
+    assert_eq!(tp.scroll_button, Some(274));
+    assert_eq!(tp.scroll_factor, Some(0.75));
+
+    // Pointer & trackpoint fields
+    assert_eq!(cfg.input.pointer.accel_profile, Some(AccelProfile::Flat));
+    assert_eq!(cfg.input.pointer.accel_speed, Some(-0.2));
+    assert_eq!(cfg.input.pointer.scroll_factor, Some(1.5));
+    assert_eq!(
+        cfg.input.trackpoint.accel_profile,
+        Some(AccelProfile::Adaptive)
+    );
+    assert_eq!(cfg.input.trackpoint.accel_speed, Some(0.4));
+    assert_eq!(cfg.input.trackpoint.scroll_factor, Some(1.25));
+
+    // Precedence: matching device rule overrides type-level settings without leaking.
+    let gpro = cfg
+        .input
+        .resolve_device("Logitech G Pro Wireless", InputDeviceType::Pointer);
+    assert_eq!(gpro.accel_profile, Some(AccelProfile::Flat));
+    assert_eq!(gpro.accel_speed, Some(0.0));
+    assert_eq!(gpro.scroll_factor, 2.0);
+    assert_eq!(gpro.middle_emulation, Some(true)); // inherited from `pointer`
+
+    let other_mouse = cfg
+        .input
+        .resolve_device("Generic USB Optical Mouse", InputDeviceType::Pointer);
+    assert_eq!(other_mouse.accel_speed, Some(-0.2));
+    assert_eq!(other_mouse.scroll_factor, 1.5);
+
+    let syna_tp = cfg
+        .input
+        .resolve_device("SYNA32B7:00 Touchpad", InputDeviceType::Touchpad);
+    assert_eq!(syna_tp.tap, Some(false));
+    assert_eq!(syna_tp.click_method, Some(ClickMethod::ButtonAreas));
+    assert_eq!(syna_tp.scroll_factor, 0.5);
+    assert_eq!(syna_tp.disable_while_trackpointing, Some(true)); // inherited from `touchpad`
+
+    // Same name as touchpad rule, but classified as pointer -> must NOT match touchpad-typed rule.
+    let syna_ptr = cfg
+        .input
+        .resolve_device("SYNA32B7:00 Mouse", InputDeviceType::Pointer);
+    assert_eq!(syna_ptr.tap, None);
+    assert_eq!(syna_ptr.scroll_factor, 1.5);
+
+    // Trackpoint inherits trackpoint block, unaffected by pointer/touchpad rules.
+    let tp_stick = cfg
+        .input
+        .resolve_device("TPPS/2 Elan TrackPoint", InputDeviceType::Trackpoint);
+    assert_eq!(tp_stick.accel_speed, Some(0.4));
+    assert_eq!(tp_stick.scroll_factor, 1.25);
+
+    // `switch-xkb-layout` binds
+    let binds = &cfg.default_mode().unwrap().binds;
+    assert_eq!(
+        binds[0].action,
+        ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Next
+        }
+    );
+    assert_eq!(
+        binds[1].action,
+        ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Prev
+        }
+    );
+    assert_eq!(
+        binds[2].action,
+        ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Index(0)
+        }
+    );
+    assert_eq!(
+        binds[3].action,
+        ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Index(1)
+        }
+    );
+}
+
+#[test]
+fn rejects_invalid_libinput_and_switch_xkb_layout_values() {
+    let msgs = expect_validation_errors(
+        r#"
+        input {
+            touchpad {
+                accel-profile "turbo"
+                click-method "magic"
+                tap-button-map "rlm"
+                scroll-method "diagonal"
+                scroll-button -5
+                accel-speed 1.5
+                scroll-factor 0.0
+            }
+            pointer {
+                accel-speed -2.0
+                scroll-factor -1.0
+            }
+            trackpoint {
+                accel-speed 2.5
+                scroll-factor -0.1
+            }
+            device {
+                match name="[unclosed" type="joystick"
+                accel-speed -1.2
+                scroll-factor 0.0
+            }
+        }
+        binds {
+            Mod4+a { switch-xkb-layout "bogus" }
+            Mod4+b { switch-xkb-layout -1 }
+            Mod4+c { switch-xkb-layout }
+        }
+        "#,
+    );
+
+    assert!(msgs.iter().any(|m| m.contains("unknown accel-profile")));
+    assert!(msgs.iter().any(|m| m.contains("unknown click-method")));
+    assert!(msgs.iter().any(|m| m.contains("unknown tap-button-map")));
+    assert!(msgs.iter().any(|m| m.contains("unknown scroll-method")));
+    assert!(msgs.iter().any(|m| m.contains("scroll-button")));
+    assert!(msgs.iter().any(|m| m.contains("touchpad accel-speed")));
+    assert!(msgs.iter().any(|m| m.contains("touchpad scroll-factor")));
+    assert!(msgs.iter().any(|m| m.contains("pointer accel-speed")));
+    assert!(msgs.iter().any(|m| m.contains("pointer scroll-factor")));
+    assert!(msgs.iter().any(|m| m.contains("trackpoint accel-speed")));
+    assert!(msgs.iter().any(|m| m.contains("trackpoint scroll-factor")));
+    assert!(msgs.iter().any(|m| m.contains("unknown input device type")));
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("invalid regex in input.device"))
+    );
+    assert!(msgs.iter().any(|m| m.contains("device accel-speed")));
+    assert!(msgs.iter().any(|m| m.contains("device scroll-factor")));
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("invalid switch-xkb-layout target"))
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`switch-xkb-layout` expects a single target"))
     );
 }

@@ -154,6 +154,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let req = cli::request_from_monitor(args.command);
             execute_action_request(cli.socket.as_deref(), &req)
         }
+        Command::Input(args) => {
+            let req = cli::request_from_input(args.command).map_err(AppError::Message)?;
+            execute_action_request(cli.socket.as_deref(), &req)
+        }
         Command::Reload => execute_action_request(
             cli.socket.as_deref(),
             &Request::Action(ShellAction::ReloadConfig),

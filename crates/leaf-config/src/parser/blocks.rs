@@ -5,11 +5,12 @@ use kdl::KdlNode;
 use leaf_core::{AutomaticScheme, Point, RuleAction, RuleMatcher, WindowRule};
 
 use crate::schema::{
-    CursorConfig, GeneralConfig, InputConfig, Keybind, KeyboardConfig, Modifier, OutputConfig,
-    OutputMode, OutputTransform, SwitchConfig, ThemeConfig, TouchpadConfig, VrrMode,
-    WorkspaceConfig,
+    AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
+    DeviceInputRule, GeneralConfig, InputConfig, InputDeviceType, Keybind, KeyboardConfig,
+    Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig, ScrollMethod, SwitchConfig,
+    TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig,
 };
-use crate::validate::{LocatedSpan, OutputSpans, WindowRuleSpans};
+use crate::validate::{DeviceInputSpans, LocatedSpan, OutputSpans, WindowRuleSpans};
 
 use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
@@ -214,6 +215,13 @@ pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut Par
         match child.name().value() {
             "keyboard" => parse_keyboard(child, &mut input.keyboard, ctx),
             "touchpad" => parse_touchpad(child, &mut input.touchpad, ctx),
+            "pointer" => parse_pointer(child, "pointer", &mut input.pointer, false, ctx),
+            "trackpoint" => parse_pointer(child, "trackpoint", &mut input.trackpoint, true, ctx),
+            "device" => {
+                let (rule, spans) = parse_device_input(child, ctx);
+                input.devices.push(rule);
+                ctx.spans.input_devices.push(spans);
+            }
             other => {
                 ctx.error(
                     format!("unknown section '{other}' in `input` block"),
@@ -279,6 +287,86 @@ fn parse_keyboard(node: &KdlNode, kb: &mut KeyboardConfig, ctx: &mut ParseCtx) {
     }
 }
 
+fn parse_accel_profile(node: &KdlNode, ctx: &mut ParseCtx) -> Option<AccelProfile> {
+    let (s, span) = expect_single_str(node, ctx)?;
+    match AccelProfile::parse(s) {
+        Some(p) => Some(p),
+        None => {
+            ctx.error_with_help(
+                format!("unknown accel-profile '{s}'"),
+                "invalid accel-profile",
+                span,
+                "expected \"flat\" or \"adaptive\"",
+            );
+            None
+        }
+    }
+}
+
+fn parse_click_method(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ClickMethod> {
+    let (s, span) = expect_single_str(node, ctx)?;
+    match ClickMethod::parse(s) {
+        Some(m) => Some(m),
+        None => {
+            ctx.error_with_help(
+                format!("unknown click-method '{s}'"),
+                "invalid click-method",
+                span,
+                "expected \"button-areas\" or \"clickfinger\"",
+            );
+            None
+        }
+    }
+}
+
+fn parse_tap_button_map(node: &KdlNode, ctx: &mut ParseCtx) -> Option<TapButtonMap> {
+    let (s, span) = expect_single_str(node, ctx)?;
+    match TapButtonMap::parse(s) {
+        Some(m) => Some(m),
+        None => {
+            ctx.error_with_help(
+                format!("unknown tap-button-map '{s}'"),
+                "invalid tap-button-map",
+                span,
+                "expected \"lrm\" or \"lmr\"",
+            );
+            None
+        }
+    }
+}
+
+fn parse_scroll_method(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ScrollMethod> {
+    let (s, span) = expect_single_str(node, ctx)?;
+    match ScrollMethod::parse(s) {
+        Some(m) => Some(m),
+        None => {
+            ctx.error_with_help(
+                format!("unknown scroll-method '{s}'"),
+                "invalid scroll-method",
+                span,
+                "expected \"two-finger\", \"edge\", \"on-button-down\", or \"no-scroll\"",
+            );
+            None
+        }
+    }
+}
+
+fn parse_scroll_button(node: &KdlNode, ctx: &mut ParseCtx) -> Option<u32> {
+    let (v, span) = expect_single_i32(node, ctx)?;
+    match u32::try_from(v) {
+        Ok(btn) => Some(btn),
+        Err(_) => {
+            ctx.error_with_help(
+                format!("scroll-button must be a non-negative evdev button code (got {v})"),
+                "expected non-negative integer",
+                span,
+                "set a non-negative Linux evdev button code such as 274 (BTN_MIDDLE)",
+            );
+            None
+        }
+    }
+}
+
 fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
     let Some(children) = expect_children(node, "touchpad", ctx) else {
         return;
@@ -295,9 +383,34 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
                     tp.dwt = v;
                 }
             }
-            "natural-scroll" => {
+            "disable-while-trackpointing" => {
                 if let Some(v) = expect_single_bool(child, ctx) {
-                    tp.natural_scroll = v;
+                    tp.disable_while_trackpointing = Some(v);
+                }
+            }
+            "tap-button-map" => {
+                if let Some(m) = parse_tap_button_map(child, ctx) {
+                    tp.tap_button_map = Some(m);
+                }
+            }
+            "drag" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.drag = Some(v);
+                }
+            }
+            "drag-lock" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.drag_lock = Some(v);
+                }
+            }
+            "click-method" => {
+                if let Some(m) = parse_click_method(child, ctx) {
+                    tp.click_method = Some(m);
+                }
+            }
+            "accel-profile" => {
+                if let Some(p) = parse_accel_profile(child, ctx) {
+                    tp.accel_profile = Some(p);
                 }
             }
             "accel-speed" => {
@@ -306,9 +419,35 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
                     ctx.spans.accel_speed = Some(ctx.loc(span));
                 }
             }
+            "natural-scroll" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.natural_scroll = v;
+                }
+            }
+            "left-handed" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.left_handed = v;
+                }
+            }
             "middle-emulation" => {
                 if let Some(v) = expect_single_bool(child, ctx) {
                     tp.middle_emulation = v;
+                }
+            }
+            "scroll-method" => {
+                if let Some(m) = parse_scroll_method(child, ctx) {
+                    tp.scroll_method = Some(m);
+                }
+            }
+            "scroll-button" => {
+                if let Some(btn) = parse_scroll_button(child, ctx) {
+                    tp.scroll_button = Some(btn);
+                }
+            }
+            "scroll-factor" => {
+                if let Some((v, span)) = expect_single_f64(child, ctx) {
+                    tp.scroll_factor = Some(v);
+                    ctx.spans.touchpad_scroll_factor = Some(ctx.loc(span));
                 }
             }
             other => {
@@ -320,6 +459,215 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
             }
         }
     }
+}
+
+fn parse_pointer(
+    node: &KdlNode,
+    section: &str,
+    ptr: &mut PointerConfig,
+    is_trackpoint: bool,
+    ctx: &mut ParseCtx,
+) {
+    let Some(children) = expect_children(node, section, ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "accel-profile" => {
+                if let Some(p) = parse_accel_profile(child, ctx) {
+                    ptr.accel_profile = Some(p);
+                }
+            }
+            "accel-speed" => {
+                if let Some((v, span)) = expect_single_f64(child, ctx) {
+                    ptr.accel_speed = Some(v);
+                    let loc = Some(ctx.loc(span));
+                    if is_trackpoint {
+                        ctx.spans.trackpoint_accel_speed = loc;
+                    } else {
+                        ctx.spans.pointer_accel_speed = loc;
+                    }
+                }
+            }
+            "natural-scroll" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    ptr.natural_scroll = v;
+                }
+            }
+            "left-handed" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    ptr.left_handed = v;
+                }
+            }
+            "middle-emulation" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    ptr.middle_emulation = v;
+                }
+            }
+            "scroll-method" => {
+                if let Some(m) = parse_scroll_method(child, ctx) {
+                    ptr.scroll_method = Some(m);
+                }
+            }
+            "scroll-button" => {
+                if let Some(btn) = parse_scroll_button(child, ctx) {
+                    ptr.scroll_button = Some(btn);
+                }
+            }
+            "scroll-factor" => {
+                if let Some((v, span)) = expect_single_f64(child, ctx) {
+                    ptr.scroll_factor = Some(v);
+                    let loc = Some(ctx.loc(span));
+                    if is_trackpoint {
+                        ctx.spans.trackpoint_scroll_factor = loc;
+                    } else {
+                        ctx.spans.pointer_scroll_factor = loc;
+                    }
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `input.{section}` block"),
+                    "unknown pointer option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, DeviceInputSpans) {
+    let mut matcher = DeviceInputMatcher::default();
+    let mut overrides = DeviceInputOverrides::default();
+    let mut spans = DeviceInputSpans::new(ctx.loc(node.span()));
+
+    if let Some(children) = expect_children(node, "device", ctx) {
+        for child in children.nodes() {
+            match child.name().value() {
+                "match" => {
+                    for entry in child.entries() {
+                        match entry.name().map(|n| n.value()) {
+                            Some("name") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.name = Some(s.to_string());
+                                    spans.name = Some(ctx.loc(entry.span()));
+                                }
+                            }
+                            Some("type") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    match InputDeviceType::parse(s) {
+                                        Some(t) => matcher.device_type = Some(t),
+                                        None => ctx.error_with_help(
+                                            format!("unknown input device type '{s}'"),
+                                            "invalid device type",
+                                            entry.span(),
+                                            "expected \"touchpad\", \"pointer\", or \"trackpoint\"",
+                                        ),
+                                    }
+                                }
+                            }
+                            Some(other) => ctx.error(
+                                format!("unknown match criterion '{other}' in `input.device`"),
+                                "unknown match property",
+                                entry.span(),
+                            ),
+                            None => ctx.error(
+                                "`match` expects named properties (`name=\"...\"` and/or `type=\"...\"`)",
+                                "unexpected positional argument",
+                                entry.span(),
+                            ),
+                        }
+                    }
+                }
+                "tap" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.tap = Some(v);
+                    }
+                }
+                "dwt" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.dwt = Some(v);
+                    }
+                }
+                "disable-while-trackpointing" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.disable_while_trackpointing = Some(v);
+                    }
+                }
+                "tap-button-map" => {
+                    if let Some(m) = parse_tap_button_map(child, ctx) {
+                        overrides.tap_button_map = Some(m);
+                    }
+                }
+                "drag" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.drag = Some(v);
+                    }
+                }
+                "drag-lock" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.drag_lock = Some(v);
+                    }
+                }
+                "click-method" => {
+                    if let Some(m) = parse_click_method(child, ctx) {
+                        overrides.click_method = Some(m);
+                    }
+                }
+                "accel-profile" => {
+                    if let Some(p) = parse_accel_profile(child, ctx) {
+                        overrides.accel_profile = Some(p);
+                    }
+                }
+                "accel-speed" => {
+                    if let Some((v, span)) = expect_single_f64(child, ctx) {
+                        overrides.accel_speed = Some(v);
+                        spans.accel_speed = Some(ctx.loc(span));
+                    }
+                }
+                "natural-scroll" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.natural_scroll = Some(v);
+                    }
+                }
+                "left-handed" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.left_handed = Some(v);
+                    }
+                }
+                "middle-emulation" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.middle_emulation = Some(v);
+                    }
+                }
+                "scroll-method" => {
+                    if let Some(m) = parse_scroll_method(child, ctx) {
+                        overrides.scroll_method = Some(m);
+                    }
+                }
+                "scroll-button" => {
+                    if let Some(btn) = parse_scroll_button(child, ctx) {
+                        overrides.scroll_button = Some(btn);
+                    }
+                }
+                "scroll-factor" => {
+                    if let Some((v, span)) = expect_single_f64(child, ctx) {
+                        overrides.scroll_factor = Some(v);
+                        spans.scroll_factor = Some(ctx.loc(span));
+                    }
+                }
+                other => {
+                    ctx.error(
+                        format!("unknown option '{other}' in `input.device` block"),
+                        "unknown device option",
+                        child.span(),
+                    );
+                }
+            }
+        }
+    }
+
+    (DeviceInputRule { matcher, overrides }, spans)
 }
 
 pub(super) fn parse_output(

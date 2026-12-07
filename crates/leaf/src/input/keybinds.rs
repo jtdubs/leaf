@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
-use leaf_ipc::ShellAction;
+use leaf_ipc::{InputsSnapshot, KeyboardInputSnapshot, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::keyboard::{
-    FilterResult, KeyboardHandle, Keycode, Keysym, ModifiersState, XkbConfig, keysyms, xkb,
+    FilterResult, KeyboardHandle, Keycode, Keysym, Layout, ModifiersState, XkbConfig, keysyms, xkb,
 };
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
@@ -232,6 +232,67 @@ pub fn apply_numlock_state(keyboard: &KeyboardHandle<LeafState>, numlock: bool) 
     if mods.num_lock != numlock {
         mods.num_lock = numlock;
         keyboard.set_modifier_state(mods);
+    }
+}
+
+/// Switch the active XKB keyboard layout (`next`, `prev`, or explicit 0-based layout index)
+/// and broadcast the updated modifier/group state to the focused Wayland client.
+pub fn switch_xkb_layout(state: &mut LeafState, target: XkbLayoutTarget) -> Result<(), String> {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return Err("no seat keyboard available".to_string());
+    };
+    keyboard.with_xkb_state(state, |mut xkb_ctx| {
+        let num_layouts = {
+            let xkb = xkb_ctx.xkb().lock().unwrap();
+            xkb.layouts().count() as u32
+        };
+        if num_layouts == 0 {
+            return Err("keyboard keymap has no configured layouts".to_string());
+        }
+        match target {
+            XkbLayoutTarget::Next => {
+                xkb_ctx.cycle_next_layout();
+                Ok(())
+            }
+            XkbLayoutTarget::Prev => {
+                xkb_ctx.cycle_prev_layout();
+                Ok(())
+            }
+            XkbLayoutTarget::Index(idx) => {
+                if idx >= num_layouts {
+                    return Err(format!(
+                        "XKB layout index {idx} out of range (configured layouts: {num_layouts})"
+                    ));
+                }
+                xkb_ctx.set_layout(Layout(idx));
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Build a shell-populated [`InputsSnapshot`] reporting the active XKB keyboard layout.
+#[must_use]
+pub fn snapshot_inputs(state: &mut LeafState) -> InputsSnapshot {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return InputsSnapshot::default();
+    };
+    let keyboard_snap = keyboard.with_xkb_state(state, |xkb_ctx| {
+        let xkb = xkb_ctx.xkb().lock().unwrap();
+        let active = xkb.active_layout();
+        let layouts: Vec<String> = xkb
+            .layouts()
+            .map(|layout| xkb.layout_name(layout).to_string())
+            .collect();
+        let active_layout_name = layouts.get(active.0 as usize).cloned().unwrap_or_default();
+        KeyboardInputSnapshot {
+            active_layout_index: active.0,
+            active_layout_name,
+            layouts,
+        }
+    });
+    InputsSnapshot {
+        keyboard: keyboard_snap,
     }
 }
 

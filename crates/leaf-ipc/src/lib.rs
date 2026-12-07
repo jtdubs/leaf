@@ -6,17 +6,17 @@ pub mod action;
 pub mod protocol;
 pub mod snapshot;
 
-pub use action::ShellAction;
+pub use action::{ShellAction, XkbLayoutTarget};
 pub use leaf_core;
 pub use protocol::{
     EventKind, IpcEvent, ProtocolError, Query, Request, Response, ResponseData, decode_line,
     encode_line, execute_query,
 };
 pub use snapshot::{
-    FocusedSnapshot, MonitorSnapshot, PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot,
-    TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, WindowSnapshot, WorkspaceSnapshot,
-    snapshot_focused, snapshot_monitors, snapshot_rules, snapshot_tree, snapshot_windows,
-    snapshot_workspaces,
+    FocusedSnapshot, InputsSnapshot, KeyboardInputSnapshot, MonitorSnapshot, PreselectSnapshot,
+    RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot,
+    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules,
+    snapshot_tree, snapshot_windows, snapshot_workspaces,
 };
 
 #[cfg(test)]
@@ -167,6 +167,15 @@ mod tests {
             },
             ShellAction::OutputDisable {
                 name: "eDP-1".to_string(),
+            },
+            ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Next,
+            },
+            ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Prev,
+            },
+            ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Index(2),
             },
         ];
 

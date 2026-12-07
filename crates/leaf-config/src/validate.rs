@@ -174,6 +174,12 @@ pub struct SpanTable {
     pub repeat_delay: Option<LocatedSpan>,
     pub repeat_rate: Option<LocatedSpan>,
     pub accel_speed: Option<LocatedSpan>,
+    pub touchpad_scroll_factor: Option<LocatedSpan>,
+    pub pointer_accel_speed: Option<LocatedSpan>,
+    pub pointer_scroll_factor: Option<LocatedSpan>,
+    pub trackpoint_accel_speed: Option<LocatedSpan>,
+    pub trackpoint_scroll_factor: Option<LocatedSpan>,
+    pub input_devices: Vec<DeviceInputSpans>,
     pub outputs: Vec<OutputSpans>,
     pub workspaces: Vec<LocatedSpan>,
     pub spawn_at_startup: Vec<LocatedSpan>,
@@ -183,6 +189,26 @@ pub struct SpanTable {
     pub preselect_ratios: Vec<(f32, LocatedSpan)>,
     pub spawns: Vec<(Vec<String>, LocatedSpan)>,
     pub non_empty_action_args: Vec<(&'static str, String, LocatedSpan)>,
+}
+
+#[derive(Debug)]
+pub struct DeviceInputSpans {
+    pub node: LocatedSpan,
+    pub name: Option<LocatedSpan>,
+    pub accel_speed: Option<LocatedSpan>,
+    pub scroll_factor: Option<LocatedSpan>,
+}
+
+impl DeviceInputSpans {
+    #[must_use]
+    pub const fn new(node: LocatedSpan) -> Self {
+        Self {
+            node,
+            name: None,
+            accel_speed: None,
+            scroll_factor: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -321,15 +347,68 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             None,
         ));
     }
-    if let Some(speed) = config.input.touchpad.accel_speed
-        && (!speed.is_finite() || !(-1.0..=1.0).contains(&speed))
-    {
-        issues.push(ValidationIssue::new(
-            format!("touchpad accel-speed must be within -1.0..=1.0 (got {speed})"),
-            "expected value between -1.0 and 1.0",
-            spans.accel_speed.unwrap_or(fallback_span),
-            None,
-        ));
+    validate_accel_speed(
+        "touchpad",
+        config.input.touchpad.accel_speed,
+        spans.accel_speed.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_scroll_factor(
+        "touchpad",
+        config.input.touchpad.scroll_factor,
+        spans.touchpad_scroll_factor.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_accel_speed(
+        "pointer",
+        config.input.pointer.accel_speed,
+        spans.pointer_accel_speed.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_scroll_factor(
+        "pointer",
+        config.input.pointer.scroll_factor,
+        spans.pointer_scroll_factor.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_accel_speed(
+        "trackpoint",
+        config.input.trackpoint.accel_speed,
+        spans.trackpoint_accel_speed.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_scroll_factor(
+        "trackpoint",
+        config.input.trackpoint.scroll_factor,
+        spans.trackpoint_scroll_factor.unwrap_or(fallback_span),
+        &mut issues,
+    );
+
+    for (idx, rule) in config.input.devices.iter().enumerate() {
+        let dev_spans = spans.input_devices.get(idx);
+        let node_span = dev_spans.map_or(fallback_span, |s| s.node);
+        if let Some(pattern) = &rule.matcher.name
+            && let Err(err) = Regex::new(pattern)
+        {
+            issues.push(ValidationIssue::new(
+                format!("invalid regex in input.device `name`: {err}"),
+                "invalid regular expression",
+                dev_spans.and_then(|s| s.name).unwrap_or(node_span),
+                None,
+            ));
+        }
+        validate_accel_speed(
+            "device",
+            rule.overrides.accel_speed,
+            dev_spans.and_then(|s| s.accel_speed).unwrap_or(node_span),
+            &mut issues,
+        );
+        validate_scroll_factor(
+            "device",
+            rule.overrides.scroll_factor,
+            dev_spans.and_then(|s| s.scroll_factor).unwrap_or(node_span),
+            &mut issues,
+        );
     }
 
     // Outputs: unique names, valid scales, valid modes.
@@ -673,5 +752,41 @@ pub fn validate_config_standalone(config: &Config) -> Result<(), Vec<String>> {
         Ok(())
     } else {
         Err(issues.into_iter().map(|i| i.message).collect())
+    }
+}
+
+fn validate_accel_speed(
+    section: &str,
+    accel_speed: Option<f64>,
+    span: LocatedSpan,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(speed) = accel_speed
+        && (!speed.is_finite() || !(-1.0..=1.0).contains(&speed))
+    {
+        issues.push(ValidationIssue::new(
+            format!("{section} accel-speed must be within -1.0..=1.0 (got {speed})"),
+            "expected value between -1.0 and 1.0",
+            span,
+            None,
+        ));
+    }
+}
+
+fn validate_scroll_factor(
+    section: &str,
+    scroll_factor: Option<f64>,
+    span: LocatedSpan,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(factor) = scroll_factor
+        && (!factor.is_finite() || factor <= 0.0)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{section} scroll-factor must be > 0 (got {factor})"),
+            "expected a finite positive number",
+            span,
+            None,
+        ));
     }
 }

@@ -106,6 +106,7 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             state.output_config_dirty = true;
             Ok(())
         }
+        ShellAction::SwitchXkbLayout { target } => keybinds::switch_xkb_layout(state, target),
         ShellAction::ReloadConfig => config_reload::reload_config(state),
     }
 }

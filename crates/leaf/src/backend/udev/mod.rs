@@ -321,10 +321,15 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     }
                 }
                 UdevLoopEvent::InputDeviceAdded(device) => {
-                    device_tracker.on_device_added(device, &state.config.input.touchpad);
+                    device_tracker.on_device_added(
+                        device,
+                        &state.config.input,
+                        &mut state.pointer.device_scroll_factors,
+                    );
                 }
                 UdevLoopEvent::InputDeviceRemoved(device) => {
-                    device_tracker.on_device_removed(&device);
+                    device_tracker
+                        .on_device_removed(&device, &mut state.pointer.device_scroll_factors);
                 }
                 UdevLoopEvent::FallbackFrameTick => {
                     if session_active {
@@ -348,10 +353,13 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             }
         }
 
-        // Re-apply touchpad config on live reload.
+        // Re-apply per-device libinput config on live reload.
         if state.input_config_dirty {
             state.input_config_dirty = false;
-            device_tracker.apply_touchpad_config(&state.config.input.touchpad);
+            device_tracker.apply_input_config(
+                &state.config.input,
+                &mut state.pointer.device_scroll_factors,
+            );
         }
 
         // Rebuild xcursor theme cache on live reload.

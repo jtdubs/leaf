@@ -943,6 +943,7 @@ version = "0.1.0"
 dependencies = [
  "calloop",
  "clap",
+ "input",
  "leaf-config",
  "leaf-core",
  "leaf-ipc",

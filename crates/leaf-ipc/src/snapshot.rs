@@ -131,6 +131,20 @@ pub struct RulesSnapshot {
     pub one_shot_rules: Vec<WindowRule>,
 }
 
+/// Snapshot of active keyboard XKB layout state (shell-populated in `leaf`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KeyboardInputSnapshot {
+    pub active_layout_index: u32,
+    pub active_layout_name: String,
+    pub layouts: Vec<String>,
+}
+
+/// Snapshot of shell-level input state (currently active keyboard XKB layout).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InputsSnapshot {
+    pub keyboard: KeyboardInputSnapshot,
+}
+
 /// Build a sorted snapshot of all connected monitors.
 #[must_use]
 pub fn snapshot_monitors(state: &State) -> Vec<MonitorSnapshot> {

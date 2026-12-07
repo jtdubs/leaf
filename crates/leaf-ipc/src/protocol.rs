@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::action::ShellAction;
 use crate::snapshot::{
-    self, FocusedSnapshot, MonitorSnapshot, RulesSnapshot, TreeSnapshot, WindowSnapshot,
-    WorkspaceSnapshot,
+    self, FocusedSnapshot, InputsSnapshot, MonitorSnapshot, RulesSnapshot, TreeSnapshot,
+    WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Errors produced when encoding or decoding NDJSON IPC frames.
@@ -38,6 +38,7 @@ pub enum Query {
     },
     Focused,
     Rules,
+    Inputs,
 }
 
 /// Subscription event categories requested by `leafctl subscribe`.
@@ -104,6 +105,7 @@ pub enum ResponseData {
     Tree(TreeSnapshot),
     Focused(FocusedSnapshot),
     Rules(RulesSnapshot),
+    Inputs(InputsSnapshot),
     Layout(LayoutTemplate),
 }
 
@@ -244,6 +246,7 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
         },
         Query::Focused => Response::ok(ResponseData::Focused(snapshot::snapshot_focused(state))),
         Query::Rules => Response::ok(ResponseData::Rules(snapshot::snapshot_rules(state))),
+        Query::Inputs => Response::err("inputs query must be populated by the compositor shell"),
     }
 }
 

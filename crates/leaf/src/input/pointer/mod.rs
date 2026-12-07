@@ -6,15 +6,15 @@ mod clamp;
 mod grab;
 mod hit_test;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use leaf_config::Modifier;
+use leaf_config::{InputDeviceType, Modifier};
 use leaf_core::{
     CoreAction, CoreEvent, FocusDirection, FocusTarget, MonitorId, MonitorTarget, Rect, SplitAxis,
     WindowId, WorkspaceLayout,
 };
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputTime,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, InputBackend, InputTime,
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::pointer::{
@@ -84,6 +84,9 @@ pub struct PointerState {
     /// Pointer button codes currently held down on the seat (used to validate client-initiated
     /// interactive move/resize requests).
     pub pressed_buttons: HashSet<u32>,
+    /// Per-device effective `scroll_factor` keyed by `Device::id()` (libinput sysname), populated
+    /// by `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live config reload.
+    pub device_scroll_factors: HashMap<String, f64>,
 }
 
 impl PointerState {
@@ -596,6 +599,50 @@ pub fn handle_pointer_scroll(state: &mut LeafState, vertical_amount: f64) -> boo
 
 /// Handle a pointer scroll/axis event from a backend.
 pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::PointerAxisEvent) {
+    let source = event.source();
+    let device = event.device();
+    let scroll_factor = state
+        .pointer
+        .device_scroll_factors
+        .get(&device.id())
+        .copied()
+        .unwrap_or_else(|| {
+            let fallback_type = match source {
+                AxisSource::Finger => InputDeviceType::Touchpad,
+                _ => InputDeviceType::Pointer,
+            };
+            state
+                .config
+                .input
+                .resolve_device(&device.name(), fallback_type)
+                .scroll_factor
+        });
+
+    handle_pointer_axis_raw(
+        state,
+        source,
+        event.amount(Axis::Horizontal),
+        event.amount(Axis::Vertical),
+        event.amount_v120(Axis::Horizontal),
+        event.amount_v120(Axis::Vertical),
+        scroll_factor,
+        event.time(),
+    );
+}
+
+/// Process a pointer scroll/axis event with explicit continuous/discrete amounts and `scroll_factor`
+/// scaling (used by backends and headless integration tests).
+#[allow(clippy::too_many_arguments)]
+pub fn handle_pointer_axis_raw(
+    state: &mut LeafState,
+    source: AxisSource,
+    horizontal_continuous: Option<f64>,
+    vertical_continuous: Option<f64>,
+    horizontal_discrete: Option<f64>,
+    vertical_discrete: Option<f64>,
+    scroll_factor: f64,
+    time: InputTime,
+) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
 
@@ -603,16 +650,18 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
         return;
     };
 
-    let source = event.source();
-    let horizontal_continuous = event.amount(Axis::Horizontal);
-    let vertical_continuous = event.amount(Axis::Vertical);
-    let horizontal_discrete = event.amount_v120(Axis::Horizontal);
-    let vertical_discrete = event.amount_v120(Axis::Vertical);
+    let scale = if scroll_factor.is_finite() && scroll_factor > 0.0 {
+        scroll_factor
+    } else {
+        1.0
+    };
 
     let horizontal_amount = horizontal_continuous
-        .unwrap_or_else(|| horizontal_discrete.map_or(0.0, |v| v * 15.0 / 120.0));
-    let vertical_amount =
-        vertical_continuous.unwrap_or_else(|| vertical_discrete.map_or(0.0, |v| v * 15.0 / 120.0));
+        .unwrap_or_else(|| horizontal_discrete.map_or(0.0, |v| v * 15.0 / 120.0))
+        * scale;
+    let vertical_amount = vertical_continuous
+        .unwrap_or_else(|| vertical_discrete.map_or(0.0, |v| v * 15.0 / 120.0))
+        * scale;
 
     // In Normal / Quasi-Normal mode, vertical scroll steps up/down the tiling tree,
     // and all scroll events (vertical & horizontal) are suppressed from Wayland clients.
@@ -622,11 +671,14 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
     }
 
     let can_stop = matches!(source, AxisSource::Finger | AxisSource::Continuous);
-    let mut frame = AxisFrame::new(event.time()).source(source);
+    let mut frame = AxisFrame::new(time).source(source);
     if horizontal_amount != 0.0 {
         frame = frame.value(Axis::Horizontal, horizontal_amount);
         if let Some(discrete) = horizontal_discrete {
-            frame = frame.v120(Axis::Horizontal, discrete.round() as i32);
+            let scaled_v120 = (discrete * scale).round() as i32;
+            if scaled_v120 != 0 {
+                frame = frame.v120(Axis::Horizontal, scaled_v120);
+            }
         }
     } else if can_stop && horizontal_continuous == Some(0.0) {
         frame = frame.stop(Axis::Horizontal);
@@ -634,7 +686,10 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
     if vertical_amount != 0.0 {
         frame = frame.value(Axis::Vertical, vertical_amount);
         if let Some(discrete) = vertical_discrete {
-            frame = frame.v120(Axis::Vertical, discrete.round() as i32);
+            let scaled_v120 = (discrete * scale).round() as i32;
+            if scaled_v120 != 0 {
+                frame = frame.v120(Axis::Vertical, scaled_v120);
+            }
         }
     } else if can_stop && vertical_continuous == Some(0.0) {
         frame = frame.stop(Axis::Vertical);

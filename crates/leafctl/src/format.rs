@@ -7,8 +7,8 @@ use leaf_core::{
     WindowRule, WindowType,
 };
 use leaf_ipc::{
-    FocusedSnapshot, IpcEvent, MonitorSnapshot, ResponseData, RulesSnapshot, TreeNodeKindSnapshot,
-    TreeNodeSnapshot, TreeSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    FocusedSnapshot, InputsSnapshot, IpcEvent, MonitorSnapshot, ResponseData, RulesSnapshot,
+    TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Format a query [`ResponseData`] payload as either pretty JSON or human-readable text.
@@ -21,6 +21,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
             ResponseData::Tree(v) => serde_json::to_string_pretty(v),
             ResponseData::Focused(v) => serde_json::to_string_pretty(v),
             ResponseData::Rules(v) => serde_json::to_string_pretty(v),
+            ResponseData::Inputs(v) => serde_json::to_string_pretty(v),
             ResponseData::Layout(v) => serde_json::to_string_pretty(v),
         };
     }
@@ -32,6 +33,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
         ResponseData::Tree(tree) => format_tree(tree),
         ResponseData::Focused(focused) => format_focused(focused),
         ResponseData::Rules(rules) => format_rules(rules),
+        ResponseData::Inputs(inputs) => format_inputs(inputs),
         ResponseData::Layout(layout) => serde_json::to_string_pretty(layout)?,
     })
 }
@@ -369,6 +371,30 @@ fn format_rules(rules: &RulesSnapshot) -> String {
     out
 }
 
+fn format_inputs(inputs: &InputsSnapshot) -> String {
+    let kb = &inputs.keyboard;
+    let layouts = if kb.layouts.is_empty() {
+        "(none)".to_string()
+    } else {
+        kb.layouts
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                if idx as u32 == kb.active_layout_index {
+                    format!("[{idx}] {name} *")
+                } else {
+                    format!("[{idx}] {name}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "keyboard:\n  active-layout: {} ({})\n  layouts:       {layouts}",
+        kb.active_layout_name, kb.active_layout_index
+    )
+}
+
 fn format_rule(rule: &WindowRule) -> String {
     let mut match_parts = Vec::new();
     if let Some(v) = &rule.matcher.app_id {
@@ -516,5 +542,20 @@ mod tests {
             format_event(&ev, true).unwrap(),
             "{\"event\":\"mode_changed\",\"mode\":\"leader\"}"
         );
+
+        let inputs_data = ResponseData::Inputs(InputsSnapshot {
+            keyboard: leaf_ipc::KeyboardInputSnapshot {
+                active_layout_index: 1,
+                active_layout_name: "German".to_string(),
+                layouts: vec!["English (US)".to_string(), "German".to_string()],
+            },
+        });
+        let human = format_response_data(&inputs_data, false).unwrap();
+        assert!(human.contains("German (1)"));
+        assert!(human.contains("[1] German *"));
+        let json = format_response_data(&inputs_data, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["keyboard"]["active_layout_index"], 1);
+        assert_eq!(parsed["keyboard"]["active_layout_name"], "German");
     }
 }

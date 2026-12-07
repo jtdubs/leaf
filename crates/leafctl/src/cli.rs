@@ -9,7 +9,7 @@ use leaf_core::{
     MonitorTarget, NodeId, NodeSelector, RotationAngle, RuleAction, RuleMatcher, Size, SwapTarget,
     WindowId, WindowRule, WindowType,
 };
-use leaf_ipc::{EventKind, Query, Request, ShellAction};
+use leaf_ipc::{EventKind, Query, Request, ShellAction, XkbLayoutTarget};
 
 /// `leafctl` — IPC client and offline config validator for the `leaf` Wayland compositor.
 #[derive(Debug, Parser)]
@@ -34,6 +34,8 @@ pub enum Command {
     Workspace(WorkspaceArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
+    /// Manage input devices and XKB keyboard layouts.
+    Input(InputArgs),
     /// Manage ephemeral runtime window rules.
     Rule(RuleArgs),
     /// Save and restore workspace layouts.
@@ -83,6 +85,8 @@ pub enum QueryCommand {
     },
     /// Show the currently focused monitor, workspace, target, and window.
     Focused,
+    /// Show active input device / keyboard XKB layout state.
+    Inputs,
 }
 
 /// Optional explicit target override (`--node <id>` or `--window <id>`).
@@ -220,6 +224,21 @@ pub struct MonitorArgs {
 pub enum MonitorCommand {
     /// Focus a monitor by direction (`west|south|north|east`), cycle (`next|prev`), or output name.
     Focus { target: String },
+}
+
+#[derive(Debug, Args)]
+pub struct InputArgs {
+    #[command(subcommand)]
+    pub command: InputCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InputCommand {
+    /// Switch the active XKB keyboard layout (`next`, `prev`, or 0-based layout index).
+    SwitchLayout {
+        /// Target layout (`next`, `prev`, or a 0-based layout index like `0`, `1`).
+        target: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -615,6 +634,7 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
         },
         QueryCommand::Tree { workspace } => Query::Tree { workspace },
         QueryCommand::Focused => Query::Focused,
+        QueryCommand::Inputs => Query::Inputs,
     }
 }
 
@@ -782,6 +802,30 @@ pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
         },
     };
     Request::Action(ShellAction::Core(core))
+}
+
+/// Parse an `input switch-layout` target string (`next`, `prev`, or 0-based index).
+pub fn parse_xkb_layout_target(raw: &str) -> Result<XkbLayoutTarget, String> {
+    match raw {
+        "next" => Ok(XkbLayoutTarget::Next),
+        "prev" => Ok(XkbLayoutTarget::Prev),
+        other => other.parse::<u32>().map(XkbLayoutTarget::Index).map_err(|_| {
+            format!(
+                "invalid XKB layout target '{other}': expected 'next', 'prev', or a non-negative layout index"
+            )
+        }),
+    }
+}
+
+/// Convert an [`InputCommand`] into a wire [`Request`].
+pub fn request_from_input(cmd: InputCommand) -> Result<Request, String> {
+    match cmd {
+        InputCommand::SwitchLayout { target } => {
+            Ok(Request::Action(ShellAction::SwitchXkbLayout {
+                target: parse_xkb_layout_target(&target)?,
+            }))
+        }
+    }
 }
 
 /// Convert a [`RuleAddArgs`] into a validated [`WindowRule`].
@@ -1136,5 +1180,40 @@ mod tests {
             // MonitorTarget
             assert_eq!(parse_monitor_target(cardinal), parse_monitor_target(alias));
         }
+    }
+
+    #[test]
+    fn parse_input_switch_layout_and_query_inputs() {
+        for (arg, expected) in [
+            ("next", XkbLayoutTarget::Next),
+            ("prev", XkbLayoutTarget::Prev),
+            ("0", XkbLayoutTarget::Index(0)),
+            ("2", XkbLayoutTarget::Index(2)),
+        ] {
+            let cli = Cli::try_parse_from(["leafctl", "input", "switch-layout", arg])
+                .expect("parse input switch-layout");
+            let Command::Input(args) = cli.command else {
+                panic!("expected input command");
+            };
+            assert_eq!(
+                request_from_input(args.command).unwrap(),
+                Request::Action(ShellAction::SwitchXkbLayout { target: expected })
+            );
+        }
+
+        let bad = Cli::try_parse_from(["leafctl", "input", "switch-layout", "invalid"])
+            .expect("clap parses string");
+        let Command::Input(args) = bad.command else {
+            panic!("expected input command");
+        };
+        assert!(request_from_input(args.command).is_err());
+
+        let q = Cli::try_parse_from(["leafctl", "query", "inputs", "--json"])
+            .expect("parse query inputs");
+        let Command::Query(args) = q.command else {
+            panic!("expected query command");
+        };
+        assert!(args.json);
+        assert_eq!(query_from_command(args.target), Query::Inputs);
     }
 }

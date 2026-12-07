@@ -61,7 +61,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 1: Host` (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/phase5-session-install-completions`
 
-- [ ] **Batch 3: Richer Per-Device `libinput` Configuration & Multi-Layout XKB Switching**
+- [x] **Batch 3: Richer Per-Device `libinput` Configuration & Multi-Layout XKB Switching**
   - **Scope & Primary Files**:
     - `Cargo.toml` & `crates/leaf/Cargo.toml`:
       - Add `input = { version = "0.10", default-features = false, features = ["libinput_1_21"] }` so Cargo feature unification enables `config_dwtp_is_available` / `config_dwtp_set_enabled` on `smithay::reexports::input::Device`.
