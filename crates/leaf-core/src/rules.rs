@@ -61,6 +61,25 @@ impl RuleMatcher {
         }
         true
     }
+
+    /// Validate that all regex pattern fields compile cleanly.
+    pub fn validate(&self) -> Result<(), String> {
+        let fields = [
+            ("app_id", self.app_id.as_deref()),
+            ("title", self.title.as_deref()),
+            ("class", self.class.as_deref()),
+            ("instance", self.instance.as_deref()),
+            ("role", self.role.as_deref()),
+        ];
+        for (name, pat) in fields {
+            if let Some(pattern) = pat
+                && let Err(err) = Regex::new(pattern)
+            {
+                return Err(format!("invalid regex for '{name}': {err}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn matches_opt_regex(pattern: &str, value: Option<&str>) -> bool {

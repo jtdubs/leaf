@@ -1,18 +1,23 @@
 //! Unix domain socket NDJSON IPC client for `leafctl`.
 
-use std::env;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs};
 
 use leaf_ipc::{EventKind, IpcEvent, ProtocolError, Request, Response};
 use thiserror::Error;
+
+/// Default socket read/write timeout for one-shot IPC requests.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by the `leafctl` IPC client.
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error(
-        "could not locate leaf IPC socket: set $LEAF_SOCKET, pass --socket <path>, or ensure both $XDG_RUNTIME_DIR and $WAYLAND_DISPLAY are set"
+        "could not locate leaf IPC socket: set $LEAF_SOCKET, pass --socket <path>, or ensure $WAYLAND_DISPLAY is set"
     )]
     SocketNotFound,
     #[error("failed to connect to leaf IPC socket at {path}: {source}")]
@@ -34,7 +39,8 @@ pub enum ClientError {
 /// Resolve the IPC Unix socket path using:
 /// 1. Explicit `--socket <path>` override
 /// 2. `$LEAF_SOCKET`
-/// 3. `$XDG_RUNTIME_DIR/leaf-$WAYLAND_DISPLAY.sock`
+/// 3. `$XDG_RUNTIME_DIR/leaf-$WAYLAND_DISPLAY.sock` (or `$TMPDIR/leaf-<uid>/leaf-$WAYLAND_DISPLAY.sock`
+///    when `XDG_RUNTIME_DIR` is unset or empty)
 pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, ClientError> {
     let leaf_socket = env::var("LEAF_SOCKET").ok();
     let xdg_runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
@@ -61,11 +67,17 @@ pub fn resolve_socket_path_from(
     if let Some(sock) = leaf_socket.filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(sock));
     }
-    if let (Some(runtime_dir), Some(display)) = (
-        xdg_runtime_dir.filter(|s| !s.is_empty()),
-        wayland_display.filter(|s| !s.is_empty()),
-    ) {
-        return Ok(PathBuf::from(runtime_dir).join(format!("leaf-{display}.sock")));
+    if let Some(display) = wayland_display.filter(|s| !s.is_empty()) {
+        let base = match xdg_runtime_dir.filter(|s| !s.is_empty()) {
+            Some(runtime_dir) => PathBuf::from(runtime_dir),
+            None => {
+                let uid = fs::metadata("/proc/self")
+                    .map(|m| m.uid())
+                    .map_err(|_| ClientError::SocketNotFound)?;
+                env::temp_dir().join(format!("leaf-{uid}"))
+            }
+        };
+        return Ok(base.join(format!("leaf-{display}.sock")));
     }
     Err(ClientError::SocketNotFound)
 }
@@ -76,6 +88,8 @@ pub fn send_request(socket_path: &Path, request: &Request) -> Result<Response, C
         path: socket_path.to_path_buf(),
         source,
     })?;
+    stream.set_read_timeout(Some(DEFAULT_REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT))?;
 
     let encoded = leaf_ipc::encode_line(request)?;
     stream.write_all(encoded.as_bytes())?;

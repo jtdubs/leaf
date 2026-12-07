@@ -752,6 +752,14 @@ impl State {
                 }
             }
             CoreAction::AddOneShotRule { mut rule } => {
+                rule.matcher.validate().map_err(CoreError::InvalidRule)?;
+                if let Some(ref ws) = rule.action.workspace
+                    && ws.trim().is_empty()
+                {
+                    return Err(CoreError::InvalidRule(
+                        "rule workspace name cannot be empty".to_string(),
+                    ));
+                }
                 rule.one_shot = true;
                 self.one_shot_rules.push(rule);
             }

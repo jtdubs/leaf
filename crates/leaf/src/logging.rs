@@ -67,6 +67,20 @@ pub fn resolve_log_path(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
         .map(|dir| PathBuf::from(dir).join("leaf.log"))
 }
 
+/// Rotate an existing `leaf.log` to `leaf.log.old` and open a fresh truncated log file so
+/// long-lived sessions do not fill `$XDG_RUNTIME_DIR` tmpfs.
+fn open_rotated_log(path: &Path) -> io::Result<File> {
+    if path.exists() {
+        let backup = path.with_extension("log.old");
+        let _ = std::fs::rename(path, &backup);
+    }
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+}
+
 /// Initialize structured logging to stderr (respecting `RUST_LOG`, defaulting to `info`) and
 /// `$XDG_RUNTIME_DIR/leaf.log` (falling back gracefully if unset or unwritable), and install
 /// the crash-safe panic hook.
@@ -76,8 +90,8 @@ pub fn init_logging() -> Option<PathBuf> {
     let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
     let log_path = resolve_log_path(runtime_dir.as_deref());
 
-    let opened_log: Option<(PathBuf, Arc<Mutex<File>>)> = log_path.and_then(|path| {
-        match OpenOptions::new().create(true).append(true).open(&path) {
+    let opened_log: Option<(PathBuf, Arc<Mutex<File>>)> =
+        log_path.and_then(|path| match open_rotated_log(&path) {
             Ok(file) => Some((path, Arc::new(Mutex::new(file)))),
             Err(err) => {
                 eprintln!(
@@ -86,8 +100,7 @@ pub fn init_logging() -> Option<PathBuf> {
                 );
                 None
             }
-        }
-    });
+        });
 
     let active_path = opened_log.as_ref().map(|(p, _)| p.clone());
     if let Ok(mut guard) = LOG_PATH.lock() {
@@ -282,5 +295,29 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         clear_teardown_callback();
+    }
+
+    #[test]
+    fn open_rotated_log_rotates_existing_file_and_truncates_new() {
+        let temp_dir = env::temp_dir().join(format!("leaf-log-rotate-test-{}", process::id()));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let log_path = temp_dir.join("leaf.log");
+        let old_path = temp_dir.join("leaf.log.old");
+
+        fs::write(&log_path, "previous session logs\n").expect("seed leaf.log");
+        let mut fresh = open_rotated_log(&log_path).expect("rotate and open fresh leaf.log");
+        writeln!(fresh, "new session line").expect("write new session line");
+        fresh.flush().expect("flush fresh log");
+
+        assert_eq!(
+            fs::read_to_string(&old_path).expect("read leaf.log.old"),
+            "previous session logs\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("read leaf.log"),
+            "new session line\n"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

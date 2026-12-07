@@ -3747,7 +3747,7 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     // Cursor config reload marks `cursor_config_dirty` iff `cursor` config changed.
     assert!(!comp.state().cursor_config_dirty);
     let unchanged = comp.state().config.clone();
-    config_reload::apply_config(comp.state_mut(), unchanged);
+    config_reload::apply_config(comp.state_mut(), unchanged).expect("apply_config unchanged");
     assert!(!comp.state().cursor_config_dirty);
 
     let mut updated = comp.state().config.clone();
@@ -3755,7 +3755,7 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
         theme: Some("Adwaita".to_string()),
         size: Some(32),
     };
-    config_reload::apply_config(comp.state_mut(), updated);
+    config_reload::apply_config(comp.state_mut(), updated).expect("apply_config updated");
     assert!(comp.state().cursor_config_dirty);
     assert_eq!(comp.state().config.cursor.theme.as_deref(), Some("Adwaita"));
     assert_eq!(comp.state().config.cursor.size, Some(32));

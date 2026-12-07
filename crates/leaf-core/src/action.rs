@@ -235,4 +235,6 @@ pub enum CoreError {
     WorkspaceNotEmpty(String),
     #[error("invalid layout template: {0}")]
     InvalidLayout(String),
+    #[error("invalid window rule: {0}")]
+    InvalidRule(String),
 }

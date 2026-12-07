@@ -35,21 +35,38 @@ pub fn reload_config(state: &mut LeafState) -> Result<(), String> {
     };
 
     info!("reloading validated configuration from {}", path.display());
-    apply_config(state, new_config);
+    apply_config(state, new_config)?;
     Ok(())
 }
 
 /// Apply an already-validated [`Config`] to live [`LeafState`] following `docs/config-and-ipc.md`
 /// reconciliation rules:
+/// - `input.keyboard` XKB keymap is validated/applied *first* so an invalid XKB configuration fails
+///   atomically without desyncing `wl_keyboard` and `state.config`.
 /// - `CoreConfig` (`general` + `theme.border_width`) and `static_rules` updated via
 ///   `CoreEvent::ConfigUpdated` (re-configures active windows and requests redraws).
 /// - Workspace `preferred_output` hints updated without forcibly shuffling viewed workspaces.
-/// - `input.keyboard` XKB layout and repeat settings reconciled on the live `wl_keyboard`.
 /// - `general`, `theme`, `input`, `outputs`, `switches`, `binds`/`modes` replaced immediately.
 /// - `current_mode` is always reset to `"default"` (emitting `IpcEvent::ModeChanged` if changed)
 ///   so removing/renaming a mode can never trap the user.
 /// - `spawn-at-startup` is **never** re-run on reload.
-pub fn apply_config(state: &mut LeafState, new_config: Config) {
+pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), String> {
+    // 0. Validate and apply live keyboard XKB keymap before mutating any state so an invalid
+    //    XKB config fails atomically without desyncing `wl_keyboard` and `state.config`.
+    let kb_changed = state.config.input.keyboard != new_config.input.keyboard;
+    let cursor_changed = state.config.cursor != new_config.cursor;
+    if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
+        let new_kb = &new_config.input.keyboard;
+        let xkb_cfg = keybinds::xkb_config_from_keyboard(new_kb);
+        if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
+            let msg = format!("failed to apply reloaded XKB keymap: {err}");
+            warn!("{msg}");
+            return Err(msg);
+        }
+        keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
+        keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
+    }
+
     // 1. Reconcile `CoreConfig` and `static_rules` in pure `leaf-core`.
     state.apply_core_event(CoreEvent::ConfigUpdated {
         config: new_config.to_core_config(),
@@ -83,25 +100,11 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
         });
     }
 
-    // 3. Reconcile live keyboard XKB keymap and repeat parameters if changed.
-    let kb_changed = state.config.input.keyboard != new_config.input.keyboard;
-    let cursor_changed = state.config.cursor != new_config.cursor;
-    let new_kb = new_config.input.keyboard.clone();
-
-    // 4. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `switches`, `modes`).
+    // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `switches`, `modes`).
     state.config = new_config;
     state.keybinds.recompile(&state.config.modes);
 
-    if kb_changed && let Some(keyboard) = state.seat.get_keyboard() {
-        let xkb_cfg = keybinds::xkb_config_from_keyboard(&new_kb);
-        if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
-            warn!("failed to apply reloaded XKB keymap: {err}");
-        }
-        keyboard.change_repeat_info(new_kb.repeat_rate, new_kb.repeat_delay);
-        keybinds::apply_numlock_state(&keyboard, new_kb.numlock);
-    }
-
-    // 5. Mark backend output, input, and cursor reconciliation dirty so DRM/libinput/winit
+    // 4. Mark backend output, input, and cursor reconciliation dirty so DRM/libinput/winit
     //    backends apply updated connector, touchpad, and cursor theme settings on the next tick.
     state.output_config_dirty = true;
     state.input_config_dirty = true;
@@ -110,15 +113,17 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) {
         export_cursor_activation_environment(state);
     }
 
-    // 6. Reset active keybinding mode to `"default"` and clear suppressed keys.
+    // 5. Reset active keybinding mode to `"default"` and clear suppressed keys.
     state.keybinds.clear_suppressed();
     state.reset_interaction_mode();
 
-    // 7. Request redraw on all outputs so theme/background changes take effect immediately.
+    // 6. Request redraw on all outputs so theme/background changes take effect immediately.
     let monitor_ids: Vec<MonitorId> = state.outputs.keys().copied().collect();
     for mid in monitor_ids {
         state.redraw_requested.insert(mid);
     }
+
+    Ok(())
 }
 
 /// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`, and
@@ -242,8 +247,46 @@ pub fn run_startup_commands(state: &mut LeafState) {
     }
 }
 
+fn offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(src.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in src.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
 fn format_config_error(err: &ConfigError) -> String {
     match err {
+        ConfigError::Syntax(kdl_err) => {
+            if kdl_err.diagnostics.is_empty() {
+                format!("KDL syntax error in config: {kdl_err}")
+            } else {
+                let details: Vec<String> = kdl_err
+                    .diagnostics
+                    .iter()
+                    .map(|diag| {
+                        let (line, col) = offset_to_line_col(&kdl_err.input, diag.span.offset());
+                        let msg = diag
+                            .message
+                            .as_deref()
+                            .or(diag.label.as_deref())
+                            .unwrap_or("syntax error");
+                        format!("line {line}, col {col}: {msg}")
+                    })
+                    .collect();
+                format!("KDL syntax error in config: {}", details.join("; "))
+            }
+        }
         ConfigError::Validation { count, errors } => {
             let details: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
             format!(

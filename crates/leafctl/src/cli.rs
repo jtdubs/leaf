@@ -741,20 +741,26 @@ pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
     Request::Action(ShellAction::Core(core))
 }
 
-/// Convert a [`RuleAddArgs`] into a [`WindowRule`].
-#[must_use]
-pub fn rule_from_add_args(args: RuleAddArgs) -> WindowRule {
+/// Convert a [`RuleAddArgs`] into a validated [`WindowRule`].
+pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
     let _ = args.one_shot; // Runtime IPC rules are always ephemeral one-shot rules.
-    WindowRule {
-        matcher: RuleMatcher {
-            app_id: args.app_id,
-            title: args.title,
-            class: args.class,
-            instance: args.instance,
-            role: args.role,
-            window_type: args.window_type.map(Into::into),
-            is_xwayland: args.xwayland,
-        },
+    let matcher = RuleMatcher {
+        app_id: args.app_id,
+        title: args.title,
+        class: args.class,
+        instance: args.instance,
+        role: args.role,
+        window_type: args.window_type.map(Into::into),
+        is_xwayland: args.xwayland,
+    };
+    matcher.validate()?;
+    if let Some(ref ws) = args.workspace
+        && ws.trim().is_empty()
+    {
+        return Err("rule workspace name cannot be empty".to_string());
+    }
+    Ok(WindowRule {
+        matcher,
         action: RuleAction {
             floating: args.floating.then_some(true),
             workspace: args.workspace,
@@ -765,7 +771,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> WindowRule {
             target_receptacle: args.receptacle.map(NodeId::from_ffi),
         },
         one_shot: true,
-    }
+    })
 }
 
 fn parse_ratio(raw: &str) -> Result<f32, String> {
@@ -898,7 +904,7 @@ mod tests {
         else {
             panic!("expected rule add");
         };
-        let rule = rule_from_add_args(add);
+        let rule = rule_from_add_args(add).expect("valid rule");
         assert!(rule.one_shot);
         assert_eq!(rule.matcher.app_id.as_deref(), Some("^pavucontrol$"));
         assert_eq!(rule.action.floating, Some(true));
@@ -906,6 +912,16 @@ mod tests {
         assert_eq!(rule.action.size, Some(Size::new(640, 480)));
         assert_eq!(rule.action.workspace.as_deref(), Some("2"));
         assert_eq!(rule.action.target_receptacle, Some(NodeId::from_ffi(7)));
+
+        let bad_cli = Cli::try_parse_from(["leafctl", "rule", "add", "--app-id", "[unclosed"])
+            .expect("parse invalid regex rule add");
+        let Command::Rule(RuleArgs {
+            command: RuleCommand::Add(bad_add),
+        }) = bad_cli.command
+        else {
+            panic!("expected rule add");
+        };
+        assert!(rule_from_add_args(bad_add).is_err());
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 execute_query_request(cli.socket.as_deref(), &Request::Query(Query::Rules), json)
             }
             RuleCommand::Add(add) => {
-                let rule = cli::rule_from_add_args(add);
+                let rule = cli::rule_from_add_args(add).map_err(AppError::Message)?;
                 let req = Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule }));
                 execute_action_request(cli.socket.as_deref(), &req)
             }

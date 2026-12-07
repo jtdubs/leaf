@@ -1558,7 +1558,7 @@ fn numlock_applied_on_init_and_reload_marks_dirty_flags() {
 
     let mut reloaded = Config::default();
     reloaded.input.keyboard.numlock = false;
-    config_reload::apply_config(comp.state_mut(), reloaded);
+    config_reload::apply_config(comp.state_mut(), reloaded).expect("apply_config");
 
     assert!(
         !kb.modifier_state().num_lock,
@@ -1782,7 +1782,7 @@ fn quasi_mode_latch_visual_resize_and_unified_pointer_gestures() {
     // 5. Safety reset: config reload while in Latched Normal with elevated TiledSlice must
     //    reset to "default" AND collapse the elevated selection back to a leaf (preserving Mark).
     let reloaded = comp.state().config.clone();
-    config_reload::apply_config(comp.state_mut(), reloaded);
+    config_reload::apply_config(comp.state_mut(), reloaded).expect("apply_config");
     assert_eq!(comp.state().keybinds.current_mode(), "default");
     assert!(!comp.state().keybinds.quasi_active);
     assert!(matches!(
@@ -2484,7 +2484,7 @@ fn compiled_keymap_updates_cleanly_on_config_reload() {
         "#,
     )
     .expect("valid reloaded config");
-    config_reload::apply_config(comp.state_mut(), reloaded_cfg);
+    config_reload::apply_config(comp.state_mut(), reloaded_cfg).expect("apply_config");
 
     // Old binding `Mod4+h` must no longer trigger after recompilation.
     handle_key_event(

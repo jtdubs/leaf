@@ -1114,3 +1114,317 @@ fn e2e_subscriber_recovers_from_transient_backpressure() {
         "recovered subscriber must continue receiving new events: {tail:?}"
     );
 }
+
+#[test]
+fn e2e_ipc_socket_permissions_and_framing_hardening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let socket_path = unique_temp_path("framing-hardening", "sock");
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. Socket file permissions must be 0o600.
+    let mode = fs::metadata(&socket_path)
+        .expect("stat socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "IPC socket must have 0o600 permissions");
+
+    // 2. >1 MiB read buffer overflow disconnects the client cleanly.
+    {
+        let mut stream = UnixStream::connect(&socket_path).expect("connect overflow client");
+        stream
+            .set_nonblocking(true)
+            .expect("nonblocking overflow client");
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut total_sent = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while total_sent <= 1024 * 1024 + 65536 && Instant::now() < deadline {
+            match stream.write(&chunk) {
+                Ok(n) => total_sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            comp.dispatch();
+        }
+        // Pump until server drops the overflowing client.
+        let drop_deadline = Instant::now() + Duration::from_secs(2);
+        while comp.state().ipc_server.as_ref().unwrap().client_count() > 0
+            && Instant::now() < drop_deadline
+        {
+            comp.dispatch();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            comp.state().ipc_server.as_ref().unwrap().client_count(),
+            0,
+            "client exceeding 1 MiB read buffer must be disconnected"
+        );
+    }
+
+    // 3. Invalid UTF-8 frame returns an error response and closes the connection.
+    {
+        let mut stream = UnixStream::connect(&socket_path).expect("connect invalid utf8 client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        stream
+            .write_all(&[0xFF, 0xFE, b'\n'])
+            .expect("write invalid utf8");
+        stream.flush().expect("flush invalid utf8");
+        for _ in 0..10 {
+            comp.dispatch();
+        }
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read error response");
+        assert!(n > 0, "expected error response for invalid UTF-8");
+        let resp: Response = leaf_ipc::decode_line(&line).expect("decode error response");
+        assert!(!resp.is_ok());
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("invalid UTF-8")),
+            "expected invalid UTF-8 error, got {resp:?}"
+        );
+        // Subsequent read must hit EOF because server sets close_after_flush.
+        line.clear();
+        assert_eq!(
+            reader.read_line(&mut line).expect("read eof"),
+            0,
+            "connection must close after invalid UTF-8 error response"
+        );
+    }
+
+    // 4. Malformed JSON followed by a pipelined valid request stops after the error.
+    {
+        let mut stream = UnixStream::connect(&socket_path).expect("connect malformed json client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let valid = leaf_ipc::encode_line(&Request::Query(Query::Monitors)).unwrap();
+        let payload = format!("{{not valid json}}\n{valid}");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("write malformed + pipelined");
+        stream.flush().expect("flush");
+        for _ in 0..10 {
+            comp.dispatch();
+        }
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read malformed resp");
+        assert!(n > 0);
+        let resp: Response = leaf_ipc::decode_line(&line).expect("decode malformed resp");
+        assert!(!resp.is_ok(), "malformed JSON must return error response");
+        // Second pipelined request must NOT be processed; connection closes.
+        line.clear();
+        assert_eq!(
+            reader.read_line(&mut line).expect("read eof"),
+            0,
+            "pipelined frames after malformed JSON must not be processed"
+        );
+    }
+
+    // 5. Pipelined burst exceeding MAX_REQUESTS_PER_TICK (40 queries) completes across ticks.
+    {
+        let mut stream = UnixStream::connect(&socket_path).expect("connect pipelined client");
+        let req_line = leaf_ipc::encode_line(&Request::Query(Query::Monitors)).unwrap();
+        let mut burst = String::new();
+        for _ in 0..40 {
+            burst.push_str(&req_line);
+        }
+        stream.write_all(burst.as_bytes()).expect("write burst");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+        stream
+            .set_nonblocking(true)
+            .expect("set nonblocking for pipelined read");
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            comp.dispatch();
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        let text = String::from_utf8(raw).expect("valid utf8 responses");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            40,
+            "all 40 pipelined requests should complete across ticks"
+        );
+        for line in lines {
+            let resp: Response = leaf_ipc::decode_line(line).expect("decode resp");
+            assert!(resp.is_ok());
+        }
+    }
+}
+
+#[test]
+fn e2e_ipc_subscriber_half_close_continues_receiving_events() {
+    let socket_path = unique_temp_path("sub-half-close", "sock");
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut stream = UnixStream::connect(&socket_path).expect("connect subscriber");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let sub_line = leaf_ipc::encode_line(&Request::Subscribe(vec![EventKind::Mode])).unwrap();
+    stream
+        .write_all(sub_line.as_bytes())
+        .expect("write subscribe");
+    stream.flush().expect("flush subscribe");
+    // Half-close the write side immediately, as many CLI/scripted clients do.
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("shutdown write half");
+
+    for _ in 0..10 {
+        comp.dispatch();
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut ack_line = String::new();
+    let n = reader.read_line(&mut ack_line).expect("read subscribe ack");
+    assert!(n > 0, "subscriber must receive ack even after SHUT_WR");
+    let ack: Response = leaf_ipc::decode_line(&ack_line).expect("decode ack");
+    assert!(ack.is_ok());
+
+    assert_eq!(
+        comp.state().ipc_server.as_ref().unwrap().subscriber_count(),
+        1,
+        "half-closed subscriber must remain registered"
+    );
+
+    // Emit a mode event and verify the half-closed subscriber receives it.
+    comp.state_mut()
+        .set_keybind_mode("half-close-ok".to_string());
+    comp.state_mut().flush_ipc_events();
+    comp.dispatch();
+
+    let mut event_line = String::new();
+    let n = reader.read_line(&mut event_line).expect("read mode event");
+    assert!(
+        n > 0,
+        "half-closed subscriber must continue receiving events"
+    );
+    let event: IpcEvent = leaf_ipc::decode_line(&event_line).expect("decode mode event");
+    assert_eq!(
+        event,
+        IpcEvent::ModeChanged {
+            mode: "half-close-ok".to_string()
+        }
+    );
+}
+
+#[test]
+fn e2e_config_reload_preserves_kdl_syntax_diagnostics_and_rejects_invalid_rule_regex() {
+    let socket_path = unique_temp_path("reload-syntax-rule", "sock");
+    let cfg_path = unique_temp_path("reload-syntax", "kdl");
+
+    let valid_cfg = r#"
+        general {
+            inner-gap 8
+        }
+    "#;
+    fs::write(&cfg_path, valid_cfg).expect("write initial valid config");
+
+    let initial = leaf_config::load_from_path(&cfg_path).expect("load initial config");
+    let mut comp = HeadlessCompositor::new(initial);
+    comp.state_mut().config_path = Some(cfg_path.clone());
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. Write a config with a KDL syntax error on line 2 and reload via IPC.
+    fs::write(&cfg_path, "general {\n    inner-gap 10\n").expect("write broken kdl");
+    let reload_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::ReloadConfig),
+    );
+    assert!(!reload_resp.is_ok(), "broken KDL reload must fail");
+    let err_msg = reload_resp.error.as_deref().unwrap_or("");
+    assert!(
+        err_msg.contains("line ") && err_msg.contains("col "),
+        "KDL syntax error diagnostic should preserve line/col details, got: {err_msg}"
+    );
+    assert_eq!(
+        comp.state().config.general.inner_gap,
+        8,
+        "failed reload must leave live config untouched"
+    );
+
+    // 2. Invalid XKB keymap in apply_config fails atomically without mutating state.config.
+    let mut bad_xkb_cfg = comp.state().config.clone();
+    bad_xkb_cfg.general.inner_gap = 42;
+    bad_xkb_cfg.input.keyboard.xkb_layout = Some("definitely_nonexistent_xkb_layout_xyz".into());
+    let xkb_err = config_reload::apply_config(comp.state_mut(), bad_xkb_cfg);
+    assert!(
+        xkb_err.is_err(),
+        "invalid XKB layout must fail apply_config"
+    );
+    assert_eq!(
+        comp.state().config.general.inner_gap,
+        8,
+        "failed XKB reload must not mutate state.config"
+    );
+    assert_eq!(
+        comp.state().core.config.inner_gap,
+        8,
+        "failed XKB reload must not mutate state.core.config"
+    );
+
+    // 3. Invalid regex in CoreAction::AddOneShotRule is rejected over IPC.
+    let bad_rule = WindowRule {
+        matcher: RuleMatcher {
+            app_id: Some("[unclosed".to_string()),
+            ..Default::default()
+        },
+        action: RuleAction {
+            floating: Some(true),
+            ..Default::default()
+        },
+        one_shot: true,
+    };
+    let rule_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::AddOneShotRule {
+            rule: bad_rule,
+        })),
+    );
+    assert!(
+        !rule_resp.is_ok(),
+        "AddOneShotRule with invalid regex must be rejected over IPC"
+    );
+    assert!(
+        rule_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid regex")),
+        "expected invalid regex error, got {rule_resp:?}"
+    );
+    assert!(
+        comp.state().core.one_shot_rules.is_empty(),
+        "rejected rule must not be inserted into one_shot_rules"
+    );
+
+    let _ = fs::remove_file(&cfg_path);
+}

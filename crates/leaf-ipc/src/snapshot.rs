@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use leaf_core::{
     Direction, FocusTarget, LayoutMode, LeafContent, Mark, MonitorId, NodeId, NodeKind, Preselect,
     PreselectTarget, Rect, SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule,
-    WorkspaceId, layout, tree,
+    WorkspaceId, WorkspaceLayout, layout, tree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -207,15 +207,26 @@ pub fn snapshot_windows(
     workspace: Option<&str>,
     floating_only: bool,
 ) -> Vec<WindowSnapshot> {
-    let focused_window = state.derived_focused_window();
-    let window_rects = compute_window_rects(state);
-
     let target_ws_id = match workspace {
         Some(name) => match state.workspace_by_name(name) {
             Some(id) => Some(id),
             None => return Vec::new(),
         },
         None => None,
+    };
+
+    let focused_window = state.derived_focused_window();
+    let window_rects = match target_ws_id {
+        Some(ws_id) => {
+            let mut rects = HashMap::new();
+            if let Some(mid) = state.monitor_for_workspace(ws_id)
+                && let Some(computed) = layout::compute_layout(state, mid)
+            {
+                insert_layout_window_rects(&computed, &mut rects);
+            }
+            rects
+        }
+        None => compute_window_rects(state),
     };
 
     let mut out = Vec::new();
@@ -292,18 +303,15 @@ pub fn snapshot_tree(state: &State, workspace: Option<&str>) -> Option<TreeSnaps
         .and_then(|mid| state.monitors.get(mid))
         .map(|m| m.workarea);
 
-    let leaf_rects: HashMap<NodeId, Rect> = monitor_id
-        .and_then(|mid| layout::compute_layout(state, mid))
-        .map(|computed| {
-            computed
-                .leaves
-                .into_iter()
-                .map(|leaf| (leaf.node_id, leaf.frame_rect))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let window_rects = compute_window_rects(state);
+    let computed = monitor_id.and_then(|mid| layout::compute_layout(state, mid));
+    let mut leaf_rects = HashMap::new();
+    let mut window_rects = HashMap::new();
+    if let Some(ref computed) = computed {
+        for leaf in &computed.leaves {
+            leaf_rects.insert(leaf.node_id, leaf.frame_rect);
+        }
+        insert_layout_window_rects(computed, &mut window_rects);
+    }
 
     let root = ws.root.and_then(|root_id| {
         build_tree_node(
@@ -385,26 +393,30 @@ pub fn snapshot_rules(state: &State) -> RulesSnapshot {
     }
 }
 
+fn insert_layout_window_rects(computed: &WorkspaceLayout, rects: &mut HashMap<WindowId, Rect>) {
+    for leaf in &computed.leaves {
+        if let LeafContent::Window(wid) = leaf.content {
+            rects.insert(wid, leaf.content_rect);
+        }
+    }
+    for fl in &computed.floating {
+        rects.insert(fl.window_id, fl.content_rect);
+    }
+    if let Some((wid, rect)) = computed.monocle_window {
+        rects.insert(wid, rect);
+    }
+    if let Some((wid, rect)) = computed.fullscreen {
+        rects.insert(wid, rect);
+    }
+}
+
 fn compute_window_rects(state: &State) -> HashMap<WindowId, Rect> {
     let mut rects = HashMap::new();
     for mid in state.monitors.keys() {
         let Some(computed) = layout::compute_layout(state, mid) else {
             continue;
         };
-        for leaf in computed.leaves {
-            if let LeafContent::Window(wid) = leaf.content {
-                rects.insert(wid, leaf.content_rect);
-            }
-        }
-        for fl in computed.floating {
-            rects.insert(fl.window_id, fl.content_rect);
-        }
-        if let Some((wid, rect)) = computed.monocle_window {
-            rects.insert(wid, rect);
-        }
-        if let Some((wid, rect)) = computed.fullscreen {
-            rects.insert(wid, rect);
-        }
+        insert_layout_window_rects(&computed, &mut rects);
     }
     rects
 }

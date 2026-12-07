@@ -115,7 +115,7 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
                 ctx.spans.window_rules.push(rule_spans);
             }
             "binds" => {
-                let binds = parse_binds_block(node, ctx);
+                let (binds, bind_spans) = parse_binds_block(node, ctx);
                 let default_mode = config
                     .modes
                     .entry("default".to_string())
@@ -125,9 +125,14 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
                         binds: Vec::new(),
                     });
                 default_mode.binds.extend(binds);
+                ctx.spans
+                    .mode_bind_spans
+                    .entry("default".to_string())
+                    .or_default()
+                    .extend(bind_spans);
             }
             "mode" => {
-                if let Some(mode_cfg) = parse_mode(node, ctx) {
+                if let Some((mode_cfg, bind_spans)) = parse_mode(node, ctx) {
                     if mode_cfg.name != "default" && config.modes.contains_key(&mode_cfg.name) {
                         ctx.error(
                             format!("duplicate mode block '{}'", mode_cfg.name),
@@ -146,7 +151,15 @@ fn parse_document(doc: &KdlDocument, ctx: &mut ParseCtx) -> Config {
                                 });
                         entry.one_shot = mode_cfg.one_shot;
                         entry.binds.extend(mode_cfg.binds);
+                        ctx.spans
+                            .mode_bind_spans
+                            .entry("default".to_string())
+                            .or_default()
+                            .extend(bind_spans);
                     } else {
+                        ctx.spans
+                            .mode_bind_spans
+                            .insert(mode_cfg.name.clone(), bind_spans);
                         config.modes.insert(mode_cfg.name.clone(), mode_cfg);
                     }
                 }
@@ -762,8 +775,9 @@ fn parse_window_rule(node: &KdlNode, ctx: &mut ParseCtx) -> (WindowRule, WindowR
                     }
                 }
                 "workspace" => {
-                    if let Some((s, _)) = expect_single_str(child, ctx) {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
                         action.workspace = Some(s.to_string());
+                        spans.workspace = Some(span);
                     }
                 }
                 "size" => {
@@ -793,7 +807,7 @@ fn parse_window_rule(node: &KdlNode, ctx: &mut ParseCtx) -> (WindowRule, WindowR
     )
 }
 
-fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ModeConfig> {
+fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<(ModeConfig, Vec<SourceSpan>)> {
     let mut name: Option<String> = None;
     let mut one_shot = false;
 
@@ -848,19 +862,23 @@ fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ModeConfig> {
         return None;
     }
 
-    let binds = parse_binds_block(node, ctx);
-    Some(ModeConfig {
-        name,
-        one_shot,
-        binds,
-    })
+    let (binds, bind_spans) = parse_binds_block(node, ctx);
+    Some((
+        ModeConfig {
+            name,
+            one_shot,
+            binds,
+        },
+        bind_spans,
+    ))
 }
 
-fn parse_binds_block(node: &KdlNode, ctx: &mut ParseCtx) -> Vec<Keybind> {
+fn parse_binds_block(node: &KdlNode, ctx: &mut ParseCtx) -> (Vec<Keybind>, Vec<SourceSpan>) {
     let Some(children) = expect_children(node, node.name().value(), ctx) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut binds = Vec::new();
+    let mut spans = Vec::new();
 
     for bind_node in children.nodes() {
         let raw_chord = bind_node.name().value();
@@ -903,10 +921,11 @@ fn parse_binds_block(node: &KdlNode, ctx: &mut ParseCtx) -> Vec<Keybind> {
                 action,
                 allow_when_locked,
             });
+            spans.push(bind_node.span());
         }
     }
 
-    binds
+    (binds, spans)
 }
 
 fn parse_single_action_block(
@@ -999,13 +1018,19 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
             })
         }
         "output-enable" => {
-            let (name, _) = expect_single_str(node, ctx)?;
+            let (name, span) = expect_single_str(node, ctx)?;
+            ctx.spans
+                .non_empty_action_args
+                .push(("output-enable", name.to_string(), span));
             Some(ShellAction::OutputEnable {
                 name: name.to_string(),
             })
         }
         "output-disable" => {
-            let (name, _) = expect_single_str(node, ctx)?;
+            let (name, span) = expect_single_str(node, ctx)?;
+            ctx.spans
+                .non_empty_action_args
+                .push(("output-disable", name.to_string(), span));
             Some(ShellAction::OutputDisable {
                 name: name.to_string(),
             })
@@ -1271,13 +1296,19 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
             }))
         }
         "workspace" => {
-            let (name, _) = expect_single_str(node, ctx)?;
+            let (name, span) = expect_single_str(node, ctx)?;
+            ctx.spans
+                .non_empty_action_args
+                .push(("workspace", name.to_string(), span));
             Some(ShellAction::Core(CoreAction::FocusWorkspace {
                 name: name.to_string(),
             }))
         }
         "move-to-workspace" => {
-            let (name, _) = expect_single_str(node, ctx)?;
+            let (name, span) = expect_single_str(node, ctx)?;
+            ctx.spans
+                .non_empty_action_args
+                .push(("move-to-workspace", name.to_string(), span));
             Some(ShellAction::Core(CoreAction::MoveToWorkspace {
                 name: name.to_string(),
                 target: None,

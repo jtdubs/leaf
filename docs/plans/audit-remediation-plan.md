@@ -61,7 +61,7 @@ Batches 1–5 deliver surgical correctness, performance, and security fixes firs
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit`).
   - **Suggested Worktree Name**: `.worktrees/audit-batch3-protocols`
 
-- [ ] **Batch 4: IPC Security, Framing Hardening & Atomic Config Reload**
+- [x] **Batch 4: IPC Security, Framing Hardening & Atomic Config Reload**
   - **Scope & Primary Files**:
     - `crates/leaf/src/ipc/server.rs`, `crates/leaf/src/ipc/mod.rs`, `crates/leaf/src/config_reload.rs`, `crates/leaf/src/logging.rs`
     - `crates/leaf-config/src/validate.rs`, `schema.rs`, `parser.rs`

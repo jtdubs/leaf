@@ -6,9 +6,10 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,16 +20,27 @@ use calloop::{
     TokenFactory,
 };
 use leaf_ipc::{EventKind, Request, Response, ResponseData};
+use smithay::reexports::rustix::net::sockopt;
+use smithay::reexports::rustix::process as rustix_process;
 use tracing::{debug, info, warn};
 
 use crate::input;
 use crate::state::LeafState;
 
-/// Default maximum buffered outbound bytes per subscriber before eviction (64 KiB).
+/// Default maximum buffered outbound bytes per client before eviction (64 KiB).
 pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES: usize = 64 * 1024;
 
-/// Default maximum queued outbound event frames per subscriber before eviction.
+/// Default maximum queued outbound frames per client before eviction.
 pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_ITEMS: usize = 256;
+
+/// Maximum concurrent connected IPC clients before new connections are rejected.
+pub const MAX_IPC_CLIENTS: usize = 64;
+
+/// Maximum new IPC connections accepted in a single event-loop tick.
+const MAX_ACCEPTS_PER_TICK: usize = 16;
+
+/// Maximum pipelined NDJSON request lines processed per client in a single tick.
+const MAX_REQUESTS_PER_TICK: usize = 32;
 
 /// Maximum single-client inbound buffer size before disconnecting a misbehaving client (1 MiB).
 const MAX_READ_BUFFER_BYTES: usize = 1024 * 1024;
@@ -102,12 +114,13 @@ struct IpcClient {
     desired_interest: Rc<Cell<Interest>>,
     token: Option<RegistrationToken>,
     read_buf: Vec<u8>,
-    write_queue: VecDeque<Vec<u8>>,
+    write_queue: VecDeque<Rc<[u8]>>,
     write_offset: usize,
     queued_bytes: usize,
     subscriptions: Option<HashSet<EventKind>>,
     peer_closed: bool,
     close_after_flush: bool,
+    pending_idle: bool,
 }
 
 impl IpcClient {
@@ -123,27 +136,73 @@ impl IpcClient {
             subscriptions: None,
             peer_closed: false,
             close_after_flush: false,
+            pending_idle: false,
         }
+    }
+
+    fn mark_close_after_flush(&mut self) {
+        self.close_after_flush = true;
+        self.read_buf.clear();
     }
 
     fn target_interest(&self) -> Interest {
-        match (self.peer_closed, !self.write_queue.is_empty()) {
+        let stop_reading = self.peer_closed || self.close_after_flush;
+        match (stop_reading, !self.write_queue.is_empty()) {
             (true, true) => Interest::WRITE,
+            (true, false) => Interest::EMPTY,
             (false, true) => Interest::BOTH,
-            (false, false) | (true, false) => Interest::READ,
+            (false, false) => Interest::READ,
         }
     }
 
-    fn enqueue_bytes(&mut self, bytes: Vec<u8>) {
+    fn enqueue_bytes_raw(&mut self, bytes: Rc<[u8]>) {
         self.queued_bytes += bytes.len();
         self.write_queue.push_back(bytes);
     }
 
-    fn enqueue_response(&mut self, response: &Response) {
-        match leaf_ipc::encode_line(response) {
-            Ok(line) => self.enqueue_bytes(line.into_bytes()),
-            Err(err) => warn!("failed to encode IPC response: {err}"),
+    /// Enqueue a response frame while enforcing outbound queue byte and item caps.
+    /// Returns `false` if the client's outbound queue overflowed or errored and it should be
+    /// disconnected.
+    fn enqueue_response(
+        &mut self,
+        response: &Response,
+        max_bytes: usize,
+        max_items: usize,
+    ) -> bool {
+        let bytes: Rc<[u8]> = match leaf_ipc::encode_line(response) {
+            Ok(line) => Rc::from(line.into_bytes()),
+            Err(err) => {
+                warn!("failed to encode IPC response: {err}");
+                return true;
+            }
+        };
+
+        if !self.write_queue.is_empty()
+            && (self.queued_bytes.saturating_add(bytes.len()) > max_bytes
+                || self.write_queue.len() >= max_items)
+        {
+            match self.try_flush() {
+                Ok(_) => {}
+                Err(err) => {
+                    debug!("IPC client write error while draining queue: {err}");
+                    return false;
+                }
+            }
+            if !self.write_queue.is_empty()
+                && (self.queued_bytes.saturating_add(bytes.len()) > max_bytes
+                    || self.write_queue.len() >= max_items)
+            {
+                warn!(
+                    "IPC client exceeded outbound queue limit ({} bytes / {} frames queued); disconnecting",
+                    self.queued_bytes,
+                    self.write_queue.len()
+                );
+                return false;
+            }
         }
+
+        self.enqueue_bytes_raw(bytes);
+        true
     }
 
     /// Attempt to write as much queued data as possible without blocking.
@@ -228,14 +287,15 @@ impl Drop for IpcServer {
     }
 }
 
-/// Bind the Unix domain socket at `socket_path`, register it on `state.loop_handle`,
-/// and export `state.leaf_socket`.
+/// Bind the Unix domain socket at `socket_path` (restricted to mode `0o600`), register it on
+/// `state.loop_handle`, and export `state.leaf_socket`.
 pub fn start_server(state: &mut LeafState, socket_path: PathBuf) -> io::Result<PathBuf> {
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
 
     let listener = UnixListener::bind(&socket_path)?;
+    fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
     let listener_token = state
@@ -265,10 +325,47 @@ pub fn start_server(state: &mut LeafState, socket_path: PathBuf) -> io::Result<P
     Ok(socket_path)
 }
 
+fn verify_peer_uid(stream: &UnixStream) -> bool {
+    match sockopt::socket_peercred(stream) {
+        Ok(cred) => {
+            let expected = rustix_process::geteuid();
+            if cred.uid == expected {
+                true
+            } else {
+                warn!(
+                    "rejecting IPC connection from unauthorized peer uid {} (expected {})",
+                    cred.uid.as_raw(),
+                    expected.as_raw()
+                );
+                false
+            }
+        }
+        Err(err) => {
+            warn!(
+                "failed to query IPC peer credentials (SO_PEERCRED): {err}; rejecting connection"
+            );
+            false
+        }
+    }
+}
+
 fn accept_pending_clients(listener: &UnixListener, state: &mut LeafState) {
-    loop {
+    for _ in 0..MAX_ACCEPTS_PER_TICK {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                let at_cap = state
+                    .ipc_server
+                    .as_ref()
+                    .is_some_and(|s| s.clients.len() >= MAX_IPC_CLIENTS);
+                if at_cap {
+                    warn!("IPC client limit ({MAX_IPC_CLIENTS}) reached; rejecting connection");
+                    drop(stream);
+                    continue;
+                }
+                if !verify_peer_uid(&stream) {
+                    drop(stream);
+                    continue;
+                }
                 if let Err(err) = stream.set_nonblocking(true) {
                     warn!("failed to set IPC client stream non-blocking: {err}");
                     continue;
@@ -396,16 +493,122 @@ fn handle_client_event(
     client_callback_post_action(state, client_id)
 }
 
-/// Read available bytes from `client_id`, process any complete NDJSON request lines,
-/// and attempt an immediate write flush. Returns `false` if the client should be removed.
+/// Extract up to `MAX_REQUESTS_PER_TICK` complete `\n`-delimited lines from `client.read_buf`
+/// using a single `O(N)` cursor pass and one `drain(..consumed)`.
+///
+/// Returns `Ok((lines, has_more_lines))` or `Err(())` if the client should be disconnected
+/// immediately (e.g. outbound queue overflow on an invalid-UTF8 error response).
+fn extract_buffered_lines(
+    client: &mut IpcClient,
+    max_bytes: usize,
+    max_items: usize,
+) -> Result<(Vec<String>, bool), ()> {
+    let mut lines = Vec::new();
+    let mut consumed = 0usize;
+    let mut has_more_lines = false;
+
+    while consumed < client.read_buf.len() {
+        let remaining = &client.read_buf[consumed..];
+        let Some(rel_pos) = remaining.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        if client.subscriptions.is_some() {
+            // Subscribed clients are write-only once subscribed; discard any trailing input.
+            consumed += rel_pos + 1;
+            continue;
+        }
+        if lines.len() >= MAX_REQUESTS_PER_TICK {
+            has_more_lines = true;
+            break;
+        }
+        let line_bytes = &remaining[..=rel_pos];
+        consumed += rel_pos + 1;
+        match std::str::from_utf8(line_bytes) {
+            Ok(line) => lines.push(line.to_owned()),
+            Err(err) => {
+                if !client.enqueue_response(
+                    &Response::err(format!("invalid UTF-8: {err}")),
+                    max_bytes,
+                    max_items,
+                ) {
+                    return Err(());
+                }
+                client.mark_close_after_flush();
+                break;
+            }
+        }
+    }
+
+    if consumed > 0 && !client.close_after_flush {
+        client.read_buf.drain(..consumed);
+    }
+
+    Ok((lines, has_more_lines))
+}
+
+fn schedule_buffered_continuation(state: &mut LeafState, client_id: IpcClientId) {
+    let should_schedule = state
+        .ipc_server
+        .as_mut()
+        .and_then(|s| s.clients.get_mut(&client_id))
+        .is_some_and(|c| {
+            if c.pending_idle || c.close_after_flush || c.subscriptions.is_some() {
+                false
+            } else {
+                c.pending_idle = true;
+                true
+            }
+        });
+
+    if should_schedule {
+        state.loop_handle.insert_idle(move |state| {
+            process_buffered_client(state, client_id);
+        });
+    }
+}
+
+/// Continuation callback invoked via `LoopHandle::insert_idle` when a client pipelined more
+/// than `MAX_REQUESTS_PER_TICK` lines in a single read burst.
+fn process_buffered_client(state: &mut LeafState, client_id: IpcClientId) {
+    let (lines_to_handle, has_more_lines) = {
+        let Some(server) = state.ipc_server.as_mut() else {
+            return;
+        };
+        let max_bytes = server.max_subscriber_queue_bytes;
+        let max_items = server.max_subscriber_queue_items;
+        let Some(client) = server.clients.get_mut(&client_id) else {
+            return;
+        };
+        client.pending_idle = false;
+        match extract_buffered_lines(client, max_bytes, max_items) {
+            Ok(res) => res,
+            Err(()) => {
+                remove_client(state, client_id);
+                return;
+            }
+        }
+    };
+
+    if !process_extracted_lines(state, client_id, lines_to_handle, has_more_lines, false) {
+        remove_client(state, client_id);
+        return;
+    }
+
+    update_client_interest_external(state, client_id);
+}
+
+/// Read available bytes from `client_id`, process up to `MAX_REQUESTS_PER_TICK` complete NDJSON
+/// request lines, and attempt an immediate write flush. Returns `false` if the client should be
+/// removed.
 fn read_and_process_client(state: &mut LeafState, client_id: IpcClientId) -> bool {
-    let mut lines_to_handle: Vec<String> = Vec::new();
     let mut peer_closed = false;
 
-    {
+    let (lines_to_handle, has_more_lines) = {
         let Some(server) = state.ipc_server.as_mut() else {
             return false;
         };
+        let max_bytes = server.max_subscriber_queue_bytes;
+        let max_items = server.max_subscriber_queue_items;
         let Some(client) = server.clients.get_mut(&client_id) else {
             return false;
         };
@@ -433,24 +636,28 @@ fn read_and_process_client(state: &mut LeafState, client_id: IpcClientId) -> boo
             }
         }
 
-        // Extract complete `\n`-delimited lines.
-        while let Some(pos) = client.read_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = client.read_buf.drain(..=pos).collect();
-            if client.subscriptions.is_some() {
-                // Subscribed clients are write-only once subscribed.
-                continue;
-            }
-            match String::from_utf8(raw_line) {
-                Ok(line) => lines_to_handle.push(line),
-                Err(err) => {
-                    client.enqueue_response(&Response::err(format!("invalid UTF-8: {err}")));
-                    client.close_after_flush = true;
-                    break;
-                }
-            }
+        match extract_buffered_lines(client, max_bytes, max_items) {
+            Ok(res) => res,
+            Err(()) => return false,
         }
-    }
+    };
 
+    process_extracted_lines(
+        state,
+        client_id,
+        lines_to_handle,
+        has_more_lines,
+        peer_closed,
+    )
+}
+
+fn process_extracted_lines(
+    state: &mut LeafState,
+    client_id: IpcClientId,
+    lines_to_handle: Vec<String>,
+    has_more_lines: bool,
+    peer_closed_now: bool,
+) -> bool {
     for line in lines_to_handle {
         // Stop processing pipelined frames if an earlier frame triggered an error disconnect
         // or switched this connection into write-only subscription mode.
@@ -462,15 +669,33 @@ fn read_and_process_client(state: &mut LeafState, client_id: IpcClientId) -> boo
         if stop {
             break;
         }
-        process_request_line(state, client_id, &line);
+        if !process_request_line(state, client_id, &line) {
+            return false;
+        }
     }
 
-    if peer_closed
-        && let Some(server) = state.ipc_server.as_mut()
+    let mut need_continuation = false;
+    if let Some(server) = state.ipc_server.as_mut()
         && let Some(client) = server.clients.get_mut(&client_id)
     {
-        client.peer_closed = true;
-        client.close_after_flush = true;
+        if peer_closed_now {
+            client.peer_closed = true;
+        }
+        if client.subscriptions.is_some() {
+            // Subscribed clients are write-only; discard any remaining unread request bytes.
+            client.read_buf.clear();
+        } else if !client.close_after_flush {
+            if has_more_lines {
+                need_continuation = true;
+            } else if client.peer_closed {
+                // Non-subscriber peer closed its write half and all complete lines are handled.
+                client.mark_close_after_flush();
+            }
+        }
+    }
+
+    if need_continuation {
+        schedule_buffered_continuation(state, client_id);
     }
 
     // Flush any queued responses immediately.
@@ -484,30 +709,44 @@ fn read_and_process_client(state: &mut LeafState, client_id: IpcClientId) -> boo
     true
 }
 
-fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &str) {
+/// Process one decoded NDJSON request line. Returns `false` if the client should be disconnected
+/// immediately (e.g. outbound queue overflow).
+fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &str) -> bool {
     let request = match leaf_ipc::decode_line::<Request>(line) {
         Ok(req) => req,
         Err(err) => {
-            if let Some(server) = state.ipc_server.as_mut()
-                && let Some(client) = server.clients.get_mut(&client_id)
-            {
-                client.enqueue_response(&Response::err(err.to_string()));
-                client.close_after_flush = true;
+            if let Some(server) = state.ipc_server.as_mut() {
+                let max_bytes = server.max_subscriber_queue_bytes;
+                let max_items = server.max_subscriber_queue_items;
+                if let Some(client) = server.clients.get_mut(&client_id) {
+                    if !client.enqueue_response(
+                        &Response::err(err.to_string()),
+                        max_bytes,
+                        max_items,
+                    ) {
+                        return false;
+                    }
+                    client.mark_close_after_flush();
+                }
             }
-            return;
+            return true;
         }
     };
 
     state.reconcile_session_lock();
     if request.is_mutating() && state.is_session_locked() {
-        if let Some(server) = state.ipc_server.as_mut()
-            && let Some(client) = server.clients.get_mut(&client_id)
-        {
-            client.enqueue_response(&Response::err(
-                "session is locked; mutating IPC requests are rejected",
-            ));
+        if let Some(server) = state.ipc_server.as_mut() {
+            let max_bytes = server.max_subscriber_queue_bytes;
+            let max_items = server.max_subscriber_queue_items;
+            if let Some(client) = server.clients.get_mut(&client_id) {
+                return client.enqueue_response(
+                    &Response::err("session is locked; mutating IPC requests are rejected"),
+                    max_bytes,
+                    max_items,
+                );
+            }
         }
-        return;
+        return true;
     }
 
     let response = match request {
@@ -543,11 +782,14 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
         },
     };
 
-    if let Some(server) = state.ipc_server.as_mut()
-        && let Some(client) = server.clients.get_mut(&client_id)
-    {
-        client.enqueue_response(&response);
+    if let Some(server) = state.ipc_server.as_mut() {
+        let max_bytes = server.max_subscriber_queue_bytes;
+        let max_items = server.max_subscriber_queue_items;
+        if let Some(client) = server.clients.get_mut(&client_id) {
+            return client.enqueue_response(&response, max_bytes, max_items);
+        }
     }
+    true
 }
 
 /// Flush a single client's outbound queue from inside its `calloop` callback.
@@ -584,13 +826,27 @@ pub fn broadcast_events(state: &mut LeafState) {
     let mut need_interest_update: Vec<IpcClientId> = Vec::new();
 
     if let Some(server) = state.ipc_server.as_mut() {
+        if server.clients.is_empty() {
+            return;
+        }
+
         let max_bytes = server.max_subscriber_queue_bytes;
         let max_items = server.max_subscriber_queue_items;
 
         for event in events {
             let kind = event.kind();
-            let encoded = match leaf_ipc::encode_line(&event) {
-                Ok(line) => line.into_bytes(),
+            let has_subscriber = server.clients.iter().any(|(id, c)| {
+                !to_evict.contains(id)
+                    && c.subscriptions
+                        .as_ref()
+                        .is_some_and(|subs| subs.contains(&kind))
+            });
+            if !has_subscriber {
+                continue;
+            }
+
+            let encoded: Rc<[u8]> = match leaf_ipc::encode_line(&event) {
+                Ok(line) => Rc::from(line.into_bytes()),
                 Err(err) => {
                     warn!("failed to encode IPC event: {err}");
                     continue;
@@ -601,14 +857,11 @@ pub fn broadcast_events(state: &mut LeafState) {
                 let Some(ref subs) = client.subscriptions else {
                     continue;
                 };
-                if !subs.contains(&kind) {
-                    continue;
-                }
-                if to_evict.contains(&client_id) {
+                if !subs.contains(&kind) || to_evict.contains(&client_id) {
                     continue;
                 }
 
-                client.enqueue_bytes(encoded.clone());
+                client.enqueue_bytes_raw(Rc::clone(&encoded));
                 match client.try_flush() {
                     Ok(true) => {}
                     Ok(false) => {

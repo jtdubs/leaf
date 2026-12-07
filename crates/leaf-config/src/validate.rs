@@ -1,6 +1,6 @@
 //! Side-effect-free semantic validation with `miette` source-span diagnostics.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use leaf_core::{CoreAction, MAX_RATIO, MIN_RATIO};
@@ -9,7 +9,7 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
 use thiserror::Error;
 
-use crate::schema::Config;
+use crate::schema::{Config, Modifier};
 
 /// A single diagnostic pointing to a specific span in the KDL source.
 #[derive(Debug, Error, Diagnostic)]
@@ -101,9 +101,11 @@ pub struct SpanTable {
     pub workspaces: Vec<SourceSpan>,
     pub spawn_at_startup: Vec<SourceSpan>,
     pub window_rules: Vec<WindowRuleSpans>,
+    pub mode_bind_spans: HashMap<String, Vec<SourceSpan>>,
     pub mode_references: Vec<(String, SourceSpan)>,
     pub preselect_ratios: Vec<(f32, SourceSpan)>,
     pub spawns: Vec<(Vec<String>, SourceSpan)>,
+    pub non_empty_action_args: Vec<(&'static str, String, SourceSpan)>,
 }
 
 #[derive(Debug)]
@@ -120,6 +122,7 @@ pub struct WindowRuleSpans {
     pub class: Option<SourceSpan>,
     pub instance: Option<SourceSpan>,
     pub role: Option<SourceSpan>,
+    pub workspace: Option<SourceSpan>,
     pub size: Option<SourceSpan>,
 }
 
@@ -133,6 +136,7 @@ impl WindowRuleSpans {
             class: None,
             instance: None,
             role: None,
+            workspace: None,
             size: None,
         }
     }
@@ -283,15 +287,23 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Workspaces: non-empty names.
+    // Workspaces: non-empty unique names.
+    let mut seen_workspaces: HashSet<&str> = HashSet::new();
     for (idx, ws) in config.workspaces.iter().enumerate() {
+        let span = spans.workspaces.get(idx).copied().unwrap_or(fallback_span);
         if ws.name.trim().is_empty() {
-            let span = spans.workspaces.get(idx).copied().unwrap_or(fallback_span);
             issues.push(ValidationIssue::new(
                 "workspace name cannot be empty",
                 "empty workspace name",
                 span,
                 None,
+            ));
+        } else if !seen_workspaces.insert(ws.name.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("duplicate workspace block for '{}'", ws.name),
+                "duplicate workspace declaration",
+                span,
+                Some("merge settings into a single `workspace` block per name".to_string()),
             ));
         }
     }
@@ -313,7 +325,7 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Window rules: valid regexes and positive sizes.
+    // Window rules: valid regexes, non-empty workspace name, and positive sizes.
     for (idx, rule) in config.window_rules.iter().enumerate() {
         let rule_spans = spans.window_rules.get(idx);
         let node_span = rule_spans.map_or(fallback_span, |s| s.node);
@@ -356,6 +368,16 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 ));
             }
         }
+        if let Some(ws_name) = &rule.action.workspace
+            && ws_name.trim().is_empty()
+        {
+            issues.push(ValidationIssue::new(
+                "window-rule workspace name cannot be empty",
+                "empty workspace name",
+                rule_spans.and_then(|s| s.workspace).unwrap_or(node_span),
+                None,
+            ));
+        }
         if let Some(size) = rule.action.size
             && (size.width <= 0 || size.height <= 0)
         {
@@ -368,6 +390,30 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 rule_spans.and_then(|s| s.size).unwrap_or(node_span),
                 None,
             ));
+        }
+    }
+
+    // Modes: unique key chords per mode.
+    for (mode_name, mode) in &config.modes {
+        let mut seen_chords: HashSet<(&[Modifier], &str)> = HashSet::new();
+        let bind_spans = spans.mode_bind_spans.get(mode_name);
+        for (idx, bind) in mode.binds.iter().enumerate() {
+            let key = (bind.chord.modifiers.as_slice(), bind.chord.key.as_str());
+            if !seen_chords.insert(key) {
+                let span = bind_spans
+                    .and_then(|v| v.get(idx))
+                    .copied()
+                    .unwrap_or(fallback_span);
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "duplicate keybinding '{}' in mode '{mode_name}'",
+                        bind.chord.raw
+                    ),
+                    "duplicate keybinding",
+                    span,
+                    Some("remove or rebind one of the conflicting chords in this mode".to_string()),
+                ));
+            }
         }
     }
 
@@ -407,6 +453,18 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
+    // Non-empty string arguments on actions (from KDL spans).
+    for (action_name, arg, span) in &spans.non_empty_action_args {
+        if arg.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{action_name} requires a non-empty argument"),
+                "empty argument",
+                *span,
+                None,
+            ));
+        }
+    }
+
     if config.general.quasi_modifier.is_some()
         && config.general.quasi_mode != "default"
         && !config.modes.contains_key(&config.general.quasi_mode)
@@ -429,7 +487,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
     let check_modes_fallback = spans.mode_references.is_empty();
     let check_ratios_fallback = spans.preselect_ratios.is_empty();
     let check_spawns_fallback = spans.spawns.is_empty();
-    if check_modes_fallback || check_ratios_fallback || check_spawns_fallback {
+    let check_non_empty_args_fallback = spans.non_empty_action_args.is_empty();
+    if check_modes_fallback
+        || check_ratios_fallback
+        || check_spawns_fallback
+        || check_non_empty_args_fallback
+    {
         let mut all_actions: Vec<&ShellAction> = Vec::new();
         for mode in config.modes.values() {
             for bind in &mode.binds {
@@ -474,6 +537,46 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                     issues.push(ValidationIssue::new(
                         format!("preselect ratio {ratio} out of range ({MIN_RATIO}..={MAX_RATIO})"),
                         "ratio out of bounds",
+                        fallback_span,
+                        None,
+                    ));
+                }
+                ShellAction::Core(CoreAction::FocusWorkspace { name })
+                    if check_non_empty_args_fallback && name.trim().is_empty() =>
+                {
+                    issues.push(ValidationIssue::new(
+                        "workspace requires a non-empty argument",
+                        "empty argument",
+                        fallback_span,
+                        None,
+                    ));
+                }
+                ShellAction::Core(CoreAction::MoveToWorkspace { name, .. })
+                    if check_non_empty_args_fallback && name.trim().is_empty() =>
+                {
+                    issues.push(ValidationIssue::new(
+                        "move-to-workspace requires a non-empty argument",
+                        "empty argument",
+                        fallback_span,
+                        None,
+                    ));
+                }
+                ShellAction::OutputEnable { name }
+                    if check_non_empty_args_fallback && name.trim().is_empty() =>
+                {
+                    issues.push(ValidationIssue::new(
+                        "output-enable requires a non-empty argument",
+                        "empty argument",
+                        fallback_span,
+                        None,
+                    ));
+                }
+                ShellAction::OutputDisable { name }
+                    if check_non_empty_args_fallback && name.trim().is_empty() =>
+                {
+                    issues.push(ValidationIssue::new(
+                        "output-disable requires a non-empty argument",
+                        "empty argument",
                         fallback_span,
                         None,
                     ));

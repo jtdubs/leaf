@@ -413,4 +413,67 @@ mod tests {
         };
         assert!(errors.iter().any(|e| e.message.contains("cursor size")));
     }
+
+    #[test]
+    fn reject_duplicate_workspaces_duplicate_chords_and_empty_action_args() {
+        let bad_cfg = r#"
+            workspace "1" output="DP-1"
+            workspace "1" output="DP-2"
+            window-rule {
+                match app-id="foot"
+                workspace ""
+            }
+            switches {
+                lid-close { output-disable "" }
+                lid-open { output-enable "   " }
+            }
+            binds {
+                Mod4+a { workspace "" }
+                Super+a { move-to-workspace "" }
+            }
+        "#;
+        let err = parse_and_validate("dups-and-empty.kdl", bad_cfg).unwrap_err();
+        let ConfigError::Validation { errors, .. } = err else {
+            panic!("expected validation error, got {err:?}");
+        };
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("duplicate workspace")),
+            "expected duplicate workspace error, got {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("duplicate keybinding")),
+            "expected duplicate keybinding error, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("window-rule workspace name cannot be empty")),
+            "expected empty window-rule workspace error, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("output-disable requires a non-empty argument")),
+            "expected empty output-disable error, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("output-enable requires a non-empty argument")),
+            "expected empty output-enable error, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("workspace requires a non-empty argument")),
+            "expected empty workspace action error, got {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("move-to-workspace requires a non-empty argument")),
+            "expected empty move-to-workspace error, got {messages:?}"
+        );
+    }
 }
