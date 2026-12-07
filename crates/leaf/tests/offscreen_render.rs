@@ -4256,3 +4256,206 @@ fn offscreen_output_mirror_1to1_letterbox_pillarbox_and_session_lock_parity() {
         "LockedClientDied mirror must be solid opaque black",
     );
 }
+
+#[test]
+fn session_lock_suppresses_unlocked_client_cursor_surface_and_allows_lock_client_cursor() {
+    let mut renderer = create_offscreen_renderer();
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (320, 200), 1.0, (0, 0));
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    // Connect desktop client and map a solid gray window so pointer can enter it.
+    let mut desktop = TestClient::connect(&mut comp);
+    let d_qh = desktop.queue.handle();
+    let d_comp = desktop.data.compositor.clone().unwrap();
+    let d_shm = desktop.data.shm.clone().unwrap();
+    let d_wm = desktop.data.wm_base.clone().unwrap();
+
+    let win_surf = d_comp.create_surface(&d_qh, ());
+    let win_xdg = d_wm.get_xdg_surface(&win_surf, &d_qh, ());
+    let _win_top = win_xdg.get_toplevel(&d_qh, ());
+    win_surf.commit();
+    desktop.roundtrip(&mut comp);
+
+    let (_wpool, wbuf) = create_shm_buffer_fn(&d_shm, &d_qh, 320, 200, |_, _| [60, 60, 60, 255]);
+    win_surf.attach(Some(&wbuf), 0, 0);
+    win_surf.damage_buffer(0, 0, 320, 200);
+    win_surf.commit();
+    desktop.roundtrip(&mut comp);
+
+    // Move pointer into the desktop window so desktop client receives wl_pointer.enter.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        (100.0, 100.0).into(),
+        InputTime::from_millis(10),
+    );
+    desktop.roundtrip(&mut comp);
+    let d_enter_serial = desktop
+        .data
+        .pointer_enter_serial
+        .expect("desktop client must receive pointer enter serial");
+    let d_pointer = desktop.data.pointer.clone().expect("desktop wl_pointer");
+
+    // Desktop client sets a 32x32 bright-magenta custom cursor surface at hotspot (0, 0).
+    let d_cursor_surf = d_comp.create_surface(&d_qh, ());
+    let (_dcpool, dcbuf) = create_shm_buffer_fn(&d_shm, &d_qh, 32, 32, |_, _| [255, 0, 255, 255]);
+    d_cursor_surf.attach(Some(&dcbuf), 0, 0);
+    d_cursor_surf.damage_buffer(0, 0, 32, 32);
+    let _d_frame_unlocked = d_cursor_surf.frame(&d_qh, ());
+    d_cursor_surf.commit();
+    d_pointer.set_cursor(d_enter_serial, Some(&d_cursor_surf), 0, 0);
+    desktop.roundtrip(&mut comp);
+    let desktop_cursor_server_surf = match &comp.state().cursor_status {
+        CursorImageStatus::Surface(s) => s.clone(),
+        other => panic!("expected Surface cursor status, got {other:?}"),
+    };
+
+    // Unlocked: custom magenta cursor renders at (116, 116) (outside 16x16 fallback arrow)
+    // and receives frame callbacks.
+    let img_unlocked =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_unlocked.pixel(116, 116),
+        [255, 0, 255],
+        3,
+        "unlocked desktop client custom cursor must be rendered",
+    );
+    let layout = comp.state().cached_layout(mid);
+    render::send_output_frame_callbacks(
+        comp.state(),
+        mid,
+        layout.as_deref(),
+        Duration::from_millis(16),
+    );
+    comp.flush();
+    desktop.roundtrip(&mut comp);
+    assert_eq!(desktop.data.frame_done_count, 1);
+
+    // Arm a new frame callback on desktop's cursor surface BEFORE locking.
+    let _d_frame_locked = d_cursor_surf.frame(&d_qh, ());
+    d_cursor_surf.commit();
+    desktop.roundtrip(&mut comp);
+
+    // Connect lock client and lock the session with a dark-green (0, 80, 0) lock surface.
+    let mut locker = TestClient::connect(&mut comp);
+    let l_qh = locker.queue.handle();
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&l_qh, ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+
+    let l_comp = locker.data.compositor.clone().unwrap();
+    let l_shm = locker.data.shm.clone().unwrap();
+    let lock_wl_surf = l_comp.create_surface(&l_qh, ());
+    let l_out = locker.data.outputs[0].clone();
+    let _lock_surf = lock.get_lock_surface(&lock_wl_surf, &l_out, &l_qh, ());
+    locker.roundtrip(&mut comp);
+    let (_lpool, lbuf) = create_shm_buffer_fn(&l_shm, &l_qh, 320, 200, |_, _| [0, 80, 0, 255]);
+    lock_wl_surf.attach(Some(&lbuf), 0, 0);
+    lock_wl_surf.damage_buffer(0, 0, 320, 200);
+    lock_wl_surf.commit();
+    locker.roundtrip(&mut comp);
+
+    // Force desktop's cursor surface into `state.cursor_status` while `Locked`:
+    // `push_cursor_elements`, `send_output_frame_callbacks`, and `signal_output_commit_barriers`
+    // MUST suppress it (drawing the fallback default arrow instead) and MUST NOT signal it.
+    comp.state_mut().cursor_status = CursorImageStatus::Surface(desktop_cursor_server_surf);
+    let img_locked_suppressed =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_locked_suppressed.pixel(116, 116),
+        [0, 80, 0],
+        3,
+        "unlocked client cursor surface must NOT render while session-locked",
+    );
+    assert_rgb_near(
+        img_locked_suppressed.pixel(101, 102),
+        [255, 255, 255],
+        3,
+        "fallback default arrow cursor must render in place of suppressed desktop cursor",
+    );
+
+    render::send_output_frame_callbacks(comp.state(), mid, None, Duration::from_millis(32));
+    let now = comp.state().clock.now().into();
+    assert_eq!(
+        render::signal_output_commit_barriers(comp.state_mut(), mid, None, now),
+        0
+    );
+    comp.flush();
+    desktop.roundtrip(&mut comp);
+    assert_eq!(
+        desktop.data.frame_done_count, 1,
+        "unlocked client cursor surface must NOT receive frame callbacks while session-locked"
+    );
+
+    // Move pointer over the lock surface so lock client receives wl_pointer.enter and sets its
+    // OWN 32x32 bright-cyan custom cursor surface.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        (100.0, 100.0).into(),
+        InputTime::from_millis(20),
+    );
+    locker.roundtrip(&mut comp);
+    let l_enter_serial = locker
+        .data
+        .pointer_enter_serial
+        .expect("lock client must receive pointer enter serial");
+    let l_pointer = locker.data.pointer.clone().expect("lock wl_pointer");
+
+    let l_cursor_surf = l_comp.create_surface(&l_qh, ());
+    let (_lcpool, lcbuf) = create_shm_buffer_fn(&l_shm, &l_qh, 32, 32, |_, _| [0, 255, 255, 255]);
+    l_cursor_surf.attach(Some(&lcbuf), 0, 0);
+    l_cursor_surf.damage_buffer(0, 0, 32, 32);
+    let _l_frame_locked = l_cursor_surf.frame(&l_qh, ());
+    l_cursor_surf.commit();
+    l_pointer.set_cursor(l_enter_serial, Some(&l_cursor_surf), 0, 0);
+    locker.roundtrip(&mut comp);
+
+    // Lock client's own cursor surface IS rendered and DOES receive frame callbacks during Locked.
+    let img_lock_cursor =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_lock_cursor.pixel(116, 116),
+        [0, 255, 255],
+        3,
+        "lock client's own custom cursor surface must render while Locked",
+    );
+    render::send_output_frame_callbacks(comp.state(), mid, None, Duration::from_millis(48));
+    comp.flush();
+    locker.roundtrip(&mut comp);
+    assert_eq!(
+        locker.data.frame_done_count, 1,
+        "lock client's own cursor surface must receive frame callbacks while Locked"
+    );
+
+    // Re-arm frame callback on lock client's cursor surface, then enter LockedClientDied:
+    // NO client cursor surface is allowed in LockedClientDied (falls back to default arrow over
+    // opaque black, and receives zero frame callbacks).
+    let _l_frame_died = l_cursor_surf.frame(&l_qh, ());
+    l_cursor_surf.commit();
+    locker.roundtrip(&mut comp);
+
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    let img_died =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_died.pixel(116, 116),
+        [0, 0, 0],
+        1,
+        "no client cursor surface may render in LockedClientDied",
+    );
+    assert_rgb_near(
+        img_died.pixel(101, 102),
+        [255, 255, 255],
+        3,
+        "fallback default arrow cursor must render in LockedClientDied",
+    );
+
+    render::send_output_frame_callbacks(comp.state(), mid, None, Duration::from_millis(64));
+    comp.flush();
+    locker.roundtrip(&mut comp);
+    assert_eq!(
+        locker.data.frame_done_count, 1,
+        "cursor surface must NOT receive frame callbacks in LockedClientDied"
+    );
+}

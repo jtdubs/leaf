@@ -70,6 +70,9 @@ pub fn has_occluded_or_unviewed_windows(
     if state.mapped_windows.is_empty() {
         return false;
     }
+    if state.is_session_locked() {
+        return true;
+    }
 
     for &wid in state.mapped_windows.keys() {
         let Some(win) = state.core.windows.get(wid) else {
@@ -353,6 +356,7 @@ pub fn send_output_frame_callbacks(
         }
         if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
             && cursor_surface.alive()
+            && state.is_cursor_surface_allowed(cursor_surface)
             && let Some(monitor) = state.core.monitors.get(monitor_id)
             && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
         {
@@ -464,11 +468,13 @@ pub fn send_fallback_frame_callbacks(
     elapsed: Duration,
 ) {
     let mut visible_on_active: HashSet<WindowId> = HashSet::new();
-    for &mid in active_monitors {
-        if let Some(layout) = state.cached_layout(mid) {
-            for_each_visible_window(&layout, |wid| {
-                visible_on_active.insert(wid);
-            });
+    if !state.is_session_locked() {
+        for &mid in active_monitors {
+            if let Some(layout) = state.cached_layout(mid) {
+                for_each_visible_window(&layout, |wid| {
+                    visible_on_active.insert(wid);
+                });
+            }
         }
     }
 
@@ -590,6 +596,23 @@ fn signal_window_commit_barriers(
     }
 }
 
+fn signal_layer_commit_barriers(
+    surface: &WlSurface,
+    target_time: Timestamp,
+    signal_fifo: bool,
+    affected_clients: &mut Vec<Client>,
+) {
+    signal_surface_tree_commit_barriers(surface, target_time, signal_fifo, affected_clients);
+    for (popup, _) in PopupManager::popups_for_surface(surface) {
+        signal_surface_tree_commit_barriers(
+            popup.wl_surface(),
+            target_time,
+            signal_fifo,
+            affected_clients,
+        );
+    }
+}
+
 fn flush_cleared_blockers(state: &mut LeafState, affected_clients: Vec<Client>) -> usize {
     let count = affected_clients.len();
     if count == 0 {
@@ -633,6 +656,7 @@ pub fn signal_output_commit_barriers(
         }
         if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
             && cursor_surface.alive()
+            && state.is_cursor_surface_allowed(cursor_surface)
             && let Some(monitor) = state.core.monitors.get(monitor_id)
             && cursor::pointer_in_monitor(monitor.geometry, state.pointer.location)
         {
@@ -692,7 +716,7 @@ pub fn signal_output_commit_barriers(
             if is_fullscreen && layer.layer() != WlrLayer::Overlay {
                 continue;
             }
-            signal_surface_tree_commit_barriers(
+            signal_layer_commit_barriers(
                 layer.wl_surface(),
                 target_time,
                 true,
@@ -787,7 +811,7 @@ pub fn signal_expired_commit_timers(state: &mut LeafState, target_time: Timestam
         }
         let map = desktop::layer_map_for_output(output);
         for layer in map.layers() {
-            signal_surface_tree_commit_barriers(
+            signal_layer_commit_barriers(
                 layer.wl_surface(),
                 target_time,
                 false,
@@ -798,6 +822,7 @@ pub fn signal_expired_commit_timers(state: &mut LeafState, target_time: Timestam
 
     if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
         && cursor_surface.alive()
+        && state.is_cursor_surface_allowed(cursor_surface)
     {
         signal_surface_tree_commit_barriers(
             cursor_surface,
@@ -900,7 +925,7 @@ pub fn signal_fallback_commit_barriers(
             let visible_on_active_output = monitor_active
                 && !is_locked
                 && (!is_fullscreen || layer.layer() == WlrLayer::Overlay);
-            signal_surface_tree_commit_barriers(
+            signal_layer_commit_barriers(
                 layer.wl_surface(),
                 target_time,
                 !visible_on_active_output,
@@ -911,6 +936,7 @@ pub fn signal_fallback_commit_barriers(
 
     if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
         && cursor_surface.alive()
+        && state.is_cursor_surface_allowed(cursor_surface)
     {
         signal_surface_tree_commit_barriers(
             cursor_surface,
@@ -967,6 +993,10 @@ fn collect_surface_tree_deadline(root: &WlSurface, earliest: &mut Option<Timesta
 /// or `None` when no commits are waiting on a commit timer.
 #[must_use]
 pub fn next_commit_timer_deadline(state: &LeafState) -> Option<Timestamp> {
+    if !state.has_pending_commit_timers.get() {
+        return None;
+    }
+
     let mut earliest = None;
 
     for window in state.mapped_windows.values() {
@@ -998,14 +1028,23 @@ pub fn next_commit_timer_deadline(state: &LeafState) -> Option<Timestamp> {
         }
         let map = desktop::layer_map_for_output(output);
         for layer in map.layers() {
-            collect_surface_tree_deadline(layer.wl_surface(), &mut earliest);
+            let surface = layer.wl_surface();
+            collect_surface_tree_deadline(surface, &mut earliest);
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                collect_surface_tree_deadline(popup.wl_surface(), &mut earliest);
+            }
         }
     }
 
+    let mut skipped_locked_cursor = false;
     if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
         && cursor_surface.alive()
     {
-        collect_surface_tree_deadline(cursor_surface, &mut earliest);
+        if state.is_cursor_surface_allowed(cursor_surface) {
+            collect_surface_tree_deadline(cursor_surface, &mut earliest);
+        } else {
+            skipped_locked_cursor = true;
+        }
     }
 
     if let Some(ref dnd_icon) = state.dnd_icon
@@ -1016,6 +1055,10 @@ pub fn next_commit_timer_deadline(state: &LeafState) -> Option<Timestamp> {
 
     for popup in &state.ime_popups {
         collect_surface_tree_deadline(popup.wl_surface(), &mut earliest);
+    }
+
+    if earliest.is_none() && !skipped_locked_cursor {
+        state.has_pending_commit_timers.set(false);
     }
 
     earliest

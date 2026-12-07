@@ -6,7 +6,7 @@ mod focus;
 mod layout_io;
 mod outputs;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::mem::MaybeUninit;
@@ -380,6 +380,11 @@ pub struct LeafState {
     pub presentation_state: PresentationState,
     pub fifo_manager_state: FifoManagerState,
     pub commit_timing_manager_state: CommitTimingManagerState,
+    /// Fast-path flag indicating whether any surface may have a pending `wp_commit_timing_v1`
+    /// deadline. Armed inside `CompositorHandler::new_surface`'s pre-commit hook before Smithay's
+    /// `CommitTimingManagerState` blocks `commit()`, and cleared when `next_commit_timer_deadline`
+    /// scans all tracked surface trees and finds no pending deadlines.
+    pub has_pending_commit_timers: Cell<bool>,
     pub tearing_control_manager_state: TearingControlManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub text_input_manager_state: TextInputManagerState,
@@ -709,6 +714,7 @@ impl LeafState {
             presentation_state,
             fifo_manager_state,
             commit_timing_manager_state,
+            has_pending_commit_timers: Cell::new(false),
             tearing_control_manager_state,
             xwayland_shell_state,
             text_input_manager_state,
@@ -848,6 +854,28 @@ impl LeafState {
     #[must_use]
     pub fn is_session_locked(&self) -> bool {
         !matches!(self.session_lock, SessionLockState::Unlocked)
+    }
+
+    /// Returns `true` iff `surface` is permitted to be rendered or signaled as a client cursor
+    /// surface under the current session-lock state:
+    /// - Always `true` when unlocked.
+    /// - While `Locked`, `true` iff the lock handle is alive and `surface`'s Wayland client
+    ///   matches the active lock client.
+    /// - Always `false` in `LockedClientDied`.
+    #[must_use]
+    pub fn is_cursor_surface_allowed(&self, surface: &WlSurface) -> bool {
+        match &self.session_lock {
+            SessionLockState::Unlocked => true,
+            SessionLockState::Locked { lock, .. } => {
+                lock.is_alive()
+                    && lock.client().is_some_and(|lock_client| {
+                        surface
+                            .client()
+                            .is_some_and(|surf_client| surf_client.id() == lock_client.id())
+                    })
+            }
+            SessionLockState::LockedClientDied => false,
+        }
     }
 
     /// Return the live [`LockSurface`] attached to `output`, if the session is locked by a

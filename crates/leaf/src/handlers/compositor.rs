@@ -11,6 +11,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, CommitTimerStateUserData};
 use smithay::wayland::compositor::{
     self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
     SurfaceAttributes,
@@ -55,7 +56,24 @@ impl CompositorHandler for LeafState {
     fn new_surface(&mut self, surface: &WlSurface) {
         compositor::add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             let mut acquire_point = None;
+            let mut has_commit_timer = false;
             let maybe_dmabuf = compositor::with_states(surface, |states| {
+                if states
+                    .data_map
+                    .get::<CommitTimerStateUserData>()
+                    .is_some_and(|timer| timer.borrow().timestamp.is_some())
+                    || states
+                        .data_map
+                        .get::<CommitTimerBarrierStateUserData>()
+                        .is_some_and(|barriers| {
+                            barriers
+                                .lock()
+                                .ok()
+                                .is_some_and(|guard| guard.next_deadline().is_some())
+                        })
+                {
+                    has_commit_timer = true;
+                }
                 acquire_point.clone_from(
                     &states
                         .cached_state
@@ -76,6 +94,9 @@ impl CompositorHandler for LeafState {
                         _ => None,
                     })
             });
+            if has_commit_timer {
+                state.has_pending_commit_timers.set(true);
+            }
 
             if let Some(dmabuf) = maybe_dmabuf
                 && let Some(client) = surface.client()

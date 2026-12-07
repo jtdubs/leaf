@@ -759,7 +759,7 @@ pub fn push_cursor_elements<R>(
             out,
         ),
         CursorImageStatus::Surface(surface) => {
-            if !surface.alive() {
+            if !surface.alive() || !state.is_cursor_surface_allowed(surface) {
                 push_named_cursor(
                     renderer,
                     cursor_cache,

@@ -17,15 +17,15 @@ use smithay::reexports::drm::control::{Mode as DrmMode, connector, crtc};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::utils::{Monotonic, Physical, Size, Time};
+use smithay::utils::{IsAlive, Monotonic, Physical, Size, Time};
 use smithay::wayland::dmabuf::DmabufFeedback;
 use smithay::wayland::presentation::Refresh;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{self, ActiveOutputSnapshot};
-use crate::handlers::tearing;
-use crate::render::cursor::CursorThemeCache;
+use crate::handlers::{input_method, tearing};
+use crate::render::cursor::{self, CursorThemeCache};
 use crate::render::geometry::rects_intersect;
 use crate::render::{self, LeafMultiRenderer};
 use crate::state::{LeafState, ManagedWindow};
@@ -198,13 +198,15 @@ pub struct OutputScanoutState {
     pub has_overlay_layer: bool,
     pub has_override_redirect: bool,
     pub has_fullscreen_popups: bool,
+    pub has_ime_popup: bool,
+    pub has_dnd_icon: bool,
     pub fullscreen_requests_async_flip: bool,
 }
 
 impl OutputScanoutState {
     /// Returns `true` iff the output is unlocked and displays a single unoccluded fullscreen
     /// window (no overlay layer surfaces, override-redirect windows, above-fullscreen floating
-    /// dialogs, or popups above it).
+    /// dialogs, popups, IME popups, or DnD icons above it).
     #[must_use]
     pub const fn is_unoccluded_fullscreen(self) -> bool {
         !self.session_locked
@@ -213,6 +215,8 @@ impl OutputScanoutState {
             && !self.has_overlay_layer
             && !self.has_override_redirect
             && !self.has_fullscreen_popups
+            && !self.has_ime_popup
+            && !self.has_dnd_icon
     }
 
     /// Returns `true` iff tearing (asynchronous page flips) is permitted for this output:
@@ -291,6 +295,14 @@ impl OutputScanoutState {
                         .is_some()
                 });
 
+        let has_ime_popup = state.ime_popups.iter().any(|popup| {
+            input_method::resolve_ime_popup_placement(state, popup, monitor_id).is_some()
+        });
+
+        let has_dnd_icon = state.dnd_icon.as_ref().is_some_and(|icon| {
+            icon.surface.alive() && cursor::pointer_in_monitor(monitor_rect, state.pointer.location)
+        });
+
         let fullscreen_requests_async_flip = state
             .mapped_windows
             .get(&fs_wid)
@@ -304,6 +316,8 @@ impl OutputScanoutState {
             has_overlay_layer,
             has_override_redirect,
             has_fullscreen_popups,
+            has_ime_popup,
+            has_dnd_icon,
             fullscreen_requests_async_flip,
         }
     }
@@ -1017,6 +1031,14 @@ mod tests {
                 has_fullscreen_popups: true,
                 ..unoccluded_fs
             },
+            OutputScanoutState {
+                has_ime_popup: true,
+                ..unoccluded_fs
+            },
+            OutputScanoutState {
+                has_dnd_icon: true,
+                ..unoccluded_fs
+            },
             OutputScanoutState::default(),
         ] {
             assert!(!occluded.is_unoccluded_fullscreen());
@@ -1222,6 +1244,14 @@ mod tests {
             },
             OutputScanoutState {
                 has_fullscreen_popups: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_ime_popup: true,
+                ..eligible
+            },
+            OutputScanoutState {
+                has_dnd_icon: true,
                 ..eligible
             },
         ] {

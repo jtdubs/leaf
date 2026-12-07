@@ -87,7 +87,7 @@ Operational work plan to remediate all `P1` (12), `P2` (24), and `P3` (16) findi
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name**: `.worktrees/audit-b4-protocols`
 
-- [ ] **Batch 5: Session-Lock Cursor & Frame-Pacing Hardening**
+- [x] **Batch 5: Session-Lock Cursor & Frame-Pacing Hardening**
   - **Scope & Primary Files**:
     - `crates/leaf/src/render/cursor.rs`
     - `crates/leaf/src/render/frame_callbacks.rs`

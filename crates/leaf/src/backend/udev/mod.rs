@@ -208,7 +208,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut session_active = session.is_active();
     let mut fallback_timer_token: Option<RegistrationToken> = None;
     let mut pending_added_devices: Vec<(DrmNode, PathBuf)> = Vec::new();
-    let mut last_fallback_check: Option<(u64, usize, bool)> = None;
+    let mut last_fallback_check: Option<(u64, usize, bool, bool)> = None;
     let mut fallback_topology_dirty = true;
 
     while state.running {
@@ -468,17 +468,19 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         } else {
             let layout_gen = state.core.layout_generation();
             let mapped_len = state.mapped_windows.len();
+            let is_locked = state.is_session_locked();
             if !fallback_topology_dirty
-                && let Some((last_gen, last_len, cached)) = last_fallback_check
+                && let Some((last_gen, last_len, last_locked, cached)) = last_fallback_check
                 && last_gen == layout_gen
                 && last_len == mapped_len
+                && last_locked == is_locked
             {
                 cached
             } else {
                 let need = render::has_occluded_or_unviewed_windows(&state, |mid| {
                     drm_manager.is_monitor_active(mid)
                 });
-                last_fallback_check = Some((layout_gen, mapped_len, need));
+                last_fallback_check = Some((layout_gen, mapped_len, is_locked, need));
                 fallback_topology_dirty = false;
                 need
             }
