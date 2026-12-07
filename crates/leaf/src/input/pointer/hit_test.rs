@@ -1,9 +1,9 @@
 //! Front-to-back pointer hit-testing for windows, popups, layer-shell surfaces,
 //! X11 override-redirect menus, split dividers, and session-lock surfaces.
 
-use leaf_core::{
-    LeafContent, MonitorId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout, layout,
-};
+use std::rc::Rc;
+
+use leaf_core::{LeafContent, MonitorId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout};
 use smithay::desktop::utils;
 use smithay::desktop::{self, PopupManager, WindowSurfaceType};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -92,18 +92,23 @@ pub fn hit_test(state: &LeafState, pos: Point<f64, Logical>) -> Option<HitTestRe
     hit_test_and_layout(state, pos).map(|(hit, _)| hit)
 }
 
-/// Perform a single-pass monitor lookup, layout computation, and front-to-back hit-test at `pos`.
-///
-/// Returning the computed [`WorkspaceLayout`] alongside [`HitTestResult`] lets callers (such as
-/// 1000 Hz pointer motion and button press handlers) reuse the layout for divider hit-testing and
-/// drag initiation without recomputing it multiple times per event.
+/// Perform a single-pass monitor lookup, cached layout fetch, and front-to-back hit-test at `pos`.
 #[must_use]
 pub(super) fn hit_test_and_layout(
     state: &LeafState,
     pos: Point<f64, Logical>,
-) -> Option<(HitTestResult, Option<WorkspaceLayout>)> {
+) -> Option<(HitTestResult, Option<Rc<WorkspaceLayout>>)> {
     let monitor_id = monitor_at(state, pos)?;
+    hit_test_and_layout_on_monitor(state, monitor_id, pos)
+}
 
+/// Perform cached layout fetch and front-to-back hit-test at `pos` on a pre-resolved `monitor_id`.
+#[must_use]
+pub(super) fn hit_test_and_layout_on_monitor(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    pos: Point<f64, Logical>,
+) -> Option<(HitTestResult, Option<Rc<WorkspaceLayout>>)> {
     // Security invariant: while session-locked (including `LockedClientDied`), route pointer
     // strictly to the output's live `lock_surface` (or `None` when missing).
     if state.is_session_locked() {
@@ -141,7 +146,7 @@ pub(super) fn hit_test_and_layout(
         ));
     }
 
-    let layout = layout::compute_layout(&state.core, monitor_id)?;
+    let layout = state.cached_layout(monitor_id)?;
     let hit = hit_test_with_layout(state, monitor_id, &layout, pos);
     Some((hit, Some(layout)))
 }
@@ -152,6 +157,8 @@ fn hit_test_with_layout(
     layout: &WorkspaceLayout,
     pos: Point<f64, Logical>,
 ) -> HitTestResult {
+    let has_popups = state.has_active_popups();
+
     // 0. `Overlay` layer sits above everything (including fullscreen & transients).
     if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Overlay, pos) {
         return hit;
@@ -166,15 +173,18 @@ fn hit_test_with_layout(
     // Case A: Fullscreen active on this monitor's workspace.
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {
         // 1. Popups of `above_fullscreen` dialogs.
-        for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
-            if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
-                return HitTestResult {
-                    monitor_id,
-                    window_id: Some(fl.window_id),
-                    surface: Some(hit),
-                    is_popup: true,
-                    layer_surface: None,
-                };
+        if has_popups {
+            for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+                if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos)
+                {
+                    return HitTestResult {
+                        monitor_id,
+                        window_id: Some(fl.window_id),
+                        surface: Some(hit),
+                        is_popup: true,
+                        layer_surface: None,
+                    };
+                }
             }
         }
         // 2. `above_fullscreen` dialogs.
@@ -191,7 +201,7 @@ fn hit_test_with_layout(
             }
         }
         // 3. Popups of fullscreen window.
-        if let Some(hit) = hit_test_window_popups(state, fs_wid, fs_rect, pos) {
+        if has_popups && let Some(hit) = hit_test_window_popups(state, fs_wid, fs_rect, pos) {
             return HitTestResult {
                 monitor_id,
                 window_id: Some(fs_wid),
@@ -229,15 +239,17 @@ fn hit_test_with_layout(
     }
 
     // 2. Popups of floating windows (topmost first).
-    for fl in layout.floating.iter().rev() {
-        if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
-            return HitTestResult {
-                monitor_id,
-                window_id: Some(fl.window_id),
-                surface: Some(hit),
-                is_popup: true,
-                layer_surface: None,
-            };
+    if has_popups {
+        for fl in layout.floating.iter().rev() {
+            if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(fl.window_id),
+                    surface: Some(hit),
+                    is_popup: true,
+                    layer_surface: None,
+                };
+            }
         }
     }
 
@@ -257,7 +269,9 @@ fn hit_test_with_layout(
 
     // 4. Monocle or tiled windows (popups first, then window surfaces).
     if let Some((monocle_wid, monocle_rect)) = layout.monocle_window {
-        if let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos) {
+        if has_popups
+            && let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos)
+        {
             return HitTestResult {
                 monitor_id,
                 window_id: Some(monocle_wid),
@@ -280,17 +294,19 @@ fn hit_test_with_layout(
         }
     } else {
         // Dedicated unclipped popup pass for tiled windows.
-        for leaf in &layout.leaves {
-            if let LeafContent::Window(wid) = leaf.content
-                && let Some(hit) = hit_test_window_popups(state, wid, leaf.content_rect, pos)
-            {
-                return HitTestResult {
-                    monitor_id,
-                    window_id: Some(wid),
-                    surface: Some(hit),
-                    is_popup: true,
-                    layer_surface: None,
-                };
+        if has_popups {
+            for leaf in &layout.leaves {
+                if let LeafContent::Window(wid) = leaf.content
+                    && let Some(hit) = hit_test_window_popups(state, wid, leaf.content_rect, pos)
+                {
+                    return HitTestResult {
+                        monitor_id,
+                        window_id: Some(wid),
+                        surface: Some(hit),
+                        is_popup: true,
+                        layer_surface: None,
+                    };
+                }
             }
         }
 
@@ -345,32 +361,34 @@ fn hit_test_layer(
     let map = desktop::layer_map_for_output(output);
 
     // 1. Popup pass across all layer surfaces on `layer_kind` (matches render z-order).
-    for layer in map.layers_on(layer_kind).rev() {
-        let Some(geo) = map.layer_geometry(layer) else {
-            continue;
-        };
-        let layer_origin = Point::from((
-            output_origin.x + f64::from(geo.loc.x),
-            output_origin.y + f64::from(geo.loc.y),
-        ));
-        let rel = pos - layer_origin;
-
-        if let Some((hit_surface, hit_loc)) = layer.surface_under(
-            rel,
-            WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
-        ) {
-            let origin = Point::from((
-                layer_origin.x + f64::from(hit_loc.x),
-                layer_origin.y + f64::from(hit_loc.y),
+    if state.has_active_popups() {
+        for layer in map.layers_on(layer_kind).rev() {
+            let Some(geo) = map.layer_geometry(layer) else {
+                continue;
+            };
+            let layer_origin = Point::from((
+                output_origin.x + f64::from(geo.loc.x),
+                output_origin.y + f64::from(geo.loc.y),
             ));
-            let interactivity = layer.cached_state().keyboard_interactivity;
-            return Some(HitTestResult {
-                monitor_id,
-                window_id: None,
-                surface: Some((hit_surface, origin)),
-                is_popup: true,
-                layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
-            });
+            let rel = pos - layer_origin;
+
+            if let Some((hit_surface, hit_loc)) = layer.surface_under(
+                rel,
+                WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
+            ) {
+                let origin = Point::from((
+                    layer_origin.x + f64::from(hit_loc.x),
+                    layer_origin.y + f64::from(hit_loc.y),
+                ));
+                let interactivity = layer.cached_state().keyboard_interactivity;
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: None,
+                    surface: Some((hit_surface, origin)),
+                    is_popup: true,
+                    layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
+                });
+            }
         }
     }
 

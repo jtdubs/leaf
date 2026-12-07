@@ -3,6 +3,7 @@
 use leaf_core::MonitorId;
 use smithay::desktop::{self, LayerSurface as DesktopLayerSurface, PopupKind, WindowSurfaceType};
 use smithay::output::Output;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
@@ -13,7 +14,7 @@ use smithay::wayland::shell::xdg::PopupSurface;
 use tracing::{debug, warn};
 
 use crate::handlers::xdg_shell;
-use crate::state::LeafState;
+use crate::state::{LayerSurfaceMeta, LeafState};
 
 impl WlrLayerShellHandler for LeafState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
@@ -48,21 +49,33 @@ impl WlrLayerShellHandler for LeafState {
                 return;
             }
         }
+        let cached = desktop_layer.cached_state();
+        self.layer_surface_to_monitor.insert(
+            wl_surface.id(),
+            LayerSurfaceMeta {
+                monitor_id,
+                keyboard_interactivity: cached.keyboard_interactivity,
+                layer: cached.layer,
+            },
+        );
 
         self.sync_surface_output(&wl_surface, Some(monitor_id));
     }
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
         let wl_surface = surface.wl_surface();
-        let mut affected_monitor = None;
+        let affected_monitor = self
+            .layer_surface_to_monitor
+            .remove(&wl_surface.id())
+            .map(|meta| meta.monitor_id);
 
-        for (&mid, output) in &self.outputs {
+        if let Some(mid) = affected_monitor
+            && let Some(output) = self.outputs.get(&mid)
+        {
             let mut map = desktop::layer_map_for_output(output);
             let found = map.layers().find(|l| l.wl_surface() == wl_surface).cloned();
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
-                affected_monitor = Some(mid);
-                break;
             }
         }
 
@@ -83,50 +96,82 @@ impl WlrLayerShellHandler for LeafState {
     fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
         let positioner = popup.with_pending_state(|state| state.positioner);
         xdg_shell::constrain_popup_geometry(self, &popup, positioner);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
-            warn!("failed to track layer-shell xdg_popup: {err}");
+        let popup_id = popup.wl_surface().id();
+        match self.popups.track_popup(PopupKind::Xdg(popup)) {
+            Ok(()) => {
+                self.tracked_popups.insert(popup_id);
+            }
+            Err(err) => {
+                warn!("failed to track layer-shell xdg_popup: {err}");
+            }
         }
     }
 }
 
-/// Handle `wl_surface.commit` for a mapped `wlr-layer-shell` surface.
+/// Handle `wl_surface.commit` for a mapped `wlr-layer-shell` surface on `monitor_id`.
 ///
 /// Arranges the output's `LayerMap`, sends the initial configure if not yet sent,
-/// pushes updated non-exclusive `workarea` into `leaf-core`, and re-evaluates keyboard focus.
-/// Returns `Some(monitor_id)` if `surface` is a layer surface.
-pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface) -> Option<MonitorId> {
-    let mut found_monitor = None;
-
-    for (&mid, output) in &state.outputs {
+/// pushes updated non-exclusive `workarea` into `leaf-core` only when geometry changed,
+/// and re-evaluates keyboard focus only on initial configure or interactivity/layer change.
+pub fn handle_surface_commit(state: &mut LeafState, surface: &WlSurface, monitor_id: MonitorId) {
+    let Some(output) = state.outputs.get(&monitor_id) else {
+        return;
+    };
+    let (initial_configure_sent, zone_or_geo_changed, cur_interactivity, cur_layer) = {
         let mut map = desktop::layer_map_for_output(output);
-        if let Some(layer) = map
+        let Some(layer) = map
             .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
             .cloned()
-        {
-            map.arrange();
-            let initial_configure_sent = compositor::with_states(layer.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<LayerSurfaceData>()
-                    .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
-            })
-            .unwrap_or(false);
-            if !initial_configure_sent {
-                layer.layer_surface().send_configure();
-            }
-            found_monitor = Some(mid);
-            break;
+        else {
+            return;
+        };
+        let prev_zone = map.non_exclusive_zone();
+        let prev_geo = map.layer_geometry(&layer);
+        map.arrange();
+        let new_zone = map.non_exclusive_zone();
+        let new_geo = map.layer_geometry(&layer);
+        let initial_configure_sent = compositor::with_states(layer.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<LayerSurfaceData>()
+                .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
+        })
+        .unwrap_or(false);
+        if !initial_configure_sent {
+            layer.layer_surface().send_configure();
         }
-    }
+        let cached = layer.cached_state();
+        (
+            initial_configure_sent,
+            prev_zone != new_zone || prev_geo != new_geo,
+            cached.keyboard_interactivity,
+            cached.layer,
+        )
+    };
 
-    let mid = found_monitor?;
-    state.sync_surface_output(surface, Some(mid));
-    state.sync_workarea_for_monitor(mid);
-    state.reevaluate_focus();
-    if !state.is_session_locked() {
-        state.redraw_requested.insert(mid);
+    let focus_meta_changed = if let Some(meta) =
+        state.layer_surface_to_monitor.get_mut(&surface.id())
+    {
+        let changed = meta.keyboard_interactivity != cur_interactivity || meta.layer != cur_layer;
+        meta.keyboard_interactivity = cur_interactivity;
+        meta.layer = cur_layer;
+        changed
+    } else {
+        true
+    };
+
+    if !initial_configure_sent {
+        state.sync_surface_output(surface, Some(monitor_id));
     }
-    Some(mid)
+    if !initial_configure_sent || zone_or_geo_changed {
+        state.sync_workarea_for_monitor(monitor_id);
+    }
+    if !initial_configure_sent || focus_meta_changed {
+        state.reevaluate_focus();
+    }
+    if !state.is_session_locked() {
+        state.redraw_requested.insert(monitor_id);
+    }
 }
 
 /// Resolve the target `(MonitorId, Output)` for a newly created layer surface.

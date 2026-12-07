@@ -1,8 +1,9 @@
 //! Output registration, removal, geometry reconciliation, DPMS power, and layer workarea sync.
 
 use leaf_core::{CoreEvent, MonitorId, Rect};
-use smithay::desktop::{self, LayerMap, WindowSurfaceType};
+use smithay::desktop::{self, LayerMap};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
 use smithay::wayland::compositor;
@@ -13,7 +14,7 @@ use crate::handlers::output_management;
 use crate::handlers::output_power;
 use crate::handlers::screencopy;
 use crate::input::pointer;
-use crate::state::{LeafState, SessionLockState};
+use crate::state::{LeafState, SessionLockState, root_surface_of};
 
 impl LeafState {
     /// Set the DPMS power mode (`On` / `Off`) for an active output by name, broadcasting the
@@ -158,6 +159,10 @@ impl LeafState {
                 layer.layer_surface().send_close();
             }
         }
+        self.layer_surface_to_monitor
+            .retain(|_, meta| meta.monitor_id != monitor_id);
+        self.window_synced_output
+            .retain(|_, (mid, _)| *mid != Some(monitor_id));
         pointer::cancel_geometry_dependent_grab_for_monitor(self, monitor_id);
         self.apply_core_event(CoreEvent::MonitorRemoved { monitor_id });
         pointer::cancel_grab_if_invalidated(self);
@@ -290,17 +295,25 @@ impl LeafState {
         }
     }
 
-    /// Look up the [`MonitorId`] hosting a `wlr-layer-shell` surface (or its popup/subsurface).
+    /// Look up the [`MonitorId`] hosting a `wlr-layer-shell` surface (or its popup/subsurface)
+    /// in O(1) via `layer_surface_to_monitor`.
     #[must_use]
     pub fn monitor_for_layer_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
-        for (&mid, output) in &self.outputs {
-            let map = desktop::layer_map_for_output(output);
-            if map
-                .layer_for_surface(surface, WindowSurfaceType::ALL)
-                .is_some()
-            {
-                return Some(mid);
+        if let Some(meta) = self.layer_surface_to_monitor.get(&surface.id()) {
+            return Some(meta.monitor_id);
+        }
+        if compositor::get_parent(surface).is_some() {
+            let root = root_surface_of(surface);
+            if let Some(meta) = self.layer_surface_to_monitor.get(&root.id()) {
+                return Some(meta.monitor_id);
             }
+        }
+        if self.has_active_popups()
+            && let Some(popup) = self.popups.find_popup(surface)
+            && let Ok(popup_root) = desktop::find_popup_root_surface(&popup)
+            && let Some(meta) = self.layer_surface_to_monitor.get(&popup_root.id())
+        {
+            return Some(meta.monitor_id);
         }
         None
     }

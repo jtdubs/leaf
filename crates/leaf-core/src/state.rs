@@ -36,6 +36,11 @@ pub struct State {
     one_shot_rules: Vec<WindowRule>,
     compiled_one_shot_rules: Vec<CompiledRuleMatcher>,
     pub config: CoreConfig,
+    /// Monotonic counter bumped on every viewed-monitor layout-affecting transition.
+    ///
+    /// Callers must mutate [`State`] through its public transition methods so cached
+    /// layouts stay in sync with this generation counter.
+    layout_generation: u64,
 }
 
 impl Default for State {
@@ -64,9 +69,24 @@ impl State {
             one_shot_rules: Vec::new(),
             compiled_one_shot_rules: Vec::new(),
             config,
+            layout_generation: 0,
         };
         state.create_workspace("1".to_string(), true, None);
         state
+    }
+
+    /// Monotonic generation counter for viewed-monitor layout invalidation.
+    ///
+    /// Incremented by every public [`State`] transition that may change a viewed monitor's
+    /// [`WorkspaceLayout`](crate::layout::WorkspaceLayout). External layout caches should
+    /// key on this value and must mutate [`State`] only through its public transition methods.
+    #[must_use]
+    pub const fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub(crate) fn bump_layout_generation(&mut self) {
+        self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
     /// Configured static window rules.
@@ -160,6 +180,7 @@ impl State {
         }));
         effects.push(self.focus_changed_event());
         effects.push(Effect::RequestRedraw { monitor_id: mid });
+        self.bump_layout_generation();
         self.assert_invariants();
         (mid, effects)
     }
@@ -231,12 +252,14 @@ impl State {
         if let Some(mid) = self.monitor_for_workspace(target_ws) {
             effects.push(Effect::RequestRedraw { monitor_id: mid });
         }
+        self.bump_layout_generation();
         self.assert_invariants();
         (win_id, effects)
     }
 
     /// Apply a shell lifecycle [`CoreEvent`] and return emitted [`Effect`]s.
     pub fn apply_event(&mut self, event: CoreEvent) -> Vec<Effect> {
+        let is_config_update = matches!(event, CoreEvent::ConfigUpdated { .. });
         let mut effects = Vec::new();
         match event {
             CoreEvent::MonitorAdded {
@@ -416,6 +439,9 @@ impl State {
                     self.create_workspace(name, true, preferred_output);
                 }
             }
+        }
+        if !effects.is_empty() || is_config_update {
+            self.bump_layout_generation();
         }
         effects
     }
@@ -600,15 +626,17 @@ impl State {
                     }
                 }
             }
-            CoreAction::SetSplitDivider {
-                split_id,
-                divider_index,
-                ratio,
-            } => {
-                let ws_id = self.set_split_divider(split_id, divider_index, ratio)?;
-                self.emit_workspace_configures(ws_id, &mut effects);
-                if let Some(mid) = self.monitor_for_workspace(ws_id) {
+            CoreAction::SetSplitDividers { primary, secondary } => {
+                let (ws_primary, ws_secondary) = self.set_split_dividers(primary, secondary)?;
+                self.emit_workspace_configures(ws_primary, &mut effects);
+                if let Some(mid) = self.monitor_for_workspace(ws_primary) {
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
+                }
+                if let Some(ws_sec) = ws_secondary {
+                    self.emit_workspace_configures(ws_sec, &mut effects);
+                    if let Some(mid) = self.monitor_for_workspace(ws_sec) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::RepositionNode {
@@ -1002,6 +1030,9 @@ impl State {
                     }
                 }
             }
+        }
+        if !effects.is_empty() {
+            self.bump_layout_generation();
         }
         Ok(effects)
     }

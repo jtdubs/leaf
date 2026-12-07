@@ -16,14 +16,31 @@ use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 impl LeafState {
     /// Apply a pure `CoreAction` and execute all resulting shell effects.
     pub fn apply_core_action(&mut self, action: CoreAction) -> Result<(), CoreError> {
+        let may_remove_receptacle = matches!(
+            action,
+            CoreAction::KillReceptacles
+                | CoreAction::Close { .. }
+                | CoreAction::MoveMarkToFocused
+                | CoreAction::Move { .. }
+                | CoreAction::ToggleFloating { .. }
+                | CoreAction::MoveToWorkspace { .. }
+        );
         let effects = self.core.apply(action)?;
-        self.solid_elements.prune_stale_receptacles(&self.core);
+        if may_remove_receptacle {
+            self.solid_elements.prune_stale_receptacles(&self.core);
+        }
         self.execute_effects(effects);
         Ok(())
     }
 
     /// Apply a pure `CoreEvent` and execute all resulting shell effects.
     pub fn apply_core_event(&mut self, event: CoreEvent) {
+        let may_remove_receptacle = matches!(
+            event,
+            CoreEvent::WindowPending { .. }
+                | CoreEvent::WindowActivated { .. }
+                | CoreEvent::WindowUnmapped { .. }
+        );
         match &event {
             CoreEvent::WindowUnmapped { window_id } => {
                 self.solid_elements.prune_window(*window_id);
@@ -34,7 +51,9 @@ impl LeafState {
             _ => {}
         }
         let effects = self.core.apply_event(event);
-        self.solid_elements.prune_stale_receptacles(&self.core);
+        if may_remove_receptacle {
+            self.solid_elements.prune_stale_receptacles(&self.core);
+        }
         self.execute_effects(effects);
     }
 
@@ -62,13 +81,18 @@ impl LeafState {
                     self.reevaluate_focus();
                 }
                 Effect::EmitIpcEvent(event) => {
-                    if matches!(
-                        event,
+                    match &event {
                         CoreIpcEvent::WorkspaceChanged { .. }
-                            | CoreIpcEvent::MonitorChanged { .. }
-                            | CoreIpcEvent::FocusChanged { .. }
-                    ) {
-                        sync_workspaces = true;
+                        | CoreIpcEvent::MonitorChanged { .. } => {
+                            sync_workspaces = true;
+                        }
+                        CoreIpcEvent::FocusChanged { workspace_id, .. }
+                            if self.last_ext_workspace_focus != *workspace_id =>
+                        {
+                            self.last_ext_workspace_focus = *workspace_id;
+                            sync_workspaces = true;
+                        }
+                        _ => {}
                     }
                     self.ipc_events.push(IpcEvent::from(event));
                 }
@@ -127,12 +151,22 @@ impl LeafState {
             .and_then(|mid| self.core.monitors.get(mid))
             .map(|m| m.workarea.clamp_min_one());
 
+        let scale_bits = host_monitor
+            .and_then(|mid| self.outputs.get(&mid))
+            .map_or(0u64, |out| out.current_scale().fractional_scale().to_bits());
+        let sync_key = (host_monitor, scale_bits);
+        let needs_output_sync = self.window_synced_output.get(&id) != Some(&sync_key);
+
         let clamped = cfg.rect.clamp_min_one();
 
         match window {
             ManagedWindow::Wayland(toplevel) => {
-                // Sync output membership and `wp_fractional_scale_v1` preferred scale.
-                self.sync_surface_output(toplevel.wl_surface(), host_monitor);
+                // Sync output membership and `wp_fractional_scale_v1` preferred scale only when
+                // the host monitor or its fractional scale changed.
+                if needs_output_sync {
+                    self.sync_surface_output(toplevel.wl_surface(), host_monitor);
+                    self.window_synced_output.insert(id, sync_key);
+                }
 
                 toplevel.with_pending_state(|state| {
                     state.size = Some((clamped.width, clamped.height).into());
@@ -180,8 +214,9 @@ impl LeafState {
                 }
             }
             ManagedWindow::X11(x11) => {
-                if let Some(surface) = x11.wl_surface() {
+                if needs_output_sync && let Some(surface) = x11.wl_surface() {
                     self.sync_surface_output(&surface, host_monitor);
+                    self.window_synced_output.insert(id, sync_key);
                 }
 
                 // Pass global logical coordinates so X11 popups/menus (e.g. Steam dropdowns)

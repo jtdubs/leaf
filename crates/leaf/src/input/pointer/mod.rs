@@ -41,7 +41,7 @@ use self::grab::{
     compute_marquee_preview, finish_active_grab, normalized_drag_rect, try_start_divider_drag,
     try_start_mod_drag, update_active_grab,
 };
-use self::hit_test::hit_test_and_layout;
+use self::hit_test::{hit_test_and_layout, hit_test_and_layout_on_monitor};
 
 /// Linux evdev button code for primary (left) mouse button.
 pub const BTN_LEFT: u32 = 0x110;
@@ -233,7 +233,7 @@ fn handle_pointer_motion_inner(
     }
 
     // Enforce active `zwp_pointer_constraints_v1` lock or confinement.
-    if let Some(active) = pointer_constraints::active_constraint(state) {
+    if let Some(active) = pointer_constraints::active_constraint(state, location) {
         match active {
             ActiveConstraint::Locked { surface, origin } => {
                 // Pointer stays pinned at `state.pointer.location`; deliver relative motion only.
@@ -254,20 +254,8 @@ fn handle_pointer_motion_inner(
             ActiveConstraint::Confined {
                 surface,
                 origin,
-                bounds,
-                region,
+                clamped_local,
             } => {
-                let prev_local = Point::from((
-                    state.pointer.location.x - origin.x,
-                    state.pointer.location.y - origin.y,
-                ));
-                let cand_local = Point::from((location.x - origin.x, location.y - origin.y));
-                let clamped_local = pointer_constraints::clamp_confined_position(
-                    cand_local,
-                    prev_local,
-                    bounds,
-                    region.as_ref(),
-                );
                 let clamped_global = clamp_pointer_to_outputs(
                     state,
                     Point::from((origin.x + clamped_local.x, origin.y + clamped_local.y)),
@@ -303,15 +291,18 @@ fn handle_pointer_motion_inner(
     }
 
     state.pointer.location = location;
-    state.request_cursor_redraw();
+    let current_monitor = monitor_at(state, location);
+    state.request_cursor_redraw_on(current_monitor);
 
     // Single-pass layout + hit-test reused for divider hover cursor, `focus_follows_mouse`,
     // and client pointer forwarding.
-    let (hit, layout) = match hit_test_and_layout(state, location) {
+    let (hit, layout) = match current_monitor
+        .and_then(|mid| hit_test_and_layout_on_monitor(state, mid, location))
+    {
         Some((hit, layout)) => (Some(hit), layout),
         None => (None, None),
     };
-    update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_ref());
+    update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
 
     if state.config.general.focus_follows_mouse
         && let Some(ref hit) = hit
@@ -443,7 +434,7 @@ pub fn handle_pointer_button_raw(
         if interaction_active {
             if button == BTN_MIDDLE {
                 state.pointer.suppressed_buttons.insert(button);
-                if focus_tiled_or_window_at(state, pos, hit.as_ref(), layout.as_ref()) {
+                if focus_tiled_or_window_at(state, pos, hit.as_ref(), layout.as_deref()) {
                     let _ = state.apply_core_action(CoreAction::ToggleMark);
                 }
                 return;
@@ -498,7 +489,7 @@ pub fn handle_pointer_button_raw(
                         }
                     } else if button == BTN_LEFT {
                         // Allow selecting an empty tiled receptacle in Normal / Quasi-Normal mode.
-                        let _ = focus_tiled_leaf_at(state, pos, Some(hit), layout.as_ref());
+                        let _ = focus_tiled_leaf_at(state, pos, Some(hit), layout.as_deref());
                     }
                 }
                 return;
@@ -750,7 +741,7 @@ pub(super) fn update_hover_cursor(state: &mut LeafState, pos: Point<f64, Logical
         Some((hit, layout)) => (Some(hit), layout),
         None => (None, None),
     };
-    update_hover_cursor_with_hit(state, pos, hit.as_ref(), layout.as_ref());
+    update_hover_cursor_with_hit(state, pos, hit.as_ref(), layout.as_deref());
 }
 
 /// Update `state.cursor_status` reusing an already-computed hit-test and layout.
@@ -785,6 +776,11 @@ fn update_hover_cursor_with_hit(
 }
 
 pub(super) fn set_compositor_cursor(state: &mut LeafState, icon: CursorIcon) {
+    if state.pointer.compositor_cursor_override
+        && matches!(state.cursor_status, CursorImageStatus::Named(cur) if cur == icon)
+    {
+        return;
+    }
     state.pointer.compositor_cursor_override = true;
     state.cursor_status = CursorImageStatus::Named(icon);
     state.request_cursor_redraw();

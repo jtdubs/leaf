@@ -19,7 +19,7 @@ use calloop::{
     EventSource, Interest, Mode, Poll, PostAction, Readiness, RegistrationToken, Token,
     TokenFactory,
 };
-use leaf_ipc::{EventKind, Request, Response, ResponseData};
+use leaf_ipc::{EventKind, IpcEvent, Request, Response, ResponseData};
 use smithay::reexports::rustix::net::sockopt;
 use smithay::reexports::rustix::process as rustix_process;
 use tracing::{debug, info, warn};
@@ -241,6 +241,7 @@ pub struct IpcServer {
     _listener_token: RegistrationToken,
     next_client_id: u64,
     clients: HashMap<IpcClientId, IpcClient>,
+    events_scratch: Vec<IpcEvent>,
     pub max_subscriber_queue_bytes: usize,
     pub max_subscriber_queue_items: usize,
 }
@@ -318,6 +319,7 @@ pub fn start_server(state: &mut LeafState, socket_path: PathBuf) -> io::Result<P
         _listener_token: listener_token,
         next_client_id: 1,
         clients: HashMap::new(),
+        events_scratch: Vec::new(),
         max_subscriber_queue_bytes: DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES,
         max_subscriber_queue_items: DEFAULT_MAX_SUBSCRIBER_QUEUE_ITEMS,
     });
@@ -821,19 +823,22 @@ pub fn broadcast_events(state: &mut LeafState) {
         return;
     }
 
-    let events = mem::take(&mut state.ipc_events);
     let mut to_evict: Vec<IpcClientId> = Vec::new();
     let mut need_interest_update: Vec<IpcClientId> = Vec::new();
 
     if let Some(server) = state.ipc_server.as_mut() {
         if server.clients.is_empty() {
+            state.ipc_events.clear();
             return;
         }
+
+        server.events_scratch.clear();
+        mem::swap(&mut state.ipc_events, &mut server.events_scratch);
 
         let max_bytes = server.max_subscriber_queue_bytes;
         let max_items = server.max_subscriber_queue_items;
 
-        for event in events {
+        for event in server.events_scratch.drain(..) {
             let kind = event.kind();
             let has_subscriber = server.clients.iter().any(|(id, c)| {
                 !to_evict.contains(id)

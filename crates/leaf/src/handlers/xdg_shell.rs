@@ -62,10 +62,16 @@ impl XdgShellHandler for LeafState {
         // Layer-shell popups arrive here first with `parent = None` before
         // `zwlr_layer_surface_v1.get_popup` assigns the layer parent and dispatches
         // `WlrLayerShellHandler::new_popup`.
-        if surface.get_parent_surface().is_some()
-            && let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface))
-        {
-            warn!("failed to track xdg_popup: {err}");
+        if surface.get_parent_surface().is_some() {
+            let popup_id = surface.wl_surface().id();
+            match self.popups.track_popup(PopupKind::Xdg(surface)) {
+                Ok(()) => {
+                    self.tracked_popups.insert(popup_id);
+                }
+                Err(err) => {
+                    warn!("failed to track xdg_popup: {err}");
+                }
+            }
         }
     }
 
@@ -124,6 +130,7 @@ impl XdgShellHandler for LeafState {
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.tracked_popups.remove(&surface.wl_surface().id());
         if self.focus_arbiter.popup_grab_surface.as_ref() == Some(surface.wl_surface()) {
             self.focus_arbiter.popup_grab_surface = None;
             self.reevaluate_focus();
@@ -242,6 +249,7 @@ pub fn handle_surface_commit(
             let is_remap = toplevel.is_initial_configure_sent();
             let meta = extract_window_meta(state, &toplevel);
             let (win_id, mut effects) = state.core.on_window_pending(meta);
+            state.solid_elements.prune_stale_receptacles(&state.core);
             if let Some(pending) = state.pending_toplevels.get_mut(&surface_id) {
                 pending.core_window_id = Some(win_id);
                 pending.initial_fullscreen = false;

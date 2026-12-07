@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::{env, mem};
 
 use calloop::{LoopHandle, RegistrationToken};
-use leaf_config::CursorConfig;
+use leaf_config::{CursorConfig, VrrMode};
 use leaf_core::MonitorId;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
@@ -83,6 +83,7 @@ pub struct DrmManager {
     pub dmabuf_initialized: bool,
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
+    redraw_scratch: Vec<MonitorId>,
 }
 
 impl DrmManager {
@@ -98,6 +99,7 @@ impl DrmManager {
             dmabuf_initialized: false,
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
+            redraw_scratch: Vec::new(),
         })
     }
 
@@ -431,6 +433,23 @@ impl DrmManager {
                 }
             }
         }
+
+        // Refresh cached VRR mode unconditionally across all active surfaces (a VRR-only
+        // config reload produces no mode/scale/position `OutputChange`).
+        for gpu in self.devices.values_mut() {
+            for surface in gpu.surfaces.values_mut() {
+                let new_vrr = state
+                    .config
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == surface.connector_name)
+                    .map_or(VrrMode::Off, |o| o.vrr);
+                if surface.vrr_mode != new_vrr {
+                    surface.vrr_mode = new_vrr;
+                    state.redraw_requested.insert(surface.monitor_id);
+                }
+            }
+        }
     }
 
     fn disable_output_by_name(&mut self, name: &str, state: &mut LeafState) {
@@ -629,6 +648,12 @@ impl DrmManager {
         };
 
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
+        let vrr_mode = state
+            .config
+            .outputs
+            .iter()
+            .find(|o| o.name == resolved.name)
+            .map_or(VrrMode::Off, |o| o.vrr);
 
         info!(
             "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable})",
@@ -658,6 +683,7 @@ impl DrmManager {
             drm_mode,
             use_hardware_cursor: env::var_os("LEAF_NO_HW_CURSOR").is_none(),
             vrr_capable,
+            vrr_mode,
             direct_scanout_active: false,
             dpms_on: true,
         };
@@ -835,8 +861,10 @@ impl DrmManager {
         if state.redraw_requested.is_empty() {
             return;
         }
-        let requested: Vec<MonitorId> = state.redraw_requested.drain().collect();
-        for mid in requested {
+        self.redraw_scratch.clear();
+        self.redraw_scratch.extend(state.redraw_requested.drain());
+        for idx in 0..self.redraw_scratch.len() {
+            let mid = self.redraw_scratch[idx];
             let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
                 continue;
             };
@@ -858,6 +886,7 @@ impl DrmManager {
                 self.render_crtc(node, crtc, render_node, state, elapsed);
             }
         }
+        self.redraw_scratch.clear();
     }
 
     fn render_crtc(
@@ -882,11 +911,11 @@ impl DrmManager {
 
     /// Service any queued `zwlr_screencopy_frame_v1` requests using the primary GPU's renderer.
     pub fn process_pending_screencopies(&mut self, state: &mut LeafState, elapsed: Duration) {
-        let damaged_monitors = mem::take(&mut self.damaged_monitors);
         state
             .pending_screencopies
             .retain(|req| req.frame.is_alive());
         if state.pending_screencopies.is_empty() {
+            self.damaged_monitors.clear();
             return;
         }
         let monitor_ids: Vec<MonitorId> = state
@@ -898,7 +927,7 @@ impl DrmManager {
             .collect();
 
         for mid in monitor_ids {
-            let damaged = damaged_monitors.contains(&mid);
+            let damaged = self.damaged_monitors.contains(&mid);
             let has_actionable = state
                 .pending_screencopies
                 .iter()
@@ -933,6 +962,7 @@ impl DrmManager {
                 damaged,
             );
         }
+        self.damaged_monitors.clear();
     }
 
     /// Return `true` if `monitor_id` is currently backed by an active, DPMS-On scanout CRTC.

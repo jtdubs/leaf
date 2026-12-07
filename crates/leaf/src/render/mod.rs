@@ -201,7 +201,15 @@ fn push_output_elements<R>(
             .collect();
 
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
-        push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, elements);
+        let has_popups = state.has_active_popups();
+        push_layer_elements(
+            renderer,
+            &output,
+            WlrLayer::Overlay,
+            scale,
+            has_popups,
+            elements,
+        );
 
         // 1.5 X11 override-redirect popups/menus above fullscreen & floating windows.
         push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
@@ -288,19 +296,55 @@ fn push_output_elements<R>(
         );
 
         // 6. `Top`, `Bottom`, and `Background` layers sit behind the fullscreen window.
-        push_layer_elements(renderer, &output, WlrLayer::Top, scale, elements);
-        push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, elements);
-        push_layer_elements(renderer, &output, WlrLayer::Background, scale, elements);
+        push_layer_elements(
+            renderer,
+            &output,
+            WlrLayer::Top,
+            scale,
+            has_popups,
+            elements,
+        );
+        push_layer_elements(
+            renderer,
+            &output,
+            WlrLayer::Bottom,
+            scale,
+            has_popups,
+            elements,
+        );
+        push_layer_elements(
+            renderer,
+            &output,
+            WlrLayer::Background,
+            scale,
+            has_popups,
+            elements,
+        );
 
         return;
     }
 
     // Case B: Normal (non-fullscreen) composition.
+    let has_popups = state.has_active_popups();
 
     // 1. `Overlay` layer, X11 override-redirect popups/menus, and `Top` layer above workspace windows.
-    push_layer_elements(renderer, &output, WlrLayer::Overlay, scale, elements);
+    push_layer_elements(
+        renderer,
+        &output,
+        WlrLayer::Overlay,
+        scale,
+        has_popups,
+        elements,
+    );
     push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
-    push_layer_elements(renderer, &output, WlrLayer::Top, scale, elements);
+    push_layer_elements(
+        renderer,
+        &output,
+        WlrLayer::Top,
+        scale,
+        has_popups,
+        elements,
+    );
 
     // 2. Unclipped popups for floating windows (topmost floating window first).
     for fl in layout.floating.iter().rev() {
@@ -686,8 +730,22 @@ fn push_output_elements<R>(
     }
 
     // 6. `Bottom` and `Background` layers behind tiled/monocle windows.
-    push_layer_elements(renderer, &output, WlrLayer::Bottom, scale, elements);
-    push_layer_elements(renderer, &output, WlrLayer::Background, scale, elements);
+    push_layer_elements(
+        renderer,
+        &output,
+        WlrLayer::Bottom,
+        scale,
+        has_popups,
+        elements,
+    );
+    push_layer_elements(
+        renderer,
+        &output,
+        WlrLayer::Background,
+        scale,
+        has_popups,
+        elements,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,41 +959,41 @@ fn push_layer_elements<R>(
     output: &Output,
     layer_kind: WlrLayer,
     scale: f64,
+    has_popups: bool,
     out: &mut Vec<LeafRenderElement<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
     let map = desktop::layer_map_for_output(output);
-    let layers: Vec<_> = map
-        .layers_on(layer_kind)
-        .rev()
-        .filter_map(|layer| {
-            let geo = map.layer_geometry(layer)?;
-            Some((layer.wl_surface().clone(), geo.loc))
-        })
-        .collect();
-    drop(map);
 
     // Emit popups for all layer surfaces on this layer first (front-most).
-    for (surface, loc) in &layers {
-        let render_loc = Point::from((
-            (f64::from(loc.x) * scale).round() as i32,
-            (f64::from(loc.y) * scale).round() as i32,
-        ));
-        push_surface_popups(renderer, surface, render_loc, scale, out);
+    if has_popups {
+        for layer in map.layers_on(layer_kind).rev() {
+            let Some(geo) = map.layer_geometry(layer) else {
+                continue;
+            };
+            let render_loc = Point::from((
+                (f64::from(geo.loc.x) * scale).round() as i32,
+                (f64::from(geo.loc.y) * scale).round() as i32,
+            ));
+            push_surface_popups(renderer, layer.wl_surface(), render_loc, scale, out);
+        }
     }
 
     // Emit layer surfaces (most recently mapped first).
-    for (surface, loc) in &layers {
+    for layer in map.layers_on(layer_kind).rev() {
+        let Some(geo) = map.layer_geometry(layer) else {
+            continue;
+        };
         let render_loc = Point::from((
-            (f64::from(loc.x) * scale).round() as i32,
-            (f64::from(loc.y) * scale).round() as i32,
+            (f64::from(geo.loc.x) * scale).round() as i32,
+            (f64::from(geo.loc.y) * scale).round() as i32,
         ));
         let surface_elements: Vec<WaylandSurfaceRenderElement<R>> =
             render_elements_from_surface_tree(
                 renderer,
-                surface,
+                layer.wl_surface(),
                 render_loc,
                 Scale::from(scale),
                 1.0,
@@ -958,6 +1016,9 @@ fn push_window_popups<R>(
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
+    if !state.has_active_popups() {
+        return;
+    }
     let Some(ManagedWindow::Wayland(toplevel)) = state.mapped_windows.get(&window_id) else {
         return;
     };

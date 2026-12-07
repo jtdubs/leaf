@@ -3,7 +3,7 @@
 
 use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
-use crate::layout::compute_layout;
+use crate::layout::{WorkspaceLayout, compute_layout};
 use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, PreselectTarget, canonicalize_focus_slice, child_index_in_parent,
@@ -1007,6 +1007,17 @@ impl State {
     #[must_use]
     pub fn select_marquee(&self, monitor_id: MonitorId, rect: Rect) -> Option<FocusTarget> {
         let layout = compute_layout(self, monitor_id)?;
+        self.select_marquee_in_layout(&layout, rect)
+    }
+
+    /// Compute the minimal covering `FocusTarget` (`TiledNode` or canonical `TiledSlice`)
+    /// for all tiled leaves in a precomputed `layout` whose `raw_rect` intersects `rect`.
+    #[must_use]
+    pub fn select_marquee_in_layout(
+        &self,
+        layout: &WorkspaceLayout,
+        rect: Rect,
+    ) -> Option<FocusTarget> {
         let hit_leaves: Vec<NodeId> = layout
             .leaves
             .iter()

@@ -457,17 +457,17 @@ fn render_and_fulfill_group(
         // render solid opaque black only — never expose desktop windows, lock surfaces, or cursor.
         Vec::new()
     } else {
-        let layout = leaf_core::compute_layout(&state.core, monitor_id);
+        let layout = state.cached_layout(monitor_id);
         if overlay_cursor {
             render::assemble_output_elements_with_cursor(
                 renderer,
                 state,
                 monitor_id,
-                layout.as_ref(),
+                layout.as_deref(),
                 cursor_cache,
             )
         } else {
-            render::assemble_output_elements(renderer, state, monitor_id, layout.as_ref())
+            render::assemble_output_elements(renderer, state, monitor_id, layout.as_deref())
         }
     };
 

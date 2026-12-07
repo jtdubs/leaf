@@ -5,8 +5,8 @@ use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, Direction, DropPlacement,
     Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection, MIN_RATIO,
     NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
-    SplitAxis, State, SwapTarget, WindowLifecycle, WindowMeta, WindowRule, WindowType,
-    compute_layout,
+    SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle, WindowMeta, WindowRule,
+    WindowType, compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -358,10 +358,13 @@ fn tree_ops_swap_cycle_guard_rotate_flip_balance_equalize_resize_reposition() {
 
     // Set split divider directly (clamped).
     state
-        .apply_action(CoreAction::SetSplitDivider {
-            split_id: root,
-            divider_index: 0,
-            ratio: 0.001,
+        .apply_action(CoreAction::SetSplitDividers {
+            primary: SplitDividerUpdate {
+                split_id: root,
+                divider_index: 0,
+                ratio: 0.001,
+            },
+            secondary: None,
         })
         .unwrap();
     if let NodeKind::Split { children, .. } = &state.nodes[root].kind {
@@ -603,10 +606,13 @@ fn nary_canonical_strip_slice_preselect_and_local_divider_drag() {
 
     // 2. Local divider drag: dragging divider 0 in H([A, B, C]) modifies only A and B, leaving C untouched.
     state
-        .apply_action(CoreAction::SetSplitDivider {
-            split_id: root,
-            divider_index: 0,
-            ratio: 0.25,
+        .apply_action(CoreAction::SetSplitDividers {
+            primary: SplitDividerUpdate {
+                split_id: root,
+                divider_index: 0,
+                ratio: 0.25,
+            },
+            secondary: None,
         })
         .unwrap();
     let layout_after_drag = compute_layout(&state, mid).unwrap();
@@ -809,5 +815,141 @@ fn derived_monocle_window_skips_pending_leftmost_leaf() {
     // focus_history on WindowActivated). Either way, derived_monocle_window must pick w_active, never w_pending!
     assert_ne!(w_pending, w_active);
     assert_eq!(state.derived_monocle_window(ws_id), Some(w_active));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn set_split_dividers_applies_both_atomically_and_rejects_partial_error() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws_id = state.monitors[mid].active_workspace;
+
+    // Build H([w1, V([w2, w3])]):
+    let _w1 = map_active_window(&mut state, "w1");
+    let _w2 = map_active_window(&mut state, "w2");
+    state
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    let _w3 = map_active_window(&mut state, "w3");
+
+    let root = state.workspaces[ws_id].root.unwrap();
+    let v_split = match &state.nodes[root].kind {
+        NodeKind::Split { children, .. } => children[1].node,
+        _ => panic!("expected root Split"),
+    };
+
+    // Snapshot weights before an invalid combined update (valid primary, invalid secondary index).
+    let root_weights_before = match &state.nodes[root].kind {
+        NodeKind::Split { children, .. } => children.iter().map(|c| c.weight).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    let gen_before_err = state.layout_generation();
+
+    let err = state.apply_action(CoreAction::SetSplitDividers {
+        primary: SplitDividerUpdate {
+            split_id: root,
+            divider_index: 0,
+            ratio: 0.25,
+        },
+        secondary: Some(SplitDividerUpdate {
+            split_id: v_split,
+            divider_index: 99,
+            ratio: 0.75,
+        }),
+    });
+    assert_eq!(err, Err(CoreError::InvalidDividerIndex(v_split, 99)));
+    assert_eq!(state.layout_generation(), gen_before_err);
+    let root_weights_after_err = match &state.nodes[root].kind {
+        NodeKind::Split { children, .. } => children.iter().map(|c| c.weight).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        root_weights_before, root_weights_after_err,
+        "primary split must remain untouched when secondary validation fails"
+    );
+
+    // Valid combined update applies both and emits configures & redraw once for the workspace.
+    let effects = state
+        .apply_action(CoreAction::SetSplitDividers {
+            primary: SplitDividerUpdate {
+                split_id: root,
+                divider_index: 0,
+                ratio: 0.25,
+            },
+            secondary: Some(SplitDividerUpdate {
+                split_id: v_split,
+                divider_index: 0,
+                ratio: 0.75,
+            }),
+        })
+        .unwrap();
+    assert_eq!(state.layout_generation(), gen_before_err + 1);
+    let redraw_count = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == mid))
+        .count();
+    assert_eq!(
+        redraw_count, 1,
+        "combined resize must emit exactly one RequestRedraw"
+    );
+    let configure_count = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        .count();
+    assert_eq!(
+        configure_count, 3,
+        "combined resize must configure each window once"
+    );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn layout_generation_is_monotonic_across_all_layout_affecting_transitions() {
+    let mut state = State::new(CoreConfig::default());
+    assert_eq!(state.layout_generation(), 0);
+
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let g1 = state.layout_generation();
+    assert!(g1 > 0);
+
+    let (w1, _) = state.on_window_pending(WindowMeta::default());
+    let g2 = state.layout_generation();
+    assert!(g2 > g1);
+
+    state.apply_event(CoreEvent::WindowActivated { window_id: w1 });
+    let g3 = state.layout_generation();
+    assert!(g3 > g2);
+
+    // No-op action (preselect cancel when no preselect is active) does not bump generation.
+    let effects = state.apply_action(CoreAction::PreselectCancel).unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(state.layout_generation(), g3);
+
+    // ConfigUpdated always bumps generation even with 0 effects or unchanged gaps.
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: CoreConfig {
+            inner_gap: 12,
+            ..Default::default()
+        },
+        static_rules: Vec::new(),
+    });
+    let g4 = state.layout_generation();
+    assert!(g4 > g3);
+
+    // restore_layout bumps generation on Ok.
+    let tpl = state.export_layout(None).unwrap();
+    let _plan = state.restore_layout(&tpl, Some("restored"), false).unwrap();
+    let g5 = state.layout_generation();
+    assert!(g5 > g4);
+
+    // Verify monitor layout matches fresh compute_layout.
+    assert!(compute_layout(&state, mid).is_some());
     state.check_invariants().unwrap();
 }

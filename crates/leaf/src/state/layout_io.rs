@@ -62,6 +62,7 @@ impl LeafState {
             .core
             .restore_layout(template, workspace, replace)
             .map_err(|err| err.to_string())?;
+        self.solid_elements.prune_stale_receptacles(&self.core);
         self.execute_effects(plan.effects);
 
         if spawn {

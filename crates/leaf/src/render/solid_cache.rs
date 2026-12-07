@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use leaf_core::{MonitorId, NodeId, State, WindowId};
+use leaf_core::{MonitorId, Node, NodeId, State, WindowId};
 use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::{Id, Kind};
@@ -132,7 +132,7 @@ impl SolidElementCache {
         let mut remaining = 0usize;
         self.entries.retain(|key, _| match key {
             SolidElementKey::ReceptacleBorder(nid, _) => {
-                let keep = core.nodes.contains_key(*nid);
+                let keep = core.nodes.get(*nid).is_some_and(Node::is_receptacle);
                 if keep {
                     remaining += 1;
                 }
@@ -141,5 +141,51 @@ impl SolidElementCache {
             _ => true,
         });
         self.receptacle_entries = remaining;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use leaf_core::{CoreAction, Rect, State, WindowMeta};
+
+    use super::*;
+
+    #[test]
+    fn prune_stale_receptacles_catches_in_place_window_replacement() {
+        let mut core = State::default();
+        let area = Rect::new(0, 0, 1000, 800);
+        let (mid, _) = core.on_monitor_added("DP-1".into(), area, area);
+
+        core.apply_action(CoreAction::InsertReceptacle).unwrap();
+        let ws_id = core.monitors[mid].active_workspace;
+        let rec_nid = core.workspaces[ws_id].root.expect("receptacle root");
+        assert!(core.nodes[rec_nid].is_receptacle());
+
+        let mut cache = SolidElementCache::default();
+        let rect = Rectangle::new((0, 0).into(), (100, 4).into());
+        let color = Color32F::new(1.0, 0.0, 0.0, 1.0);
+        let _ = cache.element(
+            SolidElementKey::ReceptacleBorder(rec_nid, BorderEdge::Top),
+            rect,
+            color,
+        );
+        assert_eq!(cache.receptacle_entries, 1);
+
+        // Mapping a window fills the receptacle NodeId in-place (NodeId stays in `core.nodes`
+        // but its kind transitions from `Receptacle` to `Window`).
+        let (_wid, _) = core.on_window_pending(WindowMeta::default());
+        assert!(core.nodes.contains_key(rec_nid));
+        assert!(!core.nodes[rec_nid].is_receptacle());
+
+        cache.prune_stale_receptacles(&core);
+        assert_eq!(
+            cache.receptacle_entries, 0,
+            "in-place replaced receptacle border entry must be pruned"
+        );
+        assert!(
+            !cache
+                .entries
+                .contains_key(&SolidElementKey::ReceptacleBorder(rec_nid, BorderEdge::Top))
+        );
     }
 }

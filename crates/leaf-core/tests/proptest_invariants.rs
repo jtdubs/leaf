@@ -3,7 +3,7 @@
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreEvent, Direction, DropPlacement, FlipAxis,
     FocusDirection, LayoutSelection, MonitorTarget, NodeSelector, Rect, RotationAngle, RuleAction,
-    RuleMatcher, Size, State, SwapTarget, WindowMeta, WindowRule, WindowType,
+    RuleMatcher, Size, SplitDividerUpdate, State, SwapTarget, WindowMeta, WindowRule, WindowType,
 };
 use proptest::collection;
 use proptest::option;
@@ -470,10 +470,13 @@ fn apply_op(state: &mut State, op: Op) {
         } => {
             if !node_ids.is_empty() {
                 let nid = node_ids[idx % node_ids.len()];
-                let _ = state.apply_action(CoreAction::SetSplitDivider {
-                    split_id: nid,
-                    divider_index,
-                    ratio,
+                let _ = state.apply_action(CoreAction::SetSplitDividers {
+                    primary: SplitDividerUpdate {
+                        split_id: nid,
+                        divider_index,
+                        ratio,
+                    },
+                    secondary: None,
                 });
             }
         }
@@ -670,6 +673,74 @@ proptest! {
             apply_op(&mut state, op.clone());
             if let Err(err) = state.check_invariants() {
                 prop_assert!(false, "invariant failed at step {step} after {op:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_generation_cache_matches_uncached_compute_layout(
+        ops in collection::vec(arb_op(), 1..80)
+    ) {
+        use std::collections::HashMap;
+        use leaf_core::{MonitorId, WorkspaceLayout, compute_layout};
+
+        let mut state = State::new(CoreConfig {
+            inner_gap: 4,
+            outer_gap: 8,
+            border_width: 2,
+            ..Default::default()
+        });
+        let mut cached_gen = state.layout_generation();
+        let mut cache: HashMap<MonitorId, WorkspaceLayout> = HashMap::new();
+
+        for (step, op) in ops.into_iter().enumerate() {
+            let prev_gen = state.layout_generation();
+            apply_op(&mut state, op.clone());
+
+            // Also exercise combined H+V SetSplitDividers whenever >= 2 splits exist.
+            let split_ids: Vec<_> = state
+                .nodes
+                .iter()
+                .filter_map(|(nid, n)| n.is_split().then_some(nid))
+                .collect();
+            if split_ids.len() >= 2 {
+                let _ = state.apply_action(CoreAction::SetSplitDividers {
+                    primary: SplitDividerUpdate {
+                        split_id: split_ids[0],
+                        divider_index: 0,
+                        ratio: 0.35,
+                    },
+                    secondary: Some(SplitDividerUpdate {
+                        split_id: split_ids[1],
+                        divider_index: 0,
+                        ratio: 0.65,
+                    }),
+                });
+            }
+
+            let cur_gen = state.layout_generation();
+            prop_assert!(
+                cur_gen >= prev_gen,
+                "layout_generation decreased at step {step}: {prev_gen} -> {cur_gen}"
+            );
+            if cur_gen != cached_gen {
+                cache.clear();
+                cached_gen = cur_gen;
+            }
+
+            for mid in state.monitors.keys() {
+                let uncached = compute_layout(&state, mid).unwrap();
+                let cached = cache
+                    .entry(mid)
+                    .or_insert_with(|| compute_layout(&state, mid).unwrap());
+                prop_assert_eq!(
+                    cached,
+                    &uncached,
+                    "stale layout cache at step {} after {:?} (gen={})",
+                    step,
+                    op,
+                    cur_gen
+                );
             }
         }
     }

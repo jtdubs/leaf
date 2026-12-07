@@ -3,6 +3,7 @@
 use calloop::Interest;
 use smithay::backend::renderer::utils;
 use smithay::desktop;
+use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -110,20 +111,39 @@ impl CompositorHandler for LeafState {
         });
 
         utils::on_commit_buffer_handler::<Self>(surface);
-        self.popups.commit(surface);
+        if self.has_active_popups() {
+            self.popups.commit(surface);
+        }
 
-        if session_lock::handle_surface_commit(self, surface).is_some() {
+        if self.is_session_locked() && session_lock::handle_surface_commit(self, surface).is_some()
+        {
             return;
         }
 
-        if layer_shell::handle_surface_commit(self, surface).is_some() {
+        let surface_id = surface.id();
+        if let Some(meta) = self.layer_surface_to_monitor.get(&surface_id).copied() {
+            layer_shell::handle_surface_commit(self, surface, meta.monitor_id);
             return;
         }
 
-        xdg_shell::handle_surface_commit(self, surface, buffer_commit);
+        if self.pending_toplevels.contains_key(&surface_id)
+            || buffer_commit == xdg_shell::BufferCommit::Removed
+            || self.has_active_popups()
+        {
+            xdg_shell::handle_surface_commit(self, surface, buffer_commit);
+        }
 
-        if needs_redraw && !self.pending_toplevels.contains_key(&surface.id()) {
+        if needs_redraw && !self.pending_toplevels.contains_key(&surface_id) {
             if self.is_session_locked() {
+                return;
+            }
+            // Fast path: root toplevel window commit without subsurface parent walk.
+            if let Some(&wid) = self.surface_to_window.get(&surface_id) {
+                if let Some(win) = self.core.windows.get(wid)
+                    && let Some(mid) = self.core.monitor_for_workspace(win.workspace)
+                {
+                    self.redraw_requested.insert(mid);
+                }
                 return;
             }
             let root = root_surface_of(surface);
@@ -135,7 +155,8 @@ impl CompositorHandler for LeafState {
                 }
             } else if let Some(mid) = self.monitor_for_layer_surface(&root) {
                 self.redraw_requested.insert(mid);
-            } else if let Some(popup) = self.popups.find_popup(&root)
+            } else if self.has_active_popups()
+                && let Some(popup) = self.popups.find_popup(&root)
                 && let Ok(popup_root) = desktop::find_popup_root_surface(&popup)
             {
                 if let Some(&wid) = self.surface_to_window.get(&popup_root.id()) {
@@ -148,9 +169,20 @@ impl CompositorHandler for LeafState {
                     self.redraw_requested.insert(mid);
                 }
             } else {
-                // Cursor surface or untracked surface: request redraw on all connected outputs.
-                for mid in self.outputs.keys().copied() {
-                    self.redraw_requested.insert(mid);
+                let is_cursor_surface = matches!(
+                    &self.cursor_status,
+                    CursorImageStatus::Surface(s) if s == surface || s == &root
+                ) || matches!(
+                    &self.client_cursor_status,
+                    CursorImageStatus::Surface(s) if s == surface || s == &root
+                );
+                if is_cursor_surface {
+                    self.request_cursor_redraw();
+                } else {
+                    // X11 override-redirect or untracked surface: request redraw on all connected outputs.
+                    for mid in self.outputs.keys().copied() {
+                        self.redraw_requested.insert(mid);
+                    }
                 }
             }
         }

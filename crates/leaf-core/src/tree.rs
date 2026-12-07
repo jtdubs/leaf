@@ -1480,39 +1480,106 @@ impl State {
     }
 }
 
-/// Partition `area` across `children` of an N-ary `Split` along `axis`.
-#[must_use]
-pub fn partition_split_children(area: Rect, axis: SplitAxis, children: &[SplitChild]) -> Vec<Rect> {
-    let weights: Vec<f32> = children.iter().map(|ch| ch.weight).collect();
-    match axis {
-        SplitAxis::Horizontal => area.partition_horizontal(&weights),
-        SplitAxis::Vertical => area.partition_vertical(&weights),
+/// Partition `area` across `children` of an N-ary `Split` along `axis`, invoking
+/// `f(index, child, rect)` in order with exact integer cumulative-weight rounding and
+/// zero intermediate heap allocations.
+pub fn for_each_split_child_rect(
+    area: Rect,
+    axis: SplitAxis,
+    children: &[SplitChild],
+    mut f: impl FnMut(usize, &SplitChild, Rect),
+) {
+    let n = children.len();
+    if n == 0 {
+        return;
+    }
+    let span = match axis {
+        SplitAxis::Horizontal => area.width.max(0),
+        SplitAxis::Vertical => area.height.max(0),
+    };
+    if n == 1 {
+        let rect = match axis {
+            SplitAxis::Horizontal => Rect::new(area.x, area.y, span, area.height),
+            SplitAxis::Vertical => Rect::new(area.x, area.y, area.width, span),
+        };
+        f(0, &children[0], rect);
+        return;
+    }
+
+    let total_w: f64 = children
+        .iter()
+        .map(|ch| {
+            if ch.weight.is_finite() && ch.weight > 0.0 {
+                f64::from(ch.weight)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let use_uniform = !total_w.is_finite() || total_w <= 0.0;
+    let denom = if use_uniform { n as f64 } else { total_w };
+
+    let mut prev_pos: i32 = 0;
+    let mut cum_w: f64 = 0.0;
+
+    for (i, ch) in children.iter().enumerate() {
+        let next_pos = if i + 1 == n {
+            span
+        } else {
+            cum_w += if use_uniform {
+                1.0
+            } else if ch.weight.is_finite() && ch.weight > 0.0 {
+                f64::from(ch.weight)
+            } else {
+                0.0
+            };
+            let raw = (f64::from(span) * (cum_w / denom)).round() as i32;
+            if span >= n as i32 {
+                let min_pos = prev_pos + 1;
+                let max_pos = span - (n - 1 - i) as i32;
+                raw.clamp(min_pos, max_pos)
+            } else {
+                raw.clamp(prev_pos, span)
+            }
+        };
+        let seg = next_pos - prev_pos;
+        let rect = match axis {
+            SplitAxis::Horizontal => Rect::new(area.x + prev_pos, area.y, seg, area.height),
+            SplitAxis::Vertical => Rect::new(area.x, area.y + prev_pos, area.width, seg),
+        };
+        f(i, ch, rect);
+        prev_pos = next_pos;
     }
 }
 
-/// Collect all `(NodeId, Rect)` leaf rectangles under `root` in a single O(N) traversal.
+/// Collect all `(NodeId, Rect)` leaf rectangles under `root` in a single O(N) left-to-right traversal.
 #[must_use]
 pub fn collect_leaf_rects(
     nodes: &SlotMap<NodeId, Node>,
     root: NodeId,
     workarea: Rect,
 ) -> Vec<(NodeId, Rect)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root, workarea)];
-    while let Some((nid, area)) = stack.pop() {
+    fn recurse(
+        nodes: &SlotMap<NodeId, Node>,
+        nid: NodeId,
+        area: Rect,
+        out: &mut Vec<(NodeId, Rect)>,
+    ) {
         let Some(node) = nodes.get(nid) else {
-            continue;
+            return;
         };
         match &node.kind {
             NodeKind::Leaf(_) => out.push((nid, area)),
             NodeKind::Split { axis, children } => {
-                let rects = partition_split_children(area, *axis, children);
-                for (ch, r) in children.iter().zip(rects).rev() {
-                    stack.push((ch.node, r));
-                }
+                for_each_split_child_rect(area, *axis, children, |_, ch, rect| {
+                    recurse(nodes, ch.node, rect, out);
+                });
             }
         }
     }
+
+    let mut out = Vec::new();
+    recurse(nodes, root, workarea, &mut out);
     out
 }
 
@@ -1546,9 +1613,13 @@ pub fn node_rect_in_tree(
         else {
             return None;
         };
-        let idx = children.iter().position(|ch| ch.node == child_id)?;
-        let rects = partition_split_children(rect, *axis, children);
-        rect = *rects.get(idx)?;
+        let mut found = None;
+        for_each_split_child_rect(rect, *axis, children, |_, ch, r| {
+            if ch.node == child_id {
+                found = Some(r);
+            }
+        });
+        rect = found?;
         parent_id = child_id;
     }
     Some(rect)
@@ -1575,12 +1646,16 @@ pub fn slice_rect_in_tree(
     if start >= end || end > children.len() {
         return None;
     }
-    let rects = partition_split_children(parent_rect, *axis, children);
-    let mut acc = rects[start];
-    for &r in &rects[(start + 1)..end] {
-        acc = acc.union(r);
-    }
-    Some(acc)
+    let mut acc: Option<Rect> = None;
+    for_each_split_child_rect(parent_rect, *axis, children, |idx, _, r| {
+        if idx >= start && idx < end {
+            acc = Some(match acc {
+                Some(prev) => prev.union(r),
+                None => r,
+            });
+        }
+    });
+    acc
 }
 
 /// Compute the raw bounding rectangle of a [`PreselectTarget`] (node or slice).

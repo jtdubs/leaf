@@ -3,9 +3,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use leaf_core::{
-    LayoutMode, LeafContent, MonitorId, Rect, WindowId, WorkspaceLayout, compute_layout,
-};
+use leaf_core::{LayoutMode, LeafContent, MonitorId, Rect, WindowId, WorkspaceLayout};
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
@@ -196,7 +194,7 @@ pub fn send_fallback_frame_callbacks(
 ) {
     let mut visible_on_active: HashSet<WindowId> = HashSet::new();
     for &mid in active_monitors {
-        if let Some(layout) = compute_layout(&state.core, mid) {
+        if let Some(layout) = state.cached_layout(mid) {
             for_each_visible_window(&layout, |wid| {
                 visible_on_active.insert(wid);
             });

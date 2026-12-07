@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use leaf_config::VrrMode;
-use leaf_core::{MonitorId, Rect, WorkspaceLayout, compute_layout};
+use leaf_core::{MonitorId, Rect, WorkspaceLayout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
@@ -52,14 +52,14 @@ impl OutputScanoutState {
             && !self.has_fullscreen_popups
     }
 
-    /// Inspect live [`LeafState`] for `monitor_id` (computing layout on demand) to determine
+    /// Inspect live [`LeafState`] for `monitor_id` (fetching cached layout) to determine
     /// fullscreen direct-scanout and VRR (`on-demand`) eligibility.
     #[must_use]
     pub fn from_leaf_state(state: &LeafState, monitor_id: MonitorId) -> Self {
         let layout = (!state.is_session_locked())
-            .then(|| compute_layout(&state.core, monitor_id))
+            .then(|| state.cached_layout(monitor_id))
             .flatten();
-        Self::from_layout(state, monitor_id, layout.as_ref())
+        Self::from_layout(state, monitor_id, layout.as_deref())
     }
 
     /// Inspect live [`LeafState`] and a precomputed [`WorkspaceLayout`] for `monitor_id` to
@@ -106,15 +106,16 @@ impl OutputScanoutState {
             rects_intersect(r, monitor_rect)
         });
 
-        let has_fullscreen_popups = state
-            .mapped_windows
-            .get(&fs_wid)
-            .and_then(ManagedWindow::toplevel)
-            .is_some_and(|toplevel| {
-                PopupManager::popups_for_surface(toplevel.wl_surface())
-                    .next()
-                    .is_some()
-            });
+        let has_fullscreen_popups = state.has_active_popups()
+            && state
+                .mapped_windows
+                .get(&fs_wid)
+                .and_then(ManagedWindow::toplevel)
+                .is_some_and(|toplevel| {
+                    PopupManager::popups_for_surface(toplevel.wl_surface())
+                        .next()
+                        .is_some()
+                });
 
         Self {
             session_locked: false,
@@ -230,6 +231,8 @@ pub struct DrmOutputSurface {
     pub use_hardware_cursor: bool,
     /// Whether the DRM connector advertises VRR (`vrr_capable`).
     pub vrr_capable: bool,
+    /// Cached configured [`VrrMode`] for this output (refreshed on output reconciliation).
+    pub vrr_mode: VrrMode,
     /// Whether the most recently rendered frame used primary-plane direct scanout.
     pub direct_scanout_active: bool,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
@@ -254,17 +257,12 @@ impl DrmOutputSurface {
         elapsed: Duration,
     ) -> bool {
         let layout = (!state.is_session_locked())
-            .then(|| compute_layout(&state.core, self.monitor_id))
+            .then(|| state.cached_layout(self.monitor_id))
             .flatten();
 
         let scanout_state =
-            OutputScanoutState::from_layout(state, self.monitor_id, layout.as_ref());
-        let vrr_mode = state
-            .config
-            .outputs
-            .iter()
-            .find(|o| o.name == self.connector_name)
-            .map_or(VrrMode::Off, |o| o.vrr);
+            OutputScanoutState::from_layout(state, self.monitor_id, layout.as_deref());
+        let vrr_mode = self.vrr_mode;
         let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr_capable, scanout_state);
         if want_vrr != self.compositor.vrr_enabled() {
             match self.compositor.use_vrr(want_vrr) {
@@ -293,7 +291,7 @@ impl DrmOutputSurface {
             renderer,
             state,
             self.monitor_id,
-            layout.as_ref(),
+            layout.as_deref(),
             cursor_cache,
         );
         let clear_color = render::background_clear_color(&state.config.general);
@@ -391,7 +389,7 @@ impl DrmOutputSurface {
 
         if render_result.is_empty {
             // No damage to scan out, but deliver pending frame callbacks so clients don't stall.
-            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_ref(), elapsed);
+            render::send_output_frame_callbacks(state, self.monitor_id, layout.as_deref(), elapsed);
             state.flush_x11_coalesced_configures();
             return false;
         }
@@ -417,7 +415,7 @@ impl DrmOutputSurface {
                 render::send_output_frame_callbacks(
                     state,
                     self.monitor_id,
-                    layout.as_ref(),
+                    layout.as_deref(),
                     elapsed,
                 );
                 state.flush_x11_coalesced_configures();

@@ -197,6 +197,8 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
     let mut session_active = session.is_active();
     let mut fallback_timer_token: Option<RegistrationToken> = None;
     let mut pending_added_devices: Vec<(DrmNode, PathBuf)> = Vec::new();
+    let mut last_fallback_check: Option<(u64, usize, bool)> = None;
+    let mut fallback_topology_dirty = true;
 
     while state.running {
         let dispatch_timeout = if session_active && !state.redraw_requested.is_empty() {
@@ -213,6 +215,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                 UdevLoopEvent::Session(SessionEvent::PauseSession) => {
                     info!("libseat session paused (VT switch away)");
                     session_active = false;
+                    fallback_topology_dirty = true;
                     libinput_context.suspend();
                     drm_manager.pause();
                     state.keybinds.clear_suppressed();
@@ -225,6 +228,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                 UdevLoopEvent::Session(SessionEvent::ActivateSession) => {
                     info!("libseat session activated (VT switch back)");
                     session_active = true;
+                    fallback_topology_dirty = true;
                     if let Err(err) = libinput_context.resume() {
                         warn!("failed to resume libinput context: {err:?}");
                     }
@@ -243,6 +247,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     }
                 }
                 UdevLoopEvent::Udev(UdevEvent::Added { device_id, path }) => {
+                    fallback_topology_dirty = true;
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             if session_active {
@@ -270,6 +275,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     }
                 }
                 UdevLoopEvent::Udev(UdevEvent::Changed { device_id }) => {
+                    fallback_topology_dirty = true;
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             if session_active {
@@ -282,6 +288,7 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
                     }
                 }
                 UdevLoopEvent::Udev(UdevEvent::Removed { device_id }) => {
+                    fallback_topology_dirty = true;
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             pending_added_devices.retain(|(n, _)| *n != node);
@@ -340,17 +347,20 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
         if session_active && state.output_config_dirty {
             state.output_config_dirty = false;
             drm_manager.reconcile_outputs(&mut state);
+            fallback_topology_dirty = true;
         }
 
         // Validate and apply queued `zwlr_output_manager_v1` `test` / `apply` configurations.
         if session_active && !state.pending_output_configs.is_empty() {
             drm_manager.process_pending_output_configs(&mut state);
+            fallback_topology_dirty = true;
         }
 
         // Apply `zwlr_output_power_management_v1` DPMS On/Off transitions.
         if session_active && state.output_power_dirty {
             state.output_power_dirty = false;
             drm_manager.reconcile_output_power(&mut state);
+            fallback_topology_dirty = true;
         }
 
         state.flush_ipc_events();
@@ -364,10 +374,27 @@ pub fn run_udev(config: Config, config_path: Option<PathBuf>) -> Result<(), Box<
 
         // Dynamically arm/disarm the ~60 Hz fallback frame timer so idle sessions with all
         // mapped windows visible sleep completely without unconditional 60 Hz wakeups.
-        let need_fallback_timer = session_active
-            && render::has_occluded_or_unviewed_windows(&state, |mid| {
-                drm_manager.is_monitor_active(mid)
-            });
+        let need_fallback_timer = if !session_active {
+            last_fallback_check = None;
+            false
+        } else {
+            let layout_gen = state.core.layout_generation();
+            let mapped_len = state.mapped_windows.len();
+            if !fallback_topology_dirty
+                && let Some((last_gen, last_len, cached)) = last_fallback_check
+                && last_gen == layout_gen
+                && last_len == mapped_len
+            {
+                cached
+            } else {
+                let need = render::has_occluded_or_unviewed_windows(&state, |mid| {
+                    drm_manager.is_monitor_active(mid)
+                });
+                last_fallback_check = Some((layout_gen, mapped_len, need));
+                fallback_topology_dirty = false;
+                need
+            }
+        };
         match (need_fallback_timer, fallback_timer_token) {
             (true, None) => {
                 let timer_queue = Rc::clone(&event_queue);

@@ -4275,3 +4275,195 @@ fn remove_output_fails_pending_screencopies_for_monitor() {
     );
     frame.destroy();
 }
+
+#[test]
+fn layer_surface_index_tracks_lifecycle_and_interactivity_change_reevaluates_focus() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+
+    // Map a normal toplevel window so it holds keyboard focus initially.
+    let (win_surf, _xdg_surf, _toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app", "win");
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&win_surf));
+    assert!(comp.state().layer_surface_to_monitor.is_empty());
+
+    // Create a Top-layer surface with KeyboardInteractivity::None.
+    let layer_shell = client
+        .data
+        .layer_shell
+        .clone()
+        .expect("zwlr_layer_shell_v1 must be advertised");
+    let layer_wl = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let layer_surf = layer_shell.get_layer_surface(
+        &layer_wl,
+        None,
+        ClientLayer::Top,
+        "bar".to_string(),
+        &qh,
+        (),
+    );
+    layer_surf.set_size(1000, 32);
+    layer_surf.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::None);
+    layer_wl.commit();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().layer_surface_to_monitor.len(), 1);
+    assert_eq!(
+        comp.state()
+            .layer_surface_to_monitor
+            .values()
+            .next()
+            .map(|m| m.monitor_id),
+        Some(dp1)
+    );
+    assert_eq!(
+        client.data.keyboard_focus.as_ref(),
+        Some(&win_surf),
+        "layer surface with None interactivity must not steal focus"
+    );
+
+    // Commit a buffer while interactivity is still None; then switch to Exclusive on a
+    // subsequent commit and verify reevaluate_focus transfers keyboard focus to the layer.
+    let (_lpool, lbuf) = client.create_shm_buffer(1000, 32);
+    layer_wl.attach(Some(&lbuf), 0, 0);
+    layer_wl.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&win_surf));
+
+    layer_surf.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    layer_wl.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.keyboard_focus.as_ref(),
+        Some(&layer_wl),
+        "changing layer keyboard_interactivity to Exclusive must trigger reevaluate_focus"
+    );
+
+    // Destroying the layer surface removes it from layer_surface_to_monitor and restores focus.
+    layer_surf.destroy();
+    layer_wl.destroy();
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().layer_surface_to_monitor.is_empty(),
+        "layer_surface_to_monitor must be cleared on layer_destroyed"
+    );
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&win_surf));
+}
+
+#[test]
+fn client_cursor_surface_commit_only_redraws_cursor_monitor() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1000, 800), 1.0, (1000, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+    let (_win_surf, _xdg_surf, _toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app", "win");
+
+    // Move pointer onto DP-1 so client receives wl_pointer.enter with a serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((200.0, 200.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+
+    let wl_pointer = client
+        .data
+        .pointer
+        .clone()
+        .expect("wl_pointer must be bound");
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("pointer enter serial must be received");
+
+    // Set a client cursor surface on wl_pointer.
+    let cursor_surf = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let (_cpool, cbuf) = client.create_shm_buffer(24, 24);
+    cursor_surf.attach(Some(&cbuf), 0, 0);
+    cursor_surf.commit();
+    wl_pointer.set_cursor(enter_serial, Some(&cursor_surf), 0, 0);
+    client.roundtrip(&mut comp);
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Surface(_)
+    ));
+
+    // Clear redraw flags, then commit a new buffer on the cursor surface.
+    comp.state_mut().redraw_requested.clear();
+    let (_cpool2, cbuf2) = client.create_shm_buffer(24, 24);
+    cursor_surf.attach(Some(&cbuf2), 0, 0);
+    cursor_surf.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().redraw_requested.contains(&dp1),
+        "cursor surface commit must schedule redraw on the cursor's monitor"
+    );
+    assert!(
+        !comp.state().redraw_requested.contains(&dp2),
+        "cursor surface commit must NOT schedule redraw on unrelated monitors"
+    );
+}
+
+#[test]
+fn tracked_popups_tracks_active_xdg_popups() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let _dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+    let (_win_surf, xdg_surf, _toplevel, _deco, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "app", "win");
+
+    assert!(!comp.state().has_active_popups());
+
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(10, 10, 100, 20);
+    positioner.set_anchor(Anchor::BottomLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+
+    let popup_wl = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_wl, &qh, true);
+    let popup = popup_xdg.get_popup(Some(&xdg_surf), &positioner, &qh, ());
+    popup_wl.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().has_active_popups(),
+        "tracking an xdg_popup must mark has_active_popups() == true"
+    );
+
+    popup.destroy();
+    popup_xdg.destroy();
+    popup_wl.destroy();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        !comp.state().has_active_popups(),
+        "destroying the xdg_popup must return has_active_popups() == false"
+    );
+}

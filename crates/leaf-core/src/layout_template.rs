@@ -432,6 +432,7 @@ impl State {
         effects.push(Effect::ReevaluateFocus);
         effects.push(self.focus_changed_event());
 
+        self.bump_layout_generation();
         self.assert_invariants();
 
         Ok(RestorePlan {

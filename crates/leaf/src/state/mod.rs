@@ -6,6 +6,7 @@ mod focus;
 mod layout_io;
 mod outputs;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
@@ -13,13 +14,17 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use calloop::LoopHandle;
 use calloop::ping::{self, Ping};
 use calloop::signals::{Signal, Signals};
 use leaf_config::{Config, Modifier};
-use leaf_core::{CoreAction, CoreEvent, MonitorId, Rect, State, WindowId};
+use leaf_core::{
+    CoreAction, CoreEvent, MonitorId, Rect, State, WindowId, WorkspaceId, WorkspaceLayout,
+    compute_layout,
+};
 use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -50,7 +55,9 @@ use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
-use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
+use smithay::wayland::shell::wlr_layer::{
+    KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
+};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
@@ -225,12 +232,28 @@ pub struct PendingConfigure {
     pub activated: bool,
 }
 
+/// Cached metadata for a mapped `wlr-layer-shell` surface, enabling O(1) commit lookup
+/// and dirty-gated focus re-evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerSurfaceMeta {
+    pub monitor_id: MonitorId,
+    pub keyboard_interactivity: KeyboardInteractivity,
+    pub layer: WlrLayer,
+}
+
+#[derive(Debug, Default)]
+struct LayoutCache {
+    generation: u64,
+    layouts: HashMap<MonitorId, Rc<WorkspaceLayout>>,
+}
+
 /// Main Smithay compositor state bridging Wayland protocols and pure `leaf-core`.
 pub struct LeafState {
     pub core: State,
     pub config: Config,
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, Self>,
+    layout_cache: RefCell<LayoutCache>,
 
     // Smithay protocol states
     pub compositor_state: CompositorState,
@@ -262,6 +285,8 @@ pub struct LeafState {
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub popups: PopupManager,
+    /// Active tracked `xdg_popup` surface IDs for O(1) popup short-circuiting.
+    pub tracked_popups: HashSet<ObjectId>,
 
     // XWayland runtime state
     pub xwm: Option<X11Wm>,
@@ -285,6 +310,10 @@ pub struct LeafState {
     pub mapped_windows: HashMap<WindowId, ManagedWindow>,
     pub surface_to_window: HashMap<ObjectId, WindowId>,
     pub x11_window_to_window: HashMap<u32, WindowId>,
+    /// O(1) index from mapped `wlr-layer-shell` root `wl_surface` ID to its host monitor & state.
+    pub layer_surface_to_monitor: HashMap<ObjectId, LayerSurfaceMeta>,
+    /// Last synced `(host_monitor, scale_bits)` per window to skip redundant `sync_surface_output`.
+    pub window_synced_output: HashMap<WindowId, (Option<MonitorId>, u64)>,
 
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
@@ -307,6 +336,7 @@ pub struct LeafState {
 
     // Shell focus arbitration & runtime bookkeeping
     pub focus_arbiter: ShellFocusArbiter,
+    pub last_ext_workspace_focus: Option<WorkspaceId>,
     pub cursor_status: CursorImageStatus,
     pub client_cursor_status: CursorImageStatus,
     pub solid_elements: SolidElementCache,
@@ -438,6 +468,7 @@ impl LeafState {
             config,
             display_handle,
             loop_handle,
+            layout_cache: RefCell::new(LayoutCache::default()),
             compositor_state,
             shm_state,
             seat_state,
@@ -467,6 +498,7 @@ impl LeafState {
             relative_pointer_manager_state,
             xwayland_shell_state,
             popups: PopupManager::default(),
+            tracked_popups: HashSet::new(),
             xwm: None,
             xwayland_display: None,
             xwayland_client: None,
@@ -482,6 +514,8 @@ impl LeafState {
             mapped_windows: HashMap::new(),
             surface_to_window: HashMap::new(),
             x11_window_to_window: HashMap::new(),
+            layer_surface_to_monitor: HashMap::new(),
+            window_synced_output: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
@@ -494,6 +528,7 @@ impl LeafState {
             in_flight_configures: HashMap::new(),
             coalesced_configures: HashMap::new(),
             focus_arbiter: ShellFocusArbiter::default(),
+            last_ext_workspace_focus: None,
             cursor_status: CursorImageStatus::default_named(),
             client_cursor_status: CursorImageStatus::default_named(),
             solid_elements: SolidElementCache::default(),
@@ -515,6 +550,30 @@ impl LeafState {
             pending_children: Vec::new(),
             running: true,
         }
+    }
+
+    /// Return the cached [`WorkspaceLayout`] for `monitor_id`, recomputing only when
+    /// `self.core.layout_generation()` has advanced since the last computation.
+    #[must_use]
+    pub fn cached_layout(&self, monitor_id: MonitorId) -> Option<Rc<WorkspaceLayout>> {
+        let generation = self.core.layout_generation();
+        let mut cache = self.layout_cache.borrow_mut();
+        if cache.generation != generation {
+            cache.layouts.clear();
+            cache.generation = generation;
+        }
+        if let Some(layout) = cache.layouts.get(&monitor_id) {
+            return Some(Rc::clone(layout));
+        }
+        let layout = Rc::new(compute_layout(&self.core, monitor_id)?);
+        cache.layouts.insert(monitor_id, Rc::clone(&layout));
+        Some(layout)
+    }
+
+    /// Returns `true` if any `xdg_popup` is currently tracked.
+    #[must_use]
+    pub fn has_active_popups(&self) -> bool {
+        !self.tracked_popups.is_empty()
     }
 
     /// Track a spawned child process for non-blocking `SIGCHLD` zombie reaping on `calloop`,
@@ -651,6 +710,7 @@ impl LeafState {
         }
         self.in_flight_configures.remove(&win_id);
         self.coalesced_configures.remove(&win_id);
+        self.window_synced_output.remove(&win_id);
         self.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
         pointer::cancel_grab_if_invalidated(self);
         window
@@ -740,6 +800,11 @@ impl LeafState {
     /// without leaving ghost cursors on output transitions.
     pub fn request_cursor_redraw(&mut self) {
         let current = input::pointer::monitor_at(self, self.pointer.location);
+        self.request_cursor_redraw_on(current);
+    }
+
+    /// Schedule a cursor redraw using a pre-resolved monitor under the pointer.
+    pub fn request_cursor_redraw_on(&mut self, current: Option<MonitorId>) {
         if let Some(prev) = self.pointer.last_cursor_monitor
             && Some(prev) != current
         {

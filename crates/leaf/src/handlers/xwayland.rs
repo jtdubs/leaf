@@ -423,6 +423,7 @@ impl XwmHandler for LeafState {
         );
 
         let (win_id, pending_effects) = self.core.on_window_pending(meta);
+        self.solid_elements.prune_stale_receptacles(&self.core);
         self.mapped_windows
             .insert(win_id, ManagedWindow::X11(Box::new(window.clone())));
         self.x11_window_to_window.insert(xid, win_id);

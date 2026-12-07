@@ -35,12 +35,12 @@ pub enum ActiveConstraint {
         surface: WlSurface,
         origin: Point<f64, Logical>,
     },
-    /// Pointer is confined to `region` (or full `bounds` when `region` is `None`).
+    /// Pointer is confined; `clamped_local` is already clamped inside the surface's active
+    /// constraint region without cloning `RegionAttributes`.
     Confined {
         surface: WlSurface,
         origin: Point<f64, Logical>,
-        bounds: Rect,
-        region: Option<RegionAttributes>,
+        clamped_local: Point<f64, Logical>,
     },
 }
 
@@ -104,14 +104,20 @@ impl PointerConstraintsHandler for LeafState {
 
 /// Inspect the currently pointer-focused surface and return its active constraint if still valid.
 ///
+/// For `zwp_confined_pointer_v1`, `candidate_location` (global logical coordinates) is clamped
+/// directly inside `with_pointer_constraint` without cloning `RegionAttributes`.
+///
 /// If an active constraint is no longer eligible (e.g. session locked, compositor grab active,
 /// keyboard focus moved away, or surface unmapped), it is immediately deactivated and `None` is
 /// returned.
-pub fn active_constraint(state: &mut LeafState) -> Option<ActiveConstraint> {
+pub fn active_constraint(
+    state: &mut LeafState,
+    candidate_location: Point<f64, Logical>,
+) -> Option<ActiveConstraint> {
     let pointer = state.seat.get_pointer()?;
     let surface = pointer.current_focus()?;
 
-    // Fast path: skip eligibility checks and `compute_layout()` when no active constraint exists.
+    // Fast path: skip eligibility checks and layout lookup when no active constraint exists.
     if !with_pointer_constraint(&surface, &pointer, |c| c.is_some_and(|c| c.is_active())) {
         return None;
     }
@@ -123,6 +129,7 @@ pub fn active_constraint(state: &mut LeafState) -> Option<ActiveConstraint> {
         None
     };
 
+    let prev_global = state.pointer.location;
     let mut pending_hint: Option<Point<f64, Logical>> = None;
     let active = with_pointer_constraint(&surface, &pointer, |constraint| {
         let constraint = constraint?;
@@ -135,12 +142,21 @@ pub fn active_constraint(state: &mut LeafState) -> Option<ActiveConstraint> {
                     surface: surface.clone(),
                     origin,
                 }),
-                PointerConstraint::Confined(confined) => Some(ActiveConstraint::Confined {
-                    surface: surface.clone(),
-                    origin,
-                    bounds,
-                    region: confined.region().cloned(),
-                }),
+                PointerConstraint::Confined(confined) => {
+                    let prev_local =
+                        Point::from((prev_global.x - origin.x, prev_global.y - origin.y));
+                    let cand_local = Point::from((
+                        candidate_location.x - origin.x,
+                        candidate_location.y - origin.y,
+                    ));
+                    let clamped_local =
+                        clamp_confined_position(cand_local, prev_local, bounds, confined.region());
+                    Some(ActiveConstraint::Confined {
+                        surface: surface.clone(),
+                        origin,
+                        clamped_local,
+                    })
+                }
             }
         } else {
             if let PointerConstraint::Locked(locked) = &*constraint {

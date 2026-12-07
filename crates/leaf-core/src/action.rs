@@ -19,6 +19,14 @@ pub enum NodeSelector {
     Window(WindowId),
 }
 
+/// Target divider and ratio for [`CoreAction::SetSplitDividers`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SplitDividerUpdate {
+    pub split_id: NodeId,
+    pub divider_index: usize,
+    pub ratio: f32,
+}
+
 /// Pure, synchronous user/IPC actions handled by `leaf-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case")]
@@ -65,10 +73,9 @@ pub enum CoreAction {
         delta_px: i32,
         target: Option<NodeSelector>,
     },
-    SetSplitDivider {
-        split_id: NodeId,
-        divider_index: usize,
-        ratio: f32,
+    SetSplitDividers {
+        primary: SplitDividerUpdate,
+        secondary: Option<SplitDividerUpdate>,
     },
     RepositionNode {
         source: NodeId,

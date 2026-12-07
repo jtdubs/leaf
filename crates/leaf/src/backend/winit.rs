@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use calloop::EventLoop;
 use leaf_config::{Config, Modifier};
-use leaf_core::compute_layout;
 use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -163,7 +162,7 @@ pub fn run_winit(
         let mut frame_damaged = false;
         if state.redraw_requested.remove(&monitor_id) {
             let layout = (!state.is_session_locked())
-                .then(|| compute_layout(&state.core, monitor_id))
+                .then(|| state.cached_layout(monitor_id))
                 .flatten();
             let age = backend.buffer_age().unwrap_or(0);
             let render_damage = {
@@ -172,7 +171,7 @@ pub fn run_winit(
                     renderer,
                     &mut state,
                     monitor_id,
-                    layout.as_ref(),
+                    layout.as_deref(),
                 );
                 let clear_color = render::background_clear_color(&state.config.general);
                 let res =
@@ -188,7 +187,7 @@ pub fn run_winit(
             render::send_output_frame_callbacks(
                 &state,
                 monitor_id,
-                layout.as_ref(),
+                layout.as_deref(),
                 start_time.elapsed(),
             );
             state.flush_x11_coalesced_configures();

@@ -7,8 +7,8 @@ use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::tree::{
-    LeafContent, Node, NodeKind, collect_leaves, node_rect_in_tree, partition_split_children,
-    slice_rect_in_tree, target_rect_in_tree,
+    LeafContent, Node, NodeKind, for_each_split_child_rect, node_rect_in_tree, slice_rect_in_tree,
+    target_rect_in_tree,
 };
 use crate::types::{FocusTarget, LayoutMode, SplitAxis};
 
@@ -74,6 +74,16 @@ pub fn compute_layout(state: &State, monitor_id: MonitorId) -> Option<WorkspaceL
     ))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LayoutMetrics {
+    workarea: Rect,
+    outer_gap: i32,
+    inner_gap: i32,
+    half_inner: i32,
+    rem_inner: i32,
+    border: i32,
+}
+
 /// Compute the layout for `ws_id` given an output's full `geometry` and usable `workarea`.
 #[must_use]
 pub fn compute_workspace_layout(
@@ -92,8 +102,7 @@ pub fn compute_workspace_layout(
 
     // Tiled tree partition (always computed so raw rects and dividers are available).
     if let Some(root) = ws.root {
-        let leaf_count = collect_leaves(&state.nodes, root).len();
-        let single_leaf = leaf_count == 1;
+        let single_leaf = state.nodes.get(root).is_some_and(Node::is_leaf);
 
         let effective_outer_gap = if state.config.smart_gaps && single_leaf {
             0
@@ -111,54 +120,32 @@ pub fn compute_workspace_layout(
             state.config.border_width.max(0)
         };
 
-        let mut raw_leaves = Vec::with_capacity(leaf_count);
+        let tiled_hint = if single_leaf {
+            1
+        } else {
+            state.windows.len().saturating_sub(ws.floating.len()).max(2)
+        };
+        layout.leaves.reserve(tiled_hint);
+        layout.dividers.reserve(tiled_hint.saturating_sub(1));
+
+        let half_inner = effective_inner_gap / 2;
+        let metrics = LayoutMetrics {
+            workarea,
+            outer_gap: effective_outer_gap,
+            inner_gap: effective_inner_gap,
+            half_inner,
+            rem_inner: effective_inner_gap - half_inner,
+            border: effective_border,
+        };
+
         partition_tree(
             &state.nodes,
             root,
             workarea,
-            effective_inner_gap,
-            &mut raw_leaves,
+            metrics,
+            &mut layout.leaves,
             &mut layout.dividers,
         );
-
-        // Apply outer/inner gaps to compute frame_rect and content_rect.
-        let half_inner = effective_inner_gap / 2;
-        let rem_inner = effective_inner_gap - half_inner;
-
-        for (node_id, content, raw_rect) in raw_leaves {
-            let gap_l = if raw_rect.x == workarea.x {
-                effective_outer_gap
-            } else {
-                half_inner
-            };
-            let gap_r = if raw_rect.right() == workarea.right() {
-                effective_outer_gap
-            } else {
-                rem_inner
-            };
-            let gap_t = if raw_rect.y == workarea.y {
-                effective_outer_gap
-            } else {
-                half_inner
-            };
-            let gap_b = if raw_rect.bottom() == workarea.bottom() {
-                effective_outer_gap
-            } else {
-                rem_inner
-            };
-
-            let frame_rect = raw_rect.inset_sides_clamped(gap_l, gap_t, gap_r, gap_b);
-            let content_rect = frame_rect.inset_clamped(effective_border);
-
-            layout.leaves.push(LeafLayout {
-                node_id,
-                content,
-                raw_rect,
-                frame_rect,
-                content_rect,
-                border_width: effective_border,
-            });
-        }
 
         // Preselection overlay preview rect (for both Node and Slice targets).
         if let Some((target, presel)) = ws.preselect
@@ -216,6 +203,7 @@ pub fn compute_workspace_layout(
     }
 
     // Floating windows (workspace-local coords translated to workarea and clamped).
+    layout.floating.reserve(ws.floating.len());
     let float_border = state.config.border_width.max(0);
     for &wid in &ws.floating {
         if let Some(win) = state.windows.get(wid) {
@@ -253,8 +241,8 @@ fn partition_tree(
     nodes: &SlotMap<NodeId, Node>,
     node_id: NodeId,
     area: Rect,
-    inner_gap: i32,
-    leaves: &mut Vec<(NodeId, LeafContent, Rect)>,
+    metrics: LayoutMetrics,
+    leaves: &mut Vec<LeafLayout>,
     dividers: &mut Vec<SplitDivider>,
 ) {
     let Some(node) = nodes.get(node_id) else {
@@ -262,33 +250,68 @@ fn partition_tree(
     };
     match &node.kind {
         NodeKind::Leaf(content) => {
-            leaves.push((node_id, *content, area));
+            let gap_l = if area.x == metrics.workarea.x {
+                metrics.outer_gap
+            } else {
+                metrics.half_inner
+            };
+            let gap_r = if area.right() == metrics.workarea.right() {
+                metrics.outer_gap
+            } else {
+                metrics.rem_inner
+            };
+            let gap_t = if area.y == metrics.workarea.y {
+                metrics.outer_gap
+            } else {
+                metrics.half_inner
+            };
+            let gap_b = if area.bottom() == metrics.workarea.bottom() {
+                metrics.outer_gap
+            } else {
+                metrics.rem_inner
+            };
+            let frame_rect = area.inset_sides_clamped(gap_l, gap_t, gap_r, gap_b);
+            let content_rect = frame_rect.inset_clamped(metrics.border);
+            leaves.push(LeafLayout {
+                node_id,
+                content: *content,
+                raw_rect: area,
+                frame_rect,
+                content_rect,
+                border_width: metrics.border,
+            });
         }
         NodeKind::Split { axis, children } => {
-            let rects = partition_split_children(area, *axis, children);
-            let thickness = inner_gap.max(1);
+            let thickness = metrics.inner_gap.max(1);
             let half = thickness / 2;
+            let num_children = children.len();
 
-            for (divider_index, r) in rects.iter().enumerate().take(rects.len().saturating_sub(1)) {
-                let div_rect = match axis {
-                    SplitAxis::Horizontal => {
-                        Rect::new(r.right() - half, area.y, thickness, area.height.max(1))
-                    }
-                    SplitAxis::Vertical => {
-                        Rect::new(area.x, r.bottom() - half, area.width.max(1), thickness)
-                    }
-                };
-                dividers.push(SplitDivider {
-                    split_id: node_id,
-                    divider_index,
-                    axis: *axis,
-                    rect: div_rect,
-                });
-            }
-
-            for (ch, r) in children.iter().zip(rects) {
-                partition_tree(nodes, ch.node, r, inner_gap, leaves, dividers);
-            }
+            for_each_split_child_rect(area, *axis, children, |divider_index, ch, child_rect| {
+                // Emit divider BEFORE recursing into child so outer splits precede inner splits.
+                if divider_index + 1 < num_children {
+                    let div_rect = match axis {
+                        SplitAxis::Horizontal => Rect::new(
+                            child_rect.right() - half,
+                            area.y,
+                            thickness,
+                            area.height.max(1),
+                        ),
+                        SplitAxis::Vertical => Rect::new(
+                            area.x,
+                            child_rect.bottom() - half,
+                            area.width.max(1),
+                            thickness,
+                        ),
+                    };
+                    dividers.push(SplitDivider {
+                        split_id: node_id,
+                        divider_index,
+                        axis: *axis,
+                        rect: div_rect,
+                    });
+                }
+                partition_tree(nodes, ch.node, child_rect, metrics, leaves, dividers);
+            });
         }
     }
 }
@@ -376,5 +399,126 @@ mod tests {
         assert_eq!(layout.dividers.len(), 2);
         assert_eq!(layout.dividers[0].divider_index, 0);
         assert_eq!(layout.dividers[1].divider_index, 1);
+    }
+
+    #[test]
+    fn for_each_split_child_rect_partitions_exact_without_drift() {
+        use crate::tree::{LeafContent, Node, NodeKind, SplitChild, for_each_split_child_rect};
+        use crate::types::SplitAxis;
+        use slotmap::SlotMap;
+
+        let mut nodes = SlotMap::with_key();
+        let n1 = nodes.insert(Node {
+            parent: None,
+            kind: NodeKind::Leaf(LeafContent::Receptacle),
+        });
+        let n2 = nodes.insert(Node {
+            parent: None,
+            kind: NodeKind::Leaf(LeafContent::Receptacle),
+        });
+        let n3 = nodes.insert(Node {
+            parent: None,
+            kind: NodeKind::Leaf(LeafContent::Receptacle),
+        });
+
+        let area = Rect::new(10, 20, 1001, 503);
+        let children = [
+            SplitChild {
+                node: n1,
+                weight: 1.0,
+            },
+            SplitChild {
+                node: n2,
+                weight: 2.0,
+            },
+            SplitChild {
+                node: n3,
+                weight: 1.0,
+            },
+        ];
+
+        let mut h_rects = Vec::new();
+        for_each_split_child_rect(area, SplitAxis::Horizontal, &children, |i, ch, r| {
+            h_rects.push((i, ch.node, r));
+        });
+        assert_eq!(h_rects.len(), 3);
+        assert_eq!(h_rects[0].2.x, area.x);
+        assert_eq!(h_rects[0].2.right(), h_rects[1].2.x);
+        assert_eq!(h_rects[1].2.right(), h_rects[2].2.x);
+        assert_eq!(h_rects[2].2.right(), area.right());
+        assert_eq!(
+            h_rects.iter().map(|(_, _, r)| r.width).sum::<i32>(),
+            area.width
+        );
+
+        let mut v_rects = Vec::new();
+        for_each_split_child_rect(area, SplitAxis::Vertical, &children, |i, ch, r| {
+            v_rects.push((i, ch.node, r));
+        });
+        assert_eq!(v_rects.len(), 3);
+        assert_eq!(v_rects[0].2.y, area.y);
+        assert_eq!(v_rects[0].2.bottom(), v_rects[1].2.y);
+        assert_eq!(v_rects[1].2.bottom(), v_rects[2].2.y);
+        assert_eq!(v_rects[2].2.bottom(), area.bottom());
+        assert_eq!(
+            v_rects.iter().map(|(_, _, r)| r.height).sum::<i32>(),
+            area.height
+        );
+
+        // Non-finite/zero weights fall back to uniform distribution without drift.
+        let bad_children = [
+            SplitChild {
+                node: n1,
+                weight: f32::NAN,
+            },
+            SplitChild {
+                node: n2,
+                weight: 0.0,
+            },
+        ];
+        let mut fallback_rects = Vec::new();
+        for_each_split_child_rect(area, SplitAxis::Horizontal, &bad_children, |_, _, r| {
+            fallback_rects.push(r);
+        });
+        assert_eq!(fallback_rects.len(), 2);
+        assert_eq!(
+            fallback_rects[0].width + fallback_rects[1].width,
+            area.width
+        );
+    }
+
+    #[test]
+    fn single_leaf_smart_gaps_and_borders_matches_root_is_leaf() {
+        use crate::types::CoreConfig;
+
+        let mut state = State::new(CoreConfig {
+            inner_gap: 10,
+            outer_gap: 12,
+            border_width: 4,
+            smart_gaps: true,
+            smart_borders: true,
+            ..Default::default()
+        });
+        let area = Rect::new(0, 0, 1000, 800);
+        let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+
+        let (w1, _) = state.on_window_pending(WindowMeta::default());
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w1 })
+            .unwrap();
+        let layout1 = compute_layout(&state, mid).unwrap();
+        assert_eq!(layout1.leaves.len(), 1);
+        assert_eq!(layout1.leaves[0].frame_rect, area);
+        assert_eq!(layout1.leaves[0].content_rect, area);
+        assert_eq!(layout1.leaves[0].border_width, 0);
+
+        let (w2, _) = state.on_window_pending(WindowMeta::default());
+        state
+            .apply(CoreEvent::WindowActivated { window_id: w2 })
+            .unwrap();
+        let layout2 = compute_layout(&state, mid).unwrap();
+        assert_eq!(layout2.leaves.len(), 2);
+        assert_eq!(layout2.leaves[0].border_width, 4);
+        assert_eq!(layout2.leaves[0].frame_rect.x, 12);
     }
 }

@@ -6,7 +6,7 @@ Batches are ordered so all **Tier 1/2** batches land first with full automated v
 
 ---
 
-- [ ] **Batch 1: Layout Cache & Zero-Alloc Core/Input Hot Paths**
+- [x] **Batch 1: Layout Cache & Zero-Alloc Core/Input Hot Paths**
   - **Findings**: `I-H1`, `I-H2`, `I-H3`, `I-M1`, `I-M2`, `I-M3`, `I-M4`, `R-M4` (plus trivial same-function low items if clean: `ext_workspace` skip on same-workspace `FocusChanged`, `ipc_events` capacity reuse)
   - **Scope & Primary Files**:
     - `crates/leaf-core`: `src/state/mod.rs` (monotonic `layout_generation: u64` bumped on all layout-affecting mutations), `src/layout.rs`, `src/tree.rs`, `src/geometry.rs` (zero-alloc `for_each_split_child_rect`, O(1) `Node::is_leaf` for `single_leaf`, pre-sized `WorkspaceLayout` vecs), `src/command.rs` (combined H+V tiled resize action).

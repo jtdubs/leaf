@@ -2494,3 +2494,111 @@ fn compiled_keymap_updates_cleanly_on_config_reload() {
     );
     assert_eq!(active_ws_name(&comp), "3");
 }
+
+#[test]
+fn cached_layout_reuses_rc_and_invalidates_on_mutations() {
+    use std::rc::Rc;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let l1 = comp.state().cached_layout(mid).expect("cached layout");
+    let l2 = comp.state().cached_layout(mid).expect("cached layout");
+    assert!(
+        Rc::ptr_eq(&l1, &l2),
+        "repeated cached_layout calls at the same generation must reuse the same Rc"
+    );
+    assert_eq!(*l1, compute_layout(&comp.state().core, mid).unwrap());
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let _w1 = c1.spawn_mapped_window(&mut comp, None);
+    let l3 = comp.state().cached_layout(mid).expect("cached layout");
+    assert!(
+        !Rc::ptr_eq(&l1, &l3),
+        "window map must invalidate cached_layout"
+    );
+    assert_eq!(*l3, compute_layout(&comp.state().core, mid).unwrap());
+
+    let mut c2 = TestClient::connect(&mut comp);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+    let l4 = comp.state().cached_layout(mid).expect("cached layout");
+    assert_eq!(l4.leaves.len(), 2);
+    assert_eq!(*l4, compute_layout(&comp.state().core, mid).unwrap());
+
+    // Config reload invalidates cache.
+    let mut updated_cfg = Config::default();
+    updated_cfg.general.inner_gap = 16;
+    config_reload::apply_config(comp.state_mut(), updated_cfg).expect("apply_config");
+    let l5 = comp.state().cached_layout(mid).expect("cached layout");
+    assert!(
+        !Rc::ptr_eq(&l4, &l5),
+        "config reload must invalidate cached_layout"
+    );
+    assert_eq!(*l5, compute_layout(&comp.state().core, mid).unwrap());
+}
+
+#[test]
+fn tiled_resize_quantizes_subpixel_motion_and_combines_hv_dividers() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    // Build H([w1, V([w2, w3])]):
+    let mut c1 = TestClient::connect(&mut comp);
+    let _w1 = c1.spawn_mapped_window(&mut comp, None);
+    let mut c2 = TestClient::connect(&mut comp);
+    let _w2 = c2.spawn_mapped_window(&mut comp, None);
+    comp.state_mut()
+        .apply_core_action(CoreAction::Preselect {
+            direction: Direction::South,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    let mut c3 = TestClient::connect(&mut comp);
+    let _w3 = c3.spawn_mapped_window(&mut comp, None);
+
+    // Move pointer over w3 (bottom-right quadrant: x=750, y=600) and start Mod4+right-drag.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((750.0, 600.0)), ts(100));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(105),
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Pressed, ts(110));
+
+    let gen_after_start = comp.state().core.layout_generation();
+
+    // Sub-pixel motion (+0.1, +0.1) must be quantized away with zero core transitions.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((750.1, 600.1)), ts(115));
+    assert_eq!(
+        comp.state().core.layout_generation(),
+        gen_after_start,
+        "sub-pixel motion must not trigger SetSplitDividers"
+    );
+
+    // Diagonal motion (+50.0, +40.0) updates BOTH H and V splits in a single combined action
+    // (exactly +1 layout_generation, not +2).
+    handle_pointer_motion_at(comp.state_mut(), Point::from((800.0, 640.0)), ts(120));
+    assert_eq!(
+        comp.state().core.layout_generation(),
+        gen_after_start + 1,
+        "diagonal tiled resize must combine H+V divider updates into a single core action"
+    );
+
+    handle_pointer_button_raw(comp.state_mut(), BTN_RIGHT, ButtonState::Released, ts(130));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(135),
+    );
+
+    let layout = comp.state().cached_layout(mid).unwrap();
+    assert_eq!(layout.leaves[0].raw_rect.width, 550);
+    assert_eq!(layout.leaves[1].raw_rect.height, 440);
+}

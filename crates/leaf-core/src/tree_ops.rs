@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use crate::action::CoreError;
+use crate::action::{CoreError, SplitDividerUpdate};
 use crate::geometry::{Rect, clamp_ratio};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
@@ -902,37 +902,69 @@ impl State {
         false
     }
 
-    /// Directly set the ratio of divider `divider_index` inside an N-ary `Split`, strictly
-    /// transferring weight between `children[divider_index]` and `children[divider_index + 1]`
-    /// while leaving all other siblings untouched.
-    pub(crate) fn set_split_divider(
-        &mut self,
-        split_id: NodeId,
-        divider_index: usize,
-        new_ratio: f32,
-    ) -> Result<WorkspaceId, CoreError> {
+    /// Validate a single [`SplitDividerUpdate`] without mutating state, returning its workspace.
+    fn validate_split_divider(&self, update: SplitDividerUpdate) -> Result<WorkspaceId, CoreError> {
         let ws_id = self
-            .workspace_for_node(split_id)
-            .ok_or(CoreError::UnknownNode(split_id))?;
+            .workspace_for_node(update.split_id)
+            .ok_or(CoreError::UnknownNode(update.split_id))?;
         let node = self
             .nodes
-            .get_mut(split_id)
-            .ok_or(CoreError::UnknownNode(split_id))?;
-        match &mut node.kind {
+            .get(update.split_id)
+            .ok_or(CoreError::UnknownNode(update.split_id))?;
+        match &node.kind {
             NodeKind::Split { children, .. } => {
-                if divider_index + 1 >= children.len() {
-                    return Err(CoreError::InvalidDividerIndex(split_id, divider_index));
+                if update.divider_index + 1 >= children.len() {
+                    return Err(CoreError::InvalidDividerIndex(
+                        update.split_id,
+                        update.divider_index,
+                    ));
                 }
-                let pair_weight =
-                    children[divider_index].weight + children[divider_index + 1].weight;
-                let r = clamp_ratio(new_ratio);
-                children[divider_index].weight = pair_weight * r;
-                children[divider_index + 1].weight = pair_weight * (1.0 - r);
-                stabilize_weights(children);
                 Ok(ws_id)
             }
-            NodeKind::Leaf(_) => Err(CoreError::NotASplit(split_id)),
+            NodeKind::Leaf(_) => Err(CoreError::NotASplit(update.split_id)),
         }
+    }
+
+    fn apply_split_divider_validated(&mut self, update: SplitDividerUpdate) {
+        if let Some(Node {
+            kind: NodeKind::Split { children, .. },
+            ..
+        }) = self.nodes.get_mut(update.split_id)
+            && update.divider_index + 1 < children.len()
+        {
+            let pair_weight =
+                children[update.divider_index].weight + children[update.divider_index + 1].weight;
+            let r = clamp_ratio(update.ratio);
+            children[update.divider_index].weight = pair_weight * r;
+            children[update.divider_index + 1].weight = pair_weight * (1.0 - r);
+            stabilize_weights(children);
+        }
+    }
+
+    /// Atomically validate and apply one or two N-ary `Split` divider ratio updates, strictly
+    /// transferring weight between `children[divider_index]` and `children[divider_index + 1]`
+    /// while leaving all other siblings untouched.
+    ///
+    /// Both updates are validated before any node weights are mutated. Returns
+    /// `(primary_ws, secondary_ws_if_distinct)`.
+    pub(crate) fn set_split_dividers(
+        &mut self,
+        primary: SplitDividerUpdate,
+        secondary: Option<SplitDividerUpdate>,
+    ) -> Result<(WorkspaceId, Option<WorkspaceId>), CoreError> {
+        let ws_primary = self.validate_split_divider(primary)?;
+        let ws_secondary = match secondary {
+            Some(sec) => {
+                let ws = self.validate_split_divider(sec)?;
+                (ws != ws_primary).then_some(ws)
+            }
+            None => None,
+        };
+        self.apply_split_divider_validated(primary);
+        if let Some(sec) = secondary {
+            self.apply_split_divider_validated(sec);
+        }
+        Ok((ws_primary, ws_secondary))
     }
 
     /// Toggle persistent `Mark` on the focused tiled selection of `ws_id`.

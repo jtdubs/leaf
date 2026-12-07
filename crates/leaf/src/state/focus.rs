@@ -1,6 +1,6 @@
 //! Shell-level keyboard focus arbitration, surface visibility, and window geometry lookup.
 
-use leaf_core::{LeafContent, MonitorId, Rect, WindowId, compute_layout};
+use leaf_core::{LeafContent, MonitorId, Rect, WindowId};
 use smithay::desktop::{self, WindowSurfaceType};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -165,7 +165,7 @@ impl LeafState {
             let Some(mid) = self.core.monitor_for_workspace(win.workspace) else {
                 return false;
             };
-            let Some(layout) = compute_layout(&self.core, mid) else {
+            let Some(layout) = self.cached_layout(mid) else {
                 return false;
             };
             if let Some((fs_wid, _)) = layout.fullscreen {
@@ -255,7 +255,7 @@ impl LeafState {
     pub fn window_content_rect(&self, win_id: WindowId) -> Option<(MonitorId, Rect)> {
         let win = self.core.windows.get(win_id)?;
         let mid = self.core.monitor_for_workspace(win.workspace)?;
-        let layout = compute_layout(&self.core, mid)?;
+        let layout = self.cached_layout(mid)?;
 
         if let Some((fs_wid, fs_rect)) = layout.fullscreen
             && fs_wid == win_id

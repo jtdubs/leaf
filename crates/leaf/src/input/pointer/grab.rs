@@ -4,7 +4,7 @@
 use leaf_core::tree::{self, NodeKind, PreselectTarget};
 use leaf_core::{
     CoreAction, Direction, DropPlacement, FocusTarget, LeafContent, MonitorId, NodeId, Rect,
-    SplitAxis, WindowId, WorkspaceLayout, geometry, layout,
+    SplitAxis, SplitDividerUpdate, WindowId, WorkspaceLayout, geometry,
 };
 use smithay::input::pointer::CursorIcon;
 use smithay::utils::{Logical, Point};
@@ -38,7 +38,7 @@ pub struct TiledAxisResize {
     pub divider_index: usize,
     pub pair_rect: Rect,
     pub start_ratio: f32,
-    pub last_applied_ratio: f32,
+    pub last_applied_px: i32,
 }
 
 /// Active compositor-owned interactive pointer grab kind.
@@ -71,7 +71,7 @@ pub enum PointerGrab {
         divider_index: usize,
         axis: SplitAxis,
         pair_rect: Rect,
-        last_applied_ratio: f32,
+        last_applied_px: i32,
     },
     /// Resizing tiled split ancestor(s) (`Mod4 + right-drag` on a tiled window).
     ResizeTiled {
@@ -162,7 +162,10 @@ pub(super) fn compute_marquee_preview(
     monitor_id: MonitorId,
     drag_rect: Rect,
 ) -> (Option<FocusTarget>, Option<Rect>) {
-    let Some(target) = state.core.select_marquee(monitor_id, drag_rect) else {
+    let Some(layout) = state.cached_layout(monitor_id) else {
+        return (None, None);
+    };
+    let Some(target) = state.core.select_marquee_in_layout(&layout, drag_rect) else {
         return (None, None);
     };
     let Some(ws_id) = state
@@ -234,6 +237,11 @@ pub(super) fn try_start_divider_drag(
         }
         _ => 0.5,
     };
+    let span = match axis {
+        SplitAxis::Horizontal => pair_rect.width.max(1),
+        SplitAxis::Vertical => pair_rect.height.max(1),
+    };
+    let initial_px = (f64::from(span) * f64::from(initial_ratio)).round() as i32;
 
     debug!("starting direct split-divider drag on {split_id:?}[{divider_index}] ({axis:?})");
     state.interactive_resize_active = true;
@@ -244,7 +252,7 @@ pub(super) fn try_start_divider_drag(
             divider_index,
             axis,
             pair_rect,
-            last_applied_ratio: initial_ratio,
+            last_applied_px: initial_px,
         },
     });
     let icon = match axis {
@@ -286,7 +294,7 @@ pub(super) fn try_start_mod_drag(
             return true;
         }
         if button == BTN_RIGHT {
-            let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+            let Some(layout) = state.cached_layout(monitor_id) else {
                 return false;
             };
             let frame_rect = layout
@@ -323,7 +331,7 @@ pub(super) fn try_start_mod_drag(
     }
 
     // Tiled window: find its leaf node in the layout.
-    let Some(layout) = layout::compute_layout(&state.core, monitor_id) else {
+    let Some(layout) = state.cached_layout(monitor_id) else {
         return false;
     };
     if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
@@ -429,12 +437,18 @@ fn find_ancestor_split(
             } else {
                 0.5
             };
+            let span = match target_axis {
+                SplitAxis::Horizontal => pair_rect.width.max(1),
+                SplitAxis::Vertical => pair_rect.height.max(1),
+            };
+            let initial_px =
+                (f64::from(span) * f64::from(geometry::clamp_ratio(start_ratio))).round() as i32;
             return Some(TiledAxisResize {
                 split_id: pid,
                 divider_index,
                 pair_rect,
                 start_ratio,
-                last_applied_ratio: geometry::clamp_ratio(start_ratio),
+                last_applied_px: initial_px,
             });
         }
         child = pid;
@@ -537,35 +551,41 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
             divider_index,
             axis,
             pair_rect,
-            last_applied_ratio,
+            last_applied_px,
         } => {
-            let raw_ratio = match axis {
+            let (span, raw_ratio) = match axis {
                 SplitAxis::Horizontal => {
-                    (pos.x - f64::from(pair_rect.x)) / f64::from(pair_rect.width.max(1))
+                    let span = pair_rect.width.max(1);
+                    (span, (pos.x - f64::from(pair_rect.x)) / f64::from(span))
                 }
                 SplitAxis::Vertical => {
-                    (pos.y - f64::from(pair_rect.y)) / f64::from(pair_rect.height.max(1))
+                    let span = pair_rect.height.max(1);
+                    (span, (pos.y - f64::from(pair_rect.y)) / f64::from(span))
                 }
             };
             let ratio = geometry::clamp_ratio(raw_ratio as f32);
-            if ratio.to_bits() != last_applied_ratio.to_bits() {
-                if let Err(err) = state.apply_core_action(CoreAction::SetSplitDivider {
-                    split_id,
-                    divider_index,
-                    ratio,
+            let target_px = (f64::from(span) * f64::from(ratio)).round() as i32;
+            if target_px != last_applied_px {
+                if let Err(err) = state.apply_core_action(CoreAction::SetSplitDividers {
+                    primary: SplitDividerUpdate {
+                        split_id,
+                        divider_index,
+                        ratio,
+                    },
+                    secondary: None,
                 }) {
-                    warn!("SetSplitDivider divider grab failed: {err}");
+                    warn!("SetSplitDividers divider grab failed: {err}");
                 }
                 if let Some(ActivePointerGrab {
                     kind:
                         PointerGrab::SplitDivider {
-                            last_applied_ratio: ratio_ref,
+                            last_applied_px: px_ref,
                             ..
                         },
                     ..
                 }) = state.pointer.grab.as_mut()
                 {
-                    *ratio_ref = ratio;
+                    *px_ref = target_px;
                 }
             }
         }
@@ -574,47 +594,58 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
             v_split,
             start_pos,
         } => {
-            if let Some(h) = h_split {
-                let delta = (pos.x - start_pos.x) / f64::from(h.pair_rect.width.max(1));
+            let h_update = h_split.and_then(|h| {
+                let span = h.pair_rect.width.max(1);
+                let delta = (pos.x - start_pos.x) / f64::from(span);
                 let ratio = geometry::clamp_ratio(h.start_ratio + delta as f32);
-                if ratio.to_bits() != h.last_applied_ratio.to_bits() {
-                    let _ = state.apply_core_action(CoreAction::SetSplitDivider {
+                let target_px = (f64::from(span) * f64::from(ratio)).round() as i32;
+                (target_px != h.last_applied_px).then_some((
+                    SplitDividerUpdate {
                         split_id: h.split_id,
                         divider_index: h.divider_index,
                         ratio,
-                    });
-                    if let Some(ActivePointerGrab {
-                        kind:
-                            PointerGrab::ResizeTiled {
-                                h_split: Some(h_ref),
-                                ..
-                            },
-                        ..
-                    }) = state.pointer.grab.as_mut()
-                    {
-                        h_ref.last_applied_ratio = ratio;
-                    }
-                }
-            }
-            if let Some(v) = v_split {
-                let delta = (pos.y - start_pos.y) / f64::from(v.pair_rect.height.max(1));
+                    },
+                    target_px,
+                ))
+            });
+            let v_update = v_split.and_then(|v| {
+                let span = v.pair_rect.height.max(1);
+                let delta = (pos.y - start_pos.y) / f64::from(span);
                 let ratio = geometry::clamp_ratio(v.start_ratio + delta as f32);
-                if ratio.to_bits() != v.last_applied_ratio.to_bits() {
-                    let _ = state.apply_core_action(CoreAction::SetSplitDivider {
+                let target_px = (f64::from(span) * f64::from(ratio)).round() as i32;
+                (target_px != v.last_applied_px).then_some((
+                    SplitDividerUpdate {
                         split_id: v.split_id,
                         divider_index: v.divider_index,
                         ratio,
-                    });
-                    if let Some(ActivePointerGrab {
-                        kind:
-                            PointerGrab::ResizeTiled {
-                                v_split: Some(v_ref),
-                                ..
-                            },
-                        ..
-                    }) = state.pointer.grab.as_mut()
-                    {
-                        v_ref.last_applied_ratio = ratio;
+                    },
+                    target_px,
+                ))
+            });
+            let combined = match (h_update, v_update) {
+                (Some((h_upd, _)), Some((v_upd, _))) => Some((h_upd, Some(v_upd))),
+                (Some((h_upd, _)), None) => Some((h_upd, None)),
+                (None, Some((v_upd, _))) => Some((v_upd, None)),
+                (None, None) => None,
+            };
+            if let Some((primary, secondary)) = combined {
+                let _ =
+                    state.apply_core_action(CoreAction::SetSplitDividers { primary, secondary });
+                if let Some(ActivePointerGrab {
+                    kind:
+                        PointerGrab::ResizeTiled {
+                            h_split: h_ref,
+                            v_split: v_ref,
+                            ..
+                        },
+                    ..
+                }) = state.pointer.grab.as_mut()
+                {
+                    if let (Some(hr), Some((_, px))) = (h_ref.as_mut(), h_update) {
+                        hr.last_applied_px = px;
+                    }
+                    if let (Some(vr), Some((_, px))) = (v_ref.as_mut(), v_update) {
+                        vr.last_applied_px = px;
                     }
                 }
             }
@@ -675,7 +706,7 @@ fn compute_tiled_drop_target(
     pos: Point<f64, Logical>,
 ) -> Option<DropPreview> {
     let monitor_id = monitor_at(state, pos)?;
-    let layout = layout::compute_layout(&state.core, monitor_id)?;
+    let layout = state.cached_layout(monitor_id)?;
     if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
         return None;
     }
