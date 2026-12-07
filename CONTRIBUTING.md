@@ -28,13 +28,28 @@ See [docs/architecture.md](docs/architecture.md) and [docs/bsp-model.md](docs/bs
 ### Prerequisites
 
 - Rust 1.85+ (edition 2024)
-- Native Wayland/DRM/input libraries (Debian/Ubuntu):
-  ```bash
-  sudo apt install \
-    libwayland-dev libxkbcommon-dev libudev-dev libinput-dev \
-    libseat-dev libgbm-dev libdrm-dev libegl-dev libgles2-mesa-dev \
-    libgl1-mesa-dri pkg-config xwayland
-  ```
+- Native Wayland/DRM/input libraries:
+  - **Debian / Ubuntu:**
+    ```bash
+    sudo apt install \
+      libwayland-dev libxkbcommon-dev libudev-dev libinput-dev \
+      libseat-dev libgbm-dev libdrm-dev libegl-dev libgles2-mesa-dev \
+      libgl1-mesa-dri pkg-config xwayland
+    ```
+  - **Arch Linux:**
+    ```bash
+    sudo pacman -S \
+      wayland libxkbcommon systemd-libs libinput seatd mesa \
+      libdrm libglvnd pkgconf xorg-xwayland
+    ```
+  - **Fedora:**
+    ```bash
+    sudo dnf install \
+      wayland-devel libxkbcommon-devel systemd-devel libinput-devel \
+      libseat-devel mesa-libgbm-devel libdrm-devel mesa-libEGL-devel \
+      mesa-libGLES-devel pkgconf-pkg-config xorg-x11-server-Xwayland
+    ```
+  - **Nix:** Run `nix develop` using [`flake.nix`](flake.nix) for a preconfigured dev shell with Rust, `just`, and all native libraries.
 - Optional: [`just`](https://github.com/casey/just)
 
 ### Running Locally
@@ -66,6 +81,7 @@ LIBGL_ALWAYS_SOFTWARE=1 cargo test --workspace
 
 ## Pull Requests
 
+- External contributors can use standard Git fork-and-PR workflows on GitHub (maintainers use Jujutsu (`jj`) worktrees internally, which is colocated with Git and transparent to PRs).
 - Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
 - Add or update tests matching the scope of your change:
   - `leaf-core` / `leaf-config` / `leaf-ipc`: unit tests and `proptest` invariants where applicable.
