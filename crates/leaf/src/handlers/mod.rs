@@ -5,6 +5,7 @@ pub mod desktop_protocols;
 pub mod dmabuf;
 pub mod ext_workspace;
 pub mod foreign_toplevel;
+pub mod gamma_control;
 pub mod layer_shell;
 pub mod output;
 pub mod output_management;

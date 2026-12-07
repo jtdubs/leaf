@@ -120,7 +120,7 @@ Batch 1 (Fallback Config & `include`)
   - **Verification Tier**: `Tier 2: Headless/Nested Wayland` (`just presubmit` including new headless `wayland-client` integration tests).
   - **Suggested Worktree Name**: `.worktrees/phase5-shortcuts-inhibit-foreign-toplevel`
 
-- [ ] **Batch 5: `zwlr_gamma_control_manager_v1` (DRM CRTC Gamma LUT Control)**
+- [x] **Batch 5: `zwlr_gamma_control_manager_v1` (DRM CRTC Gamma LUT Control)**
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/gamma_control.rs` (new) & `crates/leaf/src/handlers/mod.rs`:
       - Implement `zwlr_gamma_control_manager_v1` and `zwlr_gamma_control_v1` via `smithay::reexports::wayland_protocols_wlr::gamma_control::v1::server` (keeping `wayland-protocols-wlr` client-only in `[dev-dependencies]`).

@@ -3,14 +3,16 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
 use common::{create_shm_buffer, ipc_roundtrip, poll_until, roundtrip_client, unique_temp_path};
+use leaf::backend::headless::DEFAULT_HEADLESS_GAMMA_SIZE;
+use leaf::handlers::gamma_control::GammaLut;
 use leaf::input::{keybinds, pointer};
 use leaf::render::{self, cursor};
 use leaf::{HeadlessCompositor, SessionLockState};
@@ -158,6 +160,10 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_h
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
     self, ZwlrForeignToplevelManagerV1,
+};
+use wayland_protocols_wlr::gamma_control::v1::client::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1;
+use wayland_protocols_wlr::gamma_control::v1::client::zwlr_gamma_control_v1::{
+    self, ZwlrGammaControlV1,
 };
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::{
@@ -7039,4 +7045,386 @@ fn wlr_foreign_toplevel_management_lifecycle_outputs_actions_and_session_lock() 
         .stop();
     bar.roundtrip(&mut comp);
     assert!(bar.data.wlr_foreign_toplevel_finished);
+}
+
+#[derive(Default)]
+struct GammaClientData {
+    gamma_manager: Option<ZwlrGammaControlManagerV1>,
+    outputs: Vec<WlOutput>,
+    output_names: HashMap<u32, String>,
+    gamma_sizes: Vec<u32>,
+    failed_count: usize,
+}
+
+impl Dispatch<WlRegistry, ()> for GammaClientData {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "zwlr_gamma_control_manager_v1" => {
+                    state.gamma_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    let out = registry.bind(name, version.min(4), qh, name);
+                    state.outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for GammaClientData {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        &global_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.output_names.insert(global_name, name);
+        }
+    }
+}
+
+delegate_noop!(GammaClientData: ignore ZwlrGammaControlManagerV1);
+
+impl Dispatch<ZwlrGammaControlV1, ()> for GammaClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrGammaControlV1,
+        event: zwlr_gamma_control_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_gamma_control_v1::Event::GammaSize { size } => {
+                state.gamma_sizes.push(size);
+            }
+            zwlr_gamma_control_v1::Event::Failed => {
+                state.failed_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct GammaClient {
+    conn: Connection,
+    queue: EventQueue<GammaClientData>,
+    qh: QueueHandle<GammaClientData>,
+    data: GammaClientData,
+}
+
+impl GammaClient {
+    fn connect(comp: &mut HeadlessCompositor) -> Self {
+        let stream = comp.connect_client().expect("connect gamma client");
+        let conn = Connection::from_socket(stream).expect("Connection::from_socket");
+        let mut queue = conn.new_event_queue::<GammaClientData>();
+        let qh = queue.handle();
+        let mut data = GammaClientData::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        roundtrip_client(&conn, &mut queue, &mut data, comp, 4);
+        Self {
+            conn,
+            queue,
+            qh,
+            data,
+        }
+    }
+
+    fn roundtrip(&mut self, comp: &mut HeadlessCompositor) {
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, comp, 4);
+    }
+
+    fn try_roundtrip(&mut self, comp: &mut HeadlessCompositor) -> Option<u32> {
+        let _ = self.conn.flush();
+        comp.dispatch();
+        if let Some(guard) = self.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = self.queue.dispatch_pending(&mut self.data);
+        self.conn.protocol_error().map(|err| err.code)
+    }
+
+    fn output_by_name(&self, name: &str) -> WlOutput {
+        let idx = self
+            .data
+            .outputs
+            .iter()
+            .position(|out| {
+                let global_name = *out.data::<u32>().expect("wl_output global name");
+                self.data
+                    .output_names
+                    .get(&global_name)
+                    .is_some_and(|n| n == name)
+            })
+            .expect("output with requested name must be bound");
+        self.data.outputs[idx].clone()
+    }
+}
+
+fn encode_gamma_lut(lut: &GammaLut) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((lut.red.len() + lut.green.len() + lut.blue.len()) * 2);
+    for &v in lut
+        .red
+        .iter()
+        .chain(lut.green.iter())
+        .chain(lut.blue.iter())
+    {
+        bytes.extend_from_slice(&v.to_ne_bytes());
+    }
+    bytes
+}
+
+fn write_gamma_fd(bytes: &[u8], rewind: bool) -> File {
+    let path = unique_temp_path("gamma-lut", "bin");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("create temp gamma fd");
+    let _ = fs::remove_file(&path);
+    file.write_all(bytes).expect("write gamma bytes");
+    if rewind {
+        file.seek(SeekFrom::Start(0)).expect("rewind gamma fd");
+    }
+    file
+}
+
+fn make_tinted_lut(size: u32, r_scale: f64, g_scale: f64, b_scale: f64) -> GammaLut {
+    let id = GammaLut::identity(size);
+    let scale = |ch: &[u16], factor: f64| -> Vec<u16> {
+        ch.iter()
+            .map(|&v| ((f64::from(v) * factor).round() as u32).min(u32::from(u16::MAX)) as u16)
+            .collect()
+    };
+    GammaLut {
+        red: scale(&id.red, r_scale),
+        green: scale(&id.green, g_scale),
+        blue: scale(&id.blue, b_scale),
+    }
+}
+
+#[test]
+fn wlr_gamma_control_applies_valid_and_non_rewound_lut_enforces_exclusivity_and_restores_identity()
+{
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = GammaClient::connect(&mut comp);
+    let mut client_b = GammaClient::connect(&mut comp);
+
+    let mgr_a = client_a
+        .data
+        .gamma_manager
+        .clone()
+        .expect("zwlr_gamma_control_manager_v1 must be advertised");
+    let out_a = client_a.output_by_name("DP-1");
+    let ctrl_a = mgr_a.get_gamma_control(&out_a, &client_a.qh, ());
+    client_a.roundtrip(&mut comp);
+
+    assert_eq!(client_a.data.gamma_sizes, vec![DEFAULT_HEADLESS_GAMMA_SIZE]);
+    assert_eq!(client_a.data.failed_count, 0);
+
+    // 1. Valid rewound LUT upload.
+    let warm_lut = make_tinted_lut(DEFAULT_HEADLESS_GAMMA_SIZE, 1.0, 0.85, 0.65);
+    let fd_rewound = write_gamma_fd(&encode_gamma_lut(&warm_lut), true);
+    ctrl_a.set_gamma(fd_rewound.as_fd());
+    client_a.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().output_gamma_lut(mid), Some(&warm_lut));
+    assert!(comp.state().is_gamma_dirty(mid));
+    let drained = comp.state_mut().take_dirty_gamma_monitors();
+    assert!(drained.contains(&mid));
+    assert!(!comp.state().is_gamma_dirty(mid));
+
+    // 2. Valid non-rewound fd (seek cursor left at EOF).
+    let cooler_lut = make_tinted_lut(DEFAULT_HEADLESS_GAMMA_SIZE, 0.9, 0.95, 1.0);
+    let fd_non_rewound = write_gamma_fd(&encode_gamma_lut(&cooler_lut), false);
+    ctrl_a.set_gamma(fd_non_rewound.as_fd());
+    client_a.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().output_gamma_lut(mid), Some(&cooler_lut));
+    assert!(comp.state().is_gamma_dirty(mid));
+    let _ = comp.state_mut().take_dirty_gamma_monitors();
+
+    // 3. Single-owner exclusivity: second client receives `failed` immediately without
+    //    disturbing client A's active LUT.
+    let mgr_b = client_b
+        .data
+        .gamma_manager
+        .clone()
+        .expect("zwlr_gamma_control_manager_v1 must be advertised to client B");
+    let out_b = client_b.output_by_name("DP-1");
+    let ctrl_b_rejected = mgr_b.get_gamma_control(&out_b, &client_b.qh, ());
+    client_b.roundtrip(&mut comp);
+
+    assert!(client_b.data.gamma_sizes.is_empty());
+    assert_eq!(client_b.data.failed_count, 1);
+
+    // Even if the failed controller sends set_gamma + destroy, client A's LUT is untouched.
+    let rogue_fd = write_gamma_fd(&encode_gamma_lut(&warm_lut), true);
+    ctrl_b_rejected.set_gamma(rogue_fd.as_fd());
+    ctrl_b_rejected.destroy();
+    client_b.roundtrip(&mut comp);
+    assert_eq!(comp.state().output_gamma_lut(mid), Some(&cooler_lut));
+    assert!(!comp.state().is_gamma_dirty(mid));
+
+    // 4. Explicit destroy restores linear identity ramp and releases exclusivity.
+    ctrl_a.destroy();
+    client_a.roundtrip(&mut comp);
+    assert_eq!(comp.state().output_gamma_lut(mid), None);
+    assert_eq!(
+        comp.state().effective_gamma_lut(mid),
+        Some(GammaLut::identity(DEFAULT_HEADLESS_GAMMA_SIZE))
+    );
+    assert!(comp.state().is_gamma_dirty(mid));
+    let _ = comp.state_mut().take_dirty_gamma_monitors();
+
+    // 5. Client B can now acquire control; abrupt disconnect without `destroy` restores identity.
+    let ctrl_b = mgr_b.get_gamma_control(&out_b, &client_b.qh, ());
+    client_b.roundtrip(&mut comp);
+    assert_eq!(client_b.data.gamma_sizes, vec![DEFAULT_HEADLESS_GAMMA_SIZE]);
+
+    let fd_b = write_gamma_fd(&encode_gamma_lut(&warm_lut), true);
+    ctrl_b.set_gamma(fd_b.as_fd());
+    client_b.roundtrip(&mut comp);
+    assert_eq!(comp.state().output_gamma_lut(mid), Some(&warm_lut));
+    let _ = comp.state_mut().take_dirty_gamma_monitors();
+
+    drop(ctrl_b);
+    drop(client_b);
+    comp.dispatch();
+
+    assert_eq!(comp.state().output_gamma_lut(mid), None);
+    assert_eq!(
+        comp.state().effective_gamma_lut(mid),
+        Some(GammaLut::identity(DEFAULT_HEADLESS_GAMMA_SIZE))
+    );
+    assert!(comp.state().is_gamma_dirty(mid));
+
+    // A new client can immediately claim the output after client B disconnected.
+    let mut client_c = GammaClient::connect(&mut comp);
+    let mgr_c = client_c.data.gamma_manager.clone().unwrap();
+    let out_c = client_c.output_by_name("DP-1");
+    let _ctrl_c = mgr_c.get_gamma_control(&out_c, &client_c.qh, ());
+    client_c.roundtrip(&mut comp);
+    assert_eq!(client_c.data.gamma_sizes, vec![DEFAULT_HEADLESS_GAMMA_SIZE]);
+    assert_eq!(client_c.data.failed_count, 0);
+}
+
+#[test]
+fn wlr_gamma_control_rejects_truncated_and_oversized_fds_with_invalid_gamma() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let expected_bytes = (DEFAULT_HEADLESS_GAMMA_SIZE as usize) * 3 * 2;
+
+    // 1. Truncated fd -> ProtocolError code 1 (InvalidGamma).
+    let mut client_trunc = GammaClient::connect(&mut comp);
+    let mgr1 = client_trunc.data.gamma_manager.clone().unwrap();
+    let out1 = client_trunc.output_by_name("DP-1");
+    let ctrl1 = mgr1.get_gamma_control(&out1, &client_trunc.qh, ());
+    client_trunc.roundtrip(&mut comp);
+    assert_eq!(
+        client_trunc.data.gamma_sizes,
+        vec![DEFAULT_HEADLESS_GAMMA_SIZE]
+    );
+
+    let trunc_fd = write_gamma_fd(&vec![0u8; expected_bytes - 2], true);
+    ctrl1.set_gamma(trunc_fd.as_fd());
+    let code = client_trunc
+        .try_roundtrip(&mut comp)
+        .expect("truncated gamma fd must trigger protocol error");
+    assert_eq!(code, zwlr_gamma_control_v1::Error::InvalidGamma as u32);
+    drop(client_trunc);
+    comp.dispatch();
+    assert_eq!(comp.state().output_gamma_lut(mid), None);
+
+    // 2. Oversized fd (+1 trailing byte) -> ProtocolError code 1 (InvalidGamma).
+    let mut client_over = GammaClient::connect(&mut comp);
+    let mgr2 = client_over.data.gamma_manager.clone().unwrap();
+    let out2 = client_over.output_by_name("DP-1");
+    let ctrl2 = mgr2.get_gamma_control(&out2, &client_over.qh, ());
+    client_over.roundtrip(&mut comp);
+    assert_eq!(
+        client_over.data.gamma_sizes,
+        vec![DEFAULT_HEADLESS_GAMMA_SIZE]
+    );
+
+    let over_fd = write_gamma_fd(&vec![0u8; expected_bytes + 1], true);
+    ctrl2.set_gamma(over_fd.as_fd());
+    let code = client_over
+        .try_roundtrip(&mut comp)
+        .expect("oversized gamma fd must trigger protocol error");
+    assert_eq!(code, zwlr_gamma_control_v1::Error::InvalidGamma as u32);
+    drop(client_over);
+    comp.dispatch();
+    assert_eq!(comp.state().output_gamma_lut(mid), None);
+
+    // 3. Subsequent valid client succeeds cleanly after prior protocol errors.
+    let mut client_ok = GammaClient::connect(&mut comp);
+    let mgr3 = client_ok.data.gamma_manager.clone().unwrap();
+    let out3 = client_ok.output_by_name("DP-1");
+    let ctrl3 = mgr3.get_gamma_control(&out3, &client_ok.qh, ());
+    client_ok.roundtrip(&mut comp);
+    let lut = make_tinted_lut(DEFAULT_HEADLESS_GAMMA_SIZE, 1.0, 0.9, 0.8);
+    let ok_fd = write_gamma_fd(&encode_gamma_lut(&lut), true);
+    ctrl3.set_gamma(ok_fd.as_fd());
+    client_ok.roundtrip(&mut comp);
+    assert_eq!(comp.state().output_gamma_lut(mid), Some(&lut));
+}
+
+#[test]
+fn wlr_gamma_control_emits_failed_on_output_removal_and_zero_gamma_size() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let mid_dp = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let mid_hdmi = comp.add_output("HDMI-A-1", (1920, 1080), 1.0, (1920, 0));
+    comp.set_output_gamma_size(mid_hdmi, 0);
+
+    let mut client = GammaClient::connect(&mut comp);
+    let mgr = client.data.gamma_manager.clone().unwrap();
+
+    // 1. Output with gamma_size == 0 immediately receives `failed`.
+    let out_hdmi = client.output_by_name("HDMI-A-1");
+    let _ctrl_hdmi = mgr.get_gamma_control(&out_hdmi, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(client.data.gamma_sizes.is_empty());
+    assert_eq!(client.data.failed_count, 1);
+
+    // 2. Active controller on DP-1 receives `failed` when DP-1 is hot-unplugged.
+    let out_dp = client.output_by_name("DP-1");
+    let ctrl_dp = mgr.get_gamma_control(&out_dp, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.gamma_sizes, vec![DEFAULT_HEADLESS_GAMMA_SIZE]);
+
+    let lut = make_tinted_lut(DEFAULT_HEADLESS_GAMMA_SIZE, 1.0, 0.8, 0.6);
+    let fd = write_gamma_fd(&encode_gamma_lut(&lut), true);
+    ctrl_dp.set_gamma(fd.as_fd());
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().output_gamma_lut(mid_dp), Some(&lut));
+
+    assert!(comp.remove_output(mid_dp));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.failed_count, 2,
+        "output hot-unplug must emit failed on active zwlr_gamma_control_v1"
+    );
+    assert_eq!(comp.state().output_gamma_lut(mid_dp), None);
+    assert!(!comp.state().is_gamma_dirty(mid_dp));
 }

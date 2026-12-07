@@ -78,6 +78,7 @@ use crate::backend::output_config::RuntimeOutputOverride;
 use crate::config_reload::ConfigSource;
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
+use crate::handlers::gamma_control::GammaControlManagerState;
 use crate::handlers::output_management::{OutputManagementState, PendingOutputConfig};
 use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
@@ -291,6 +292,7 @@ pub struct LeafState {
     pub ext_workspace_state: ExtWorkspaceManagerState,
     pub output_management_state: OutputManagementState,
     pub output_power_manager_state: OutputPowerManagerState,
+    pub gamma_control_state: GammaControlManagerState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -461,6 +463,7 @@ impl LeafState {
         let ext_workspace_state = ExtWorkspaceManagerState::new(&display_handle);
         let output_management_state = OutputManagementState::new(&display_handle);
         let output_power_manager_state = OutputPowerManagerState::new(&display_handle);
+        let gamma_control_state = GammaControlManagerState::new(&display_handle);
         let dmabuf_state = DmabufState::new();
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -529,6 +532,7 @@ impl LeafState {
             ext_workspace_state,
             output_management_state,
             output_power_manager_state,
+            gamma_control_state,
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,

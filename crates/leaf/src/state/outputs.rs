@@ -1,5 +1,7 @@
 //! Output registration, removal, geometry reconciliation, DPMS power, and layer workarea sync.
 
+use std::collections::HashSet;
+
 use leaf_core::{CoreEvent, MonitorId, Rect, WindowId};
 use smithay::desktop::{self, LayerMap, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
@@ -11,6 +13,7 @@ use smithay::wayland::compositor::{self, SurfaceData, TraversalAction};
 use smithay::wayland::fractional_scale;
 
 use crate::backend::output_config;
+use crate::handlers::gamma_control::GammaLut;
 use crate::handlers::output_management;
 use crate::handlers::output_power;
 use crate::handlers::screencopy;
@@ -18,6 +21,53 @@ use crate::input::pointer;
 use crate::state::{LeafState, SessionLockState, root_surface_of};
 
 impl LeafState {
+    /// Publish or update the hardware CRTC gamma LUT size for `monitor_id`.
+    pub fn set_output_gamma_size(&mut self, monitor_id: MonitorId, gamma_size: u32) {
+        self.gamma_control_state
+            .set_output_gamma_size(monitor_id, gamma_size);
+    }
+
+    /// Return the hardware CRTC gamma LUT size for `monitor_id` (`0` if unsupported).
+    #[must_use]
+    pub fn output_gamma_size(&self, monitor_id: MonitorId) -> u32 {
+        self.gamma_control_state.gamma_size(monitor_id)
+    }
+
+    /// Return the active custom gamma LUT for `monitor_id`, or `None` if at linear identity.
+    #[must_use]
+    pub fn output_gamma_lut(&self, monitor_id: MonitorId) -> Option<&GammaLut> {
+        self.gamma_control_state.active_lut(monitor_id)
+    }
+
+    /// Return the effective gamma LUT to upload for `monitor_id` (custom LUT or linear identity),
+    /// or `None` if `gamma_size == 0`.
+    #[must_use]
+    pub fn effective_gamma_lut(&self, monitor_id: MonitorId) -> Option<GammaLut> {
+        self.gamma_control_state.effective_lut(monitor_id)
+    }
+
+    /// Whether any output has a pending gamma LUT update or identity reset for the backend.
+    #[must_use]
+    pub fn has_dirty_gamma(&self) -> bool {
+        self.gamma_control_state.has_dirty()
+    }
+
+    /// Whether `monitor_id` has a pending gamma LUT update or identity reset.
+    #[must_use]
+    pub fn is_gamma_dirty(&self, monitor_id: MonitorId) -> bool {
+        self.gamma_control_state.is_dirty(monitor_id)
+    }
+
+    /// Mark `monitor_id` as requiring a hardware gamma LUT upload (if `gamma_size > 0`).
+    pub fn mark_gamma_dirty(&mut self, monitor_id: MonitorId) {
+        self.gamma_control_state.mark_dirty(monitor_id);
+    }
+
+    /// Drain all monitor IDs with pending gamma LUT updates.
+    pub fn take_dirty_gamma_monitors(&mut self) -> HashSet<MonitorId> {
+        self.gamma_control_state.take_dirty()
+    }
+
     /// Set the DPMS power mode (`On` / `Off`) for an active output by name, broadcasting the
     /// updated mode to all bound `zwlr_output_power_v1` clients and flagging backend DPMS
     /// reconciliation.
@@ -150,6 +200,7 @@ impl LeafState {
         let output_name = output.name();
         self.output_power_modes.remove(&output_name);
         output_power::notify_output_power_removed(self, &output_name);
+        self.gamma_control_state.notify_output_removed(monitor_id);
         screencopy::fail_pending_screencopies(self, monitor_id);
         if let SessionLockState::Locked { surfaces, .. } = &mut self.session_lock {
             surfaces.remove(&output);

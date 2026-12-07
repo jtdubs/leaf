@@ -30,7 +30,7 @@ use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
-use smithay::reexports::drm::control::{connector as drm_connector, crtc};
+use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::Resource;
@@ -509,6 +509,7 @@ impl DrmManager {
         };
 
         let mut applied_mode = surface.snapshot.mode;
+        let mut mode_changed = false;
         if let Some(new_drm_mode) = drm_mode {
             if new_drm_mode == surface.drm_mode {
                 applied_mode = resolved.mode;
@@ -531,6 +532,7 @@ impl DrmManager {
                         query_vrr_capable(&surface.compositor, surface.connector, &resolved.name);
                     surface.vrr.reset_backoff();
                     applied_mode = resolved.mode;
+                    mode_changed = true;
                 }
             }
         }
@@ -551,6 +553,9 @@ impl DrmManager {
             resolved.position,
             resolved.transform,
         );
+        if mode_changed && state.output_gamma_lut(monitor_id).is_some() {
+            state.mark_gamma_dirty(monitor_id);
+        }
         state.redraw_requested.insert(monitor_id);
     }
 
@@ -656,6 +661,18 @@ impl DrmManager {
             }
         };
 
+        let gamma_size = match gpu.drm.get_crtc(crtc) {
+            Ok(info) => info.gamma_length(),
+            Err(err) => {
+                warn!(
+                    "failed to query CRTC gamma_length for '{}' (crtc={crtc:?}): {err}",
+                    resolved.name
+                );
+                0
+            }
+        };
+        state.set_output_gamma_size(monitor_id, gamma_size);
+
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
         let vrr_mode = state
             .config
@@ -665,7 +682,7 @@ impl DrmManager {
             .map_or(VrrMode::Off, |o| o.vrr);
 
         info!(
-            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable})",
+            "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, vrr_capable={vrr_capable}, gamma_size={gamma_size})",
             resolved.name,
             resolved.mode.width,
             resolved.mode.height,
@@ -734,7 +751,51 @@ impl DrmManager {
                     }
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
+                    state.mark_gamma_dirty(surface.monitor_id);
                     state.redraw_requested.insert(surface.monitor_id);
+                }
+            }
+        }
+    }
+
+    /// Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates (or linear identity
+    /// resets) via `drm::control::Device::set_gamma`.
+    ///
+    /// If DRM rejects the LUT upload, the active controller (if any) is notified with `failed`.
+    pub fn reconcile_gamma(&mut self, state: &mut LeafState) {
+        let dirty = state.take_dirty_gamma_monitors();
+        for monitor_id in dirty {
+            let Some(&(node, crtc)) = self.monitor_to_crtc.get(&monitor_id) else {
+                continue;
+            };
+            let Some(gpu) = self.devices.get(&node) else {
+                continue;
+            };
+            let Some(surface) = gpu.surfaces.get(&crtc) else {
+                continue;
+            };
+            if !surface.dpms_on {
+                // Defer hardware upload until DPMS returns On (`reconcile_output_power` re-marks
+                // the monitor dirty on DPMS On).
+                continue;
+            }
+            let Some(lut) = state.effective_gamma_lut(monitor_id) else {
+                continue;
+            };
+            match gpu.drm.set_gamma(crtc, &lut.red, &lut.green, &lut.blue) {
+                Ok(()) => {
+                    debug!(
+                        "applied {}-entry gamma LUT to '{}' (crtc={crtc:?})",
+                        lut.red.len(),
+                        surface.connector_name
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "DRM set_gamma failed on '{}' (crtc={crtc:?}): {err}",
+                        surface.connector_name
+                    );
+                    state.gamma_control_state.notify_apply_failed(monitor_id);
                 }
             }
         }
@@ -751,7 +812,8 @@ impl DrmManager {
     }
 
     /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
-    /// reset compositor state/buffers, re-scan connectors, and schedule full redraws.
+    /// reset compositor state/buffers, re-scan connectors, re-apply active gamma LUTs, and
+    /// schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
         for (&node, gpu) in &mut self.devices {
@@ -795,6 +857,8 @@ impl DrmManager {
 
         state.output_config_dirty = false;
         self.reconcile_outputs(state);
+        state.gamma_control_state.mark_active_luts_dirty();
+        self.reconcile_gamma(state);
         for (&mid, &(node, crtc)) in &self.monitor_to_crtc {
             let dpms_on = self
                 .devices

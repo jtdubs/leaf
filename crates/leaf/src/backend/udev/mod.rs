@@ -389,6 +389,11 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             fallback_topology_dirty = true;
         }
 
+        // Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates.
+        if session_active && state.has_dirty_gamma() {
+            drm_manager.reconcile_gamma(&mut state);
+        }
+
         state.flush_ipc_events();
         drm_manager.process_dmabuf_imports(&mut state);
 

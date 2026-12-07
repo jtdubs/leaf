@@ -15,6 +15,9 @@ use smithay::utils::Transform;
 
 use crate::state::{ClientState, LeafState};
 
+/// Default CRTC gamma LUT size advertised on virtual headless outputs.
+pub const DEFAULT_HEADLESS_GAMMA_SIZE: u32 = 256;
+
 /// Self-contained headless compositor combining `Display<LeafState>`, `EventLoop<LeafState>`,
 /// and [`LeafState`] so integration tests can drive real `wayland-client` connections in-process.
 pub struct HeadlessCompositor {
@@ -52,7 +55,8 @@ impl HeadlessCompositor {
         Ok(client_stream)
     }
 
-    /// Add a virtual output (`wl_output` global + `leaf-core` monitor) and flush clients.
+    /// Add a virtual output (`wl_output` global + `leaf-core` monitor) with the default
+    /// headless gamma LUT size and flush clients.
     pub fn add_output(
         &mut self,
         name: impl Into<String>,
@@ -75,9 +79,17 @@ impl HeadlessCompositor {
                 serial_number: "unknown".into(),
             },
         );
+        self.state
+            .set_output_gamma_size(mid, DEFAULT_HEADLESS_GAMMA_SIZE);
         self.state.flush_ipc_events();
         self.flush();
         mid
+    }
+
+    /// Override the advertised gamma LUT size for a virtual headless output (`0` = unsupported).
+    pub fn set_output_gamma_size(&mut self, monitor_id: MonitorId, gamma_size: u32) {
+        self.state.set_output_gamma_size(monitor_id, gamma_size);
+        self.flush();
     }
 
     /// Remove a virtual output (hot-unplug) and flush clients.
