@@ -8,14 +8,14 @@ description: >-
 
 # Plan Work Workflow (`/plan-work`)
 
-Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](file:///home/jtdubs/dev/leaf/docs/roadmap.md)) or a feature design into a concrete, reviewable sequence of implementation batches stored in `docs/plans/<name>-plan.md`.
+Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](../../../docs/roadmap.md)) or a feature design into a concrete, reviewable sequence of implementation batches stored in `docs/plans/<name>-plan.md`.
 
 ## Planning Rules
 
 1. **Cohesive Subsystem Batches**: Partition along **natural crate or subsystem boundaries** rather than artificial LOC quotas. Prefer fewer, well-integrated batches (e.g., an entire pure crate + its `proptest` suite, or tightly coupled protocol + config crates together) over slicing a single state machine across multiple worktrees and losing context between commits. Keep unit/property/integration tests in the same batch as the code they verify.
 2. **Incremental Integrability**: Every batch must leave the workspace compiling and all tests green when landed on `main`.
 3. **Topological Ordering**: Foundational types, `leaf-core` state/invariants, and wire/config schemas come before Smithay shell consumers.
-4. **Explicit Verification Tier**: Tag every batch with its Verification Tier from [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md) (`Tier 1: Host`, `Tier 2: Headless/Nested Wayland`, or `Tier 3: Bare-Metal TTY Hardware Gate`).
+4. **Explicit Verification Tier**: Tag every batch with its Verification Tier from [AGENTS.md](../../../AGENTS.md) (`Tier 1: Host`, `Tier 2: Headless/Nested Wayland`, or `Tier 3: Bare-Metal TTY Hardware Gate`).
 5. **Pragmatic Scope**: Filter every item through Target Realism and Remediation Proportionality — do not invent speculative abstractions.
 
 ## Procedure

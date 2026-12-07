@@ -14,8 +14,8 @@ Use this workflow to prepare, verify, tag, and publish a SemVer release of `leaf
 
 ## Core Release Rules
 
-1. **Never Push or Tag Autonomously**: Per [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md), never push commits or tags to `origin` without explicit user authorization. Always pause at the **Push & Tag Confirmation Gate** (Stage 3) to show the target version, changelog diff, and exact push/tag commands unless the user explicitly authorized pushing and tagging in their `/release` request.
-2. **Strict Worktree Isolation**: Perform all release-prep edits and `just presubmit` runs inside `/home/jtdubs/dev/leaf/.worktrees/release-v<version>`, never directly in `/home/jtdubs/dev/leaf`. Always pass `--no-pager` to `jj` commands.
+1. **Never Push or Tag Autonomously**: Per [AGENTS.md](../../../AGENTS.md), never push commits or tags to `origin` without explicit user authorization. Always pause at the **Push & Tag Confirmation Gate** (Stage 3) to show the target version, changelog diff, and exact push/tag commands unless the user explicitly authorized pushing and tagging in their `/release` request.
+2. **Strict Worktree Isolation**: Perform all release-prep edits and `just presubmit` runs inside `.worktrees/release-v<version>`, never directly in `<repo-root>`. Always pass `--no-pager` to `jj` commands.
 3. **Lockstep Version Manifests**: Every release commit MUST update the version in lockstep across:
    - `Cargo.toml` (`[workspace.package].version`)
    - `Cargo.lock` (refreshed via `cargo check --workspace`)
@@ -54,16 +54,16 @@ Analyze all commits since the latest `v*.*.*` tag (or all commits on `main` if n
 
 1. Verify repo cleanliness and check for active worktrees:
    ```bash
-   jj status --no-pager -R /home/jtdubs/dev/leaf
-   jj workspace list --no-pager -R /home/jtdubs/dev/leaf
+   jj status --no-pager -R <repo-root>
+   jj workspace list --no-pager -R <repo-root>
    ```
    - If other active feature worktrees exist, mention them so the user doesn't accidentally cut a release before an in-flight fix lands.
 2. Find the latest release tag and inspect the changelist since that tag:
    ```bash
-   git -C /home/jtdubs/dev/leaf describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || true
+   git -C <repo-root> describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || true
    ```
    - Read current `workspace.package.version` from `Cargo.toml`.
-   - List commits on `main` since the last tag (using `jj log --no-pager -R /home/jtdubs/dev/leaf -r '<last-tag>..main'` or `jj log --no-pager -R /home/jtdubs/dev/leaf -r 'ancestors(main)' -n 50` if no tag exists yet).
+   - List commits on `main` since the last tag (using `jj log --no-pager -R <repo-root> -r '<last-tag>..main'` or `jj log --no-pager -R <repo-root> -r 'ancestors(main)' -n 50` if no tag exists yet).
    - Inspect diffs touching `crates/leaf-config/`, `crates/leaf-ipc/`, and `crates/leafctl/` for breaking schema/CLI changes.
 
 ### Stage 1 — SemVer Recommendation & Version Confirmation
@@ -79,8 +79,8 @@ Analyze all commits since the latest `v*.*.*` tag (or all commits on `main` if n
 
 1. Create an isolated worktree:
    ```bash
-   jj workspace add /home/jtdubs/dev/leaf/.worktrees/release-v<version> -r main --no-pager
-   jj describe -m "chore(release): prepare v<version>" --no-pager -R /home/jtdubs/dev/leaf/.worktrees/release-v<version>
+   jj workspace add .worktrees/release-v<version> -r main --no-pager
+   jj describe -m "chore(release): prepare v<version>" --no-pager -R .worktrees/release-v<version>
    ```
 2. Update all version manifests in lockstep inside `.worktrees/release-v<version>`:
    - `Cargo.toml` (`[workspace.package].version = "<version>"`)
@@ -100,11 +100,11 @@ Analyze all commits since the latest `v*.*.*` tag (or all commits on `main` if n
    - If `cargo-deb` is installed locally, optionally run `just package-deb` to smoke-test `.deb` generation before pushing.
 5. Land onto local `main` and prune the worktree (per `/land`):
    ```bash
-   jj rebase -b <tip-change-id> -d main --no-pager -R /home/jtdubs/dev/leaf
-   jj bookmark set main -r <tip-change-id> --no-pager -R /home/jtdubs/dev/leaf
-   jj workspace forget release-v<version> --no-pager -R /home/jtdubs/dev/leaf
-   rm -rf /home/jtdubs/dev/leaf/.worktrees/release-v<version>
-   jj new main --no-pager -R /home/jtdubs/dev/leaf
+   jj rebase -b <tip-change-id> -d main --no-pager -R <repo-root>
+   jj bookmark set main -r <tip-change-id> --no-pager -R <repo-root>
+   jj workspace forget release-v<version> --no-pager -R <repo-root>
+   rm -rf .worktrees/release-v<version>
+   jj new main --no-pager -R <repo-root>
    ```
 
 ### Stage 3 — Push & Tag Gate
@@ -112,9 +112,9 @@ Analyze all commits since the latest `v*.*.*` tag (or all commits on `main` if n
 1. Present the final `CHANGELOG.md` section, landed commit ID (`chore(release): prepare v<version>`), and exact commands to be run, and **confirm with the user before pushing** (unless explicitly pre-authorized in the current turn).
 2. Push `main` first (using `jj`), then create and push the annotated git tag:
    ```bash
-   jj git push --bookmark main --no-pager -R /home/jtdubs/dev/leaf
-   git -C /home/jtdubs/dev/leaf tag -a v<version> -m "leaf v<version>" main
-   git -C /home/jtdubs/dev/leaf push origin v<version>
+   jj git push --bookmark main --no-pager -R <repo-root>
+   git -C <repo-root> tag -a v<version> -m "leaf v<version>" main
+   git -C <repo-root> push origin v<version>
    ```
    *(Annotated tags are created via `git tag -a` in the colocated repo because `jj` does not manage Git tags natively.)*
 

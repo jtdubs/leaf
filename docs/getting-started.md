@@ -52,7 +52,7 @@ sudo apt install xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
   sudo apt install \
     libwayland-dev libxkbcommon-dev libudev-dev libinput-dev \
     libseat-dev libgbm-dev libdrm-dev libegl-dev libgles2-mesa-dev \
-    pkg-config xwayland
+    libgl1-mesa-dri pkg-config xwayland
   ```
 - Optional: [`just`](https://github.com/casey/just) for build/install recipes
 

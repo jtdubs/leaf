@@ -1,8 +1,15 @@
 # leaf
 
+[![CI](https://github.com/jtdubs/leaf/actions/workflows/ci.yml/badge.svg)](https://github.com/jtdubs/leaf/actions/workflows/ci.yml)
+[![License: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/jtdubs/leaf?include_prereleases)](https://github.com/jtdubs/leaf/releases)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+
 **A selection-first, modal Wayland tiling compositor written in Rust on [Smithay](https://github.com/Smithay/smithay).**
 
 `leaf` combines the spatial clarity of `bspwm`, the noun → verb tree-editing ergonomics of modal editors like Vim and Kakoune, and the declarative KDL configuration of modern Wayland compositors—built around a **canonical alternating N-ary tiling tree**, a **global workspace pool**, and a **`Mod4` quasi-mode** that scales smoothly from single-keystroke chords to modifier-free layout surgery.
+
+[Why `leaf`?](#why-leaf) · [Interaction Model](#the-interaction-model) · [Default Keymap](#default-keymap) · [Config & `leafctl`](#configuration--leafctl) · [Status](#current-status-supported-vs-missing) · [Getting Started](#getting-started) · [Development](#architecture--development)
 
 > **Status:** Daily-driver ready for native Wayland and XWayland sessions (tested on NVIDIA RTX 4070 Ti 4K desktops and HiDPI fractional-scale laptops). See [docs/roadmap.md](docs/roadmap.md) for completed phases and future milestones.
 

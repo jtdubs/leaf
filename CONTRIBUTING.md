@@ -73,9 +73,15 @@ LIBGL_ALWAYS_SOFTWARE=1 cargo test --workspace
   - DRM/GBM/libinput bare-metal changes: note what was smoke-tested on real hardware in the PR description.
 - Update relevant documentation under `docs/` when changing config keys, CLI subcommands, or protocols.
 
-## Reporting Bugs
+## Reporting Bugs & Security Issues
 
 Before filing a bug, please check [docs/getting-started.md](docs/getting-started.md) for NVIDIA, portal, and troubleshooting guidance, and include:
 - GPU model and driver version
 - Output of `leafctl validate`, `leafctl query monitors --json`, and `leafctl query inputs --json` (if applicable)
 - Relevant excerpt from `$XDG_RUNTIME_DIR/leaf.log` (reproduced with `RUST_LOG=leaf=debug` when possible)
+
+For security vulnerabilities (such as session-lock bypasses, sandbox leaks, or IPC privilege issues), please do **not** open a public issue—follow [SECURITY.md](SECURITY.md) instead.
+
+## Code of Conduct
+
+All contributors and participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

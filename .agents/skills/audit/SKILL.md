@@ -15,7 +15,7 @@ Use this workflow to perform a thorough, evidence-backed, read-only audit of `le
 
 1. **Strictly Read-Only**: Never edit source files, modify `docs/`, or create commits during the audit itself. Only write the final report (as a conversation artifact, or into `docs/plans/` if the user explicitly asks to commit it).
 2. **Evidence-Backed Only**: Every finding must cite exact `file:line`, symbol name, concrete failure or overhead mechanism, and an actionable fix. Reject generic or speculative advice.
-3. **Verify Against Ground Truth**: Cross-check protocol, backend, and invariant claims against [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md), `docs/*.md`, and the pinned Smithay checkout rather than assuming behavior from memory.
+3. **Verify Against Ground Truth**: Cross-check protocol, backend, and invariant claims against [AGENTS.md](../../../AGENTS.md), `docs/*.md`, and the pinned Smithay checkout rather than assuming behavior from memory.
 4. **Calibrated Severity**:
    - **P0 (Critical)**: Memory-safety UB, unconditional release-mode crash, `ext-session-lock-v1` bypass, or severe security vulnerability.
    - **P1 (High)**: Reproducible bugs/invariant violations, client-breaking Wayland/XWayland spec violations, hot-path performance/latency/power regressions, or IPC/security hardening gaps.
@@ -71,7 +71,7 @@ Collect objective static signal on `main`:
   1. Core/hot-path correctness, performance, and security fixes first (minimizing rebase noise).
   2. Pure structural refactoring/decomposition second (zero behavior change).
   3. Test harness consolidation, `llvm-cov` gap closures, and docs sync last.
-- Tag each batch with its Verification Tier from [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md) (`Tier 1`, `Tier 2`, or `Tier 3`).
+- Tag each batch with its Verification Tier from [AGENTS.md](../../../AGENTS.md) (`Tier 1`, `Tier 2`, or `Tier 3`).
 
 ### 5. Handoff
 

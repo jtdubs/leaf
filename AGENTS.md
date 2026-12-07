@@ -39,7 +39,7 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 
 ## Engineering Boundaries & Style
 
-- **Zero Backwards Compatibility (Single Developer, Closed World)**:
+- **No Backwards-Compatibility Shims (Internal APIs)**:
   - Never retain deprecated shims, `#[deprecated]` wrappers, or re-export bridges to avoid updating call sites.
   - When an internal abstraction or IPC/config schema changes, delete the old version and update all call sites in lockstep in the same commit.
   - Keep this pragmatic: it is a code-cleanliness rule, not a reason to invent complex anti-conflict bureaucracy.
@@ -56,12 +56,12 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 
 This repo uses Jujutsu (`.jj`) colocated with Git (`.git`).
 
-- **Default Workspace is Read-Only for Feature Code**: Keep `/home/jtdubs/dev/leaf` clean on `main`. All code changes and builds happen inside a dedicated Jujutsu workspace under `.worktrees/`.
+- **Default Workspace is Read-Only for Feature Code**: Keep the root checkout clean on `main`. All code changes and builds happen inside a dedicated Jujutsu workspace under `.worktrees/`.
 - **Creating a Worktree**:
   ```bash
-  jj workspace add /home/jtdubs/dev/leaf/.worktrees/<feature-name> -r main --no-pager
+  jj workspace add .worktrees/<feature-name> -r main --no-pager
   ```
-- **Strict Directory Confinement**: Run all file edits, builds, and test commands strictly inside `/home/jtdubs/dev/leaf/.worktrees/<feature-name>`.
+- **Strict Directory Confinement**: Run all file edits, builds, and test commands strictly inside `.worktrees/<feature-name>`.
 - **Commit Management**:
   - Never run direct `git` commands (`git commit`, `git checkout`, `git push`).
   - Always pass `--no-pager` to every `jj` command (`jj status --no-pager`, `jj diff --no-pager`, `jj log --no-pager`).

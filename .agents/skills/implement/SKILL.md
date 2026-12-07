@@ -12,7 +12,7 @@ Use this workflow to execute a single batch from `docs/plans/<name>-plan.md` cle
 
 ## Core Rules
 
-1. **Strict Worktree Isolation**: Never edit code or run builds in `/home/jtdubs/dev/leaf`. Create and work strictly inside `/home/jtdubs/dev/leaf/.worktrees/<feature-name>`.
+1. **Strict Worktree Isolation**: Never edit code or run builds in `<repo-root>`. Create and work strictly inside `.worktrees/<feature-name>`.
 2. **Always `--no-pager`**: Append `--no-pager` to every `jj` command. Never run raw `git` commands.
 3. **Zero Backwards Compatibility**: Update all call sites in lockstep; never add deprecated shims or compatibility wrappers.
 4. **Checklist Ownership**: Mark the completed batch `- [x]` in `docs/plans/<name>-plan.md` within the batch commit.
@@ -28,14 +28,14 @@ Use this workflow to execute a single batch from `docs/plans/<name>-plan.md` cle
    - Otherwise, pick the first unchecked `- [ ]` batch in the active plan in `docs/plans/`.
 2. **Create Worktree**:
    ```bash
-   jj workspace add /home/jtdubs/dev/leaf/.worktrees/<feature-name> -r main --no-pager
+   jj workspace add .worktrees/<feature-name> -r main --no-pager
    ```
    Describe the working revision with a Conventional Commit message:
    ```bash
-   jj describe -m "<type>: <concise summary>" --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<feature-name>
+   jj describe -m "<type>: <concise summary>" --no-pager -R .worktrees/<feature-name>
    ```
 3. **Implement & Test**:
-   - Implement the batch strictly inside `.worktrees/<feature-name>`, honoring `leaf-core` purity and Rust import conventions from [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md).
+   - Implement the batch strictly inside `.worktrees/<feature-name>`, honoring `leaf-core` purity and Rust import conventions from [AGENTS.md](../../../AGENTS.md).
    - Add unit tests and `proptest` invariants (for `leaf-core`) or snapshot/integration tests as required by the batch.
    - Mark the batch `- [x]` in `docs/plans/<name>-plan.md`.
 4. **Verify**:

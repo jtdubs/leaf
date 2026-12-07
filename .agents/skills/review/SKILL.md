@@ -13,7 +13,7 @@ Use this workflow in a fresh conversation (or independent subagent) to perform a
 ## Core Review Rules
 
 1. **Read-Only**: Never edit files, run `jj commit`, or move bookmarks during `/review`.
-2. **Diff & Contract Scoped**: Review `jj diff --no-pager -r 'main..@'` in the target worktree against [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md), the relevant design docs in `docs/`, and the batch's acceptance criteria in `docs/plans/`. Do not audit untouched pre-existing code.
+2. **Diff & Contract Scoped**: Review `jj diff --no-pager -r 'main..@'` in the target worktree against [AGENTS.md](../../../AGENTS.md), the relevant design docs in `docs/`, and the batch's acceptance criteria in `docs/plans/`. Do not audit untouched pre-existing code.
 3. **Blocker vs. Advisory Split**:
    - **Blocker (P0/P1)**: Correctness bugs, invariant violations, unhandled panic/unwrap paths, architectural rule breaches (e.g., Smithay/IO leaking into `leaf-core` or `leafctl`, deprecated shims violating ZBC), or missing critical tests for the batch's Verification Tier.
    - **Advisory (P2)**: Style, naming, minor ergonomics, or optional follow-ups. Advisories are reported for awareness and **never** block approval.
@@ -27,17 +27,17 @@ Use this workflow in a fresh conversation (or independent subagent) to perform a
 
 1. **Identify Target Worktree**:
    - Use the user-specified worktree name or path (e.g. `/review phase0-leaf-core` or `/review .worktrees/phase0-leaf-core`).
-   - If unspecified, run `jj workspace list --no-pager -R /home/jtdubs/dev/leaf`; if a single `.worktrees/<name>` exists, use it, otherwise ask the user to clarify.
+   - If unspecified, run `jj workspace list --no-pager -R <repo-root>`; if a single `.worktrees/<name>` exists, use it, otherwise ask the user to clarify.
 2. **Inspect Commits & Diff**:
    ```bash
-   jj log --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<name> -r 'main..@'
-   jj diff --stat --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<name> -r 'main..@'
-   jj diff --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<name> -r 'main..@'
+   jj log --no-pager -R .worktrees/<name> -r 'main..@'
+   jj diff --stat --no-pager -R .worktrees/<name> -r 'main..@'
+   jj diff --no-pager -R .worktrees/<name> -r 'main..@'
    ```
-   Read surrounding files inside `/home/jtdubs/dev/leaf/.worktrees/<name>` as needed to verify context and callers.
+   Read surrounding files inside `.worktrees/<name>` as needed to verify context and callers.
 3. **Verify Against Contracts**:
    - **Architecture & Boundaries**: `leaf-core` 100% pure, `leafctl` zero-Smithay, Zero Backwards Compatibility, Rust import conventions.
-   - **Domain Invariants**: Check against [docs/bsp-model.md](file:///home/jtdubs/dev/leaf/docs/bsp-model.md), [docs/architecture.md](file:///home/jtdubs/dev/leaf/docs/architecture.md), and [docs/config-and-ipc.md](file:///home/jtdubs/dev/leaf/docs/config-and-ipc.md).
+   - **Domain Invariants**: Check against [docs/bsp-model.md](../../../docs/bsp-model.md), [docs/architecture.md](../../../docs/architecture.md), and [docs/config-and-ipc.md](../../../docs/config-and-ipc.md).
    - **Tests & Verification Tier**: Confirm the batch's acceptance criteria and Verification Tier tests (unit, `proptest`, headless `wayland-client`, offscreen pixel tests, or Tier 3 hardware gate) are present and meaningful.
 4. **Deliver Review Report**:
    - **Verdict**: `APPROVE` (ready for `/land`) or `REQUEST CHANGES` (blocked on P0/P1 items).

@@ -2,7 +2,13 @@
 name = "leaf-ipc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Pure NDJSON IPC protocol types and shell actions for leaf"
 
 [dependencies]
 leaf-core.workspace = true

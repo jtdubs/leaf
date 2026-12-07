@@ -14,11 +14,11 @@ Use this workflow to hand off an entire roadmap phase (or a multi-batch work pla
 
 ## Core Orchestration Rules
 
-1. **Autonomous Local Landing, Never Push Remotes**: Per [AGENTS.md](file:///home/jtdubs/dev/leaf/AGENTS.md), never push or publish to remotes autonomously. By default, `/orchestrate` lands each batch onto local `main` automatically once `just presubmit` and an independent `/review` (`APPROVE`) pass (including Tier 3 batches, which are flagged in the final bare-metal smoke-test checklist). Only pause for per-batch human approval if the user explicitly requests checkpointing.
+1. **Autonomous Local Landing, Never Push Remotes**: Per [AGENTS.md](../../../AGENTS.md), never push or publish to remotes autonomously. By default, `/orchestrate` lands each batch onto local `main` automatically once `just presubmit` and an independent `/review` (`APPROVE`) pass (including Tier 3 batches, which are flagged in the final bare-metal smoke-test checklist). Only pause for per-batch human approval if the user explicitly requests checkpointing.
 2. **Plan-First & Pressure-Tested**: Never start coding a new roadmap phase straight from prose. First produce `docs/plans/<phase>-plan.md` via `/plan-work`, then run an independent read-only **Plan Pressure-Test** subagent to catch wrong Smithay/codebase assumptions, missing invariants, or bad batch boundaries before landing the plan.
 3. **Resumable State-on-Disk**: `docs/plans/<phase>-plan.md` on `main` is the durable checkpoint. Every landed batch checks off `- [x]` in the plan on `main`. If a session compacts, restarts, or hits limits mid-phase, the next session inspects `docs/plans/` and `jj workspace list` and resumes from the first unchecked `- [ ]` batch without duplicating work.
 4. **Sequential Linear Integration**: Execute batches one at a time on top of the latest `main` rather than running overlapping worktrees that touch shared shell modules (`state/`, `render/`, `input/`). Sequential execution keeps every diff small, eliminates merge conflicts, and guarantees every intermediate `main` commit passes `just presubmit`.
-5. **Strict Worktree Isolation**: Never edit code or run builds in `/home/jtdubs/dev/leaf`. Every batch runs inside its own `.worktrees/<slug>` workspace created from `main`. Always pass `--no-pager` to every `jj` command and never run raw `git` commands.
+5. **Strict Worktree Isolation**: Never edit code or run builds in `<repo-root>`. Every batch runs inside its own `.worktrees/<slug>` workspace created from `main`. Always pass `--no-pager` to every `jj` command and never run raw `git` commands.
 6. **Fresh Implementer + Independent Reviewer**:
    - Delegate each batch's implementation to a fresh `self` subagent confined strictly to `.worktrees/<slug>` (keeps orchestrator context tiny across 10+ batches).
    - Delegate each batch's code review to a fresh, read-only `research` subagent following `.agents/skills/review/SKILL.md`.
@@ -32,8 +32,8 @@ Use this workflow to hand off an entire roadmap phase (or a multi-batch work pla
 
 1. Inspect repository and workspace state:
    ```bash
-   jj status --no-pager -R /home/jtdubs/dev/leaf
-   jj workspace list --no-pager -R /home/jtdubs/dev/leaf
+   jj status --no-pager -R <repo-root>
+   jj workspace list --no-pager -R <repo-root>
    ```
    - If an interrupted `.worktrees/<slug>` exists from a prior session, inspect its `jj log --no-pager` and `jj diff --stat --no-pager` and either resume/review/land it or abandon it cleanly before proceeding.
 2. Confirm the target scope (e.g., an existing `docs/plans/<name>-plan.md` or one or more phases from `docs/roadmap.md`).
@@ -42,8 +42,8 @@ Use this workflow to hand off an entire roadmap phase (or a multi-batch work pla
 
 1. Create a tiny plan worktree:
    ```bash
-   jj workspace add /home/jtdubs/dev/leaf/.worktrees/<phase>-plan -r main --no-pager
-   jj describe -m "docs: add <phase> implementation work plan" --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<phase>-plan
+   jj workspace add .worktrees/<phase>-plan -r main --no-pager
+   jj describe -m "docs: add <phase> implementation work plan" --no-pager -R .worktrees/<phase>-plan
    ```
 2. Follow `.agents/skills/plan-work/SKILL.md` (either directly or via a `self` subagent) to read `docs/roadmap.md`, relevant `docs/*.md`, and current crate code, then write `docs/plans/<phase>-plan.md` and register it in `docs/plans/README.md`.
 
@@ -63,11 +63,11 @@ For each unchecked `- [ ] **Batch N**` in `docs/plans/<phase>-plan.md`:
 
 1. **Create Isolated Worktree**:
    ```bash
-   jj workspace add /home/jtdubs/dev/leaf/.worktrees/<slug> -r main --no-pager
-   jj describe -m "<type>(<scope>): <concise summary>" --no-pager -R /home/jtdubs/dev/leaf/.worktrees/<slug>
+   jj workspace add .worktrees/<slug> -r main --no-pager
+   jj describe -m "<type>(<scope>): <concise summary>" --no-pager -R .worktrees/<slug>
    ```
 2. **Implement (`self` subagent)**:
-   - Launch a fresh `self` subagent (`Model: "inherit"`) strictly confined to `/home/jtdubs/dev/leaf/.worktrees/<slug>` with the exact scope, invariants, and acceptance criteria for Batch N.
+   - Launch a fresh `self` subagent (`Model: "inherit"`) strictly confined to `.worktrees/<slug>` with the exact scope, invariants, and acceptance criteria for Batch N.
    - Require it to mark Batch N `- [x]` in `docs/plans/<phase>-plan.md`, run `cargo fmt --all && just presubmit` inside the worktree, and return a concise summary + `jj diff --stat --no-pager`.
 3. **Independent Review (`research` subagent)**:
    - Launch a fresh read-only `research` subagent following `.agents/skills/review/SKILL.md` on `jj diff --no-pager -r 'main..@'` inside `.worktrees/<slug>`.
@@ -77,7 +77,7 @@ For each unchecked `- [ ] **Batch N**` in `docs/plans/<phase>-plan.md`:
 5. **Land onto local `main` (per `/land`)**:
    - If the user explicitly requested per-batch checkpointing, pause and hand off `.worktrees/<slug>`.
    - Otherwise, if all batches in `docs/plans/<phase>-plan.md` are now `- [x]`, delete `docs/plans/<phase>-plan.md` and remove its row from `docs/plans/README.md` inside `.worktrees/<slug>` before advancing `main`.
-   - Advance local `main`, forget and remove `.worktrees/<slug>`, and run `jj new main --no-pager` in `/home/jtdubs/dev/leaf`.
+   - Advance local `main`, forget and remove `.worktrees/<slug>`, and run `jj new main --no-pager` in `<repo-root>`.
 6. **Multi-Phase Progression**: If the user requested multiple consecutive phases, loop back to Stage 1 for the next phase once the current phase lands cleanly.
 
 ### Stage 4 — Post-Phase Wrap-Up & Handoff
