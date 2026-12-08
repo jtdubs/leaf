@@ -6,13 +6,50 @@ use std::collections::{HashMap, HashSet};
 use smithay::backend::drm::DrmDevice;
 use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::drm::control::{
-    Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, connector, crtc,
+    Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, connector, crtc, property,
 };
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use tracing::{info, warn};
 
 use crate::backend::output_config::ConnectorMode;
 
 use super::edid::{self, EdidInfo};
+
+/// Resolved DRM connector `"content type"` enum property handle and variant values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorContentTypeProp {
+    pub property: property::Handle,
+    pub no_data: Option<u64>,
+    pub graphics: Option<u64>,
+    pub photo: Option<u64>,
+    pub cinema: Option<u64>,
+    pub game: Option<u64>,
+}
+
+impl ConnectorContentTypeProp {
+    /// Map a `wp_content_type_v1::Type` onto the connector's supported DRM enum value.
+    #[must_use]
+    pub const fn value_for(&self, content_type: wp_content_type_v1::Type) -> Option<u64> {
+        match content_type {
+            wp_content_type_v1::Type::Game => match self.game {
+                Some(v) => Some(v),
+                None => self.no_data,
+            },
+            wp_content_type_v1::Type::Video => match self.cinema {
+                Some(v) => Some(v),
+                None => self.no_data,
+            },
+            wp_content_type_v1::Type::Photo => match self.photo {
+                Some(v) => Some(v),
+                None => self.no_data,
+            },
+            wp_content_type_v1::Type::None | _ => match self.no_data {
+                Some(v) => Some(v),
+                None => self.graphics,
+            },
+        }
+    }
+}
 
 /// Metadata for a physically connected DRM connector discovered during a scan.
 #[derive(Debug, Clone)]
@@ -26,6 +63,8 @@ pub struct ScannedConnector {
     /// Whether the DRM connector advertises `"vrr_capable"` (`1`) at scan time, allowing
     /// disabled connectors to report VRR capability before CRTC/surface creation.
     pub vrr_capable: bool,
+    /// Optional DRM connector `"content type"` enum property for `wp_content_type_v1`.
+    pub content_type_prop: Option<ConnectorContentTypeProp>,
 }
 
 /// Compute a valid distinct CRTC assignment for every connector in `conns` via backtracking.
@@ -123,16 +162,17 @@ pub(super) fn disambiguate_connectors(
     out
 }
 
-/// Read the DRM connector's `"EDID"` property blob and `"vrr_capable"` property.
+/// Read the DRM connector's `"EDID"` blob, `"vrr_capable"`, and `"content type"` properties.
 fn read_connector_properties(
     drm: &DrmDevice,
     conn_handle: connector::Handle,
-) -> (Option<EdidInfo>, bool) {
+) -> (Option<EdidInfo>, bool, Option<ConnectorContentTypeProp>) {
     let Ok(props) = drm.get_properties(conn_handle) else {
-        return (None, false);
+        return (None, false, None);
     };
     let mut edid_info = None;
     let mut vrr_capable = false;
+    let mut content_type_prop = None;
     for (&prop_handle, &raw_value) in props
         .as_props_and_values()
         .0
@@ -151,10 +191,33 @@ fn read_connector_properties(
             Ok("vrr_capable") => {
                 vrr_capable = raw_value != 0;
             }
+            Ok("content type") => {
+                if let property::ValueType::Enum(values) = prop_info.value_type() {
+                    let mut parsed = ConnectorContentTypeProp {
+                        property: prop_handle,
+                        no_data: None,
+                        graphics: None,
+                        photo: None,
+                        cinema: None,
+                        game: None,
+                    };
+                    for item in values.values().1 {
+                        match item.name().to_str() {
+                            Ok("No Data") => parsed.no_data = Some(item.value()),
+                            Ok("Graphics") => parsed.graphics = Some(item.value()),
+                            Ok("Photo") => parsed.photo = Some(item.value()),
+                            Ok("Cinema") => parsed.cinema = Some(item.value()),
+                            Ok("Game") => parsed.game = Some(item.value()),
+                            _ => {}
+                        }
+                    }
+                    content_type_prop = Some(parsed);
+                }
+            }
             _ => {}
         }
     }
-    (edid_info, vrr_capable)
+    (edid_info, vrr_capable, content_type_prop)
 }
 
 /// Scan all connectors on `drm` and return metadata for every physically connected output.
@@ -197,7 +260,8 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
             }
         }
 
-        let (edid_info, vrr_capable) = read_connector_properties(drm, conn_handle);
+        let (edid_info, vrr_capable, content_type_prop) =
+            read_connector_properties(drm, conn_handle);
         let (make, model, serial_number) = match edid_info {
             Some(edid) => (
                 edid.make.unwrap_or_else(|| "Unknown".into()),
@@ -226,6 +290,7 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
                 current_crtc,
                 possible_crtcs,
                 vrr_capable,
+                content_type_prop,
             },
         );
     }
@@ -366,6 +431,7 @@ mod tests {
             current_crtc: current_crtc.map(crtc_handle),
             possible_crtcs: possible_crtcs.iter().copied().map(crtc_handle).collect(),
             vrr_capable: false,
+            content_type_prop: None,
         }
     }
 

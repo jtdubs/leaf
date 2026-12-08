@@ -3,17 +3,18 @@
 use std::time::{Duration, Instant};
 
 use leaf_config::VrrMode;
-use leaf_core::{MonitorId, Rect, WorkspaceLayout};
+use leaf_core::{LeafContent, MonitorId, Rect, WorkspaceLayout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
-use smithay::reexports::drm::control::{Mode as DrmMode, connector, crtc};
+use smithay::reexports::drm::control::{Device as ControlDevice, Mode as DrmMode, connector, crtc};
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -24,7 +25,8 @@ use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{self, ActiveOutputSnapshot};
-use crate::handlers::{input_method, tearing};
+use crate::backend::udev::drm::ConnectorContentTypeProp;
+use crate::handlers::{desktop_protocols, input_method, tearing};
 use crate::render::cursor::{self, CursorThemeCache};
 use crate::render::geometry::rects_intersect;
 use crate::render::{self, LeafMultiRenderer, MirrorRenderCache};
@@ -188,9 +190,10 @@ impl VrrPolicy {
     }
 }
 
-/// Snapshot of an output's fullscreen, occlusion, and tearing-hint state used to gate direct
-/// scanout, VRR (`on-demand`), and tearing (`wp_tearing_control_v1`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Snapshot of an output's fullscreen, occlusion, content-type, and tearing-hint state used to
+/// gate direct scanout, VRR (`on-demand`), DRM connector content-type hints, and tearing
+/// (`wp_tearing_control_v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputScanoutState {
     pub session_locked: bool,
     pub has_fullscreen_window: bool,
@@ -201,6 +204,26 @@ pub struct OutputScanoutState {
     pub has_ime_popup: bool,
     pub has_dnd_icon: bool,
     pub fullscreen_requests_async_flip: bool,
+    /// Highest-precedence `wp_content_type_v1::Type` (`Game` > `Video` > `Photo` > `None`)
+    /// advertised by visible unlocked surfaces on this output.
+    pub content_type: wp_content_type_v1::Type,
+}
+
+impl Default for OutputScanoutState {
+    fn default() -> Self {
+        Self {
+            session_locked: false,
+            has_fullscreen_window: false,
+            has_above_fullscreen_floating: false,
+            has_overlay_layer: false,
+            has_override_redirect: false,
+            has_fullscreen_popups: false,
+            has_ime_popup: false,
+            has_dnd_icon: false,
+            fullscreen_requests_async_flip: false,
+            content_type: wp_content_type_v1::Type::None,
+        }
+    }
 }
 
 impl OutputScanoutState {
@@ -231,7 +254,7 @@ impl OutputScanoutState {
     }
 
     /// Inspect live [`LeafState`] for `monitor_id` (fetching cached layout) to determine
-    /// fullscreen direct-scanout, VRR (`on-demand`), and tearing eligibility.
+    /// fullscreen direct-scanout, VRR (`on-demand`), content-type, and tearing eligibility.
     #[must_use]
     pub fn from_leaf_state(state: &LeafState, monitor_id: MonitorId) -> Self {
         let layout = (!state.is_session_locked())
@@ -241,7 +264,8 @@ impl OutputScanoutState {
     }
 
     /// Inspect live [`LeafState`] and a precomputed [`WorkspaceLayout`] for `monitor_id` to
-    /// determine fullscreen direct-scanout, VRR (`on-demand`), and tearing eligibility.
+    /// determine fullscreen direct-scanout, VRR (`on-demand`), content-type, and tearing
+    /// eligibility.
     #[must_use]
     pub fn from_layout(
         state: &LeafState,
@@ -264,9 +288,53 @@ impl OutputScanoutState {
         let Some(layout) = layout else {
             return Self::default();
         };
-        let Some((fs_wid, _)) = layout.fullscreen else {
-            return Self::default();
+
+        let window_content_type = |wid: leaf_core::WindowId| -> wp_content_type_v1::Type {
+            state
+                .mapped_windows
+                .get(&wid)
+                .and_then(ManagedWindow::wl_surface)
+                .map_or(wp_content_type_v1::Type::None, |surface| {
+                    desktop_protocols::surface_tree_content_type(&surface)
+                })
         };
+
+        let Some((fs_wid, _)) = layout.fullscreen else {
+            let mut content_type = wp_content_type_v1::Type::None;
+            for fl in &layout.floating {
+                content_type = desktop_protocols::merge_content_type(
+                    content_type,
+                    window_content_type(fl.window_id),
+                );
+            }
+            if let Some(monocle) = layout.monocle_window {
+                content_type = desktop_protocols::merge_content_type(
+                    content_type,
+                    window_content_type(monocle.window_id),
+                );
+            } else {
+                for leaf in &layout.leaves {
+                    if let LeafContent::Window(wid) = leaf.content {
+                        content_type = desktop_protocols::merge_content_type(
+                            content_type,
+                            window_content_type(wid),
+                        );
+                    }
+                }
+            }
+            return Self {
+                content_type,
+                ..Self::default()
+            };
+        };
+
+        let mut content_type = window_content_type(fs_wid);
+        for fl in layout.floating.iter().filter(|f| f.above_fullscreen) {
+            content_type = desktop_protocols::merge_content_type(
+                content_type,
+                window_content_type(fl.window_id),
+            );
+        }
 
         let has_above_fullscreen_floating = layout.floating.iter().any(|f| f.above_fullscreen);
         let has_overlay_layer = desktop::layer_map_for_output(output)
@@ -319,11 +387,16 @@ impl OutputScanoutState {
             has_ime_popup,
             has_dnd_icon,
             fullscreen_requests_async_flip,
+            content_type,
         }
     }
 }
 
 /// Compute whether DRM Variable Refresh Rate (VRR) should be enabled for the next frame.
+///
+/// Under [`VrrMode::OnDemand`], VRR is enabled when unlocked and either:
+/// - a visible surface on the output advertises `Game` or `Video` content type, or
+/// - the output displays an unoccluded fullscreen window whose content type is not `Photo`.
 #[must_use]
 pub const fn desired_vrr_enabled(
     mode: VrrMode,
@@ -336,7 +409,17 @@ pub const fn desired_vrr_enabled(
     match mode {
         VrrMode::Off => false,
         VrrMode::On => true,
-        VrrMode::OnDemand => scanout.is_unoccluded_fullscreen(),
+        VrrMode::OnDemand => {
+            if scanout.session_locked {
+                false
+            } else {
+                matches!(
+                    scanout.content_type,
+                    wp_content_type_v1::Type::Game | wp_content_type_v1::Type::Video
+                ) || (scanout.is_unoccluded_fullscreen()
+                    && !matches!(scanout.content_type, wp_content_type_v1::Type::Photo))
+            }
+        }
     }
 }
 
@@ -486,6 +569,10 @@ pub struct DrmOutputSurface {
     pub tearing_eligible: bool,
     /// Whether the most recently rendered frame used primary-plane direct scanout.
     pub direct_scanout_active: bool,
+    /// Optional DRM connector `"content type"` enum property metadata for `wp_content_type_v1`.
+    pub content_type_prop: Option<ConnectorContentTypeProp>,
+    /// Last-sent DRM `"content type"` property enum value (cached to avoid redundant ioctls).
+    pub last_content_type: Option<u64>,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
     pub dpms_on: bool,
 }
@@ -509,11 +596,45 @@ impl DrmOutputSurface {
         }
     }
 
+    /// Push the DRM connector `"content type"` enum property (best-effort) when the connector
+    /// advertises it and the mapped enum value changed since the last frame.
+    pub fn sync_content_type(&mut self, drm: &DrmDevice, content_type: wp_content_type_v1::Type) {
+        let Some(prop) = self.content_type_prop else {
+            return;
+        };
+        let Some(raw_val) = prop.value_for(content_type) else {
+            return;
+        };
+        if self.last_content_type == Some(raw_val) {
+            return;
+        }
+        match drm.set_property(self.connector, prop.property, raw_val) {
+            Ok(()) => {
+                self.last_content_type = Some(raw_val);
+                debug!(
+                    output = %self.connector_name,
+                    ?content_type,
+                    raw_val,
+                    "updated DRM connector content type property"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    output = %self.connector_name,
+                    ?content_type,
+                    raw_val,
+                    "best-effort DRM connector content type update failed: {err}"
+                );
+            }
+        }
+    }
+
     /// Render `LeafRenderElement`s (including topmost `Kind::Cursor` elements) for this CRTC
     /// and queue a DRM page-flip if the frame produced damage.
     #[allow(clippy::too_many_arguments)]
     pub fn render_and_queue(
         &mut self,
+        drm: &DrmDevice,
         renderer: &mut LeafMultiRenderer<'_, '_>,
         primary_allocator: Option<&mut GbmAllocator<DrmDeviceFd>>,
         primary_render_node: DrmNode,
@@ -546,6 +667,7 @@ impl DrmOutputSurface {
         }
 
         let scanout_state = OutputScanoutState::from_layout(state, monitor_id, layout.as_deref());
+        self.sync_content_type(drm, scanout_state.content_type);
         let tearing_eligible = scanout_state.tearing_allowed(self.allow_tearing);
         if tearing_eligible != self.tearing_eligible {
             self.tearing_eligible = tearing_eligible;
@@ -1324,5 +1446,90 @@ mod tests {
             }
         }
         assert!(mirror_redraw_pending.contains("HDMI-A-1"));
+    }
+
+    #[test]
+    fn desired_vrr_enabled_respects_content_type_heuristics() {
+        use wp_content_type_v1::Type;
+
+        let fullscreen = OutputScanoutState {
+            has_fullscreen_window: true,
+            ..OutputScanoutState::default()
+        };
+        let windowed = OutputScanoutState::default();
+
+        // Fullscreen unoccluded enables VRR for None/Game/Video, but suppresses VRR for Photo.
+        assert!(desired_vrr_enabled(VrrMode::OnDemand, true, fullscreen));
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Game,
+                ..fullscreen
+            }
+        ));
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Video,
+                ..fullscreen
+            }
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Photo,
+                ..fullscreen
+            }
+        ));
+
+        // Windowed (non-fullscreen) surfaces enable VRR when advertising Game or Video,
+        // and stay off for Photo or None.
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Game,
+                ..windowed
+            }
+        ));
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Video,
+                ..windowed
+            }
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                content_type: Type::Photo,
+                ..windowed
+            }
+        ));
+        assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, windowed));
+
+        // Session lock and non-VRR-capable outputs always disable VRR under OnDemand.
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            true,
+            OutputScanoutState {
+                session_locked: true,
+                content_type: Type::Game,
+                ..fullscreen
+            }
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            false,
+            OutputScanoutState {
+                content_type: Type::Game,
+                ..fullscreen
+            }
+        ));
     }
 }

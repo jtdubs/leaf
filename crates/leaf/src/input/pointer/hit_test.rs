@@ -162,6 +162,11 @@ fn hit_test_with_layout(
     pos: Point<f64, Logical>,
 ) -> HitTestResult {
     let has_popups = state.has_active_popups();
+    // Per `xdg-toplevel-drag-v1`: the attached window does not participate in the selection of
+    // the drag target, so `DnDGrab` hits underlying windows (e.g. for tab re-docking).
+    let excluded_wid = state
+        .toplevel_drag_state
+        .active_dragged_toplevel_window(state);
 
     // 0. `Overlay` layer sits above everything (including fullscreen & transients).
     if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Overlay, pos) {
@@ -185,6 +190,9 @@ fn hit_test_with_layout(
         // 1. Popups of `above_fullscreen` dialogs.
         if has_popups {
             for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+                if excluded_wid == Some(fl.window_id) {
+                    continue;
+                }
                 if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos)
                 {
                     return HitTestResult {
@@ -199,6 +207,9 @@ fn hit_test_with_layout(
         }
         // 2. `above_fullscreen` dialogs.
         for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+            if excluded_wid == Some(fl.window_id) {
+                continue;
+            }
             if rect_contains_f64(fl.frame_rect, pos) {
                 let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
                 return HitTestResult {
@@ -210,26 +221,28 @@ fn hit_test_with_layout(
                 };
             }
         }
-        // 3. Popups of fullscreen window.
-        if has_popups && let Some(hit) = hit_test_window_popups(state, fs_wid, fs_rect, pos) {
-            return HitTestResult {
-                monitor_id,
-                window_id: Some(fs_wid),
-                surface: Some(hit),
-                is_popup: true,
-                layer_surface: None,
-            };
-        }
-        // 4. Fullscreen window.
-        if rect_contains_f64(fs_rect, pos) {
-            let surface = hit_test_window_surface(state, fs_wid, fs_rect, pos);
-            return HitTestResult {
-                monitor_id,
-                window_id: Some(fs_wid),
-                surface,
-                is_popup: false,
-                layer_surface: None,
-            };
+        if excluded_wid != Some(fs_wid) {
+            // 3. Popups of fullscreen window.
+            if has_popups && let Some(hit) = hit_test_window_popups(state, fs_wid, fs_rect, pos) {
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(fs_wid),
+                    surface: Some(hit),
+                    is_popup: true,
+                    layer_surface: None,
+                };
+            }
+            // 4. Fullscreen window.
+            if rect_contains_f64(fs_rect, pos) {
+                let surface = hit_test_window_surface(state, fs_wid, fs_rect, pos);
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(fs_wid),
+                    surface,
+                    is_popup: false,
+                    layer_surface: None,
+                };
+            }
         }
 
         return HitTestResult {
@@ -251,6 +264,9 @@ fn hit_test_with_layout(
     // 2. Popups of floating windows (topmost first).
     if has_popups {
         for fl in layout.floating.iter().rev() {
+            if excluded_wid == Some(fl.window_id) {
+                continue;
+            }
             if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
                 return HitTestResult {
                     monitor_id,
@@ -265,6 +281,9 @@ fn hit_test_with_layout(
 
     // 3. Floating windows (topmost first).
     for fl in layout.floating.iter().rev() {
+        if excluded_wid == Some(fl.window_id) {
+            continue;
+        }
         if rect_contains_f64(fl.frame_rect, pos) {
             let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
             return HitTestResult {
@@ -281,34 +300,37 @@ fn hit_test_with_layout(
     if let Some(monocle) = layout.monocle_window {
         let monocle_wid = monocle.window_id;
         let monocle_rect = monocle.content_rect;
-        if has_popups
-            && let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos)
-        {
-            return HitTestResult {
-                monitor_id,
-                window_id: Some(monocle_wid),
-                surface: Some(hit),
-                is_popup: true,
-                layer_surface: None,
-            };
-        }
-        if let Some(workarea) = state.core.monitors.get(monitor_id).map(|m| m.workarea)
-            && rect_contains_f64(workarea, pos)
-        {
-            let surface = hit_test_window_surface(state, monocle_wid, monocle_rect, pos);
-            return HitTestResult {
-                monitor_id,
-                window_id: Some(monocle_wid),
-                surface,
-                is_popup: false,
-                layer_surface: None,
-            };
+        if excluded_wid != Some(monocle_wid) {
+            if has_popups
+                && let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos)
+            {
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(monocle_wid),
+                    surface: Some(hit),
+                    is_popup: true,
+                    layer_surface: None,
+                };
+            }
+            if let Some(workarea) = state.core.monitors.get(monitor_id).map(|m| m.workarea)
+                && rect_contains_f64(workarea, pos)
+            {
+                let surface = hit_test_window_surface(state, monocle_wid, monocle_rect, pos);
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(monocle_wid),
+                    surface,
+                    is_popup: false,
+                    layer_surface: None,
+                };
+            }
         }
     } else {
         // Dedicated unclipped popup pass for tiled windows.
         if has_popups {
             for leaf in &layout.leaves {
                 if let LeafContent::Window(wid) = leaf.content
+                    && excluded_wid != Some(wid)
                     && let Some(hit) = hit_test_window_popups(state, wid, leaf.content_rect, pos)
                 {
                     return HitTestResult {
@@ -325,6 +347,7 @@ fn hit_test_with_layout(
         // Tiled windows.
         for leaf in &layout.leaves {
             if let LeafContent::Window(wid) = leaf.content
+                && excluded_wid != Some(wid)
                 && rect_contains_f64(leaf.frame_rect, pos)
             {
                 let surface = hit_test_window_surface(state, wid, leaf.content_rect, pos);

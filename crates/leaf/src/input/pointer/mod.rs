@@ -26,6 +26,7 @@ use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
 use crate::handlers::pointer_constraints::{self, ActiveConstraint};
 use crate::handlers::shortcuts_inhibit;
+use crate::handlers::toplevel_drag;
 use crate::input::keybinds;
 use crate::state::LeafState;
 
@@ -299,6 +300,7 @@ fn handle_pointer_motion_inner(
     }
 
     state.pointer.location = location;
+    toplevel_drag::on_pointer_motion(state, location);
     let current_monitor = monitor_at(state, location);
     state.request_cursor_redraw_on(current_monitor);
 
@@ -403,7 +405,13 @@ pub fn warp_pointer_to(state: &mut LeafState, target: Point<f64, Logical>) {
     state.pointer.last_hovered_window = hit.as_ref().and_then(|h| h.window_id);
     state.pointer.last_hovered_monitor = current_monitor;
 
-    update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
+    let seat_pointer_grabbed = state
+        .seat
+        .get_pointer()
+        .is_some_and(|pointer| pointer.is_grabbed());
+    if !seat_pointer_grabbed {
+        update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
+    }
     state.request_cursor_redraw_on(current_monitor);
 
     if let Some(pointer) = state.seat.get_pointer() {

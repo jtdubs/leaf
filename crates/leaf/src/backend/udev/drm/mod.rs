@@ -55,7 +55,7 @@ use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
 use crate::state::{LeafState, SessionLockState};
 
-pub use self::connector::{ScannedConnector, drm_mode_to_connector_mode};
+pub use self::connector::{ConnectorContentTypeProp, ScannedConnector, drm_mode_to_connector_mode};
 
 use self::connector::{
     assign_crtcs_with_reserved, disambiguate_connectors, find_matching_drm_mode, scan_connectors,
@@ -1144,6 +1144,8 @@ impl DrmManager {
             async_page_flip_capable,
             tearing_eligible: false,
             direct_scanout_active: false,
+            content_type_prop: conn.content_type_prop,
+            last_content_type: None,
             dpms_on: true,
         };
 
@@ -1575,9 +1577,11 @@ impl DrmManager {
         let mut retry_target = None;
 
         if let Some(gpu) = self.devices.get_mut(&node) {
+            let drm = &gpu.drm;
             let surface_feedback = gpu.surface_dmabuf_feedback.as_ref();
             if let Some(surface) = gpu.surfaces.get_mut(&crtc) {
                 let outcome = surface.render_and_queue(
+                    drm,
                     &mut renderer,
                     primary_allocator.as_mut(),
                     primary_rn,

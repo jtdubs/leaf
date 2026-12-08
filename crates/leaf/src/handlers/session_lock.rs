@@ -17,7 +17,9 @@ use smithay::wayland::session_lock::{
 };
 use tracing::{debug, info, warn};
 
-use crate::handlers::{export_dmabuf, image_capture, pointer_constraints, shortcuts_inhibit};
+use crate::handlers::{
+    export_dmabuf, image_capture, pointer_constraints, shortcuts_inhibit, toplevel_drag,
+};
 use crate::input::{pointer, tablet};
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
@@ -59,6 +61,8 @@ impl SessionLockHandler for LeafState {
         {
             keyboard.unset_grab(self);
         }
+        self.dnd_grab_active = false;
+        toplevel_drag::cancel_active_drag(self);
         self.dnd_icon = None;
         pointer_constraints::deactivate_active_constraint(self, false);
         shortcuts_inhibit::deactivate_active_inhibitor(self);

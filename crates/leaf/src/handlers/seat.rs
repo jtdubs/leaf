@@ -1,5 +1,6 @@
 //! `wl_seat`, `wl_data_device`, and drag-and-drop handlers.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use smithay::input::pointer::{
 use smithay::input::tablet::TabletSeatHandler;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Serial};
@@ -32,6 +34,7 @@ use smithay::wayland::text_input::TextInputSeat;
 use smithay::xwayland::xwm::XwmOfferData;
 use tracing::{debug, warn};
 
+use crate::handlers::toplevel_drag;
 use crate::input::pointer;
 use crate::state::{DndIcon, KeyboardFocusTarget, LeafState, PointerFocusTarget};
 
@@ -534,6 +537,13 @@ impl WaylandDndGrabHandler for LeafState {
         serial: Serial,
         type_: GrabType,
     ) {
+        let wl_data_source = (&source as &dyn Any)
+            .downcast_ref::<WlDataSource>()
+            .cloned();
+        if let Some(ref wl_source) = wl_data_source {
+            toplevel_drag::record_used_source(self, wl_source);
+        }
+
         if self.is_session_locked() {
             debug!("rejecting wl_data_device.start_drag while session is locked");
             source.cancel();
@@ -579,7 +589,11 @@ impl WaylandDndGrabHandler for LeafState {
                     serial,
                     Focus::Keep,
                 );
+                self.dnd_grab_active = true;
                 attach_dnd_icon(self, icon);
+                if let Some(ref wl_source) = wl_data_source {
+                    toplevel_drag::on_dnd_started(self, wl_source);
+                }
             }
             GrabType::Touch => {
                 let Some(touch) = seat.get_touch() else {
@@ -610,12 +624,16 @@ impl DndGrabHandler for LeafState {
         _seat: Seat<Self>,
         _location: Point<f64, Logical>,
     ) {
+        self.dnd_grab_active = false;
+        toplevel_drag::on_drag_ended(self);
         if self.dnd_icon.take().is_some() {
             self.request_cursor_redraw();
         }
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.dnd_grab_active = false;
+        toplevel_drag::on_drag_ended(self);
         if self.dnd_icon.take().is_some() {
             self.request_cursor_redraw();
         }

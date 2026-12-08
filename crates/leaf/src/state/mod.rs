@@ -49,6 +49,7 @@ use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, S
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
+use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
 use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
@@ -70,6 +71,7 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::pointer_warp::PointerWarpManager;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::security_context::{SecurityContext, SecurityContextState};
@@ -109,6 +111,7 @@ use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::tearing::TearingControlManagerState;
+use crate::handlers::toplevel_drag::ToplevelDragManagerState;
 use crate::handlers::virtual_input::{VirtualKeyboardState, VirtualPointerState};
 use crate::handlers::xdg_shell;
 use crate::handlers::xwayland::{self, XWaylandStatus};
@@ -416,6 +419,7 @@ pub struct LeafState {
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
     pub pointer_gestures_state: PointerGesturesState,
+    pub pointer_warp_manager: PointerWarpManager,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub clock: Clock<Monotonic>,
     pub presentation_state: PresentationState,
@@ -427,6 +431,8 @@ pub struct LeafState {
     /// scans all tracked surface trees and finds no pending deadlines.
     pub has_pending_commit_timers: Cell<bool>,
     pub tearing_control_manager_state: TearingControlManagerState,
+    pub content_type_state: ContentTypeState,
+    pub toplevel_drag_state: ToplevelDragManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
@@ -517,6 +523,9 @@ pub struct LeafState {
     /// Active `calloop` inactivity timer token for `cursor.hide_after_inactive_ms`.
     pub cursor_inactivity_timer: Option<RegistrationToken>,
     pub dnd_icon: Option<DndIcon>,
+    /// `true` while a pointer `DnDGrab` is actively installed on the seat (distinguishing DnD
+    /// from a client's implicit `ClickGrab` for `wp_pointer_warp_v1` and `xdg_toplevel_drag_v1`).
+    pub dnd_grab_active: bool,
     pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
     pub ipc_events: Vec<IpcEvent>,
@@ -658,6 +667,7 @@ impl LeafState {
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
+        let pointer_warp_manager = PointerWarpManager::new::<Self>(&display_handle);
         let relative_pointer_manager_state =
             RelativePointerManagerState::new::<Self>(&display_handle);
         let clock = Clock::<Monotonic>::new();
@@ -665,6 +675,8 @@ impl LeafState {
         let fifo_manager_state = FifoManagerState::new::<Self>(&display_handle);
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&display_handle);
         let tearing_control_manager_state = TearingControlManagerState::new(&display_handle);
+        let content_type_state = ContentTypeState::new::<Self>(&display_handle);
+        let toplevel_drag_state = ToplevelDragManagerState::new(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let text_input_manager_state = TextInputManagerState::new::<Self>(&display_handle);
         let input_method_manager_state =
@@ -769,6 +781,7 @@ impl LeafState {
             cursor_shape_manager_state,
             pointer_constraints_state,
             pointer_gestures_state,
+            pointer_warp_manager,
             relative_pointer_manager_state,
             clock,
             presentation_state,
@@ -776,6 +789,8 @@ impl LeafState {
             commit_timing_manager_state,
             has_pending_commit_timers: Cell::new(false),
             tearing_control_manager_state,
+            content_type_state,
+            toplevel_drag_state,
             xwayland_shell_state,
             text_input_manager_state,
             input_method_manager_state,
@@ -832,6 +847,7 @@ impl LeafState {
             cursor_auto_hidden: false,
             cursor_inactivity_timer: None,
             dnd_icon: None,
+            dnd_grab_active: false,
             solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
             ipc_events: Vec::new(),

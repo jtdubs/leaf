@@ -8,7 +8,7 @@ Operational batch plan for **Phase 10** of [docs/roadmap.md](../roadmap.md).
 
 ## Batches
 
-- [ ] **Batch 1: Modern Wayland Protocols (`xdg_toplevel_drag_v1`, `wp_pointer_warp_v1` & `wp_content_type_v1`)**
+- [x] **Batch 1: Modern Wayland Protocols (`xdg_toplevel_drag_v1`, `wp_pointer_warp_v1` & `wp_content_type_v1`)**
   - **Scope & Primary Files:**
     - `crates/leaf/src/handlers/toplevel_drag.rs` (new), `crates/leaf/src/handlers/mod.rs`, `crates/leaf/src/handlers/seat.rs`, `crates/leaf/src/handlers/xdg_shell.rs`, `crates/leaf/src/state/mod.rs`, `crates/leaf/src/input/pointer/mod.rs`, `crates/leaf/src/input/pointer/hit_test.rs`:
       - Implement `xdg_toplevel_drag_manager_v1` / `xdg_toplevel_drag_v1` via self-contained `GlobalDispatch` + `Dispatch` in `leaf` using `smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server` (protocol present in `wayland-protocols 0.32`).

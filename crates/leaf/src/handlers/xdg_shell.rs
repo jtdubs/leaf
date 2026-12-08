@@ -25,7 +25,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use tracing::warn;
 
-use crate::handlers::{desktop_protocols, pointer_constraints};
+use crate::handlers::{desktop_protocols, pointer_constraints, toplevel_drag};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab};
 use crate::state::{GrabbedPopup, LeafState, ManagedWindow, PendingToplevel};
 
@@ -59,6 +59,7 @@ impl XdgShellHandler for LeafState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
+        toplevel_drag::on_toplevel_unmapped(self, &id);
         self.pending_toplevels.remove(&id);
         self.pending_surface_activations.remove(&id);
         self.dismiss_popup_grabs_for_root(surface.wl_surface());
@@ -576,6 +577,7 @@ pub fn handle_surface_commit(
         if buffer_commit == BufferCommit::NewBuffer {
             state.pending_toplevels.remove(&surface_id);
             state.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
+            toplevel_drag::on_toplevel_mapped(state, win_id, &surface_id);
             if let Some(pending_act) = state.pending_surface_activations.remove(&surface_id)
                 && !state.is_session_locked()
             {
@@ -602,6 +604,7 @@ pub fn handle_surface_commit(
             Some(ManagedWindow::Wayland(_))
         )
     {
+        toplevel_drag::on_toplevel_unmapped(state, &surface_id);
         state.dismiss_popup_grabs_for_root(surface);
         if let Some(ManagedWindow::Wayland(toplevel)) = state.cleanup_unmapped_window(win_id) {
             state.pending_toplevels.insert(

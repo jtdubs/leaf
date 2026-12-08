@@ -543,7 +543,7 @@ fn eligible_surface_geometry_in_global(
 }
 
 /// Resolve the global logical origin and surface-local bounds of a visible `surface`.
-fn surface_geometry_in_global(
+pub(crate) fn surface_geometry_in_global(
     state: &LeafState,
     surface: &WlSurface,
 ) -> Option<(Point<f64, Logical>, Rect)> {
@@ -568,7 +568,7 @@ fn surface_geometry_in_global(
     Some((origin, bounds))
 }
 
-fn root_and_subsurface_offset(surface: &WlSurface) -> (WlSurface, Point<i32, Logical>) {
+pub(crate) fn root_and_subsurface_offset(surface: &WlSurface) -> (WlSurface, Point<i32, Logical>) {
     let mut sub_offset = Point::<i32, Logical>::from((0, 0));
     let mut cur = surface.clone();
     while let Some(parent) = compositor::get_parent(&cur) {

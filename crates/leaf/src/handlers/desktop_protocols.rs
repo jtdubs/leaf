@@ -3,12 +3,16 @@
 //! - `zwp_idle_inhibit_manager_v1` (suppress idle notifications while surface is visible)
 //! - `ext_idle_notifier_v1` (track seat input activity and fire `idled`/`resumed`)
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use leaf_core::{CoreAction, CoreEvent, NodeSelector, WindowId};
 use smithay::input::Seat;
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::{self, TraversalAction};
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::xdg_activation::{
@@ -342,6 +346,55 @@ impl IdleNotifierHandler for LeafState {
     }
 }
 
+/// Precedence rank for `wp_content_type_v1::Type` when aggregating across surfaces on an output.
+///
+/// Higher values win: `Game` (3) > `Video` (2) > `Photo` (1) > `None` (0).
+#[must_use]
+pub const fn content_type_precedence(ty: wp_content_type_v1::Type) -> u8 {
+    match ty {
+        wp_content_type_v1::Type::Game => 3,
+        wp_content_type_v1::Type::Video => 2,
+        wp_content_type_v1::Type::Photo => 1,
+        wp_content_type_v1::Type::None | _ => 0,
+    }
+}
+
+/// Merge two `wp_content_type_v1::Type` values according to [`content_type_precedence`]
+/// (`Game` > `Video` > `Photo` > `None`).
+#[must_use]
+pub const fn merge_content_type(
+    a: wp_content_type_v1::Type,
+    b: wp_content_type_v1::Type,
+) -> wp_content_type_v1::Type {
+    if content_type_precedence(b) > content_type_precedence(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Inspect committed `ContentTypeSurfaceCachedState` across `root` and all descendant subsurfaces,
+/// returning the highest-precedence content type (`Game` > `Video` > `Photo` > `None`).
+#[must_use]
+pub fn surface_tree_content_type(root: &WlSurface) -> wp_content_type_v1::Type {
+    let best = Cell::new(wp_content_type_v1::Type::None);
+    compositor::with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let current = *states
+                .cached_state
+                .get::<ContentTypeSurfaceCachedState>()
+                .current()
+                .content_type();
+            best.set(merge_content_type(best.get(), current));
+        },
+        |_, _, _| best.get() != wp_content_type_v1::Type::Game,
+    );
+    best.get()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -481,5 +534,22 @@ mod tests {
                 .contains_key(&expired_startup_tok),
             "startup token past 60s TTL must be pruned from startup_activation_tokens in lockstep"
         );
+    }
+
+    #[test]
+    fn content_type_precedence_prefers_game_over_video_photo_none() {
+        use wp_content_type_v1::Type;
+
+        assert!(content_type_precedence(Type::Game) > content_type_precedence(Type::Video));
+        assert!(content_type_precedence(Type::Video) > content_type_precedence(Type::Photo));
+        assert!(content_type_precedence(Type::Photo) > content_type_precedence(Type::None));
+
+        assert_eq!(merge_content_type(Type::None, Type::Photo), Type::Photo);
+        assert_eq!(merge_content_type(Type::Photo, Type::None), Type::Photo);
+        assert_eq!(merge_content_type(Type::Photo, Type::Video), Type::Video);
+        assert_eq!(merge_content_type(Type::Video, Type::Photo), Type::Video);
+        assert_eq!(merge_content_type(Type::Video, Type::Game), Type::Game);
+        assert_eq!(merge_content_type(Type::Game, Type::Video), Type::Game);
+        assert_eq!(merge_content_type(Type::None, Type::None), Type::None);
     }
 }
