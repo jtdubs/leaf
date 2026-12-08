@@ -9,8 +9,8 @@ Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
 
-BuildRequires:  cargo >= 1.85
-BuildRequires:  rust >= 1.85
+BuildRequires:  cargo >= 1.100
+BuildRequires:  rust >= 1.100
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(egl)
 BuildRequires:  pkgconfig(gbm)

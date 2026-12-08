@@ -346,10 +346,11 @@ impl Dispatch<XdgToplevel, ()> for SimpleClientData {
             state.pending_width = width;
             state.pending_height = height;
             state.pending_states = states
-                .chunks_exact(4)
-                .filter_map(|c| {
-                    xdg_toplevel::State::try_from(u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).ok()
-                })
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .filter_map(|c| xdg_toplevel::State::try_from(u32::from_ne_bytes(c)).ok())
                 .collect();
         }
     }
@@ -535,7 +536,12 @@ pub fn read_shm_bgra_as_rgba(file: &mut File, width: u32, height: u32) -> RgbaIm
     let mut raw = vec![0u8; (width * height * 4) as usize];
     file.read_exact(&mut raw).unwrap();
     let mut rgba = vec![0u8; raw.len()];
-    for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (src, dst) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];

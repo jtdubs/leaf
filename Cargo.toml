@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/leaf-core",
     "crates/leaf-ipc",
@@ -12,10 +12,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT-0"
-rust-version = "1.85"
+rust-version = "1.100"
 authors = ["jtdubs <jtdubs@gmail.com>"]
 repository = "https://github.com/jtdubs/leaf"
-homepage = "https://github.com/jtdubs/leaf"
+homepage = "https://jtdubs.github.io/leaf/"
 
 [workspace.dependencies]
 calloop = { version = "0.14", features = ["signals"] }

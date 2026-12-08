@@ -739,7 +739,11 @@ pub(crate) fn write_rgba_to_shm_buffer(buffer: &WlBuffer, rgba_bytes: &[u8]) -> 
                 for row in 0..height {
                     let src_row = &rgba_bytes[row * row_bytes..(row + 1) * row_bytes];
                     let dst_row = &mut dst[row * stride..row * stride + row_bytes];
-                    for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
+                    for (src_px, dst_px) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
                     {
                         // GL_RGBA (Abgr8888) -> wl_shm Argb8888/Xrgb8888 (little-endian BGRA).
                         dst_px[0] = src_px[2];

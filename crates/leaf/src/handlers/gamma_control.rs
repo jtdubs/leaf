@@ -265,8 +265,11 @@ fn read_gamma_lut(fd: OwnedFd, gamma_size: u32) -> Result<GammaLut, &'static str
 
     let decode_channel = |slice: &[u8]| -> Vec<u16> {
         slice
-            .chunks_exact(2)
-            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
             .collect()
     };
 

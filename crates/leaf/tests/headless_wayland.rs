@@ -714,10 +714,12 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
                 states,
             } => {
                 let parsed: Vec<xdg_toplevel::State> = states
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
                     .filter_map(|chunk| {
-                        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        xdg_toplevel::State::try_from(raw).ok()
+                        xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok()
                     })
                     .collect();
                 state.last_toplevel_configure.width = width;
@@ -729,10 +731,12 @@ impl Dispatch<XdgToplevel, ()> for ClientData {
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 state.wm_capabilities = capabilities
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
                     .filter_map(|chunk| {
-                        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        xdg_toplevel::WmCapabilities::try_from(raw).ok()
+                        xdg_toplevel::WmCapabilities::try_from(u32::from_ne_bytes(chunk)).ok()
                     })
                     .collect();
             }
@@ -6926,11 +6930,11 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ClientData {
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
                 entry.states = raw
-                    .chunks_exact(4)
-                    .filter_map(|chunk| {
-                        let code = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        WlrForeignState::try_from(code).ok()
-                    })
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .filter_map(|chunk| WlrForeignState::try_from(u32::from_ne_bytes(chunk)).ok())
                     .collect();
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {

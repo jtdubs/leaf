@@ -4,7 +4,7 @@
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-81A1C1.svg)](https://jtdubs.github.io/leaf/)
 [![License: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/jtdubs/leaf)](https://github.com/jtdubs/leaf/releases)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](Cargo.toml)
 
 **A Wayland tiling compositor inspired by `bspwm` and Vim.**
 
@@ -38,7 +38,7 @@ embed the README highlight clip / preview image here.
 
 - **Debian / Ubuntu:** Download the latest `.deb` from [GitHub Releases](https://github.com/jtdubs/leaf/releases) and run `sudo apt install ./leaf_<version>-1_amd64.deb`.
 - **Arch Linux / Nix / Fedora:** See [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD), [`flake.nix`](flake.nix), and [`packaging/fedora/leaf.spec`](packaging/fedora/leaf.spec).
-- **From Source:** Requires Rust 1.85+ and Smithay native libraries; install with `just install`.
+- **From Source:** Requires Rust 1.100+ and Smithay native libraries; install with `just install`.
 
 ### Try It Nested (No Logout Required)
 
