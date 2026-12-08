@@ -297,6 +297,7 @@ struct ClientData {
     presentation_discarded: usize,
     frame_done_count: usize,
     wm_capabilities: Vec<xdg_toplevel::WmCapabilities>,
+    xdg_wm_base_max_version: Option<u32>,
     last_toplevel_configure: ToplevelConfigure,
     toplevel_configures: Vec<ToplevelConfigure>,
     toplevel_close_count: usize,
@@ -400,7 +401,8 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                         .push(registry.bind(name, version.min(4), qh, ()));
                 }
                 "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    let cap = state.xdg_wm_base_max_version.unwrap_or(6);
+                    state.wm_base = Some(registry.bind(name, version.min(cap), qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
@@ -1366,6 +1368,27 @@ impl TestClient {
             .connect_client()
             .expect("failed to connect headless Wayland client");
         Self::from_stream(stream, compositor)
+    }
+
+    fn connect_with_xdg_version(compositor: &mut HeadlessCompositor, max_version: u32) -> Self {
+        let stream = compositor
+            .connect_client()
+            .expect("failed to connect headless Wayland client");
+        let conn = Connection::from_socket(stream).expect("failed to wrap UnixStream");
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = Self {
+            conn,
+            queue,
+            data: ClientData {
+                xdg_wm_base_max_version: Some(max_version),
+                ..ClientData::default()
+            },
+        };
+        client.roundtrip(compositor);
+        client.roundtrip(compositor);
+        client
     }
 
     fn from_stream(stream: UnixStream, compositor: &mut HeadlessCompositor) -> Self {
@@ -9979,5 +10002,543 @@ fn dispatch_destroyed_cleans_up_protocol_resources_on_client_disconnect() {
         comp.state().output_power_manager_state.control_count(),
         0,
         "zwlr_output_power_v1 controls must be cleaned up on abrupt client disconnect"
+    );
+}
+
+#[test]
+fn xdg_toplevel_v6_suspended_across_visibility_transitions_without_duplicate_configures() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client_a = TestClient::connect(&mut comp);
+    let mut client_b = TestClient::connect(&mut comp);
+
+    let (_sa, _xa, tl_a, da, _fa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "Win A");
+    let (_sb, _xb, tl_b, db, _fb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "Win B");
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    let is_suspended = |client: &TestClient| {
+        client
+            .data
+            .toplevel_configures
+            .last()
+            .is_some_and(|c| c.states.contains(&xdg_toplevel::State::Suspended))
+    };
+
+    assert!(
+        !is_suspended(&client_a),
+        "visible win A must not start suspended"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "visible win B must not start suspended"
+    );
+
+    // 1. Workspace switch -> both windows on WS 1 become Suspended; repeated reconcile emits 0 duplicates.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_a),
+        "win A on unviewed workspace must be Suspended"
+    );
+    assert!(
+        is_suspended(&client_b),
+        "win B on unviewed workspace must be Suspended"
+    );
+
+    let a_cfg_count = client_a.data.toplevel_configures.len();
+    let b_cfg_count = client_b.data.toplevel_configures.len();
+    comp.state_mut().reconcile_suspended_states();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.toplevel_configures.len(),
+        a_cfg_count,
+        "reconcile with unchanged visibility must not emit duplicate configure for win A"
+    );
+    assert_eq!(
+        client_b.data.toplevel_configures.len(),
+        b_cfg_count,
+        "reconcile with unchanged visibility must not emit duplicate configure for win B"
+    );
+
+    // Switch back to WS 1 -> Suspended cleared.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_a),
+        "win A must clear Suspended when returning to WS 1"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "win B must clear Suspended when returning to WS 1"
+    );
+
+    // 2. Monocle mode -> occluded sibling becomes Suspended; focused stays unsuspended.
+    // Win B is currently focused (most recently mapped); toggling monocle hides Win A.
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Toggle,
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_a),
+        "monocle-occluded win A must be Suspended"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "monocle-visible win B must not be Suspended"
+    );
+
+    let a_cfg_count = client_a.data.toplevel_configures.len();
+    comp.state_mut().reconcile_suspended_states();
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.toplevel_configures.len(),
+        a_cfg_count,
+        "repeated monocle reconcile must not emit duplicate configure"
+    );
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Toggle,
+        })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_a),
+        "exiting monocle must clear Suspended on win A"
+    );
+
+    // 3. Fullscreen -> occluded sibling becomes Suspended; fullscreen window stays unsuspended.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_a),
+        "fullscreen-occluded win A must be Suspended"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "fullscreen win B must not be Suspended"
+    );
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_a),
+        "exiting fullscreen must clear Suspended on win A"
+    );
+
+    // 4. Scratchpad -> hidden window becomes Suspended; toggling scratchpad clears Suspended.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .unwrap();
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_b),
+        "window moved to scratchpad must be Suspended"
+    );
+
+    let b_cfg_count = client_b.data.toplevel_configures.len();
+    comp.state_mut().reconcile_suspended_states();
+    client_b.roundtrip(&mut comp);
+    assert_eq!(
+        client_b.data.toplevel_configures.len(),
+        b_cfg_count,
+        "repeated scratchpad reconcile must not emit duplicate configure"
+    );
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::ScratchpadToggle)
+        .unwrap();
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_b),
+        "window shown from scratchpad must clear Suspended"
+    );
+
+    // 5. DPMS Off / On -> all windows on DP-1 become Suspended when Off, clear when On.
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_a),
+        "win A on DPMS-off output must be Suspended"
+    );
+    assert!(
+        is_suspended(&client_b),
+        "win B on DPMS-off output must be Suspended"
+    );
+
+    let a_cfg_count = client_a.data.toplevel_configures.len();
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    client_a.roundtrip(&mut comp);
+    assert_eq!(
+        client_a.data.toplevel_configures.len(),
+        a_cfg_count,
+        "no-op DPMS Off must not emit duplicate configure"
+    );
+
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_a),
+        "win A on DPMS-on output must clear Suspended"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "win B on DPMS-on output must clear Suspended"
+    );
+
+    // 6. Session lock / unlock -> all desktop toplevels become Suspended when locked, clear on unlock.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock_mgr = lock_client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1 must be advertised");
+    let lock = lock_mgr.lock(&lock_client.qh(), ());
+    lock_client.roundtrip(&mut comp);
+    assert!(lock_client.data.lock_locked);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        is_suspended(&client_a),
+        "win A must be Suspended while session is locked"
+    );
+    assert!(
+        is_suspended(&client_b),
+        "win B must be Suspended while session is locked"
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        !is_suspended(&client_a),
+        "win A must clear Suspended on session unlock"
+    );
+    assert!(
+        !is_suspended(&client_b),
+        "win B must clear Suspended on session unlock"
+    );
+
+    // 7. Destroying toplevels prunes `window_suspended_state`.
+    assert_eq!(comp.state().window_suspended_state.len(), 2);
+    da.destroy();
+    db.destroy();
+    tl_a.destroy();
+    tl_b.destroy();
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        comp.state().window_suspended_state.is_empty(),
+        "destroying toplevels must prune window_suspended_state"
+    );
+}
+
+#[test]
+fn xdg_toplevel_pre_v6_never_receives_suspended_or_redundant_configures() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect_with_xdg_version(&mut comp, 5);
+    let (_s, _x, _tl, _d, _f, _p, _b) =
+        client.create_mapped_toplevel(&mut comp, "legacy.app", "Legacy v5");
+    client.roundtrip(&mut comp);
+
+    assert!(
+        comp.state().window_suspended_state.is_empty(),
+        "pre-v6 client must never be tracked in window_suspended_state"
+    );
+    let baseline = client.data.toplevel_configures.len();
+
+    // Workspace switch away, DPMS off/on, and session lock/unlock must not emit redundant
+    // Suspended configures to a v5 client.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .clone()
+        .unwrap()
+        .lock(&lock_client.qh(), ());
+    lock_client.roundtrip(&mut comp);
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        client.data.toplevel_configures.len(),
+        baseline,
+        "pre-v6 client must not receive redundant configures on visibility transitions"
+    );
+    assert!(
+        client
+            .data
+            .toplevel_configures
+            .iter()
+            .all(|cfg| !cfg.states.contains(&xdg_toplevel::State::Suspended)),
+        "pre-v6 client must never receive xdg_toplevel::State::Suspended"
+    );
+    assert!(comp.state().window_suspended_state.is_empty());
+}
+
+#[test]
+fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (win_wl, _x, _t, _d, _f, _p, _b) =
+        client.create_mapped_toplevel(&mut comp, "mpv", "video player");
+
+    let qh = client.qh();
+    let notifier = client.data.idle_notifier.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+    let inhibit_mgr = client.data.idle_inhibit_manager.clone().unwrap();
+
+    // 1. Per-surface refcounting: 2 inhibits + 1 uninhibit stays inhibited; 2nd uninhibit clears.
+    let inh1 = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
+    let inh2 = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state()
+            .idle_inhibiting_surfaces
+            .values()
+            .map(|(_, count)| *count)
+            .collect::<Vec<_>>(),
+        vec![2],
+        "two inhibitors on the same surface must record refcount == 2"
+    );
+
+    inh1.destroy();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state()
+            .idle_inhibiting_surfaces
+            .values()
+            .map(|(_, count)| *count)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "destroying one inhibitor must decrement refcount to 1"
+    );
+
+    // Wait past the 40ms timeout -> must remain suppressed because refcount is still 1.
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.idle_events.is_empty(),
+        "2 inhibits + 1 uninhibit must keep idle notification suppressed"
+    );
+
+    // Destroy 2nd inhibitor -> refcount hits 0, entry removed, `idled` fires.
+    inh2.destroy();
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() == 1
+        }),
+        "destroying 2nd inhibitor must clear inhibition and allow idled"
+    );
+    assert_eq!(client.data.idle_events, vec!["idled"]);
+    assert!(comp.state().idle_inhibiting_surfaces.is_empty());
+
+    // Resume via synthetic pointer activity.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.idle_events, vec!["idled", "resumed"]);
+
+    // 2. DPMS Off immediately clears idle inhibition; DPMS On restores it.
+    let inh3 = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
+    client.roundtrip(&mut comp);
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed"],
+        "visible inhibitor on DPMS-on output must suppress idled"
+    );
+
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() >= 3
+        }),
+        "toggling DPMS off must immediately clear idle inhibition and allow idled"
+    );
+    assert_eq!(client.data.idle_events, vec!["idled", "resumed", "idled"]);
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((120.0, 120.0)),
+        InputTime::from_millis(20),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed", "idled", "resumed"]
+    );
+
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+    thread::sleep(Duration::from_millis(75));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events,
+        vec!["idled", "resumed", "idled", "resumed"],
+        "toggling DPMS back on must restore idle inhibition for visible inhibiting surface"
+    );
+    inh3.destroy();
+    client.roundtrip(&mut comp);
+
+    // 3. Layer-shell and session-lock surface visibility must respect DPMS power.
+    let bar_wl = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let bar_layer = client.data.layer_shell.as_ref().unwrap().get_layer_surface(
+        &bar_wl,
+        None,
+        ClientLayer::Top,
+        "dpms-bar".to_string(),
+        &qh,
+        (),
+    );
+    bar_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar_layer.set_size(0, 32);
+    bar_wl.commit();
+    client.roundtrip(&mut comp);
+    let (_bar_pool, bar_buf) = client.create_shm_buffer(1920, 32);
+    bar_wl.attach(Some(&bar_buf), 0, 0);
+    bar_wl.commit();
+    client.roundtrip(&mut comp);
+
+    let server_layer_surf = comp
+        .state()
+        .outputs
+        .values()
+        .find_map(|out| {
+            let map = smithay::desktop::layer_map_for_output(out);
+            map.layers().next().map(|l| l.wl_surface().clone())
+        })
+        .expect("layer surface must be mapped on DP-1");
+    assert!(
+        comp.state().is_surface_visible(&server_layer_surf),
+        "layer surface must be visible when DP-1 is powered on"
+    );
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(
+        !comp.state().is_surface_visible(&server_layer_surf),
+        "layer surface must not be visible when DP-1 is powered off"
+    );
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock_qh = lock_client.qh();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .clone()
+        .unwrap()
+        .lock(&lock_qh, ());
+    let lock_wl = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&lock_qh, ());
+    let wl_out = lock_client.data.outputs[0].clone();
+    let _lock_surf = lock.get_lock_surface(&lock_wl, &wl_out, &lock_qh, ());
+    lock_client.roundtrip(&mut comp);
+    let (_lock_pool, lock_buf) = lock_client.create_shm_buffer(1920, 1080);
+    lock_wl.attach(Some(&lock_buf), 0, 0);
+    lock_wl.commit();
+    lock_client.roundtrip(&mut comp);
+
+    let server_lock_surf = comp
+        .state()
+        .outputs
+        .values()
+        .find_map(|out| {
+            comp.state()
+                .lock_surface_for_output(out)
+                .map(|ls| ls.wl_surface().clone())
+        })
+        .expect("lock surface must exist on DP-1");
+    assert!(
+        comp.state().is_surface_visible(&server_lock_surf),
+        "lock surface must be visible when DP-1 is powered on"
+    );
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(
+        !comp.state().is_surface_visible(&server_lock_surf),
+        "lock surface must not be visible when DP-1 is powered off"
+    );
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+
+    // 4. Disconnecting a client with multiple inhibitors on a surface prunes the entry cleanly.
+    {
+        let mut temp_client = TestClient::connect(&mut comp);
+        let tqh = temp_client.qh();
+        let (temp_wl, _tx, _tt, _td, _tf, _tp, _tb) =
+            temp_client.create_mapped_toplevel(&mut comp, "temp.vid", "Temp");
+        let temp_mgr = temp_client.data.idle_inhibit_manager.clone().unwrap();
+        let _ti1 = temp_mgr.create_inhibitor(&temp_wl, &tqh, ());
+        let _ti2 = temp_mgr.create_inhibitor(&temp_wl, &tqh, ());
+        temp_client.roundtrip(&mut comp);
+        assert_eq!(comp.state().idle_inhibiting_surfaces.len(), 1);
+    }
+    comp.dispatch();
+    comp.state_mut().update_idle_inhibit_state();
+    assert!(
+        comp.state().idle_inhibiting_surfaces.is_empty(),
+        "dead inhibiting surface must be pruned cleanly without leaking refcounts"
+    );
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() >= 5
+        }),
+        "after dead inhibiting client disconnects, idle notification must fire idled"
     );
 }

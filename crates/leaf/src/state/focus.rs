@@ -241,8 +241,16 @@ impl LeafState {
         self.idle_notifier_state.notify_activity(&self.seat);
     }
 
+    /// Returns `true` if `monitor_id` corresponds to a connected output whose DPMS mode is On.
+    #[must_use]
+    fn is_monitor_powered_on(&self, monitor_id: MonitorId) -> bool {
+        self.outputs
+            .get(&monitor_id)
+            .is_some_and(|output| self.is_output_powered_on(&output.name()))
+    }
+
     /// Return `true` if `surface` (or its root surface, for subsurfaces) is currently alive and
-    /// visible on an active output.
+    /// visible on an active, DPMS-powered-on output.
     #[must_use]
     pub fn is_surface_visible(&self, surface: &WlSurface) -> bool {
         if !surface.is_alive() {
@@ -254,7 +262,9 @@ impl LeafState {
         }
 
         if self.is_session_locked() {
-            return self.monitor_for_lock_surface(&root).is_some();
+            return self
+                .monitor_for_lock_surface(&root)
+                .is_some_and(|mid| self.is_monitor_powered_on(mid));
         }
 
         if let Some(&wid) = self.surface_to_window.get(&root.id()) {
@@ -267,6 +277,9 @@ impl LeafState {
             let Some(mid) = self.core.monitor_for_workspace(ws_id) else {
                 return false;
             };
+            if !self.is_monitor_powered_on(mid) {
+                return false;
+            }
             let Some(layout) = self.cached_layout(mid) else {
                 return false;
             };
@@ -287,15 +300,28 @@ impl LeafState {
                 || layout.floating.iter().any(|f| f.window_id == wid);
         }
 
-        if self
+        if let Some(x11) = self
             .override_redirect_windows
             .iter()
-            .any(|x11| x11.alive() && x11.is_mapped() && x11.wl_surface().as_ref() == Some(&root))
+            .find(|x11| x11.alive() && x11.is_mapped() && x11.wl_surface().as_ref() == Some(&root))
         {
-            return true;
+            let geo = x11.last_configure();
+            let x11_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
+            return self.outputs.iter().any(|(&mid, output)| {
+                self.is_output_powered_on(&output.name())
+                    && self.core.monitors.get(mid).is_some_and(|m| {
+                        x11_rect.x < m.geometry.right()
+                            && x11_rect.right() > m.geometry.x
+                            && x11_rect.y < m.geometry.bottom()
+                            && x11_rect.bottom() > m.geometry.y
+                    })
+            });
         }
 
         self.outputs.values().any(|output| {
+            if !self.is_output_powered_on(&output.name()) {
+                return false;
+            }
             let map = desktop::layer_map_for_output(output);
             map.layers().any(|layer| layer.wl_surface() == &root)
         })
@@ -303,11 +329,12 @@ impl LeafState {
 
     /// Reconcile `ext_idle_notifier_v1` inhibition state against live, visible inhibiting surfaces.
     pub fn update_idle_inhibit_state(&mut self) {
-        self.idle_inhibiting_surfaces.retain(Resource::is_alive);
+        self.idle_inhibiting_surfaces
+            .retain(|_, (s, count)| s.is_alive() && *count > 0);
         let inhibited = self
             .idle_inhibiting_surfaces
-            .iter()
-            .any(|s| self.is_surface_visible(s));
+            .values()
+            .any(|(s, _)| self.is_surface_visible(s));
         self.idle_notifier_state.set_is_inhibited(inhibited);
     }
 

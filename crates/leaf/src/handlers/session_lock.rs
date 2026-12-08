@@ -89,6 +89,7 @@ impl SessionLockHandler for LeafState {
         confirmation.lock();
 
         self.reevaluate_focus();
+        self.reconcile_suspended_states();
         for &mid in self.outputs.keys() {
             self.redraw_requested.insert(mid);
         }
@@ -103,6 +104,7 @@ impl SessionLockHandler for LeafState {
         self.keybinds.quasi_active = false;
         self.clear_pointer_focus();
         self.reevaluate_focus();
+        self.reconcile_suspended_states();
 
         for &mid in self.outputs.keys() {
             self.redraw_requested.insert(mid);

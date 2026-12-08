@@ -126,9 +126,10 @@ fn main() -> ExitCode {
         };
     }
 
-    // Mask SIGCHLD before any driver/backend threads (EGL, Mesa, libseat, XWayland) spawn so
-    // every thread inherits the mask and `calloop::signals::Signals` receives all SIGCHLD events.
-    leaf::state::mask_sigchld_for_process();
+    // Mask SIGCHLD, SIGTERM, SIGINT, and SIGHUP before any driver/backend threads (EGL, Mesa,
+    // libseat, XWayland) spawn so every thread inherits the mask and `calloop::signals::Signals`
+    // receives all child-reap and termination signals via signalfd.
+    leaf::state::mask_process_signals();
     let log_path = logging::init_logging();
     if let Some(ref path) = log_path {
         info!("logging initialized (file: {})", path.display());
@@ -157,20 +158,26 @@ fn main() -> ExitCode {
     match selected {
         SelectedBackend::Winit => {
             let nested_mod = cli.nested_mod.map(Modifier::from);
-            if let Err(err) = winit::run_winit(config, config_source, nested_mod) {
-                error!("leaf winit backend exited with error: {err}");
-                return ExitCode::FAILURE;
-            }
+            let result = winit::run_winit(config, config_source, nested_mod);
             config_reload::stop_session_target();
-            ExitCode::SUCCESS
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    error!("leaf winit backend exited with error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         SelectedBackend::Drm => {
-            if let Err(err) = udev::run_udev(config, config_source) {
-                error!("leaf DRM/udev backend exited with error: {err}");
-                return ExitCode::FAILURE;
-            }
+            let result = udev::run_udev(config, config_source);
             config_reload::stop_session_target();
-            ExitCode::SUCCESS
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    error!("leaf DRM/udev backend exited with error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

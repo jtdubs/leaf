@@ -8,7 +8,7 @@ Operational batch plan for **Phase 8** of [docs/roadmap.md](../roadmap.md).
 
 ## Batches
 
-- [ ] **Batch 1: Session Signal Shutdown, `xdg_toplevel::State::Suspended` & Idle-Inhibit DPMS Correctness**
+- [x] **Batch 1: Session Signal Shutdown, `xdg_toplevel::State::Suspended` & Idle-Inhibit DPMS Correctness**
   - **Scope & Primary Files:**
     - `crates/leaf/src/state/mod.rs`: Extend process-wide signal masking (`mask_sigchld_for_process` → `mask_process_signals`, updating all call sites in lockstep) to mask `SIGCHLD`, `SIGTERM`, `SIGINT`, and `SIGHUP` before any worker/driver threads spawn (`reset_child_signals` already clears the entire mask via `sigemptyset` + `SIG_SETMASK`). Register `Signals::new(&[Signal::SIGCHLD, Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])` in `LeafState::new()` so termination signals log cleanly and set `state.running = false`. Add `window_suspended_state: HashMap<WindowId, bool>` (pruned on window unmap/cleanup).
     - `crates/leaf/src/main.rs` & `crates/leaf/src/config_reload.rs`: Call `mask_process_signals()` at startup; promote `SESSION_SERVICES_STARTED` in `config_reload.rs` to module scope and guard `config_reload::stop_session_target()` with it so early startup failures before `export_session_environment()` do not invoke `systemctl --user stop`. Call `config_reload::stop_session_target()` on **both** `Ok` and `Err` exits from `winit::run_winit` and `udev::run_udev`, alongside clean `LeafState`/`IpcServer` drop (IPC socket unlink) and DRM/libseat teardown.

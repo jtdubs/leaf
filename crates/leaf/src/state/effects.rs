@@ -7,7 +7,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Rectangle, Transform};
-use smithay::wayland::shell::xdg::Configure;
+use smithay::wayland::shell::xdg::{Configure, ToplevelSurface};
 use tracing::warn;
 
 use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
@@ -121,6 +121,45 @@ impl LeafState {
         if sync_toplevels {
             foreign_toplevel::sync_foreign_toplevels(self);
         }
+        self.reconcile_suspended_states();
+    }
+
+    /// Reconcile `xdg_toplevel::State::Suspended` for all mapped `xdg_toplevel` v6+ windows
+    /// whose visibility changed since their last sent configure.
+    ///
+    /// Pre-v6 (`version() < 6`) clients are skipped so `has_pending_changes()` never emits
+    /// redundant no-op configures, and windows that have not yet received their initial configure
+    /// are never sent an early configure.
+    pub fn reconcile_suspended_states(&mut self) {
+        let candidates: Vec<(WindowId, ToplevelSurface, bool)> = self
+            .mapped_windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                let ManagedWindow::Wayland(toplevel) = window else {
+                    return None;
+                };
+                if !toplevel.is_initial_configure_sent() || toplevel.xdg_toplevel().version() < 6 {
+                    return None;
+                }
+                let suspended = !self.is_surface_visible(toplevel.wl_surface());
+                if self.window_suspended_state.get(&id) == Some(&suspended) {
+                    return None;
+                }
+                Some((id, toplevel.clone(), suspended))
+            })
+            .collect();
+
+        for (id, toplevel, suspended) in candidates {
+            toplevel.with_pending_state(|state| {
+                if suspended {
+                    state.states.set(xdg_toplevel::State::Suspended);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Suspended);
+                }
+            });
+            toplevel.send_pending_configure();
+            self.window_suspended_state.insert(id, suspended);
+        }
     }
 
     /// Apply a `ConfigureWindow` effect to the corresponding managed window, coalescing
@@ -202,6 +241,10 @@ impl LeafState {
                     (clamped.width, clamped.height)
                 };
 
+                let supports_suspended = toplevel.xdg_toplevel().version() >= 6;
+                let suspended =
+                    supports_suspended && !self.is_surface_visible(toplevel.wl_surface());
+
                 toplevel.with_pending_state(|state| {
                     state.size = Some((target_w, target_h).into());
                     state.bounds = bounds.map(|b| (b.width, b.height).into());
@@ -229,6 +272,13 @@ impl LeafState {
                     } else {
                         state.states.unset(xdg_toplevel::State::Activated);
                     }
+                    if supports_suspended {
+                        if suspended {
+                            state.states.set(xdg_toplevel::State::Suspended);
+                        } else {
+                            state.states.unset(xdg_toplevel::State::Suspended);
+                        }
+                    }
                 });
 
                 let force_configure = !toplevel.is_initial_configure_sent()
@@ -240,6 +290,10 @@ impl LeafState {
                 } else {
                     toplevel.send_pending_configure()
                 };
+
+                if supports_suspended {
+                    self.window_suspended_state.insert(id, suspended);
+                }
 
                 if self.interactive_resize_active
                     && let Some(serial) = sent_serial

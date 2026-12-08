@@ -411,7 +411,7 @@ pub struct LeafState {
     pub override_redirect_windows: Vec<X11Surface>,
 
     // Idle inhibition & queued capture frames
-    pub idle_inhibiting_surfaces: Vec<WlSurface>,
+    pub idle_inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
     pub pending_screencopies: Vec<PendingScreencopy>,
     pub pending_export_dmabufs: Vec<PendingExportDmabuf>,
 
@@ -432,6 +432,9 @@ pub struct LeafState {
     /// Last synced `(host_monitor, scale_bits, transform)` per window to skip redundant
     /// `sync_surface_output`.
     pub window_synced_output: HashMap<WindowId, (Option<MonitorId>, u64, Transform)>,
+    /// Cached last-sent `xdg_toplevel::State::Suspended` state per Wayland window (v6+) to
+    /// avoid emitting redundant `xdg_surface.configure` events when visibility is unchanged.
+    pub window_suspended_state: HashMap<WindowId, bool>,
 
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
@@ -641,20 +644,30 @@ impl LeafState {
             warn!("failed to register session-lock disconnect ping source: {err}");
         }
 
-        match Signals::new(&[Signal::SIGCHLD]) {
+        match Signals::new(&[
+            Signal::SIGCHLD,
+            Signal::SIGTERM,
+            Signal::SIGINT,
+            Signal::SIGHUP,
+        ]) {
             Ok(signals) => {
                 if let Err(err) =
                     loop_handle.insert_source(signals, |event, (), state: &mut Self| {
-                        if event.signal() == Signal::SIGCHLD {
-                            state.reap_exited_children();
+                        match event.signal() {
+                            Signal::SIGCHLD => state.reap_exited_children(),
+                            sig @ (Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP) => {
+                                info!("received {sig:?}, initiating clean shutdown");
+                                state.running = false;
+                            }
+                            _ => {}
                         }
                     })
                 {
-                    warn!("failed to register SIGCHLD reaper source: {err}");
+                    warn!("failed to register process signal source: {err}");
                 }
             }
             Err(err) => {
-                warn!("failed to create SIGCHLD signal source: {err}");
+                warn!("failed to create process signal source: {err}");
             }
         }
 
@@ -735,7 +748,7 @@ impl LeafState {
             xwayland_primary_output: None,
             xwayland_xrdb_tx: None,
             override_redirect_windows: Vec::new(),
-            idle_inhibiting_surfaces: Vec::new(),
+            idle_inhibiting_surfaces: HashMap::new(),
             pending_screencopies: Vec::new(),
             pending_export_dmabufs: Vec::new(),
             session_lock: SessionLockState::Unlocked,
@@ -747,6 +760,7 @@ impl LeafState {
             layer_surface_to_monitor: HashMap::new(),
             unmapped_layer_surfaces: HashMap::new(),
             window_synced_output: HashMap::new(),
+            window_suspended_state: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             output_enabled_overrides: HashMap::new(),
@@ -973,6 +987,7 @@ impl LeafState {
             pointer_constraints::deactivate_active_constraint(self, false);
             self.clear_pointer_focus();
             self.reevaluate_focus();
+            self.reconcile_suspended_states();
             for &mid in self.outputs.keys() {
                 self.redraw_requested.insert(mid);
             }
@@ -997,6 +1012,7 @@ impl LeafState {
         self.in_flight_configures.remove(&win_id);
         self.coalesced_configures.remove(&win_id);
         self.window_synced_output.remove(&win_id);
+        self.window_suspended_state.remove(&win_id);
         image_capture::stop_sessions_for_toplevel(self, win_id);
         self.apply_core_event(CoreEvent::WindowUnmapped { window_id: win_id });
         pointer::cancel_grab_if_invalidated(self);
@@ -1218,18 +1234,22 @@ impl LeafState {
     }
 }
 
-/// Block `SIGCHLD` on the calling thread so threads spawned afterward inherit the mask and
-/// `calloop::signals::Signals` receives all `SIGCHLD` notifications via `signalfd`.
+/// Block `SIGCHLD`, `SIGTERM`, `SIGINT`, and `SIGHUP` on the calling thread so threads spawned
+/// afterward inherit the mask and `calloop::signals::Signals` receives all child-reap and
+/// termination notifications via `signalfd`.
 ///
 /// Call once at process startup in `main()` before spawning any worker/driver threads.
 /// Child processes spawned by `leaf` clear their signal mask via [`reset_child_signals`].
-pub fn mask_sigchld_for_process() {
+pub fn mask_process_signals() {
     // SAFETY: `sigemptyset`, `sigaddset`, and `pthread_sigmask` operate solely on a
     // stack-local `sigset_t` with valid POSIX signal constants.
     unsafe {
         let mut set = MaybeUninit::<libc::sigset_t>::uninit();
         if libc::sigemptyset(set.as_mut_ptr()) == 0
             && libc::sigaddset(set.as_mut_ptr(), libc::SIGCHLD) == 0
+            && libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) == 0
+            && libc::sigaddset(set.as_mut_ptr(), libc::SIGINT) == 0
+            && libc::sigaddset(set.as_mut_ptr(), libc::SIGHUP) == 0
         {
             let _ = libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), ptr::null_mut());
         }
@@ -1237,7 +1257,8 @@ pub fn mask_sigchld_for_process() {
 }
 
 /// Reset the signal mask in a child process before `exec` so spawned applications never
-/// inherit `SIGCHLD` blocked from the compositor's `calloop::signals::Signals` handler.
+/// inherit `SIGCHLD`/`SIGTERM`/`SIGINT`/`SIGHUP` blocked from the compositor's
+/// `calloop::signals::Signals` handler.
 pub fn reset_child_signals(cmd: &mut Command) {
     // SAFETY: `sigemptyset` and `sigprocmask` are async-signal-safe POSIX functions operating
     // solely on a stack-local `sigset_t`, performing no heap allocation or locking.
@@ -1335,11 +1356,58 @@ mod tests {
             .expect("expected SigBlk: prefix")
             .trim();
         let sigblk = u64::from_str_radix(hex, 16).expect("valid hex SigBlk mask");
-        let sigchld_bit = 1u64 << (libc::SIGCHLD - 1);
-        assert_eq!(
-            sigblk & sigchld_bit,
-            0,
-            "spawned child must not inherit SIGCHLD blocked (SigBlk={hex})"
-        );
+        for (name, sig) in [
+            ("SIGCHLD", libc::SIGCHLD),
+            ("SIGTERM", libc::SIGTERM),
+            ("SIGINT", libc::SIGINT),
+            ("SIGHUP", libc::SIGHUP),
+        ] {
+            let bit = 1u64 << (sig - 1);
+            assert_eq!(
+                sigblk & bit,
+                0,
+                "spawned child must not inherit {name} blocked (SigBlk={hex})"
+            );
+        }
+    }
+
+    #[test]
+    fn termination_signals_set_running_false() {
+        for (name, sig) in [
+            ("SIGTERM", libc::SIGTERM),
+            ("SIGINT", libc::SIGINT),
+            ("SIGHUP", libc::SIGHUP),
+        ] {
+            let mut comp = HeadlessCompositor::new(Config::default());
+            assert!(
+                comp.state().running,
+                "compositor must start with running=true before {name}"
+            );
+
+            // SAFETY: `LeafState::new()` registers `calloop::signals::Signals` for SIGTERM,
+            // SIGINT, and SIGHUP, masking them on the current thread so `pthread_kill` queues
+            // the signal into this thread's signalfd without invoking a default handler.
+            unsafe {
+                assert_eq!(
+                    libc::pthread_kill(libc::pthread_self(), sig),
+                    0,
+                    "pthread_kill({name}) must succeed"
+                );
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while comp.state().running && Instant::now() < deadline {
+                comp.dispatch();
+                if !comp.state().running {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            assert!(
+                !comp.state().running,
+                "receiving {name} must set state.running = false for clean shutdown"
+            );
+        }
     }
 }

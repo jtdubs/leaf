@@ -179,17 +179,21 @@ impl XdgActivationHandler for LeafState {
 
 impl IdleInhibitHandler for LeafState {
     fn inhibit(&mut self, surface: WlSurface) {
-        self.idle_inhibiting_surfaces.push(surface);
+        let id = surface.id();
+        self.idle_inhibiting_surfaces
+            .entry(id)
+            .and_modify(|(_, count)| *count = count.saturating_add(1))
+            .or_insert((surface, 1));
         self.update_idle_inhibit_state();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
-        if let Some(idx) = self
-            .idle_inhibiting_surfaces
-            .iter()
-            .position(|s| s == &surface)
-        {
-            self.idle_inhibiting_surfaces.swap_remove(idx);
+        let id = surface.id();
+        if let Some((_, count)) = self.idle_inhibiting_surfaces.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.idle_inhibiting_surfaces.remove(&id);
+            }
         }
         self.update_idle_inhibit_state();
     }

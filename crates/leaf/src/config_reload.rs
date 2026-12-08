@@ -28,6 +28,10 @@ pub const SESSION_TARGET: &str = "leaf-session.target";
 /// cleanly rather than relying on `StopWhenUnneeded=yes`.
 pub const GRAPHICAL_SESSION_TARGET: &str = "graphical-session.target";
 
+/// Tracks whether [`export_session_environment`] started systemd user session services so
+/// [`stop_session_target`] is a no-op on early startup failures before session export ran.
+static SESSION_SERVICES_STARTED: AtomicBool = AtomicBool::new(false);
+
 /// How `leaf` resolves its configuration file on startup and `leafctl reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -324,7 +328,6 @@ pub fn export_session_environment(state: &LeafState) {
                  XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
                  XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
             );
-            static SESSION_SERVICES_STARTED: AtomicBool = AtomicBool::new(false);
             let should_start_session_services =
                 !SESSION_SERVICES_STARTED.swap(true, Ordering::AcqRel);
             let _ = thread::Builder::new()
@@ -399,8 +402,12 @@ fn start_session_target() {
 /// avoids relying on `StopWhenUnneeded=yes`, which can silently abort if another unit has a queued
 /// start job and leave `PartOf=graphical-session.target` services crash-looping across logout.
 ///
-/// Never blocks teardown or fails exit on non-systemd systems.
+/// Never blocks teardown or fails exit on non-systemd systems, and is a no-op if
+/// [`export_session_environment`] never started session services (e.g., early startup failure).
 pub fn stop_session_target() {
+    if !SESSION_SERVICES_STARTED.swap(false, Ordering::AcqRel) {
+        return;
+    }
     run_systemctl_targets("stop", &[SESSION_TARGET, GRAPHICAL_SESSION_TARGET]);
 }
 

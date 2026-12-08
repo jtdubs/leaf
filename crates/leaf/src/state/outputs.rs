@@ -95,6 +95,8 @@ impl LeafState {
             if powered_on {
                 self.redraw_requested.insert(monitor_id);
             }
+            self.update_idle_inhibit_state();
+            self.reconcile_suspended_states();
         }
         output_power::broadcast_output_power_mode(self, output_name, powered_on);
         true
