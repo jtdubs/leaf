@@ -15,8 +15,8 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
   - **Steps**: Log in to `leaf` via the display manager (e.g., GDM) or TTY. Check `env`, `systemctl --user status leaf-session.target`, `leafctl query monitors`, and (if `wayland-info` is installed) `wayland-info | grep ^interface:`.
   - **Pass Criteria**: `XDG_CURRENT_DESKTOP=leaf`, `WAYLAND_DISPLAY`, and `DISPLAY=:0` are exported to systemd/D-Bus; active outputs report expected geometry; desktop daemons (`waybar`, `mako`, `xdg-desktop-portal`) are running; `$XDG_RUNTIME_DIR/leaf.log` has no error-level entries.
 - **`BASE-03` — VT Switching & Session Pause/Resume**
-  - **Steps**: Press `Ctrl+Alt+F3` to switch to TTY3, wait 3 seconds, then switch back to the active `leaf` VT.
-  - **Pass Criteria**: Clean DRM drop on leave and immediate atomic modeset restore on return; keyboard and mouse resume without stuck keys; active gamma LUT (if any) re-applies; no black screen or freeze.
+  - **Steps**: Press `Ctrl+Alt+F3` to switch to TTY3 (optionally while holding a mouse button or mid-drag), wait 3 seconds, then switch back to the active `leaf` VT.
+  - **Pass Criteria**: Clean DRM drop on leave and immediate atomic modeset restore on return; keyboard and mouse resume without stuck keys, stuck buttons, or accidental DnD drops; active gamma LUT (if any) re-applies; no black screen, freeze, or `ContextLost` backoff CPU spin in `$XDG_RUNTIME_DIR/leaf.log`.
 - **`BASE-04` — Graceful Session Exit**
   - **Steps**: Run `leafctl exit` (execute last in the test session).
   - **Pass Criteria**: `leaf-session.target` and `graphical-session.target` stop cleanly, `Xwayland` terminates, and the display manager or TTY prompt returns cleanly without zombie processes.
@@ -81,8 +81,8 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
     5. In latched/quasi layout mode, `Shift + left-drag` across 2+ tiled windows (marquee select).
   - **Pass Criteria**: Drop-zone and marquee overlays render accurately; interactive resize coalesces configures smoothly without lag; divider hover updates cursor shape.
 - **`INPUT-05` — Focus-Follows-Mouse & Cursor Auto-Hide**
-  - **Steps**: Enable `focus-follows-mouse` and `cursor { hide-when-typing #true; hide-after-inactive-ms 3000 }`. Move mouse between tiled windows, type in a terminal (cursor hides), move mouse (cursor reappears), wait 3s idle (cursor hides).
-  - **Pass Criteria**: Focus tracks pointer entry cleanly; cursor hides and reappears deterministically.
+  - **Steps**: Enable `focus-follows-mouse` and `cursor { hide-when-typing #true; hide-after-inactive-ms 3000 }`. Move mouse between tiled windows, type in a terminal (cursor hides), move mouse (cursor reappears), then sweep a high-polling-rate mouse (e.g. 1000 Hz) continuously for >3 s, stop moving and wait 3 s idle (cursor hides), and move again.
+  - **Pass Criteria**: Focus tracks pointer entry cleanly; continuous high-rate pointer motion keeps the cursor visible past 3 s with low/steady compositor CPU, and stopping motion auto-hides the cursor deterministically after 3 s with immediate reappear on motion.
 - **`INPUT-06` — Cursor Shape Protocol (`wp_cursor_shape_manager_v1`)**
   - **Steps**: Hover over text, links, resize edges, and draggable areas in `firefox`, `foot`, and `leaf` split dividers.
   - **Pass Criteria**: Cursor theme/size matches `XCURSOR_THEME`/`XCURSOR_SIZE` and switches shapes cleanly via `wp_cursor_shape_manager_v1`.
@@ -114,11 +114,11 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
   - **Pass Criteria**: Z-ordering is `Background < Bottom < Tiled/Floating < Top < Fullscreen < Overlay`; `waybar` reserves its exclusive workarea; `fuzzel` captures keyboard exclusively and restores focus cleanly on close.
 - **`SHELL-04` — Session Lock (`ext_session_lock_manager_v1`) & Crash Safety**
   - **Steps**:
-    1. Run `swaylock`. Verify desktop is hidden, normal keybinds are blocked, and an `allow-when-locked=#true` bind (e.g., volume) still works.
+    1. Take a pre-lock screenshot (`grim /tmp/prelock.png`), then run `swaylock`. Verify desktop is hidden, normal keybinds are blocked, and an `allow-when-locked=#true` bind (e.g., volume) still works.
     2. While locked (via a delayed script or another VT), run a mutating IPC command (`leafctl spawn foot`), a read-only query (`leafctl query focused`), and `grim /tmp/locked.png`.
     3. Unlock with password.
     4. **Crash-safety test**: Run `swaylock & sleep 2 && kill -9 $!` (keep a TTY or delayed unlock ready to re-lock/unlock).
-  - **Pass Criteria**: Mutating IPC is rejected while locked; read-only queries succeed; `grim` capture is suppressed/blanked while locked; `SIGKILL` on `swaylock` leaves an opaque black lock screen (never exposing desktop windows) until a new lock client unlocks.
+  - **Pass Criteria**: Mutating IPC is rejected while locked; read-only queries succeed; `grim` capture is suppressed/blanked while locked (never leaking a cached pre-lock frame); `SIGKILL` on `swaylock` leaves an opaque black lock screen (never exposing desktop windows) until a new lock client unlocks.
 - **`SHELL-05` — Workspace & Foreign Toplevel Protocols**
   - **Steps**: Verify `waybar` (or an `ext_workspace_manager_v1` / `zwlr_foreign_toplevel_manager_v1` taskbar module) reflects workspace switches, window titles, and active/urgent states, and can activate/close a window.
   - **Pass Criteria**: State stays synchronized with `leafctl query workspaces` and `leafctl query windows`; mutating toplevel actions are rejected while locked.

@@ -42,8 +42,8 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
   - **Steps**: Move the Logitech G502 X rapidly across `HDMI-A-1` over idle and busy windows; trigger cursor shape changes (text I-beam, resize arrows, pointer hand, custom app cursor in `firefox`).
   - **Pass Criteria**: Low-latency, tear-free cursor movement on the hardware cursor plane; no clipping, trails, or invisible cursor under fractional scaling or output transforms.
 - **`DRM-05` — Opt-In Hardware Overlay Plane Scanout**
-  - **Steps**: Enable `output "HDMI-A-1" { allow-overlay-scanout #true }` → `leafctl reload`. Fullscreen `mpv` (hardware-decoded video) and `firefox` video. Trigger an overlay (`fuzzel` or `mako` notification) on top of the fullscreen video. Optionally verify `LEAF_NO_OVERLAY_SCANOUT=1` kill-switch behavior on restart.
-  - **Pass Criteria**: Fullscreen video plays cleanly with no color corruption, black frames, or stutter; overlays trigger smooth fallback to GL composition without flicker.
+  - **Steps**: Enable `output "HDMI-A-1" { allow-overlay-scanout #true }` → `leafctl reload`. Play hardware-decoded video in both **windowed** and **fullscreen** `mpv` / `firefox`. Repeatedly trigger and dismiss an overlay (`fuzzel` or `mako` notification) over the video. Optionally verify `LEAF_NO_OVERLAY_SCANOUT=1` kill-switch behavior on restart.
+  - **Pass Criteria**: Windowed and fullscreen video play cleanly with no color corruption, black frames, or stutter; overlays trigger smooth fallback to GL composition without flicker; `$XDG_RUNTIME_DIR/leaf.log` shows no spurious overlay-scanout disable latch caused by primary-plane fallback.
 - **`DRM-06` — Tearing Control Safe Fallback (`wp_tearing_control_manager_v1`)**
   - **Steps**: Set `output "HDMI-A-1" { allow-tearing #true }` → `leafctl reload`. Launch a fullscreen Vulkan/GL client requesting async presentation (`vkcube` or a game).
   - **Pass Criteria**: Protocol negotiates without client crash; compositor safely falls back to VSync/VRR (pending upstream Smithay `PAGE_FLIP_ASYNC` support), with no DRM commit errors in `leaf.log`.
@@ -54,8 +54,8 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
     3. Test `transform "90"` / `"180"` and restore `"normal"`.
   - **Pass Criteria**: Zero 1px gaps/seams between adjacent tiled windows at `1.25`/`1.5`; uniform integer-snapped border widths; pointer coordinates align accurately under rotation; `waybar` workarea recalculates cleanly.
 - **`DRM-08` — DPMS Output Power & Occluded 1 Hz Fallback Timer**
-  - **Steps**: Trigger DPMS off via `wlopm --off HDMI-A-1` (or `swayidle` timeout) while a terminal/video is running; wait 5 seconds, then wake via input or `wlopm --on HDMI-A-1`. Also switch away from a workspace running `mpv` or `firefox` and verify it does not stall/disconnect while occluded.
-  - **Pass Criteria**: Monitor enters standby and wakes cleanly without modeset hang; hidden/DPMS-off clients continue receiving 1 Hz fallback frame/commit callbacks without freezing or protocol timeout.
+  - **Steps**: Trigger DPMS off via `wlopm --off HDMI-A-1` (or `swayidle` timeout) both while a terminal/video is running and on an empty workspace with only `waybar` or `swaylock` active; wait 5 seconds, then wake via input or `wlopm --on HDMI-A-1`. Also switch away from a workspace running `mpv` or `firefox` and verify it does not stall/disconnect while occluded.
+  - **Pass Criteria**: Monitor enters standby and wakes cleanly without modeset hang; hidden/DPMS-off clients (including lock and layer surfaces when zero windows are mapped) continue receiving 1 Hz fallback frame/commit callbacks without freezing or protocol timeout.
 - **`DRM-09` — Gamma LUT Control (`zwlr_gamma_control_manager_v1`)**
   - **Steps**: Run `wlsunset -T 4500 -t 4500` (or `gammastep -O 4500`). Verify warm color shift. Launch a second instance simultaneously (should be rejected as single-controller-per-output). Kill the first instance (`Ctrl+C`).
   - **Pass Criteria**: Smooth color temperature shift on `HDMI-A-1`; second client cleanly denied; killing the controller restores the identity gamma ramp immediately.
