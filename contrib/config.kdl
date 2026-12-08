@@ -162,7 +162,7 @@ mode "layout" {
     Shift+0 { move-to-workspace "10" }
 
     // Launchers & Session
-    Return { spawn "alacritty" }
+    Return { spawn "sh" "-c" "if [ -n \"${TERMINAL:-}\" ] && command -v \"$TERMINAL\" >/dev/null 2>&1; then exec \"$TERMINAL\"; fi; for t in alacritty foot kitty wezterm ghostty gnome-terminal xterm; do if command -v \"$t\" >/dev/null 2>&1; then exec \"$t\"; fi; done" }
     r { spawn "sh" "-c" "tofi-drun --drun-launch=true" }
     Shift+r { spawn "sh" "-c" "tofi-run | xargs -r sh -c 'exec \"$@\"' _" }
     Shift+c { reload-config }

@@ -29,52 +29,53 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 ## Core & Desktop Wayland Protocols
 
 ### Windowing, Buffers & Surfaces
-- `xdg-shell` & `xdg-decoration` (server-side borders + CSD `window_geometry` offsets)
-- `xdg_foreign_v2` & `xdg_dialog_v1`
+- `xdg_wm_base` (`xdg-shell`) & `zxdg_decoration_manager_v1` (server-side borders + CSD `window_geometry` offsets)
+- `zxdg_exporter_v2` / `zxdg_importer_v2` (`xdg_foreign_v2`) & `xdg_wm_dialog_v1`
 - `zwp_linux_dmabuf_v1`
-- `wp_fractional_scale_v1` & `wp_viewporter`
-- `wp_single_pixel_buffer_v1` & `wp_alpha_modifier_v1`
+- `wp_fractional_scale_manager_v1` & `wp_viewporter`
+- `wp_single_pixel_buffer_manager_v1` & `wp_alpha_modifier_v1`
 - `wp_cursor_shape_manager_v1`
 
 ### Desktop Shell, Workspaces & Lock Screen
 - `zwlr_layer_shell_v1` (panels, wallpapers, launchers, overlays)
 - `ext_session_lock_manager_v1` (crash-safe screen lock with black fallback)
 - `ext_workspace_manager_v1` (native Waybar `ext/workspaces`, including `Urgent` state)
-- `zwlr_foreign_toplevel_management_v1` & `ext_foreign_toplevel_list_v1` (taskbars & window switchers)
+- `zwlr_foreign_toplevel_manager_v1` & `ext_foreign_toplevel_list_v1` (taskbars & window switchers)
 - `zxdg_output_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`
 - `zwlr_gamma_control_manager_v1` (night-light tools like `wlsunset` / `gammastep`)
 
 ### Screen Capture & Zero-Copy Sharing
 - `zwlr_screencopy_manager_v1` (`grim`, `xdg-desktop-portal-wlr`)
-- `ext_image_copy_capture_v1`
+- `ext_image_copy_capture_manager_v1`
 - `ext_output_image_capture_source_manager_v1`
 - `ext_foreign_toplevel_image_capture_source_manager_v1`
 - `zwlr_export_dmabuf_manager_v1`
 
 ### Gaming & Frame Pacing
-- `wp_fifo_v1` & `wp_commit_timing_v1`
-- `wp_tearing_control_v1` (opt-in per-output `allow-tearing` & unoccluded fullscreen gating; DRM `PAGE_FLIP_ASYNC` submission pending upstream Smithay support)
+- `wp_presentation` (presentation-time feedback)
+- `wp_fifo_manager_v1` & `wp_commit_timing_manager_v1`
+- `wp_tearing_control_manager_v1` (opt-in per-output `allow-tearing` & unoccluded fullscreen gating; DRM `PAGE_FLIP_ASYNC` submission pending upstream Smithay support)
 - `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1`
-- `zwp_keyboard_shortcuts_inhibit_v1` (VMs, remote desktop, nested compositors)
+- `zwp_keyboard_shortcuts_inhibit_manager_v1` (VMs, remote desktop, nested compositors)
 
 ### Clipboard, Activation, Idle & Security
-- `zwlr_data_control_manager_v1` & `ext_data_control_v1` (`wl-clipboard`, `cliphist`)
-- `zwp_primary_selection_v1` & DnD drag-icon rendering
-- `xdg_activation_v1` (verified focus + unverified urgency hints)
-- `zwp_idle_inhibit_v1` & `ext_idle_notifier_v1`
-- `wp_security_context_v1` (Flatpak sandbox global isolation)
+- `zwlr_data_control_manager_v1` & `ext_data_control_manager_v1` (`wl-clipboard`, `cliphist`)
+- `zwp_primary_selection_device_manager_v1` & DnD drag-icon rendering
+- `xdg_activation_v1` (startup notification, verified focus, and unverified urgency hints)
+- `zwp_idle_inhibit_manager_v1` & `ext_idle_notifier_v1`
+- `wp_security_context_manager_v1` (Flatpak sandbox global isolation)
 
 ---
 
 ## Input & XKB
 
 - **Per-device `libinput` config:** Separate blocks for `touchpad`, `pointer`, `trackpoint`, `tablet`, plus regex-matched `device` overrides (`scroll-factor`, `click-method`, `tap-button-map`, `drag`, `drag-lock`, `dwt`, `disable-while-trackpointing`).
-- **Keyboards & IME:** Multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`), lid-switch bindings, and IME (`zwp_text_input_v3` + `zwp_input_method_v2` with popup placement & lock-screen isolation).
+- **Keyboards & IME:** Multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`), lid-switch bindings, and IME (`zwp_text_input_manager_v3` + `zwp_input_method_manager_v2` with popup placement & lock-screen isolation).
 - **Touch, gestures & tablets:**
   - Touchscreen (`wl_touch`)
   - Touchpad gestures (`zwp_pointer_gestures_v1` + configurable `gestures { swipe ... }`)
-  - Graphics tablets (`zwp_tablet_v2`, `zwp_tablet_tool_v2`)
-- **Virtual input:** `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` (`wayvnc`, `wtype`, `espanso`, `deskflow`) with sandbox isolation & IME grab bypass.
+  - Graphics tablets (`zwp_tablet_manager_v2`: `zwp_tablet_v2`, `zwp_tablet_tool_v2`)
+- **Virtual input:** `zwp_virtual_keyboard_manager_v1` and `zwlr_virtual_pointer_manager_v1` (`wayvnc`, `wtype`, `espanso`, `deskflow`) with sandbox isolation & IME grab bypass.
 
 ---
 
@@ -98,8 +99,8 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 
 ## Planned / Not Yet Implemented
 
-- **HDR / 10-bit+ color management:** `wp_color_management_v1` (Phase 8)
-- **VR DRM leasing:** `wp_drm_lease_v1` (Phase 8)
-- **Wayland accessibility** (Phase 8)
+- **HDR / 10-bit+ color management:** `wp_color_management_v1` (Phase 11)
+- **VR DRM leasing:** `wp_drm_lease_v1` (Phase 11)
+- **Wayland accessibility** (Phase 11)
 - **Tablet pad rings/strips/express-keys:** `zwp_tablet_pad_v2` (deferred pending upstream Smithay support)
 - **DRM async page-flip submission:** `PAGE_FLIP_ASYNC` (pending upstream Smithay support)

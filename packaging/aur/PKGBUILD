@@ -26,7 +26,7 @@ optdepends=(
     'xorg-xwayland: X11 application support via integrated XWayland'
     'xdg-desktop-portal-wlr: screen sharing and screenshots via xdg-desktop-portal'
     'xdg-desktop-portal-gtk: file pickers and settings via xdg-desktop-portal'
-    'alacritty: default terminal in starter config'
+    'alacritty: terminal emulator (probed by starter config alongside foot, kitty, etc.)'
     'waybar: native ext-workspace-v1 status bar'
     'swaylock: ext-session-lock-v1 screen locker'
     'mako: Wayland notification daemon'

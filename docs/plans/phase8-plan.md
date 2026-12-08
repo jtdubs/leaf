@@ -61,7 +61,7 @@ Operational batch plan for **Phase 8** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p8-startup-activation`
 
-- [ ] **Batch 4: Starter Config Terminal Fallback, Packaging/Release Hygiene, Protocol Docs & Phase 8 Closure**
+- [x] **Batch 4: Starter Config Terminal Fallback, Packaging/Release Hygiene, Protocol Docs & Phase 8 Closure**
   - **Scope & Primary Files:**
     - `contrib/config.kdl` & `crates/leaf-config/src/schema.rs` (tests): Update `Return` in `contrib/config.kdl` `mode "layout"` to probe `$TERMINAL` and `alacritty`, `foot`, `kitty`, `wezterm`, `ghostty`, `gnome-terminal`, `xterm` matching `Config::fallback_default()` (`FALLBACK_CONFIG_KDL`). Update `packaging/aur/PKGBUILD` `optdepends` description for `alacritty` if appropriate. Add a unit test in `crates/leaf-config` confirming `contrib/config.kdl` parses cleanly and its `Return` binding matches `Config::fallback_default()`.
     - `.github/workflows/release.yml`, `packaging/aur/PKGBUILD`, `packaging/fedora/leaf.spec`, `flake.nix`: Update `.github/workflows/release.yml` to fetch and hash the actual GitHub tag archive (`curl -fsSL` of `v${TAG_VERSION}.tar.gz`), populate `PKGBUILD`'s `sha256sums` (replacing `'SKIP'`), and attach the populated `PKGBUILD` in `dist/` as a GitHub Release asset. Align `aarch64` build and packaging declarations consistently across `release.yml` (adding an `aarch64` build matrix leg on `ubuntu-24.04-arm` producing `.deb` + `aarch64-unknown-linux-gnu.tar.gz` and aggregating `SHA256SUMS` in the publish job, or consistently aligning supported architectures across all four files), `packaging/aur/PKGBUILD`, `packaging/fedora/leaf.spec`, and `flake.nix`.

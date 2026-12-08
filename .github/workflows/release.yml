@@ -13,9 +13,17 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  release:
-    name: Build & Publish Release
-    runs-on: ubuntu-24.04
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -71,6 +79,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.target }}
 
       - name: Install cargo-deb
         uses: taiki-e/install-action@cargo-deb
@@ -131,13 +141,13 @@ jobs:
           dpkg-deb --control "$DEB_FILE" "$CTRL_DIR"
           grep -Fxq "/etc/leaf/config.kdl" "$CTRL_DIR/conffiles"
 
-      - name: Assemble release artifacts and SHA256SUMS
+      - name: Assemble architecture release artifacts
         run: |
           set -euo pipefail
           mkdir -p dist
           cp target/debian/leaf_*.deb dist/
 
-          STAGE_DIR="dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          STAGE_DIR="dist/leaf-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions" "$STAGE_DIR/man/man1" "$STAGE_DIR/man/man5"
           cp target/release/leaf target/release/leafctl "$STAGE_DIR/bin/"
           cp LICENSE "$STAGE_DIR/"
@@ -145,11 +155,53 @@ jobs:
           cp target/release/completions/* "$STAGE_DIR/completions/"
           cp target/release/man/leaf.1 target/release/man/leafctl.1 "$STAGE_DIR/man/man1/"
           cp docs/man/leaf-config.5 "$STAGE_DIR/man/man5/"
-          tar -C dist -czf "dist/leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
-            "leaf-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          tar -C dist -czf "dist/leaf-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
+            "leaf-${GITHUB_REF_NAME}-${{ matrix.target }}"
           rm -rf "$STAGE_DIR"
 
-          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS)
+      - name: Upload architecture release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-artifacts-*
+          path: dist
+          merge-multiple: true
+
+      - name: Populate PKGBUILD sha256sums from GitHub tag archive
+        run: |
+          set -euo pipefail
+          ARCHIVE_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          TMP_ARCHIVE="$(mktemp)"
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "$ARCHIVE_URL" -o "$TMP_ARCHIVE"
+          ARCHIVE_SHA256="$(sha256sum "$TMP_ARCHIVE" | awk '{ print $1 }')"
+          echo "Tag archive (${GITHUB_REF_NAME}.tar.gz) SHA256: ${ARCHIVE_SHA256}"
+          sed "s/^sha256sums=('SKIP')$/sha256sums=('${ARCHIVE_SHA256}')/" \
+            packaging/aur/PKGBUILD > dist/PKGBUILD
+          if grep -q "sha256sums=('SKIP')" dist/PKGBUILD; then
+            echo "error: failed to replace SKIP in dist/PKGBUILD" >&2
+            exit 1
+          fi
+          grep -Fxq "sha256sums=('${ARCHIVE_SHA256}')" dist/PKGBUILD
+
+      - name: Generate aggregated SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.deb *.tar.gz PKGBUILD > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - name: Extract release notes from CHANGELOG.md

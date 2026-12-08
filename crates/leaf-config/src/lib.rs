@@ -59,6 +59,27 @@ mod tests {
         assert!(cfg.modes.contains_key("layout"));
         assert!(cfg.modes.contains_key("visual"));
         assert!(cfg.modes.contains_key("resize"));
+
+        let fallback = Config::fallback_default();
+        let contrib_return = cfg
+            .modes
+            .get("layout")
+            .and_then(|m| {
+                m.binds
+                    .iter()
+                    .find(|b| b.chord.modifiers.is_empty() && b.chord.key == "Return")
+            })
+            .expect("contrib/config.kdl layout mode must define Return binding");
+        let fallback_return = fallback
+            .modes
+            .get("layout")
+            .and_then(|m| {
+                m.binds
+                    .iter()
+                    .find(|b| b.chord.modifiers.is_empty() && b.chord.key == "Return")
+            })
+            .expect("Config::fallback_default layout mode must define Return binding");
+        assert_eq!(contrib_return.action, fallback_return.action);
     }
 
     #[test]
