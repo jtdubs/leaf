@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use leaf_core::{MonitorId, WindowId};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as AllocBuffer, Format, Fourcc, Modifier};
 use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -23,9 +24,11 @@ use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::{Bind, BufferType, Color32F, ExportMem, Offscreen, buffer_type};
 use smithay::desktop::utils as desktop_utils;
 use smithay::output::Output;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::utils::{
-    Buffer as BufferCoords, IsAlive, Physical, Rectangle, Scale, Size, Transform,
+    Buffer as BufferCoords, IsAlive, Physical, Point, Rectangle, Scale, Size, Transform,
 };
 use smithay::wayland::compositor;
 use smithay::wayland::dmabuf::get_dmabuf;
@@ -77,11 +80,151 @@ pub struct PendingImageCopyFrame {
     pub source: CaptureSourceKind,
 }
 
+/// Persistent per-session damage tracking state for `ext_image_copy_capture_v1`.
+#[derive(Debug, Default)]
+struct SessionCaptureState {
+    tracker: Option<OutputDamageTracker>,
+    phys_size: Size<i32, Physical>,
+    scale_bits: u64,
+    transform: Transform,
+    last_clear_color: Option<Color32F>,
+    has_captured: bool,
+    last_buffer_id: Option<ObjectId>,
+}
+
+impl SessionCaptureState {
+    fn reset(&mut self) {
+        self.tracker = None;
+        self.last_clear_color = None;
+        self.has_captured = false;
+        self.last_buffer_id = None;
+    }
+
+    const fn has_tracker(&self) -> bool {
+        self.tracker.is_some()
+    }
+
+    /// Ensure the session's [`OutputDamageTracker`] matches `(phys_size, scale, transform)` and
+    /// return `(tracker, scene_age)` where `scene_age == 0` on the first frame or after any
+    /// geometry/scale/transform/clear-color change, and `scene_age == 1` otherwise.
+    fn prepare_tracker(
+        &mut self,
+        phys_size: Size<i32, Physical>,
+        scale: f64,
+        transform: Transform,
+        clear_color: Color32F,
+    ) -> (&mut OutputDamageTracker, usize) {
+        let scale_bits = scale.to_bits();
+        let geometry_changed = self.tracker.is_none()
+            || self.phys_size != phys_size
+            || self.scale_bits != scale_bits
+            || self.transform != transform;
+        if geometry_changed {
+            self.tracker = Some(OutputDamageTracker::new(
+                phys_size,
+                Scale::from(scale),
+                transform,
+            ));
+            self.phys_size = phys_size;
+            self.scale_bits = scale_bits;
+            self.transform = transform;
+            self.last_clear_color = None;
+            self.has_captured = false;
+            self.last_buffer_id = None;
+        }
+        let clear_color_changed = self.last_clear_color != Some(clear_color);
+        let scene_age = usize::from(self.has_captured && !clear_color_changed);
+        (
+            self.tracker
+                .as_mut()
+                .expect("session OutputDamageTracker must be initialized"),
+            scene_age,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct TrackedSession {
+    session: Session,
+    capture: SessionCaptureState,
+}
+
+/// Decision for how to service a validated `ext_image_copy_capture_frame_v1` after computing
+/// session scene damage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRenderDecision {
+    /// Scene damage is empty, client buffer damage is empty, and the target `wl_buffer` matches
+    /// the last captured buffer — skip GPU rendering and SHM readback completely.
+    Skip,
+    /// Render into the target framebuffer using `render_age` (`0` for a full repaint into a
+    /// fresh/different/client-damaged buffer or fresh SHM `GlesRenderbuffer`; `2` for
+    /// incremental repaint of a reused DMA-BUF right after `damage_output(1, ...)`).
+    Render { render_age: usize },
+}
+
+/// Decide whether to skip rendering or which `age` to pass to `render_output_with_states`
+/// after `tracker.damage_output(scene_age, &elements)` has already computed session scene damage.
+#[must_use]
+pub const fn decide_capture_render(
+    scene_has_damage: bool,
+    client_has_damage: bool,
+    same_buffer: bool,
+    is_shm: bool,
+    scene_age: usize,
+) -> CaptureRenderDecision {
+    if !scene_has_damage && !client_has_damage && same_buffer {
+        return CaptureRenderDecision::Skip;
+    }
+    // Fresh SHM `GlesRenderbuffer`, different target `wl_buffer`, client-supplied
+    // `frame.damage()`, or first/resized/clear-color-changed frame (`scene_age == 0`) all
+    // require a full `age = 0` repaint so the target buffer contains 100% valid pixels.
+    if is_shm || !same_buffer || client_has_damage || scene_age == 0 {
+        CaptureRenderDecision::Render { render_age: 0 }
+    } else {
+        // `damage_output(1, ...)` already pushed this frame's `new_damage` to `old_damage[0]`,
+        // so `age = 2` replays exactly `old_damage[0]` onto the reused DMA-BUF.
+        CaptureRenderDecision::Render { render_age: 2 }
+    }
+}
+
+/// Convert [`OutputDamageTracker`] physical damage rects (in upright oriented coordinates) into
+/// `BufferCoords` clamped to `phys_size`.
+#[must_use]
+pub fn physical_damage_to_buffer_coords(
+    damage: &[Rectangle<i32, Physical>],
+    phys_size: Size<i32, Physical>,
+    transform: Transform,
+) -> Vec<Rectangle<i32, BufferCoords>> {
+    let buf_bounds = Rectangle::from_size(Size::<i32, BufferCoords>::from((
+        phys_size.w.max(0),
+        phys_size.h.max(0),
+    )));
+    if buf_bounds.is_empty() {
+        return Vec::new();
+    }
+    let output_transform = transform.invert();
+    let oriented_size = output_transform.transform_size(phys_size);
+    let mut out = Vec::with_capacity(damage.len());
+    for &rect in damage {
+        let raw = output_transform.transform_rect_in(rect, &oriented_size);
+        let buf_rect = Rectangle::<i32, BufferCoords>::new(
+            Point::from((raw.loc.x, raw.loc.y)),
+            Size::from((raw.size.w, raw.size.h)),
+        );
+        if let Some(clamped) = buf_rect.intersection(buf_bounds)
+            && !clamped.is_empty()
+        {
+            out.push(clamped);
+        }
+    }
+    out
+}
+
 /// Compositor-side tracking for active `ext_image_copy_capture_v1` sessions, pending frames,
 /// and advertised GPU DMA-BUF capture constraints.
 #[derive(Debug, Default)]
 pub struct ImageCaptureManagerState {
-    sessions: Vec<Session>,
+    sessions: Vec<TrackedSession>,
     pending_frames: Vec<PendingImageCopyFrame>,
     dmabuf_constraints: Option<DmabufConstraints>,
 }
@@ -97,6 +240,16 @@ impl ImageCaptureManagerState {
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Number of active capture sessions that currently hold an initialized
+    /// [`OutputDamageTracker`].
+    #[must_use]
+    pub fn active_tracker_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|entry| entry.capture.has_tracker())
+            .count()
     }
 
     /// Number of currently queued `ext_image_copy_capture_frame_v1` requests.
@@ -136,6 +289,22 @@ impl ImageCaptureManagerState {
         self.pending_frames
             .iter()
             .any(|p| matches!(p.source, CaptureSourceKind::Toplevel(_)))
+    }
+
+    fn reset_all_session_trackers(&mut self) {
+        for entry in &mut self.sessions {
+            entry.capture.reset();
+        }
+    }
+
+    fn capture_state_for_session_mut(
+        &mut self,
+        session: &SessionRef,
+    ) -> Option<&mut SessionCaptureState> {
+        self.sessions
+            .iter_mut()
+            .find(|entry| entry.session == *session)
+            .map(|entry| &mut entry.capture)
     }
 }
 
@@ -258,7 +427,12 @@ impl ImageCopyCaptureHandler for LeafState {
     }
 
     fn new_session(&mut self, session: Session) {
-        self.image_capture_manager_state.sessions.push(session);
+        self.image_capture_manager_state
+            .sessions
+            .push(TrackedSession {
+                session,
+                capture: SessionCaptureState::default(),
+            });
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
@@ -321,16 +495,19 @@ impl ImageCopyCaptureHandler for LeafState {
             .retain(|pending| pending.session != session);
         self.image_capture_manager_state
             .sessions
-            .retain(|owned| *owned != session);
+            .retain(|entry| entry.session != session);
     }
 }
 
 /// Fail all queued `ext_image_copy_capture_frame_v1` requests with `reason` (e.g. when the
-/// session locks or when no renderer is available).
+/// session locks or when no renderer is available) and drop per-session damage tracker state.
 pub fn fail_all_pending_frames(state: &mut LeafState, reason: CaptureFailureReason) {
     for pending in state.image_capture_manager_state.pending_frames.drain(..) {
         pending.frame.fail(reason);
     }
+    state
+        .image_capture_manager_state
+        .reset_all_session_trackers();
 }
 
 /// Stop all active `ext_image_copy_capture_v1` sessions targeting `monitor_id` and fail any
@@ -357,14 +534,12 @@ fn stop_sessions_matching(state: &mut LeafState, target: CaptureSourceKind) {
     state.image_capture_manager_state.pending_frames = remaining_frames;
 
     // Dropping an owned `Session` sends `ext_image_copy_capture_session_v1.stopped` and fails
-    // any active frame on the protocol object.
-    state
-        .image_capture_manager_state
-        .sessions
-        .retain(|session| {
-            let src = session.source();
-            src.user_data().get::<CaptureSourceKind>() != Some(&target)
-        });
+    // any active frame on the protocol object; dropping `TrackedSession` also drops its
+    // persistent `OutputDamageTracker`.
+    state.image_capture_manager_state.sessions.retain(|entry| {
+        let src = entry.session.source();
+        src.user_data().get::<CaptureSourceKind>() != Some(&target)
+    });
     state.image_copy_capture_state.cleanup();
 }
 
@@ -376,12 +551,12 @@ pub fn refresh_output_constraints(state: &mut LeafState, monitor_id: MonitorId) 
     else {
         return;
     };
-    for session in &state.image_capture_manager_state.sessions {
-        let src = session.source();
+    for entry in &state.image_capture_manager_state.sessions {
+        let src = entry.session.source();
         if src.user_data().get::<CaptureSourceKind>()
             == Some(&CaptureSourceKind::Output(monitor_id))
         {
-            session.update_constraints(constraints.clone());
+            entry.session.update_constraints(constraints.clone());
         }
     }
 }
@@ -393,11 +568,11 @@ pub fn refresh_all_session_constraints(state: &mut LeafState) {
         .image_capture_manager_state
         .sessions
         .iter()
-        .filter_map(|session| {
-            let src = session.source();
+        .filter_map(|entry| {
+            let src = entry.session.source();
             let &kind = src.user_data().get::<CaptureSourceKind>()?;
             let constraints = compute_constraints_for_kind(state, kind)?;
-            Some((session.as_ref(), constraints))
+            Some((entry.session.as_ref(), constraints))
         })
         .collect();
     for (session, constraints) in updates {
@@ -446,6 +621,9 @@ pub fn process_pending_image_captures(
     }
 
     if state.is_session_locked() {
+        state
+            .image_capture_manager_state
+            .reset_all_session_trackers();
         for req in matching {
             req.frame.fail(CaptureFailureReason::Unknown);
         }
@@ -504,8 +682,18 @@ fn fulfill_frame(
                 req.frame.fail(CaptureFailureReason::Stopped);
                 return;
             };
-            let elements =
-                render::assemble_toplevel_elements(renderer, state, window_id, scale, phys_size);
+            let elements = if req.session.draw_cursor() {
+                render::assemble_toplevel_elements_with_cursor(
+                    renderer,
+                    state,
+                    window_id,
+                    scale,
+                    phys_size,
+                    cursor_cache,
+                )
+            } else {
+                render::assemble_toplevel_elements(renderer, state, window_id, scale, phys_size)
+            };
             (
                 phys_size,
                 scale,
@@ -517,6 +705,8 @@ fn fulfill_frame(
     };
 
     let buffer = req.frame.buffer();
+    let buffer_id = buffer.id();
+    let client_has_damage = !req.frame.damage().is_empty();
     let buf_size: Size<i32, BufferCoords> = Size::from((phys_size.w, phys_size.h));
     let full_damage = Rectangle::from_size(buf_size);
 
@@ -532,9 +722,15 @@ fn fulfill_frame(
         req.frame.fail(CaptureFailureReason::BufferConstraints);
     };
 
-    match buffer_type(&buffer) {
+    // Validate target buffer constraints BEFORE mutating the session's `OutputDamageTracker`.
+    enum ValidatedTarget {
+        Dma(Dmabuf),
+        Shm,
+    }
+
+    let validated_target = match buffer_type(&buffer) {
         Some(BufferType::Dma) => {
-            let Ok(mut dmabuf) = get_dmabuf(&buffer).cloned() else {
+            let Ok(dmabuf) = get_dmabuf(&buffer).cloned() else {
                 fail_constraints(state, req);
                 return;
             };
@@ -550,29 +746,7 @@ fn fulfill_frame(
                 fail_constraints(state, req);
                 return;
             }
-            let mut fb = match renderer.bind(&mut dmabuf) {
-                Ok(fb) => fb,
-                Err(err) => {
-                    warn!("ext-image-copy-capture dmabuf bind failed: {err}");
-                    req.frame.fail(CaptureFailureReason::Unknown);
-                    return;
-                }
-            };
-            let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), transform);
-            match tracker.render_output(renderer, &mut fb, 0, &elements, clear_color) {
-                Ok(res) => {
-                    drop(fb);
-                    if let Err(err) = res.sync.wait() {
-                        warn!("ext-image-copy-capture dmabuf sync wait interrupted: {err}");
-                    }
-                    req.frame
-                        .success(transform, Some(vec![full_damage]), timestamp);
-                }
-                Err(err) => {
-                    warn!("ext-image-copy-capture dmabuf render_output failed: {err}");
-                    req.frame.fail(CaptureFailureReason::Unknown);
-                }
-            }
+            ValidatedTarget::Dma(dmabuf)
         }
         Some(BufferType::Shm) => {
             let dims_match = shm::with_buffer_contents(&buffer, |_, _, d| {
@@ -583,11 +757,106 @@ fn fulfill_frame(
                 fail_constraints(state, req);
                 return;
             }
+            ValidatedTarget::Shm
+        }
+        _ => {
+            req.frame.fail(CaptureFailureReason::BufferConstraints);
+            return;
+        }
+    };
+
+    let is_shm = matches!(validated_target, ValidatedTarget::Shm);
+    let mut fallback_state = SessionCaptureState::default();
+    let session_state = state
+        .image_capture_manager_state
+        .capture_state_for_session_mut(&req.session)
+        .unwrap_or(&mut fallback_state);
+
+    let same_buffer = session_state.last_buffer_id.as_ref() == Some(&buffer_id);
+    let (tracker, scene_age) =
+        session_state.prepare_tracker(phys_size, scale, transform, clear_color);
+
+    let (scene_damage, element_states) = match tracker.damage_output(scene_age, &elements) {
+        Ok((damage_opt, states)) => {
+            let rects = damage_opt
+                .map(|rects| physical_damage_to_buffer_coords(rects, phys_size, transform))
+                .unwrap_or_default();
+            (rects, states)
+        }
+        Err(err) => {
+            warn!("ext-image-copy-capture damage_output failed: {err}");
+            session_state.reset();
+            req.frame.fail(CaptureFailureReason::Unknown);
+            return;
+        }
+    };
+
+    let decision = decide_capture_render(
+        !scene_damage.is_empty(),
+        client_has_damage,
+        same_buffer,
+        is_shm,
+        scene_age,
+    );
+
+    let render_age = match decision {
+        CaptureRenderDecision::Skip => {
+            session_state.has_captured = true;
+            session_state.last_clear_color = Some(clear_color);
+            session_state.last_buffer_id = Some(buffer_id);
+            req.frame.success(transform, Some(Vec::new()), timestamp);
+            return;
+        }
+        CaptureRenderDecision::Render { render_age } => render_age,
+    };
+
+    match validated_target {
+        ValidatedTarget::Dma(mut dmabuf) => {
+            let mut fb = match renderer.bind(&mut dmabuf) {
+                Ok(fb) => fb,
+                Err(err) => {
+                    warn!("ext-image-copy-capture dmabuf bind failed: {err}");
+                    session_state.reset();
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                    return;
+                }
+            };
+            let tracker = session_state
+                .tracker
+                .as_mut()
+                .expect("session OutputDamageTracker must be initialized");
+            match tracker.render_output_with_states(
+                renderer,
+                &mut fb,
+                render_age,
+                &elements,
+                clear_color,
+                element_states,
+            ) {
+                Ok(res) => {
+                    drop(fb);
+                    if let Err(err) = res.sync.wait() {
+                        warn!("ext-image-copy-capture dmabuf sync wait interrupted: {err}");
+                    }
+                    session_state.has_captured = true;
+                    session_state.last_clear_color = Some(clear_color);
+                    session_state.last_buffer_id = Some(buffer_id);
+                    req.frame.success(transform, Some(scene_damage), timestamp);
+                }
+                Err(err) => {
+                    warn!("ext-image-copy-capture dmabuf render_output failed: {err}");
+                    session_state.reset();
+                    req.frame.fail(CaptureFailureReason::Unknown);
+                }
+            }
+        }
+        ValidatedTarget::Shm => {
             let mut renderbuffer: GlesRenderbuffer =
                 match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
                     Ok(rb) => rb,
                     Err(err) => {
                         warn!("ext-image-copy-capture create_buffer failed: {err}");
+                        session_state.reset();
                         req.frame.fail(CaptureFailureReason::Unknown);
                         return;
                     }
@@ -596,13 +865,25 @@ fn fulfill_frame(
                 Ok(fb) => fb,
                 Err(err) => {
                     warn!("ext-image-copy-capture bind failed: {err}");
+                    session_state.reset();
                     req.frame.fail(CaptureFailureReason::Unknown);
                     return;
                 }
             };
-            let mut tracker = OutputDamageTracker::new(phys_size, Scale::from(scale), transform);
-            if let Err(err) = tracker.render_output(renderer, &mut fb, 0, &elements, clear_color) {
+            let tracker = session_state
+                .tracker
+                .as_mut()
+                .expect("session OutputDamageTracker must be initialized");
+            if let Err(err) = tracker.render_output_with_states(
+                renderer,
+                &mut fb,
+                render_age,
+                &elements,
+                clear_color,
+                element_states,
+            ) {
                 warn!("ext-image-copy-capture render_output failed: {err}");
+                session_state.reset();
                 req.frame.fail(CaptureFailureReason::Unknown);
                 return;
             }
@@ -610,6 +891,7 @@ fn fulfill_frame(
                 Ok(m) => m,
                 Err(err) => {
                     warn!("ext-image-copy-capture copy_framebuffer failed: {err}");
+                    session_state.reset();
                     req.frame.fail(CaptureFailureReason::Unknown);
                     return;
                 }
@@ -618,20 +900,21 @@ fn fulfill_frame(
                 Ok(bytes) => bytes,
                 Err(err) => {
                     warn!("ext-image-copy-capture map_texture failed: {err}");
+                    session_state.reset();
                     req.frame.fail(CaptureFailureReason::Unknown);
                     return;
                 }
             };
             if !screencopy::write_rgba_to_shm_buffer(&buffer, rgba_bytes) {
                 warn!("ext-image-copy-capture failed to write pixels into wl_shm buffer");
+                session_state.reset();
                 req.frame.fail(CaptureFailureReason::BufferConstraints);
                 return;
             }
-            req.frame
-                .success(transform, Some(vec![full_damage]), timestamp);
-        }
-        _ => {
-            req.frame.fail(CaptureFailureReason::BufferConstraints);
+            session_state.has_captured = true;
+            session_state.last_clear_color = Some(clear_color);
+            session_state.last_buffer_id = Some(buffer_id);
+            req.frame.success(transform, Some(scene_damage), timestamp);
         }
     }
 }
@@ -778,5 +1061,116 @@ mod tests {
                 modifier: Modifier::Linear,
             },
         ));
+    }
+
+    #[test]
+    fn physical_damage_to_buffer_coords_clamps_and_transforms() {
+        let phys = Size::from((200, 100));
+
+        // Normal transform: preserves in-bounds rects, clamps partial out-of-bounds, drops outside/empty.
+        let rects = vec![
+            Rectangle::new(Point::from((10, 20)), Size::from((30, 40))),
+            Rectangle::new(Point::from((-5, 90)), Size::from((25, 30))),
+            Rectangle::new(Point::from((250, 0)), Size::from((10, 10))),
+            Rectangle::new(Point::from((50, 50)), Size::from((0, 10))),
+        ];
+        let out = physical_damage_to_buffer_coords(&rects, phys, Transform::Normal);
+        assert_eq!(
+            out,
+            vec![
+                Rectangle::new(Point::from((10, 20)), Size::from((30, 40))),
+                Rectangle::new(Point::from((0, 90)), Size::from((20, 10))),
+            ]
+        );
+
+        // 180-degree rotation maps top-left (10, 20, 30, 40) to bottom-right (160, 40, 30, 40).
+        let rot180 = physical_damage_to_buffer_coords(
+            &[Rectangle::new(Point::from((10, 20)), Size::from((30, 40)))],
+            phys,
+            Transform::_180,
+        );
+        assert_eq!(
+            rot180,
+            vec![Rectangle::new(Point::from((160, 40)), Size::from((30, 40)))]
+        );
+
+        // 90-degree rotation: oriented size is (100, 200); output_transform is _270, mapping
+        // full oriented rect (0, 0, 100, 200) back into raw buffer bounds (0, 0, 200, 100).
+        let rot90_full = physical_damage_to_buffer_coords(
+            &[Rectangle::from_size(Size::from((100, 200)))],
+            phys,
+            Transform::_90,
+        );
+        assert_eq!(
+            rot90_full,
+            vec![Rectangle::from_size(Size::from((200, 100)))]
+        );
+
+        // Non-positive physical size yields empty damage.
+        assert!(
+            physical_damage_to_buffer_coords(
+                &[Rectangle::from_size(Size::from((10, 10)))],
+                Size::from((0, 100)),
+                Transform::Normal,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn decide_capture_render_separates_scene_damage_from_target_buffer_age() {
+        // Static scene, no client damage, same buffer -> Skip for both SHM and DMA-BUF.
+        assert_eq!(
+            decide_capture_render(false, false, true, true, 1),
+            CaptureRenderDecision::Skip
+        );
+        assert_eq!(
+            decide_capture_render(false, false, true, false, 1),
+            CaptureRenderDecision::Skip
+        );
+
+        // Static scene, different target buffer -> full repaint (age = 0) so fresh buffer is valid.
+        assert_eq!(
+            decide_capture_render(false, false, false, true, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+        assert_eq!(
+            decide_capture_render(false, false, false, false, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+
+        // Static scene, same buffer, non-empty client frame.damage() -> full repaint (age = 0).
+        assert_eq!(
+            decide_capture_render(false, true, true, true, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+        assert_eq!(
+            decide_capture_render(false, true, true, false, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+
+        // Scene changed, same SHM buffer -> fresh GlesRenderbuffer requires full repaint (age = 0).
+        assert_eq!(
+            decide_capture_render(true, false, true, true, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+
+        // Scene changed, same DMA-BUF, no client damage, scene_age == 1 -> incremental repaint (age = 2).
+        assert_eq!(
+            decide_capture_render(true, false, true, false, 1),
+            CaptureRenderDecision::Render { render_age: 2 }
+        );
+
+        // First/resized/clear-color-changed frame (scene_age == 0) -> full repaint (age = 0).
+        assert_eq!(
+            decide_capture_render(true, false, true, false, 0),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
+
+        // Scene changed, different DMA-BUF -> full repaint (age = 0).
+        assert_eq!(
+            decide_capture_render(true, false, false, false, 1),
+            CaptureRenderDecision::Render { render_age: 0 }
+        );
     }
 }

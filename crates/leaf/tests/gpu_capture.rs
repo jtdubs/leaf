@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::time::Duration;
 
@@ -1195,4 +1196,559 @@ fn zwlr_export_dmabuf_prepare_guards_session_lock_missing_output_and_cursor_grou
     f_other.destroy();
     f_lock.destroy();
     f_missing.destroy();
+}
+
+#[test]
+fn offscreen_ext_image_copy_capture_cross_frame_damage_skip_partial_and_fresh_shm() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    // Left half (0..100): red [220, 20, 20]; right half (100..200): blue [20, 40, 220].
+    let mut app_left = CaptureTestClient::connect(&mut comp);
+    let (left_surf, _left_xdg, _left_tl, _left_pool, _left_buf) =
+        app_left.map_solid_window(&mut comp, "org.example.Red", "Red", [220, 20, 20, 255]);
+    let mut app_right = CaptureTestClient::connect(&mut comp);
+    let _right =
+        app_right.map_solid_window(&mut comp, "org.example.Blue", "Blue", [20, 40, 220, 255]);
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    let mut capture = CaptureTestClient::connect(&mut comp);
+    let out_src_mgr = capture.data.output_source_manager.clone().unwrap();
+    let wl_out = capture.data.outputs[0].clone();
+    let out_source = out_src_mgr.create_source(&wl_out, &capture.qh, ());
+    let (_sess_idx, session) = capture.create_session(&out_source, CaptureOptions::empty());
+    capture.roundtrip(&mut comp);
+
+    // 1. First frame emits full damage (0, 0, 200, 100) and initializes session damage tracker.
+    let (mut shm_file_a, _pool_a, buf_a) =
+        create_readable_shm_buffer(&capture, 200, 100, wl_shm::Format::Argb8888);
+    let (f1_idx, f1) = capture.create_frame(&session);
+    f1.attach_buffer(&buf_a);
+    f1.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        Some(dp1),
+        false,
+        Duration::from_millis(100),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f1_idx].ready);
+    assert_eq!(capture.data.frames[f1_idx].damage, vec![(0, 0, 200, 100)]);
+    assert_eq!(
+        comp.state()
+            .image_capture_manager_state
+            .active_tracker_count(),
+        1
+    );
+    let img1 = read_shm_bgra_as_rgba(&mut shm_file_a, 200, 100);
+    assert_rgb_near(img1.pixel(50, 50), [220, 20, 20], 2, "frame 1 left red");
+    assert_rgb_near(img1.pixel(150, 50), [20, 40, 220], 2, "frame 1 right blue");
+    f1.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 2. Second static frame reusing the SAME buffer with empty `frame.damage()` skips GPU render
+    //    and SHM copy completely and emits empty damage (`vec![]`).
+    // Write a bright green sentinel pixel at (10, 10) into `shm_file_a` (BGRA: [0, 255, 0, 255]).
+    let sentinel_offset = ((10 * 200 + 10) * 4) as u64;
+    shm_file_a
+        .seek(SeekFrom::Start(sentinel_offset))
+        .expect("seek sentinel");
+    shm_file_a
+        .write_all(&[0, 255, 0, 255])
+        .expect("write sentinel");
+
+    let (f2_idx, f2) = capture.create_frame(&session);
+    f2.attach_buffer(&buf_a);
+    f2.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        Some(dp1),
+        false,
+        Duration::from_millis(116),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f2_idx].ready);
+    assert!(
+        capture.data.frames[f2_idx].damage.is_empty(),
+        "unchanged second frame reusing same buffer must emit empty damage, got {:?}",
+        capture.data.frames[f2_idx].damage
+    );
+    let img2 = read_shm_bgra_as_rgba(&mut shm_file_a, 200, 100);
+    assert_rgb_near(
+        img2.pixel(10, 10),
+        [0, 255, 0],
+        0,
+        "skipped frame must not overwrite reused SHM buffer",
+    );
+    f2.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 3. Static scene reusing buffer A, but client supplies `damage_buffer(0, 0, 20, 20)` ->
+    //    compositor must repaint (`age = 0`) so the sentinel pixel is restored to valid red.
+    let (f3_idx, f3) = capture.create_frame(&session);
+    f3.attach_buffer(&buf_a);
+    f3.damage_buffer(0, 0, 20, 20);
+    f3.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        Some(dp1),
+        false,
+        Duration::from_millis(132),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f3_idx].ready);
+    assert!(capture.data.frames[f3_idx].damage.is_empty());
+    let img3 = read_shm_bgra_as_rgba(&mut shm_file_a, 200, 100);
+    assert_rgb_near(
+        img3.pixel(10, 10),
+        [220, 20, 20],
+        2,
+        "client-damaged buffer must be repainted with valid red pixels",
+    );
+    f3.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 4. Static scene with a FRESH zero-initialized SHM buffer B -> must paint 100% valid pixels
+    //    (zero uninitialized corruption) even though scene damage is empty.
+    let (mut shm_file_b, _pool_b, buf_b) =
+        create_readable_shm_buffer(&capture, 200, 100, wl_shm::Format::Argb8888);
+    let (f4_idx, f4) = capture.create_frame(&session);
+    f4.attach_buffer(&buf_b);
+    f4.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        Some(dp1),
+        false,
+        Duration::from_millis(148),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f4_idx].ready);
+    assert!(capture.data.frames[f4_idx].damage.is_empty());
+    let img4 = read_shm_bgra_as_rgba(&mut shm_file_b, 200, 100);
+    assert_rgb_near(
+        img4.pixel(50, 50),
+        [220, 20, 20],
+        2,
+        "fresh SHM buffer on static frame must contain valid red left half",
+    );
+    assert_rgb_near(
+        img4.pixel(150, 50),
+        [20, 40, 220],
+        2,
+        "fresh SHM buffer on static frame must contain valid blue right half",
+    );
+    f4.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 5. Partial surface commit on left red window (20x20 yellow patch at 10..30, 10..30) ->
+    //    emits scoped sub-rect damage strictly smaller than the full 200x100 output.
+    let left_shm = app_left.data.shm.clone().unwrap();
+    let (_patch_pool, patch_buf) =
+        create_shm_buffer_fn(&left_shm, &app_left.qh, 100, 100, |x, y| {
+            if (10..30).contains(&x) && (10..30).contains(&y) {
+                [240, 220, 20, 255]
+            } else {
+                [220, 20, 20, 255]
+            }
+        });
+    left_surf.attach(Some(&patch_buf), 0, 0);
+    left_surf.damage_buffer(10, 10, 20, 20);
+    left_surf.commit();
+    app_left.roundtrip(&mut comp);
+
+    let (f5_idx, f5) = capture.create_frame(&session);
+    f5.attach_buffer(&buf_b);
+    f5.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        Some(dp1),
+        false,
+        Duration::from_millis(164),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f5_idx].ready);
+    let partial_damage = &capture.data.frames[f5_idx].damage;
+    assert!(
+        !partial_damage.is_empty(),
+        "partial surface commit must emit non-empty damage"
+    );
+    let total_area: i64 = partial_damage
+        .iter()
+        .map(|&(x, y, w, h)| {
+            assert!(
+                x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 200 && y + h <= 100,
+                "damage rect ({x}, {y}, {w}, {h}) must be clamped to buffer bounds"
+            );
+            i64::from(w) * i64::from(h)
+        })
+        .sum();
+    assert!(
+        total_area < 200 * 100,
+        "partial commit damage area ({total_area}) must be strictly smaller than full output (20000), got {partial_damage:?}"
+    );
+    let covers_patch = partial_damage
+        .iter()
+        .any(|&(x, y, w, h)| x <= 10 && y <= 10 && x + w >= 30 && y + h >= 30);
+    assert!(
+        covers_patch,
+        "partial damage {partial_damage:?} must cover committed patch (10, 10, 20, 20)"
+    );
+    let img5 = read_shm_bgra_as_rgba(&mut shm_file_b, 200, 100);
+    assert_rgb_near(
+        img5.pixel(20, 20),
+        [240, 220, 20],
+        2,
+        "patched yellow pixel",
+    );
+    assert_rgb_near(img5.pixel(50, 50), [220, 20, 20], 2, "unpatched red pixel");
+    assert_rgb_near(
+        img5.pixel(150, 50),
+        [20, 40, 220],
+        2,
+        "untouched blue pixel",
+    );
+    f5.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 6. Session lock drops per-session `OutputDamageTracker` state; session destroy cleans up.
+    let mut locker = CaptureTestClient::connect(&mut comp);
+    let lock = locker
+        .data
+        .session_lock_manager
+        .clone()
+        .unwrap()
+        .lock(&locker.qh, ());
+    locker.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state()
+            .image_capture_manager_state
+            .active_tracker_count(),
+        0,
+        "session lock must drop per-session OutputDamageTracker state"
+    );
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+
+    session.destroy();
+    out_source.destroy();
+    capture.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state()
+            .image_capture_manager_state
+            .active_session_count(),
+        0
+    );
+    assert_eq!(
+        comp.state()
+            .image_capture_manager_state
+            .active_tracker_count(),
+        0
+    );
+}
+
+#[test]
+fn offscreen_ext_image_copy_capture_toplevel_draw_cursor_fractional_scale_and_csd() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_gaps = false;
+    cfg.general.smart_borders = false;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    // 300x200 physical at 1.5x fractional scale -> 200x133 logical.
+    let _dp1 = comp.add_output("DP-1", (300, 200), 1.5, (0, 0));
+
+    // Left half (logical x=0..100): red window.
+    let mut app_left = CaptureTestClient::connect(&mut comp);
+    let _left = app_left.map_solid_window(&mut comp, "org.example.Red", "Red", [220, 20, 20, 255]);
+
+    // Right half (logical x=100..200): blue CSD window with a 10px shadow margin around
+    // `window_geometry(10, 10, w, h)` to verify CSD offset + fractional-scale cursor alignment.
+    let mut app_right = CaptureTestClient::connect(&mut comp);
+    let r_comp = app_right.data.compositor.clone().unwrap();
+    let r_wm = app_right.data.wm_base.clone().unwrap();
+    let r_shm = app_right.data.shm.clone().unwrap();
+    let r_surf = r_comp.create_surface(&app_right.qh, ());
+    let r_xdg = r_wm.get_xdg_surface(&r_surf, &app_right.qh, ());
+    let r_tl = r_xdg.get_toplevel(&app_right.qh, ());
+    r_tl.set_app_id("org.example.BlueCsd".to_string());
+    r_tl.set_title("BlueCsd".to_string());
+    r_surf.commit();
+    app_right.roundtrip(&mut comp);
+
+    let cw = app_right.data.configure.width.max(1);
+    let ch = app_right.data.configure.height.max(1);
+    let margin = 10;
+    let (_r_pool, r_buf) = create_shm_buffer_fn(
+        &r_shm,
+        &app_right.qh,
+        cw + margin * 2,
+        ch + margin * 2,
+        |x, y| {
+            if x >= margin && x < cw + margin && y >= margin && y < ch + margin {
+                [20, 40, 220, 255]
+            } else {
+                // Distinct shadow margin color outside window_geometry — must be cropped out.
+                [180, 30, 180, 255]
+            }
+        },
+    );
+    r_xdg.set_window_geometry(margin, margin, cw, ch);
+    r_surf.attach(Some(&r_buf), 0, 0);
+    r_surf.damage_buffer(0, 0, cw + margin * 2, ch + margin * 2);
+    r_surf.commit();
+    app_right.roundtrip(&mut comp);
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    let mut capture = CaptureTestClient::connect(&mut comp);
+    let tl_src_mgr = capture.data.toplevel_source_manager.clone().unwrap();
+    let blue_handle = capture
+        .data
+        .foreign_toplevels
+        .iter()
+        .find(|r| r.app_id == "org.example.BlueCsd" && !r.closed)
+        .and_then(|r| r.handle.clone())
+        .expect("BlueCsd foreign toplevel handle must exist");
+    let tl_source = tl_src_mgr.create_source(&blue_handle, &capture.qh, ());
+
+    let (cur_sess_idx, cur_session) =
+        capture.create_session(&tl_source, CaptureOptions::PaintCursors);
+    let (_nocur_sess_idx, nocur_session) =
+        capture.create_session(&tl_source, CaptureOptions::empty());
+    capture.roundtrip(&mut comp);
+
+    let (tl_w, tl_h) = capture.data.sessions[cur_sess_idx]
+        .buffer_size
+        .expect("toplevel capture session must advertise buffer_size");
+    // Expected physical size = round(cw * 1.5) x round(ch * 1.5).
+    assert_eq!(
+        (tl_w, tl_h),
+        (
+            (f64::from(cw) * 1.5).round() as u32,
+            (f64::from(ch) * 1.5).round() as u32
+        )
+    );
+
+    let has_non_blue_in_box =
+        |img: &common::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32| -> bool {
+            for y in y0..y1.min(img.height) {
+                for x in x0..x1.min(img.width) {
+                    let p = img.pixel(x as i32, y as i32);
+                    if p[0].abs_diff(20) > 10 || p[1].abs_diff(40) > 10 || p[2].abs_diff(220) > 10 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+    // 1. Pointer inside blue window at global (130.0, 50.0) -> local (30.0, 50.0) ->
+    //    physical (45, 75) at 1.5x scale (cursor hotspot at top-left, 24x24 physical pixels).
+    comp.state_mut().pointer.location = Point::from((130.0, 50.0));
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+    comp.state_mut().cursor_auto_hidden = false;
+
+    let (mut cur_file, _cur_pool, cur_buf) =
+        create_readable_shm_buffer(&capture, tl_w as i32, tl_h as i32, wl_shm::Format::Argb8888);
+    let (f1_idx, f1) = capture.create_frame(&cur_session);
+    f1.attach_buffer(&cur_buf);
+    f1.capture();
+
+    let (mut nocur_file, _nocur_pool, nocur_buf) =
+        create_readable_shm_buffer(&capture, tl_w as i32, tl_h as i32, wl_shm::Format::Argb8888);
+    let (f_nocur_idx, f_nocur) = capture.create_frame(&nocur_session);
+    f_nocur.attach_buffer(&nocur_buf);
+    f_nocur.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        None,
+        true,
+        Duration::from_millis(200),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f1_idx].ready);
+    assert!(capture.data.frames[f_nocur_idx].ready);
+
+    let cur_img1 = read_shm_bgra_as_rgba(&mut cur_file, tl_w, tl_h);
+    assert!(
+        has_non_blue_in_box(&cur_img1, 44, 74, 70, 100),
+        "Toplevel capture with PaintCursors must composite cursor at physical (45, 75)"
+    );
+    // Corner pixel must be solid blue (CSD shadow margin cropped out, no cursor bleed).
+    assert_rgb_near(
+        cur_img1.pixel(5, 5),
+        [20, 40, 220],
+        2,
+        "CSD corner must be blue",
+    );
+
+    let nocur_img = read_shm_bgra_as_rgba(&mut nocur_file, tl_w, tl_h);
+    assert!(
+        !has_non_blue_in_box(&nocur_img, 2, 2, tl_w - 2, tl_h - 2),
+        "Toplevel capture without PaintCursors must omit cursor pixels"
+    );
+    f1.destroy();
+    f_nocur.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 2. Move pointer inside blue window to global (160.0, 80.0) -> local (60.0, 80.0) ->
+    //    physical (90, 120): must emit scoped damage and relocate cursor pixels.
+    comp.state_mut().pointer.location = Point::from((160.0, 80.0));
+    let (f2_idx, f2) = capture.create_frame(&cur_session);
+    f2.attach_buffer(&cur_buf);
+    f2.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        None,
+        true,
+        Duration::from_millis(216),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f2_idx].ready);
+    assert!(
+        !capture.data.frames[f2_idx].damage.is_empty(),
+        "cursor move inside toplevel must emit non-empty damage"
+    );
+    let cur_img2 = read_shm_bgra_as_rgba(&mut cur_file, tl_w, tl_h);
+    assert!(
+        !has_non_blue_in_box(&cur_img2, 44, 74, 70, 100),
+        "previous cursor position (45, 75) must be restored to solid blue"
+    );
+    assert!(
+        has_non_blue_in_box(&cur_img2, 89, 119, 115, 145),
+        "new cursor position (90, 120) must contain cursor pixels"
+    );
+    f2.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 3. Move pointer outside blue window (onto left red window at global (40.0, 50.0)) ->
+    //    cursor must be omitted from blue toplevel capture.
+    comp.state_mut().pointer.location = Point::from((40.0, 50.0));
+    let (f3_idx, f3) = capture.create_frame(&cur_session);
+    f3.attach_buffer(&cur_buf);
+    f3.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        None,
+        true,
+        Duration::from_millis(232),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f3_idx].ready);
+    let cur_img3 = read_shm_bgra_as_rgba(&mut cur_file, tl_w, tl_h);
+    assert!(
+        !has_non_blue_in_box(&cur_img3, 2, 2, tl_w - 2, tl_h - 2),
+        "pointer outside toplevel bounds must not draw cursor"
+    );
+    f3.destroy();
+    capture.roundtrip(&mut comp);
+
+    // 4. Move pointer back inside blue window, but hide cursor via `CursorImageStatus::Hidden`
+    //    and then via `cursor_auto_hidden = true` -> cursor must be omitted in both cases.
+    comp.state_mut().pointer.location = Point::from((130.0, 50.0));
+    comp.state_mut().cursor_status = CursorImageStatus::Hidden;
+    let (f4_idx, f4) = capture.create_frame(&cur_session);
+    f4.attach_buffer(&cur_buf);
+    f4.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        None,
+        true,
+        Duration::from_millis(248),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f4_idx].ready);
+    let cur_img4 = read_shm_bgra_as_rgba(&mut cur_file, tl_w, tl_h);
+    assert!(
+        !has_non_blue_in_box(&cur_img4, 2, 2, tl_w - 2, tl_h - 2),
+        "CursorImageStatus::Hidden must omit cursor in toplevel capture"
+    );
+    f4.destroy();
+    capture.roundtrip(&mut comp);
+
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+    comp.state_mut().cursor_auto_hidden = true;
+    let (f5_idx, f5) = capture.create_frame(&cur_session);
+    f5.attach_buffer(&cur_buf);
+    f5.capture();
+    capture.roundtrip(&mut comp);
+
+    image_capture::process_pending_image_captures(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        None,
+        true,
+        Duration::from_millis(264),
+    );
+    capture.roundtrip(&mut comp);
+
+    assert!(capture.data.frames[f5_idx].ready);
+    let cur_img5 = read_shm_bgra_as_rgba(&mut cur_file, tl_w, tl_h);
+    assert!(
+        !has_non_blue_in_box(&cur_img5, 2, 2, tl_w - 2, tl_h - 2),
+        "cursor_auto_hidden must omit cursor in toplevel capture"
+    );
+    f5.destroy();
+
+    cur_session.destroy();
+    nocur_session.destroy();
+    tl_source.destroy();
 }

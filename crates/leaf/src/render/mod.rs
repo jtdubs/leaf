@@ -158,6 +158,36 @@ where
 
 /// Assemble render elements for a single mapped toplevel window (its root surface tree and
 /// subsurfaces) positioned at `(0, 0)` in its own window-geometry coordinate space and cropped
+/// to `phys_size`, prepending cursor elements (`Kind::Cursor`, topmost at index 0) when the
+/// pointer lies over the window's visible content rect on its host monitor.
+pub fn assemble_toplevel_elements_with_cursor<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    scale: f64,
+    phys_size: Size<i32, Physical>,
+    cursor_cache: &mut CursorThemeCache,
+) -> Vec<LeafRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let mut elements = Vec::with_capacity(8);
+    cursor::push_toplevel_cursor_elements(
+        renderer,
+        state,
+        window_id,
+        scale,
+        phys_size,
+        cursor_cache,
+        &mut elements,
+    );
+    push_toplevel_surface_elements(renderer, state, window_id, scale, phys_size, &mut elements);
+    elements
+}
+
+/// Assemble render elements for a single mapped toplevel window (its root surface tree and
+/// subsurfaces) positioned at `(0, 0)` in its own window-geometry coordinate space and cropped
 /// to `phys_size`.
 pub fn assemble_toplevel_elements<R>(
     renderer: &mut R,
@@ -170,14 +200,30 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
+    let mut elements = Vec::with_capacity(8);
+    push_toplevel_surface_elements(renderer, state, window_id, scale, phys_size, &mut elements);
+    elements
+}
+
+fn push_toplevel_surface_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    scale: f64,
+    phys_size: Size<i32, Physical>,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + 'static,
+{
     let Some(window) = state.mapped_windows.get(&window_id) else {
-        return Vec::new();
+        return;
     };
     let Some(surface) = window.wl_surface() else {
-        return Vec::new();
+        return;
     };
     if phys_size.w <= 0 || phys_size.h <= 0 {
-        return Vec::new();
+        return;
     }
 
     let geo_loc = if window.is_x11() {
@@ -197,14 +243,12 @@ where
         Kind::Unspecified,
     );
 
-    let mut out = Vec::with_capacity(surface_elements.len());
     for elem in surface_elements {
         if let Some(cropped) = CropRenderElement::from_element(elem, Scale::from(scale), clip_rect)
         {
             out.push(LeafRenderElement::CroppedSurface(cropped));
         }
     }
-    out
 }
 
 /// Compute the centered, aspect-ratio-preserving destination rectangle inside `mirror_phys`

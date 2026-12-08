@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use leaf_config::CursorConfig;
-use leaf_core::{MonitorId, Rect};
+use leaf_core::{LeafContent, MonitorId, Rect, WindowId};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{
@@ -16,6 +16,7 @@ use smithay::backend::renderer::element::memory::{
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -793,6 +794,133 @@ pub fn push_cursor_elements<R>(
             );
             for elem in elements {
                 out.push(LeafRenderElement::Surface(elem));
+            }
+        }
+    }
+}
+
+/// Resolve the visible global logical content rect of `window_id` on its currently viewed
+/// host monitor, or `None` when the window is unmapped, on an unviewed workspace, or hidden
+/// behind monocle/fullscreen.
+#[must_use]
+pub fn visible_window_content_rect(state: &LeafState, window_id: WindowId) -> Option<Rect> {
+    let win = state.core.windows.get(window_id)?;
+    let ws_id = win.workspace?;
+    let mid = state.core.monitor_for_workspace(ws_id)?;
+    let layout = state.cached_layout(mid)?;
+
+    if let Some((fs_wid, fs_rect)) = layout.fullscreen {
+        if window_id == fs_wid {
+            return Some(fs_rect);
+        }
+        return layout
+            .floating
+            .iter()
+            .find(|f| f.window_id == window_id && f.above_fullscreen)
+            .map(|f| f.content_rect);
+    }
+    if let Some(monocle) = layout.monocle_window {
+        if window_id == monocle.window_id {
+            return Some(monocle.content_rect);
+        }
+        return layout
+            .floating
+            .iter()
+            .find(|f| f.window_id == window_id)
+            .map(|f| f.content_rect);
+    }
+    if let Some(fl) = layout.floating.iter().find(|f| f.window_id == window_id) {
+        return Some(fl.content_rect);
+    }
+    layout
+        .leaves
+        .iter()
+        .find(|leaf| leaf.content == LeafContent::Window(window_id))
+        .map(|leaf| leaf.content_rect)
+}
+
+/// Push front-most (`Kind::Cursor`) render elements for a single captured toplevel `window_id`
+/// in toplevel-local physical coordinates (origin `(0, 0)` at the window's visible content origin,
+/// cropped to `phys_size`).
+///
+/// Pushes nothing when the session is locked, when `window_id` is not visible on any viewed
+/// monitor, when `state.pointer.location` lies outside the window's visible content rect, or
+/// when `state.effective_cursor_status()` is [`CursorImageStatus::Hidden`].
+pub fn push_toplevel_cursor_elements<R>(
+    renderer: &mut R,
+    state: &LeafState,
+    window_id: WindowId,
+    scale: f64,
+    phys_size: Size<i32, Physical>,
+    cursor_cache: &mut CursorThemeCache,
+    out: &mut Vec<LeafRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    if state.is_session_locked() || phys_size.w <= 0 || phys_size.h <= 0 {
+        return;
+    }
+
+    let Some(content_rect) = visible_window_content_rect(state, window_id) else {
+        return;
+    };
+
+    let pointer_loc = state.pointer.location;
+    if !pointer_in_monitor(content_rect, pointer_loc) {
+        return;
+    }
+
+    let scale = sanitize_scale(scale);
+    let content_origin = (content_rect.x, content_rect.y);
+    let clip_rect = Rectangle::from_size(phys_size);
+
+    match state.effective_cursor_status() {
+        CursorImageStatus::Hidden => {}
+        CursorImageStatus::Named(icon) => push_named_cursor(
+            renderer,
+            cursor_cache,
+            icon,
+            pointer_loc,
+            content_origin,
+            scale,
+            out,
+        ),
+        CursorImageStatus::Surface(surface) => {
+            if !surface.alive() || !state.is_cursor_surface_allowed(&surface) {
+                push_named_cursor(
+                    renderer,
+                    cursor_cache,
+                    CursorIcon::Default,
+                    pointer_loc,
+                    content_origin,
+                    scale,
+                    out,
+                );
+                return;
+            }
+            let hotspot = surface_cursor_hotspot(&surface);
+            let rel_x = pointer_loc.x - f64::from(content_origin.0) - f64::from(hotspot.x);
+            let rel_y = pointer_loc.y - f64::from(content_origin.1) - f64::from(hotspot.y);
+            let phys_loc = Point::<i32, Physical>::from((
+                (rel_x * scale).round() as i32,
+                (rel_y * scale).round() as i32,
+            ));
+
+            let elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                renderer,
+                &surface,
+                phys_loc,
+                Scale::from(scale),
+                1.0,
+                Kind::Cursor,
+            );
+            for elem in elements {
+                if let Some(cropped) =
+                    CropRenderElement::from_element(elem, Scale::from(scale), clip_rect)
+                {
+                    out.push(LeafRenderElement::CroppedSurface(cropped));
+                }
             }
         }
     }

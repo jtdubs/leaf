@@ -39,7 +39,7 @@ Operational batch plan for **Phase 10** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p10-protocols`
 
-- [ ] **Batch 2: `ext_image_copy_capture_v1` Cross-Frame Damage Tracking & Toplevel Cursor Compositing**
+- [x] **Batch 2: `ext_image_copy_capture_v1` Cross-Frame Damage Tracking & Toplevel Cursor Compositing**
   - **Scope & Primary Files:**
     - `crates/leaf/src/handlers/image_capture.rs`, `crates/leaf/src/render/mod.rs`, `crates/leaf/src/render/cursor.rs`:
       - Replace the ephemeral per-frame `OutputDamageTracker::new(...)` and hardcoded `vec![full_damage]` in `crates/leaf/src/handlers/image_capture.rs` with persistent per-session capture state (`SessionCaptureState`) stored alongside each active `Session` in `ImageCaptureManagerState` (keyed by session `ObjectId` or paired in `sessions`, pruned whenever a session stops or is destroyed).
