@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay
 
@@ -83,5 +83,8 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Tue Dec 08 2026 jtdubs <jtdubs@gmail.com> - 0.2.0-1
+- Release 0.2.0: Phases 8-10 protocol/DRM/WM parity, IPC version & keybinds queries, XWayland fixes, and post-audit hardening.
+
 * Mon Dec 07 2026 jtdubs <jtdubs@gmail.com> - 0.1.0-1
 - Initial Fedora Copr RPM packaging for leaf and leafctl with session files, completions, and man pages.

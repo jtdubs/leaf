@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+- **Wayland Protocol Parity**:
+  - `xdg_activation_v1` startup notification with workspace-scoped token validation, urgency/focus handoff, and pre-commit queuing.
+  - `xdg_toplevel_drag_v1` window-detach dragging (e.g. Chrome/Firefox tab tearing), `wp_pointer_warp_v1`, and `wp_content_type_v1`.
+  - `xdg_toplevel` `Suspended` state reporting for off-workspace/occluded windows.
+  - Cross-frame damage tracking and toplevel cursor compositing for `ext_image_copy_capture_v1`.
+- **DRM, Display & GPU Hardening**:
+  - DRM EDID metadata parsing (`make`, `model`, `serial`) and `adaptive_sync` (VRR) control via `wlr-output-management`.
+  - Opt-in per-output DRM hardware overlay plane scanout (`allow-overlay-scanout #true`) and GPU `ContextLost` recovery.
+  - Scoped override-redirect damage tracking for XWayland popups and tooltips.
+- **Window Management & Ergonomics**:
+  - `focus-urgent` and `move-workspace-to-output` actions, floating min/max size constraints, and expanded declarative window rules.
+  - Cursor auto-hide (`hide-when-typing`, `hide-after-inactive-ms`), empty-monitor focus-follows-mouse, and optional pointer warping on focus changes.
+  - Touchscreen output mapping, per-device `map-to-output`, and `scroll-button-lock` input configuration.
+  - XWayland EWMH parity: startup ID (`_NET_STARTUP_ID`), `_NET_WM_STATE_DEMANDS_ATTENTION`, `_NET_WM_STATE_ABOVE`, and floating window reorder.
+- **Config, Session & CLI (`leaf-config`, `leaf-ipc`, `leafctl`)**:
+  - Declarative `environment` block, `spawn-on-reload`, optional `xwayland { enabled #false }`, and keybind `repeat` / `inhibited` flags.
+  - `leafctl spawn`, `leafctl version` (`--json`), `leafctl query keybinds` (with optional `--mode` filter), and explicit `changed` field in IPC action responses.
+  - Graceful `SIGTERM`/`SIGINT` signal shutdown handling.
+- **Documentation**:
+  - Published mdBook user documentation site (`book/`) with interactive guides, updated `leaf-config(5)` man page, and layered hardware test plans (`docs/testing/`).
+
+### Changed
+- Bumped Minimum Supported Rust Version (MSRV) to `1.100`.
+- Returned to upstream `Smithay/smithay` pin.
+
+### Fixed
+- **XWayland**: Re-asserted `NormalState` on `WM_STATE` transitions to keep X11 windows responsive after workspace/minimization transitions.
+- **Session Lifecycle**: Stopped `graphical-session.target` and `leaf-session.target` before dropping the Wayland display on compositor exit.
+- **Power Management**: Fixed DPMS idle-inhibit interaction so active inhibitors prevent display power-off.
+- **Audit Remediation**: Resolved post-audit bugs across focus/input state, capture routing, and renderer caching/hygiene.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
