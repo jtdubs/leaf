@@ -171,6 +171,7 @@ pub struct SpanTable {
     pub border_width: Option<LocatedSpan>,
     pub cursor_theme: Option<LocatedSpan>,
     pub cursor_size: Option<LocatedSpan>,
+    pub cursor_hide_after_inactive_ms: Option<LocatedSpan>,
     pub repeat_delay: Option<LocatedSpan>,
     pub repeat_rate: Option<LocatedSpan>,
     pub accel_speed: Option<LocatedSpan>,
@@ -336,6 +337,16 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             "expected value between 8 and 128",
             spans.cursor_size.unwrap_or(fallback_span),
             None,
+        ));
+    }
+    if let Some(ms) = config.cursor.hide_after_inactive_ms
+        && ms == 0
+    {
+        issues.push(ValidationIssue::new(
+            "cursor hide-after-inactive-ms must be greater than 0 when set",
+            "expected positive milliseconds",
+            spans.cursor_hide_after_inactive_ms.unwrap_or(fallback_span),
+            Some("set 0 in KDL (or None) to disable inactivity auto-hide".to_string()),
         ));
     }
 

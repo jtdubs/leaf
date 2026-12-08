@@ -4582,6 +4582,7 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     updated.cursor = CursorConfig {
         theme: Some("Adwaita".to_string()),
         size: Some(32),
+        ..CursorConfig::default()
     };
     config_reload::apply_config(comp.state_mut(), updated).expect("apply_config updated");
     assert!(comp.state().cursor_config_dirty);

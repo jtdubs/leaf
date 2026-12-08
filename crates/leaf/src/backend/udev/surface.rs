@@ -603,7 +603,8 @@ impl DrmOutputSurface {
             }
         }
 
-        self.hw_cursor.sync_cursor_status(&state.cursor_status);
+        let effective_cursor = state.effective_cursor_status();
+        self.hw_cursor.sync_cursor_status(&effective_cursor);
         let use_hw_cursor = self.hw_cursor.is_enabled();
 
         let elements = render::assemble_output_elements_with_cursor(

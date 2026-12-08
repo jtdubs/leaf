@@ -39,7 +39,7 @@ Operational batch plan for **Phase 9** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p9-wm-rules`
 
-- [ ] **Batch 2: Cursor Auto-Hide, Empty-Monitor `focus-follows-mouse` & Optional Pointer Warping**
+- [x] **Batch 2: Cursor Auto-Hide, Empty-Monitor `focus-follows-mouse` & Optional Pointer Warping**
   - **Scope & Primary Files:**
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`:
       - Extend `CursorConfig` with `hide_when_typing: bool` (default `false`) and `hide_after_inactive_ms: Option<u64>` (default `None`; validated `> 0` if set, or `0` disables inactivity auto-hide).

@@ -20,7 +20,7 @@ pub use schema::{
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
     OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
     SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
-    WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax,
+    WarpCursorMode, WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,

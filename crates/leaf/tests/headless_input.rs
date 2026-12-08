@@ -29,10 +29,12 @@ use leaf::input::touch::{
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf::ipc;
-use leaf_config::{Config, KeyChord, Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection};
+use leaf_config::{
+    Config, KeyChord, Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection, WarpCursorMode,
+};
 use leaf_core::{
-    CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, NodeKind, Rect, WindowId,
-    compute_layout,
+    CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, MonitorTarget, NodeKind, Rect,
+    WindowId, compute_layout,
 };
 use leaf_ipc::{IpcEvent, Query, Request, ResponseData, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{
@@ -153,6 +155,7 @@ struct InputClientData {
     toplevel_close_count: usize,
     received_keys: Vec<(u32, wl_keyboard::KeyState)>,
     received_modifier_groups: Vec<u32>,
+    pointer_enter_serial: Option<u32>,
     pointer_enter_coords: Vec<(f64, f64)>,
     pointer_motion_coords: Vec<(f64, f64)>,
     pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
@@ -319,10 +322,12 @@ impl Dispatch<WlPointer, ()> for InputClientData {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface_x,
                 surface_y,
                 ..
             } => {
+                state.pointer_enter_serial = Some(serial);
                 state.pointer_enter_coords.push((surface_x, surface_y));
             }
             wl_pointer::Event::Motion {
@@ -4646,4 +4651,563 @@ fn non_grab_button_release_during_active_grab_forwards_to_client() {
         ts(45),
     );
     assert!(comp.state().pointer.grab.is_none());
+}
+
+#[test]
+fn cursor_hide_when_typing_unhides_on_pointer_and_preserves_client_hidden() {
+    let mut cfg = Config::default();
+    cfg.cursor.hide_when_typing = true;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+
+    // Hover window so client receives wl_pointer.enter and we have a serial for set_cursor.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter");
+
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(!matches!(
+        comp.state().effective_cursor_status(),
+        CursorImageStatus::Hidden
+    ));
+
+    // 1. Pure modifier key press must NOT hide the cursor.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Pressed,
+        ts(20),
+    );
+    assert!(
+        !comp.state().cursor_auto_hidden,
+        "pure modifier key must not trigger hide-when-typing"
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTSHIFT),
+        KeyState::Released,
+        ts(25),
+    );
+
+    // 2. Non-modifier key press hides the cursor without clobbering `cursor_status`.
+    comp.state_mut().redraw_requested.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Pressed,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Released,
+        ts(35),
+    );
+    assert!(comp.state().cursor_auto_hidden);
+    assert!(matches!(
+        comp.state().effective_cursor_status(),
+        CursorImageStatus::Hidden
+    ));
+    assert!(
+        !matches!(comp.state().cursor_status, CursorImageStatus::Hidden),
+        "auto-hide must not clobber underlying cursor_status"
+    );
+    assert!(
+        comp.state().redraw_requested.contains(&mid),
+        "cursor hide transition must request cursor redraw"
+    );
+
+    // 3. Pointer motion unhides cleanly.
+    comp.state_mut().redraw_requested.clear();
+    handle_pointer_motion_at(comp.state_mut(), Point::from((410.0, 300.0)), ts(40));
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(!matches!(
+        comp.state().effective_cursor_status(),
+        CursorImageStatus::Hidden
+    ));
+    assert!(comp.state().redraw_requested.contains(&mid));
+
+    // 4. Typing hides again; pointer button unhides.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Pressed,
+        ts(50),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Released,
+        ts(55),
+    );
+    assert!(comp.state().cursor_auto_hidden);
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(60));
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(65));
+    assert!(
+        !comp.state().cursor_auto_hidden,
+        "pointer button must unhide cursor"
+    );
+
+    // 5. Typing hides again; pointer scroll axis unhides.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Pressed,
+        ts(70),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Released,
+        ts(75),
+    );
+    assert!(comp.state().cursor_auto_hidden);
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        Some(10.0),
+        None,
+        Some(120.0),
+        1.0,
+        ts(80),
+    );
+    assert!(
+        !comp.state().cursor_auto_hidden,
+        "pointer axis must unhide cursor"
+    );
+
+    // 6. Client explicitly requests `CursorImageStatus::Hidden`; typing + pointer unhide
+    //    must preserve the client's hidden cursor instead of restoring a default cursor.
+    client
+        .data
+        .pointer
+        .as_ref()
+        .expect("wl_pointer")
+        .set_cursor(enter_serial, None, 0, 0);
+    client.roundtrip(&mut comp);
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Hidden
+    ));
+
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Pressed,
+        ts(90),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_A),
+        KeyState::Released,
+        ts(95),
+    );
+    assert!(comp.state().cursor_auto_hidden);
+
+    handle_pointer_motion_at(comp.state_mut(), Point::from((420.0, 300.0)), ts(100));
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(
+        matches!(comp.state().cursor_status, CursorImageStatus::Hidden),
+        "client-requested Hidden cursor must survive auto-hide/unhide cycle"
+    );
+    assert!(
+        matches!(
+            comp.state().effective_cursor_status(),
+            CursorImageStatus::Hidden
+        ),
+        "effective cursor status must remain Hidden when client requested Hidden"
+    );
+}
+
+#[test]
+fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
+    let mut cfg = Config::default();
+    cfg.cursor.hide_after_inactive_ms = Some(60);
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    // Armed at startup; not hidden yet.
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(comp.state().cursor_inactivity_timer.is_some());
+
+    // Pointer activity before expiry resets the timer and keeps cursor visible.
+    std::thread::sleep(Duration::from_millis(20));
+    comp.dispatch();
+    handle_pointer_motion_at(comp.state_mut(), Point::from((200.0, 200.0)), ts(20));
+    assert!(!comp.state().cursor_auto_hidden);
+
+    // Wait for inactivity timer to fire on calloop.
+    comp.state_mut().redraw_requested.clear();
+    let hidden = poll_until(Duration::from_millis(400), Duration::from_millis(5), || {
+        comp.dispatch();
+        comp.state().cursor_auto_hidden
+    });
+    assert!(
+        hidden,
+        "cursor must auto-hide after hide_after_inactive_ms elapses"
+    );
+    assert!(matches!(
+        comp.state().effective_cursor_status(),
+        CursorImageStatus::Hidden
+    ));
+    assert!(comp.state().redraw_requested.contains(&mid));
+
+    // Pointer motion unhides and re-arms the inactivity timer.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((210.0, 200.0)), ts(100));
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(comp.state().cursor_inactivity_timer.is_some());
+
+    // Wait for timer to hide again, then reload config disabling inactivity auto-hide.
+    let hidden_again = poll_until(Duration::from_millis(400), Duration::from_millis(5), || {
+        comp.dispatch();
+        comp.state().cursor_auto_hidden
+    });
+    assert!(hidden_again);
+
+    let mut disabled_cfg = comp.state().config.clone();
+    disabled_cfg.cursor.hide_after_inactive_ms = None;
+    config_reload::apply_config(comp.state_mut(), disabled_cfg)
+        .expect("config reload disabling cursor auto-hide must succeed");
+    assert!(
+        !comp.state().cursor_auto_hidden,
+        "disabling auto-hide on config reload must immediately unhide cursor"
+    );
+    assert!(
+        comp.state().cursor_inactivity_timer.is_none(),
+        "disabling hide_after_inactive_ms must cancel active timer"
+    );
+}
+
+#[test]
+fn focus_follows_mouse_focuses_empty_monitor_debounced() {
+    let mut cfg = Config::default();
+    cfg.general.focus_follows_mouse = true;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (800, 600), 1.0, (800, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    let win1 = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("win1 focused on DP-1");
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+
+    // Hover win1 on DP-1 first.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+    assert_eq!(comp.state().pointer.last_hovered_monitor, Some(dp1));
+
+    // Move pointer onto empty second monitor DP-2 -> focuses DP-2.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((1200.0, 300.0)), ts(20));
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp2),
+        "focus-follows-mouse must focus empty monitor DP-2"
+    );
+    assert_eq!(comp.state().core.derived_focused_window(), None);
+    assert_eq!(comp.state().pointer.last_hovered_monitor, Some(dp2));
+
+    // Switch focus back to DP-1 via keyboard/IPC while pointer remains on DP-2.
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        }),
+    )
+    .expect("focus DP-1");
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+
+    // Small motion within DP-2 must be debounced (last_hovered_monitor == Some(dp2))
+    // so it does NOT steal focus back to DP-2.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((1210.0, 300.0)), ts(30));
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp1),
+        "motion within already-hovered empty monitor must be debounced"
+    );
+
+    // Move back to DP-1 onto win1, then back onto DP-2 -> focuses DP-2 again.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(40));
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+
+    handle_pointer_motion_at(comp.state_mut(), Point::from((1200.0, 300.0)), ts(50));
+    assert_eq!(comp.state().core.focused_monitor, Some(dp2));
+}
+
+#[test]
+fn warp_cursor_on_keyboard_ipc_focus_and_suppressions() {
+    let mut cfg = Config::default();
+    cfg.general.focus_follows_mouse = true;
+    cfg.general.warp_cursor = WarpCursorMode::Monitor;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (800, 600), 1.0, (800, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (win1_surface, _xs1, _xt1, _p1, _b1) = client.spawn_mapped_window(&mut comp, None);
+    let win1 = comp.state().core.derived_focused_window().expect("win1");
+    let _win2_handle = client.spawn_mapped_window(&mut comp, None);
+    let win2 = comp.state().core.derived_focused_window().expect("win2");
+    assert_ne!(win1, win2);
+
+    let layout = compute_layout(&comp.state().core, dp1).expect("dp1 layout");
+    let rect_for = |wid: WindowId| -> Rect {
+        layout
+            .leaves
+            .iter()
+            .find(|l| matches!(l.content, LeafContent::Window(w) if w == wid))
+            .expect("window leaf")
+            .content_rect
+    };
+    let r1 = rect_for(win1);
+    let r2 = rect_for(win2);
+
+    // Place pointer at an off-center spot inside win2 on DP-1.
+    let initial_pos = Point::from((f64::from(r2.x) + 25.0, f64::from(r2.y) + 25.0));
+    handle_pointer_motion_at(comp.state_mut(), initial_pos, ts(10));
+    client.roundtrip(&mut comp);
+
+    // 1. `warp-cursor "monitor"`: switching window on the SAME monitor must NOT warp.
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::Focus {
+            direction: FocusDirection::West,
+        }),
+    )
+    .expect("focus west to win1");
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+    assert_eq!(
+        comp.state().pointer.location,
+        initial_pos,
+        "warp-cursor=monitor must not warp on same-monitor window focus switch"
+    );
+
+    // 2. `warp-cursor "monitor"`: switching to empty monitor DP-2 warps to DP-2 workarea center.
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".to_string()),
+        }),
+    )
+    .expect("focus DP-2");
+    assert_eq!(comp.state().core.focused_monitor, Some(dp2));
+    assert_eq!(
+        comp.state().pointer.location,
+        Point::from((1200.0, 300.0)),
+        "warp-cursor=monitor must warp to empty monitor workarea center"
+    );
+    assert_eq!(comp.state().pointer.last_hovered_monitor, Some(dp2));
+
+    // 3. `warp-cursor "window"`: switching back to DP-1 warps to win1 center, and switching
+    //    between win1 and win2 warps to win2 center without focus-follows-mouse bounce.
+    comp.state_mut().config.general.warp_cursor = WarpCursorMode::Window;
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        }),
+    )
+    .expect("focus DP-1");
+    let expected_r1_center = Point::from((
+        f64::from(r1.x) + f64::from(r1.width) / 2.0,
+        f64::from(r1.y) + f64::from(r1.height) / 2.0,
+    ));
+    assert_eq!(comp.state().pointer.location, expected_r1_center);
+    assert_eq!(comp.state().pointer.last_hovered_window, Some(win1));
+
+    client.data.pointer_enter_coords.clear();
+    client.data.pointer_motion_coords.clear();
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::Focus {
+            direction: FocusDirection::East,
+        }),
+    )
+    .expect("focus east to win2");
+    client.roundtrip(&mut comp);
+    let expected_r2_center = Point::from((
+        f64::from(r2.x) + f64::from(r2.width) / 2.0,
+        f64::from(r2.y) + f64::from(r2.height) / 2.0,
+    ));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win2));
+    assert_eq!(comp.state().pointer.location, expected_r2_center);
+    assert_eq!(comp.state().pointer.last_hovered_window, Some(win2));
+    assert!(
+        !client.data.pointer_enter_coords.is_empty()
+            || !client.data.pointer_motion_coords.is_empty(),
+        "pointer warp must deliver updated wl_pointer.enter/motion"
+    );
+
+    // 4. Non-warping on pointer, touch, and tablet focus events.
+    let off_center_w1 = Point::from((f64::from(r1.x) + 15.0, f64::from(r1.y) + 15.0));
+    handle_pointer_motion_at(comp.state_mut(), off_center_w1, ts(20));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+    assert_eq!(
+        comp.state().pointer.location,
+        off_center_w1,
+        "pointer focus-follows-mouse must never warp cursor to window center"
+    );
+
+    let touch_pos_w2 = Point::from((f64::from(r2.x) + 30.0, f64::from(r2.y) + 30.0));
+    handle_touch_down_raw(
+        comp.state_mut(),
+        TouchSlot::from(Some(1)),
+        touch_pos_w2,
+        ts(30),
+    );
+    handle_touch_frame(comp.state_mut());
+    handle_touch_up_raw(comp.state_mut(), TouchSlot::from(Some(1)), ts(35));
+    handle_touch_frame(comp.state_mut());
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win2));
+    assert_eq!(
+        comp.state().pointer.location,
+        off_center_w1,
+        "touch focus must never warp the pointer cursor"
+    );
+
+    let tablet_desc = sample_tablet_descriptor();
+    let tool_desc = TabletToolDescriptor {
+        tool_type: TabletToolType::Pen,
+        hardware_serial: 0x42,
+        hardware_id_wacom: 0,
+        capabilities: TabletToolCapabilities::empty(),
+    };
+    let tablet_pos_w1 = Point::from((f64::from(r1.x) + 40.0, f64::from(r1.y) + 40.0));
+    handle_tablet_tool_proximity_raw(
+        comp.state_mut(),
+        &tablet_desc,
+        &tool_desc,
+        ProximityState::In,
+        tablet_pos_w1,
+        None,
+        ts(40),
+    );
+    handle_tablet_tool_tip_raw(
+        comp.state_mut(),
+        &tool_desc,
+        TabletToolTipState::Down,
+        tablet_pos_w1,
+        None,
+        ts(45),
+    );
+    handle_tablet_tool_tip_raw(
+        comp.state_mut(),
+        &tool_desc,
+        TabletToolTipState::Up,
+        tablet_pos_w1,
+        None,
+        ts(50),
+    );
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+    assert_eq!(
+        comp.state().pointer.location,
+        tablet_pos_w1,
+        "tablet stylus focus must stay at stylus position and never warp to window center"
+    );
+
+    // 5. Suppression during active pointer constraint (`zwp_locked_pointer_v1`).
+    let constraints = client
+        .data
+        .pointer_constraints
+        .clone()
+        .expect("zwp_pointer_constraints_v1");
+    let ptr = client.data.pointer.clone().expect("wl_pointer");
+    let locked = constraints.lock_pointer(
+        &win1_surface,
+        &ptr,
+        None,
+        Lifetime::Persistent,
+        &client.qh,
+        (),
+    );
+    client.roundtrip(&mut comp);
+    assert!(
+        leaf::handlers::pointer_constraints::has_active_constraint(comp.state()),
+        "pointer lock must be active on win1"
+    );
+    let pos_before_locked_focus = comp.state().pointer.location;
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::Focus {
+            direction: FocusDirection::East,
+        }),
+    )
+    .expect("focus east while pointer locked");
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win2));
+    assert_eq!(
+        comp.state().pointer.location,
+        pos_before_locked_focus,
+        "pointer warp must be suppressed when a pointer constraint is active"
+    );
+    locked.destroy();
+    client.roundtrip(&mut comp);
+
+    // 6. Suppression during active compositor pointer grab.
+    handle_pointer_motion_at(comp.state_mut(), off_center_w1, ts(60));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(65),
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(70));
+    assert!(comp.state().pointer.grab.is_some());
+    let pos_during_grab = comp.state().pointer.location;
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".to_string()),
+        }),
+    )
+    .expect("focus DP-2 during grab");
+    assert_eq!(
+        comp.state().pointer.location,
+        pos_during_grab,
+        "pointer warp must be suppressed during an active pointer grab"
+    );
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(75));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(80),
+    );
+    assert!(comp.state().pointer.grab.is_none());
+
+    // 7. Suppression during session lock.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    let pos_while_locked = comp.state().pointer.location;
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        }),
+    )
+    .expect("focus DP-1 while locked");
+    assert_eq!(
+        comp.state().pointer.location,
+        pos_while_locked,
+        "pointer warp must be suppressed while session-locked"
+    );
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
 }

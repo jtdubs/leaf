@@ -17,10 +17,12 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
-use calloop::LoopHandle;
 use calloop::ping::{self, Ping};
 use calloop::signals::{Signal, Signals};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{LoopHandle, RegistrationToken};
 use leaf_config::{Config, Modifier};
 use leaf_core::{
     CoreAction, CoreEvent, LayoutMode, MonitorId, Rect, State, WindowId, WorkspaceId,
@@ -510,6 +512,10 @@ pub struct LeafState {
     pub last_ext_workspace_focus: Option<WorkspaceId>,
     pub cursor_status: CursorImageStatus,
     pub client_cursor_status: CursorImageStatus,
+    /// Compositor-level cursor auto-hide state (independent of client-requested `cursor_status`).
+    pub cursor_auto_hidden: bool,
+    /// Active `calloop` inactivity timer token for `cursor.hide_after_inactive_ms`.
+    pub cursor_inactivity_timer: Option<RegistrationToken>,
     pub dnd_icon: Option<DndIcon>,
     pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
@@ -710,7 +716,7 @@ impl LeafState {
             }
         }
 
-        Ok(Self {
+        let mut state = Self {
             core,
             config,
             display_handle,
@@ -823,6 +829,8 @@ impl LeafState {
             last_ext_workspace_focus: None,
             cursor_status: CursorImageStatus::default_named(),
             client_cursor_status: CursorImageStatus::default_named(),
+            cursor_auto_hidden: false,
+            cursor_inactivity_timer: None,
             dnd_icon: None,
             solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
@@ -842,7 +850,9 @@ impl LeafState {
             udev_backend_active: false,
             pending_children: Vec::new(),
             running: true,
-        })
+        };
+        state.arm_cursor_inactivity_timer();
+        Ok(state)
     }
 
     /// Record an input event serial delivered to `client` for validating subsequent
@@ -982,6 +992,7 @@ impl LeafState {
             pointer.frame(self);
         }
         self.pointer.last_hovered_window = None;
+        self.pointer.last_hovered_monitor = None;
         self.pointer.last_absolute_location = None;
     }
 
@@ -1222,6 +1233,92 @@ impl LeafState {
     pub fn request_layer_redraw_by_id(&mut self, surface_id: &ObjectId) {
         if let Some(meta) = self.layer_surface_to_monitor.get(surface_id).copied() {
             self.request_layer_redraw(meta.monitor_id, meta.layer);
+        }
+    }
+
+    /// Return the effective cursor image status, overriding to [`CursorImageStatus::Hidden`]
+    /// while compositor-level cursor auto-hide is active without mutating
+    /// [`Self::cursor_status`] or [`Self::client_cursor_status`].
+    #[must_use]
+    pub fn effective_cursor_status(&self) -> CursorImageStatus {
+        if self.cursor_auto_hidden {
+            CursorImageStatus::Hidden
+        } else {
+            self.cursor_status.clone()
+        }
+    }
+
+    /// Update compositor-level cursor auto-hide state and request a cursor redraw on transitions.
+    pub fn set_cursor_auto_hidden(&mut self, hidden: bool) {
+        if hidden {
+            self.cancel_cursor_inactivity_timer();
+        }
+        if self.cursor_auto_hidden != hidden {
+            self.cursor_auto_hidden = hidden;
+            self.request_cursor_redraw();
+        }
+    }
+
+    /// Cancel any armed `cursor.hide_after_inactive_ms` `calloop` timer.
+    pub fn cancel_cursor_inactivity_timer(&mut self) {
+        if let Some(token) = self.cursor_inactivity_timer.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    /// Arm (or re-arm) the `cursor.hide_after_inactive_ms` `calloop` timer if configured.
+    pub fn arm_cursor_inactivity_timer(&mut self) {
+        self.cancel_cursor_inactivity_timer();
+        let Some(ms) = self.config.cursor.hide_after_inactive_ms else {
+            return;
+        };
+        if ms == 0 {
+            return;
+        }
+        let timer = Timer::from_duration(Duration::from_millis(ms));
+        match self.loop_handle.insert_source(timer, |_, _, state| {
+            state.cursor_inactivity_timer = None;
+            if state.config.cursor.hide_after_inactive_ms.is_some() && !state.is_session_locked() {
+                state.set_cursor_auto_hidden(true);
+            }
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => {
+                self.cursor_inactivity_timer = Some(token);
+            }
+            Err(err) => {
+                warn!("failed to arm cursor inactivity timer: {err}");
+            }
+        }
+    }
+
+    /// Record pointer motion, button, or scroll activity: unhide any auto-hidden cursor
+    /// (preserving client-requested `CursorImageStatus::Hidden`) and re-arm the inactivity timer.
+    pub fn on_pointer_activity(&mut self) {
+        self.set_cursor_auto_hidden(false);
+        self.arm_cursor_inactivity_timer();
+    }
+
+    /// Reconcile cursor auto-hide state and inactivity timer after atomic config reload.
+    pub fn reconcile_cursor_auto_hide(
+        &mut self,
+        old_hide_when_typing: bool,
+        old_inactive_ms: Option<u64>,
+    ) {
+        let new_hide_when_typing = self.config.cursor.hide_when_typing;
+        let new_inactive_ms = self.config.cursor.hide_after_inactive_ms;
+        if old_hide_when_typing == new_hide_when_typing && old_inactive_ms == new_inactive_ms {
+            return;
+        }
+        self.cancel_cursor_inactivity_timer();
+        if (!new_hide_when_typing && old_hide_when_typing)
+            || (new_inactive_ms.is_none() && old_inactive_ms.is_some())
+            || (!new_hide_when_typing && new_inactive_ms.is_none())
+        {
+            self.set_cursor_auto_hidden(false);
+        }
+        if !self.cursor_auto_hidden && new_inactive_ms.is_some() {
+            self.arm_cursor_inactivity_timer();
         }
     }
 

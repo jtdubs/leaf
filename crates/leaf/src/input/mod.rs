@@ -11,22 +11,35 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use leaf_core::{CoreAction, MonitorId};
+use leaf_config::WarpCursorMode;
+use leaf_core::{CoreAction, LeafContent, MonitorId, Rect, WindowId};
 use leaf_ipc::ShellAction;
 use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, SwitchToggleEvent};
+use smithay::utils::{Logical, Point};
 use tracing::{info, warn};
 
 use crate::config_reload;
-use crate::handlers::desktop_protocols;
+use crate::handlers::{desktop_protocols, pointer_constraints};
 use crate::render::cursor;
 use crate::state::LeafState;
 
 /// Dispatch a unified [`ShellAction`] against live [`LeafState`].
 pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Result<(), String> {
     match action {
-        ShellAction::Core(core_action) => state
-            .apply_core_action(core_action)
-            .map_err(|err| err.to_string()),
+        ShellAction::Core(core_action) => {
+            let prev_focus = (
+                state.core.focused_monitor,
+                state.core.derived_focused_window(),
+            );
+            let prev_constrained = pointer_constraints::has_active_constraint(state);
+            let res = state
+                .apply_core_action(core_action)
+                .map_err(|err| err.to_string());
+            if res.is_ok() && !prev_constrained {
+                maybe_warp_cursor_after_focus_change(state, prev_focus);
+            }
+            res
+        }
         ShellAction::Spawn { argv } => spawn_command(state, &argv),
         ShellAction::EnterMode { name } => {
             if name != keybinds::DEFAULT_MODE && !state.config.modes.contains_key(&name) {
@@ -115,6 +128,95 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
         ShellAction::SwitchXkbLayout { target } => keybinds::switch_xkb_layout(state, target),
         ShellAction::ReloadConfig => config_reload::reload_config(state),
     }
+}
+
+/// Warp the pointer after a keyboard/IPC `CoreAction` focus transition according to
+/// `general.warp_cursor` (`Monitor` or `Window`), suppressing warping during session lock,
+/// active compositor or Wayland seat pointer grabs, or active pointer constraints.
+fn maybe_warp_cursor_after_focus_change(
+    state: &mut LeafState,
+    prev_focus: (Option<MonitorId>, Option<WindowId>),
+) {
+    let mode = state.config.general.warp_cursor;
+    if mode == WarpCursorMode::None {
+        return;
+    }
+    if state.is_session_locked()
+        || state.pointer.grab.is_some()
+        || state
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.is_grabbed())
+        || pointer_constraints::has_active_constraint(state)
+    {
+        return;
+    }
+
+    let (prev_monitor, prev_window) = prev_focus;
+    let new_monitor = state.core.focused_monitor;
+    let new_window = state.core.derived_focused_window();
+
+    let should_warp = match mode {
+        WarpCursorMode::None => false,
+        WarpCursorMode::Monitor => new_monitor != prev_monitor,
+        WarpCursorMode::Window => new_monitor != prev_monitor || new_window != prev_window,
+    };
+    if !should_warp {
+        return;
+    }
+    let Some(target_monitor) = new_monitor else {
+        return;
+    };
+    let Some(target_rect) = warp_target_rect(state, target_monitor, new_window) else {
+        return;
+    };
+
+    let center = Point::<f64, Logical>::from((
+        f64::from(target_rect.x) + f64::from(target_rect.width) / 2.0,
+        f64::from(target_rect.y) + f64::from(target_rect.height) / 2.0,
+    ));
+    pointer::warp_pointer_to(state, center);
+}
+
+/// Resolve the target rectangle for cursor warping: the focused window's `content_rect` on
+/// `monitor_id` if present, otherwise `monitor_id`'s workarea (falling back to full geometry).
+fn warp_target_rect(
+    state: &LeafState,
+    monitor_id: MonitorId,
+    focused_window: Option<WindowId>,
+) -> Option<Rect> {
+    if let Some(wid) = focused_window
+        && let Some(layout) = state.cached_layout(monitor_id)
+    {
+        if let Some((fs_wid, fs_rect)) = layout.fullscreen
+            && fs_wid == wid
+        {
+            return Some(fs_rect);
+        }
+        if let Some(monocle) = layout.monocle_window
+            && monocle.window_id == wid
+        {
+            return Some(monocle.content_rect);
+        }
+        if let Some(floating) = layout.floating.iter().find(|f| f.window_id == wid) {
+            return Some(floating.content_rect);
+        }
+        if let Some(leaf) = layout
+            .leaves
+            .iter()
+            .find(|l| matches!(l.content, LeafContent::Window(w) if w == wid))
+        {
+            return Some(leaf.content_rect);
+        }
+    }
+
+    let monitor = state.core.monitors.get(monitor_id)?;
+    let rect = if monitor.workarea.width > 0 && monitor.workarea.height > 0 {
+        monitor.workarea
+    } else {
+        monitor.geometry
+    };
+    Some(rect)
 }
 
 fn handle_output_mirror(

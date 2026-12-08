@@ -88,6 +88,7 @@ impl SessionLockHandler for LeafState {
         };
         confirmation.lock();
 
+        self.set_cursor_auto_hidden(false);
         self.reevaluate_focus();
         self.reconcile_suspended_states();
         for &mid in self.outputs.keys() {

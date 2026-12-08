@@ -104,6 +104,21 @@ impl PointerConstraintsHandler for LeafState {
     }
 }
 
+/// Returns `true` if the currently pointer-focused surface has an active
+/// `zwp_pointer_constraints_v1` lock or confinement.
+#[must_use]
+pub fn has_active_constraint(state: &LeafState) -> bool {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return false;
+    };
+    let Some(surface) = pointer.current_focus().and_then(|f| f.wl_surface()) else {
+        return false;
+    };
+    with_pointer_constraint(&surface, &pointer, |constraint| {
+        constraint.is_some_and(|c| c.is_active())
+    })
+}
+
 /// Inspect the currently pointer-focused surface and return its active constraint if still valid.
 ///
 /// For `zwp_confined_pointer_v1`, `candidate_location` (global logical coordinates) is clamped

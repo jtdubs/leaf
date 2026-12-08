@@ -170,11 +170,8 @@ pub fn run_winit(
             state.cursor_config_dirty = false;
             cursor_cache = CursorThemeCache::from_config(&state.config.cursor);
         }
-        sync_winit_cursor(
-            backend.window(),
-            &state.cursor_status,
-            &mut last_winit_cursor,
-        );
+        let effective_cursor = state.effective_cursor_status();
+        sync_winit_cursor(backend.window(), &effective_cursor, &mut last_winit_cursor);
 
         // Validate any queued `zwp_linux_dmabuf_v1` buffer imports against EGL/GlesRenderer.
         if !state.pending_dmabuf_imports.is_empty() {

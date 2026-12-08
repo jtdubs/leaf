@@ -739,6 +739,10 @@ pub fn push_cursor_elements<R>(
         return;
     };
 
+    if state.cursor_auto_hidden {
+        return;
+    }
+
     let pointer_loc = state.pointer.location;
     if !pointer_in_monitor(monitor.geometry, pointer_loc) {
         return;
@@ -1038,6 +1042,7 @@ Inherits=ShouldBeIgnored
         let cfg = CursorConfig {
             theme: Some("child-theme".to_string()),
             size: Some(24),
+            ..CursorConfig::default()
         };
         let mut cache = CursorThemeCache::from_config_with_search_paths(&cfg, vec![root.clone()]);
         assert_eq!(cache.theme_name(), Some("child-theme"));
@@ -1066,6 +1071,7 @@ Inherits=ShouldBeIgnored
         let cfg = CursorConfig {
             theme: Some("Adwaita".to_string()),
             size: Some(24),
+            ..CursorConfig::default()
         };
         let mut cache = CursorThemeCache::from_config(&cfg);
         assert_eq!(cache.theme_name(), Some("Adwaita"));

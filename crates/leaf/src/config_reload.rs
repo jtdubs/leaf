@@ -188,7 +188,10 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     let repeat_changed =
         old_kb.repeat_rate != new_kb.repeat_rate || old_kb.repeat_delay != new_kb.repeat_delay;
     let numlock_changed = old_kb.numlock != new_kb.numlock;
-    let cursor_changed = state.config.cursor != new_config.cursor;
+    let cursor_theme_changed = state.config.cursor.theme != new_config.cursor.theme
+        || state.config.cursor.size != new_config.cursor.size;
+    let old_hide_when_typing = state.config.cursor.hide_when_typing;
+    let old_inactive_ms = state.config.cursor.hide_after_inactive_ms;
 
     if (xkb_changed || repeat_changed || numlock_changed)
         && let Some(keyboard) = state.seat.get_keyboard()
@@ -255,10 +258,11 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     state.output_config_dirty = true;
     state.pointer.device_scroll_factors.clear();
     state.input_config_dirty = true;
-    if cursor_changed {
+    if cursor_theme_changed {
         state.cursor_config_dirty = true;
         export_cursor_activation_environment(state);
     }
+    state.reconcile_cursor_auto_hide(old_hide_when_typing, old_inactive_ms);
 
     // 5. Reset active keybinding mode to `"default"` and clear suppressed keys/gestures.
     state.keybinds.clear_suppressed();

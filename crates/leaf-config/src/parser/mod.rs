@@ -719,6 +719,23 @@ pub(super) fn entry_as_bool(entry: &KdlEntry, ctx: &mut ParseCtx) -> Option<bool
     }
 }
 
+pub(super) fn expect_single_i64(node: &KdlNode, ctx: &mut ParseCtx) -> Option<(i64, SourceSpan)> {
+    let pos = positional_entries(node, ctx);
+    if pos.len() != 1 {
+        ctx.error(
+            format!(
+                "`{}` expects a single integer argument",
+                node.name().value()
+            ),
+            "expected 1 integer argument",
+            node.span(),
+        );
+        return None;
+    }
+    let v = entry_as_i64(pos[0], ctx)?;
+    Some((v, pos[0].span()))
+}
+
 pub(super) fn entry_as_i32(entry: &KdlEntry, ctx: &mut ParseCtx) -> Option<i32> {
     match entry.value().as_integer() {
         Some(v) => match i32::try_from(v) {
@@ -726,6 +743,26 @@ pub(super) fn entry_as_i32(entry: &KdlEntry, ctx: &mut ParseCtx) -> Option<i32> 
             Err(_) => {
                 ctx.error(
                     format!("integer {v} out of 32-bit range"),
+                    "out of range",
+                    entry.span(),
+                );
+                None
+            }
+        },
+        None => {
+            ctx.error("expected integer value", "expected integer", entry.span());
+            None
+        }
+    }
+}
+
+pub(super) fn entry_as_i64(entry: &KdlEntry, ctx: &mut ParseCtx) -> Option<i64> {
+    match entry.value().as_integer() {
+        Some(v) => match i64::try_from(v) {
+            Ok(n) => Some(n),
+            Err(_) => {
+                ctx.error(
+                    format!("integer {v} out of 64-bit range"),
                     "out of range",
                     entry.span(),
                 );

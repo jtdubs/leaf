@@ -196,10 +196,38 @@ pub struct ModeConfig {
     pub binds: Vec<Keybind>,
 }
 
+/// Automatic cursor warping behavior on keyboard/IPC focus switches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WarpCursorMode {
+    /// Never warp the cursor automatically (default).
+    #[default]
+    None,
+    /// Warp the cursor when keyboard/IPC focus switches to a different monitor.
+    Monitor,
+    /// Warp the cursor when keyboard/IPC focus switches to a different window or monitor.
+    Window,
+}
+
+impl WarpCursorMode {
+    /// Parse a KDL `warp-cursor` mode string (`"none"`, `"monitor"`, `"window"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "monitor" => Some(Self::Monitor),
+            "window" => Some(Self::Window),
+            _ => None,
+        }
+    }
+}
+
 /// General compositor behavior settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralConfig {
     pub focus_follows_mouse: bool,
+    /// Automatic cursor warping behavior on keyboard/IPC focus switches.
+    pub warp_cursor: WarpCursorMode,
     pub floating_modifier: Modifier,
     /// Optional modifier that activates [`quasi_mode`](Self::quasi_mode) while held (`None` disables quasi-mode).
     pub quasi_modifier: Option<Modifier>,
@@ -218,6 +246,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             focus_follows_mouse: false,
+            warp_cursor: WarpCursorMode::None,
             floating_modifier: Modifier::Super,
             quasi_modifier: None,
             quasi_mode: "layout".to_string(),
@@ -781,11 +810,15 @@ impl VrrMode {
     }
 }
 
-/// Declarative cursor theme and logical base size configuration.
+/// Declarative cursor theme, size, and auto-hide configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorConfig {
     pub theme: Option<String>,
     pub size: Option<u32>,
+    /// Hide the cursor when a non-modifier key is pressed (unhides on pointer activity).
+    pub hide_when_typing: bool,
+    /// Hide the cursor after this many milliseconds of pointer inactivity (`None` disables).
+    pub hide_after_inactive_ms: Option<u64>,
 }
 
 /// Declarative per-output configuration.

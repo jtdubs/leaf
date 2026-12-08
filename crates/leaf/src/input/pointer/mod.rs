@@ -74,6 +74,8 @@ pub struct PointerState {
     pub grab: Option<ActivePointerGrab>,
     /// Last hovered window (used to debounce `focus_follows_mouse`).
     pub last_hovered_window: Option<WindowId>,
+    /// Last hovered monitor (used to debounce empty-monitor `focus_follows_mouse`).
+    pub last_hovered_monitor: Option<MonitorId>,
     /// Whether the compositor is currently overriding the cursor shape (e.g. divider hover/grab).
     pub compositor_cursor_override: bool,
     /// Last monitor that rendered the cursor (cleared on cross-monitor transitions so no ghost
@@ -200,6 +202,7 @@ fn handle_pointer_motion_inner(
 ) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
+    state.on_pointer_activity();
 
     if state.is_session_locked() {
         state.pointer.location = location;
@@ -316,20 +319,34 @@ fn handle_pointer_motion_inner(
     if !seat_pointer_grabbed {
         update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
 
-        if state.config.general.focus_follows_mouse
-            && let Some(ref hit) = hit
-            && let Some(wid) = hit.window_id
-            && state.pointer.last_hovered_window != Some(wid)
-        {
-            state.pointer.last_hovered_window = Some(wid);
-            if state.core.derived_focused_window() != Some(wid) {
-                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-            } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
-                state.focus_arbiter.on_demand_layer_surface = None;
-                state.reevaluate_focus();
+        let hovered_window = hit.as_ref().and_then(|h| h.window_id);
+        let prev_hovered_window = state.pointer.last_hovered_window;
+        let prev_hovered_monitor = state.pointer.last_hovered_monitor;
+        state.pointer.last_hovered_window = hovered_window;
+        state.pointer.last_hovered_monitor = current_monitor;
+
+        if state.config.general.focus_follows_mouse {
+            if let Some(wid) = hovered_window {
+                if prev_hovered_window != Some(wid) {
+                    if state.core.derived_focused_window() != Some(wid) {
+                        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+                    } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
+                        state.focus_arbiter.on_demand_layer_surface = None;
+                        state.reevaluate_focus();
+                    }
+                }
+            } else if let Some(mid) = current_monitor
+                && prev_hovered_monitor != Some(mid)
+                && state.core.focused_monitor != Some(mid)
+                && let Some(mon_name) = state.core.monitors.get(mid).map(|m| m.output_name.clone())
+            {
+                if state.focus_arbiter.on_demand_layer_surface.is_some() {
+                    state.focus_arbiter.on_demand_layer_surface = None;
+                }
+                let _ = state.apply_core_action(CoreAction::FocusMonitor {
+                    target: MonitorTarget::Name(mon_name),
+                });
             }
-        } else if let Some(ref hit) = hit {
-            state.pointer.last_hovered_window = hit.window_id;
         }
     } else if state.pointer.compositor_cursor_override {
         clear_compositor_cursor(state);
@@ -363,6 +380,50 @@ fn handle_pointer_motion_inner(
     pointer_constraints::sync_pointer_constraint(state);
 }
 
+/// Warp the compositor pointer to `target` (clamped to outputs) without triggering
+/// `focus-follows-mouse` loopback or un-hiding a typing-hidden cursor.
+///
+/// Updates `last_hovered_window` and `last_hovered_monitor`, requests a cursor redraw,
+/// delivers updated `wl_pointer.motion` to the surface under the warped coordinate, and
+/// synchronizes pointer constraints.
+pub fn warp_pointer_to(state: &mut LeafState, target: Point<f64, Logical>) {
+    let location = clamp_pointer_to_outputs(state, target);
+    state.pointer.location = location;
+    state.pointer.last_absolute_location = Some(location);
+
+    let current_monitor = monitor_at(state, location);
+    let (hit, layout) = match current_monitor
+        .and_then(|mid| hit_test_and_layout_on_monitor(state, mid, location))
+    {
+        Some((hit, layout)) => (Some(hit), layout),
+        None => (None, None),
+    };
+
+    // Update hover debounce state so `focus-follows-mouse` never bounces focus back.
+    state.pointer.last_hovered_window = hit.as_ref().and_then(|h| h.window_id);
+    state.pointer.last_hovered_monitor = current_monitor;
+
+    update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
+    state.request_cursor_redraw_on(current_monitor);
+
+    if let Some(pointer) = state.seat.get_pointer() {
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = hit.and_then(|h| h.surface);
+        pointer.motion(
+            state,
+            under,
+            &MotionEvent {
+                location,
+                serial,
+                time: InputTime::from_millis(0),
+            },
+        );
+        pointer.frame(state);
+    }
+
+    pointer_constraints::sync_pointer_constraint(state);
+}
+
 /// Handle a pointer button event from a backend.
 pub fn handle_pointer_button<B: InputBackend>(state: &mut LeafState, event: B::PointerButtonEvent) {
     handle_pointer_button_raw(state, event.button_code(), event.state(), event.time());
@@ -377,6 +438,7 @@ pub fn handle_pointer_button_raw(
 ) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
+    state.on_pointer_activity();
     match button_state {
         ButtonState::Pressed => {
             state.pointer.pressed_buttons.insert(button);
@@ -679,6 +741,7 @@ pub fn handle_pointer_axis_raw(
 ) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
+    state.on_pointer_activity();
 
     let Some(pointer) = state.seat.get_pointer() else {
         return;

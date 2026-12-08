@@ -4711,3 +4711,74 @@ fn per_window_border_override_renders_in_tiled_and_monocle_layouts() {
         "monocle window with border=Pixel(10) must render blue content inside border at x=15",
     );
 }
+
+#[test]
+fn cursor_auto_hidden_renders_zero_cursor_pixels_and_unhides_cleanly() {
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(0, 120, 200, 255);
+    cfg.cursor.hide_when_typing = true;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(16);
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(1),
+    );
+    comp.state_mut().cursor_status = CursorImageStatus::Named(CursorIcon::Default);
+    assert!(!comp.state().cursor_auto_hidden);
+
+    // 1. Visible cursor renders dark outline at tip (40, 30) and white interior at (42, 35).
+    let img_visible =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_visible.pixel(40, 30),
+        [0, 0, 0],
+        2,
+        "visible cursor tip outline must render black at (40, 30)",
+    );
+
+    // 2. Enable compositor-level cursor_auto_hidden while cursor_status remains Named(Default).
+    comp.state_mut().set_cursor_auto_hidden(true);
+    assert!(comp.state().cursor_auto_hidden);
+    assert!(matches!(
+        comp.state().cursor_status,
+        CursorImageStatus::Named(CursorIcon::Default)
+    ));
+    assert!(matches!(
+        comp.state().effective_cursor_status(),
+        CursorImageStatus::Hidden
+    ));
+
+    let img_hidden =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    for y in 28..48 {
+        for x in 38..56 {
+            assert_rgb_near(
+                img_hidden.pixel(x, y),
+                [0, 120, 200],
+                1,
+                &format!("auto-hidden cursor must render zero cursor pixels at ({x}, {y})"),
+            );
+        }
+    }
+
+    // 3. Pointer motion unhides and restores the Named(Default) cursor immediately.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((40.0, 30.0)),
+        InputTime::from_millis(2),
+    );
+    assert!(!comp.state().cursor_auto_hidden);
+    let img_restored =
+        render_output_with_cursor_to_rgba(&mut renderer, &mut comp, mid, &mut cursor_cache);
+    assert_rgb_near(
+        img_restored.pixel(40, 30),
+        [0, 0, 0],
+        2,
+        "unhidden cursor tip outline must render black again at (40, 30)",
+    );
+}

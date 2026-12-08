@@ -4,8 +4,8 @@ use std::path::Path;
 
 use leaf_config::{
     AccelProfile, ClickMethod, Color, Config, ConfigError, InputDeviceType, KeyChord, Keybind,
-    ModeConfig, Modifier, OutputTransform, ScrollMethod, TapButtonMap, VrrMode, XWaylandScale,
-    load_from_path, parse_and_validate, validate_config_standalone,
+    ModeConfig, Modifier, OutputTransform, ScrollMethod, TapButtonMap, VrrMode, WarpCursorMode,
+    XWaylandScale, load_from_path, parse_and_validate, validate_config_standalone,
 };
 use leaf_core::{
     AutomaticScheme, CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection,
@@ -2012,5 +2012,89 @@ fn rejects_invalid_floating_rect_border_and_inhibit_idle_rules() {
     assert!(
         errs_idle.iter().any(|m| m.contains("inhibit-idle")),
         "expected inhibit-idle error, got {errs_idle:?}"
+    );
+}
+
+#[test]
+fn parses_cursor_auto_hide_and_warp_cursor_options() {
+    let default_cfg = parse_and_validate("<test>", "").expect("empty config should parse");
+    assert!(!default_cfg.cursor.hide_when_typing);
+    assert_eq!(default_cfg.cursor.hide_after_inactive_ms, None);
+    assert_eq!(default_cfg.general.warp_cursor, WarpCursorMode::None);
+
+    let cfg = parse_and_validate(
+        "<test>",
+        r#"
+        general {
+            warp-cursor "window"
+        }
+        cursor {
+            hide-when-typing #true
+            hide-after-inactive-ms 2500
+        }
+        "#,
+    )
+    .expect("cursor auto-hide and warp-cursor should parse");
+    assert_eq!(cfg.general.warp_cursor, WarpCursorMode::Window);
+    assert!(cfg.cursor.hide_when_typing);
+    assert_eq!(cfg.cursor.hide_after_inactive_ms, Some(2500));
+
+    let cfg_monitor_zero = parse_and_validate(
+        "<test>",
+        r#"
+        general {
+            warp-cursor "monitor"
+        }
+        cursor {
+            hide-when-typing #false
+            hide-after-inactive-ms 0
+        }
+        "#,
+    )
+    .expect("warp-cursor monitor and hide-after-inactive-ms 0 should parse");
+    assert_eq!(
+        cfg_monitor_zero.general.warp_cursor,
+        WarpCursorMode::Monitor
+    );
+    assert!(!cfg_monitor_zero.cursor.hide_when_typing);
+    assert_eq!(cfg_monitor_zero.cursor.hide_after_inactive_ms, None);
+}
+
+#[test]
+fn rejects_invalid_cursor_auto_hide_and_warp_cursor_options() {
+    let errs_neg = expect_validation_errors(
+        r#"
+        cursor {
+            hide-after-inactive-ms -10
+        }
+        "#,
+    );
+    assert!(
+        errs_neg
+            .iter()
+            .any(|m| m.contains("hide-after-inactive-ms")),
+        "expected negative hide-after-inactive-ms error, got {errs_neg:?}"
+    );
+
+    let errs_warp = expect_validation_errors(
+        r#"
+        general {
+            warp-cursor "center"
+        }
+        "#,
+    );
+    assert!(
+        errs_warp.iter().any(|m| m.contains("warp-cursor")),
+        "expected invalid warp-cursor error, got {errs_warp:?}"
+    );
+
+    // Programmatic standalone validation must reject `Some(0)`.
+    let mut cfg = Config::default();
+    cfg.cursor.hide_after_inactive_ms = Some(0);
+    let errors = validate_config_standalone(&cfg)
+        .expect_err("standalone validation must reject hide_after_inactive_ms = Some(0)");
+    assert!(
+        errors.iter().any(|e| e.contains("hide-after-inactive-ms")),
+        "expected standalone validation error for Some(0), got {errors:?}"
     );
 }

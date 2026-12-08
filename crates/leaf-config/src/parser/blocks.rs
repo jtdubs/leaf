@@ -12,7 +12,8 @@ use crate::schema::{
     DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
     KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
     ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap,
-    ThemeConfig, TouchpadConfig, VrrMode, WorkspaceConfig, XWaylandConfig, XWaylandScale,
+    ThemeConfig, TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig, XWaylandConfig,
+    XWaylandScale,
 };
 use crate::validate::{
     DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
@@ -22,7 +23,7 @@ use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
     ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_no_args,
     expect_single_bool, expect_single_color, expect_single_f64, expect_single_i32,
-    expect_single_str, parse_size_node, parse_window_type, positional_entries,
+    expect_single_i64, expect_single_str, parse_size_node, parse_window_type, positional_entries,
 };
 
 pub(super) struct ParsedMode {
@@ -42,6 +43,19 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
             "focus-follows-mouse" => {
                 if let Some(v) = expect_single_bool(child, ctx) {
                     general.focus_follows_mouse = v;
+                }
+            }
+            "warp-cursor" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    match WarpCursorMode::parse(s) {
+                        Some(mode) => general.warp_cursor = mode,
+                        None => ctx.error_with_help(
+                            format!("unknown warp-cursor mode '{s}'"),
+                            "invalid warp-cursor mode",
+                            span,
+                            "expected \"none\", \"monitor\", or \"window\"",
+                        ),
+                    }
                 }
             }
             "floating-modifier" => {
@@ -203,6 +217,31 @@ pub(super) fn parse_cursor(node: &KdlNode, cursor: &mut CursorConfig, ctx: &mut 
                             span,
                             "set a positive cursor size such as 24 or 32",
                         );
+                    }
+                }
+            }
+            "hide-when-typing" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    cursor.hide_when_typing = v;
+                }
+            }
+            "hide-after-inactive-ms" => {
+                if let Some((v, span)) = expect_single_i64(child, ctx) {
+                    if v < 0 {
+                        ctx.error_with_help(
+                            format!(
+                                "cursor hide-after-inactive-ms must be non-negative (got {v})"
+                            ),
+                            "expected 0 (disabled) or a positive millisecond duration",
+                            span,
+                            "set 0 to disable inactivity auto-hide, or a positive integer such as 3000",
+                        );
+                    } else if v == 0 {
+                        cursor.hide_after_inactive_ms = None;
+                        ctx.spans.cursor_hide_after_inactive_ms = None;
+                    } else {
+                        cursor.hide_after_inactive_ms = Some(v as u64);
+                        ctx.spans.cursor_hide_after_inactive_ms = Some(ctx.loc(span));
                     }
                 }
             }

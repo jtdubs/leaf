@@ -523,6 +523,13 @@ pub fn handle_key_event_from_source(
 
             let is_locked = state.is_session_locked();
 
+            if !is_locked
+                && state.config.cursor.hide_when_typing
+                && !is_modifier_keysym(modified_sym)
+            {
+                state.set_cursor_auto_hidden(true);
+            }
+
             // Uninhibitable compositor escape chord (`Super+Shift+Escape`, remapped via
             // `--nested-mod` in nested mode): deactivates any active shortcuts inhibitor and
             // resets modal state so a client can never trap the user.
