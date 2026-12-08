@@ -13,6 +13,8 @@ Hold <kbd>Mod4</kbd> for quick everyday chords, or latch into a modifier-free La
 - **Ready to learn the interaction model?** Start the step-by-step [Tutorial](tutorial/01-quasi-mode.md)—each lesson builds one concept at a time with short, focused clips.
 - **Looking up a keybind, config block, or `leafctl` command?** Jump straight to the [Reference](reference/keymap.md) section.
 
-## Status
+## Status & Expectations
 
-`leaf` is daily-driver ready for native Wayland and XWayland sessions, tested on both **NVIDIA RTX 4070 Ti 4K desktops** (explicit sync) and **HiDPI fractional-scale laptops** (`1.5x`/`2x` with zero 1px seams, touchpad gestures, and lid-switch handling).
+<div class="callout callout-warn">
+<strong>Early-Stage / Experimental:</strong> <code>leaf</code> is an independent, single-maintainer project and is <strong>not</strong> production-ready software. It is actively tested on two machines (an NVIDIA RTX 4070 Ti 4K desktop and a HiDPI fractional-scale laptop). Many other hardware features and protocols—such as touchscreens, graphics tablets, multi-GPU docks, and other GPU/distro combinations—are implemented on a best-effort basis with limited or no real-hardware testing. Expect rough edges, and please file an issue with logs if something breaks!
+</div>

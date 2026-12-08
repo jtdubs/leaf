@@ -3,7 +3,7 @@
 [![CI](https://github.com/jtdubs/leaf/actions/workflows/ci.yml/badge.svg)](https://github.com/jtdubs/leaf/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-81A1C1.svg)](https://jtdubs.github.io/leaf/)
 [![License: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/jtdubs/leaf?include_prereleases)](https://github.com/jtdubs/leaf/releases)
+[![Release](https://img.shields.io/github/v/release/jtdubs/leaf)](https://github.com/jtdubs/leaf/releases)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
 
 **A Wayland tiling compositor inspired by `bspwm` and Vim.**
@@ -12,7 +12,8 @@ Hold `Mod4` for quick everyday chords, or latch into a modifier-free Layout mode
 
 **[Read the Documentation & Step-by-Step Tutorial →](https://jtdubs.github.io/leaf/)**
 
-> **Status:** Daily-driver ready for native Wayland and XWayland sessions (tested on NVIDIA RTX 4070 Ti 4K desktops and HiDPI fractional-scale laptops). See the [Protocol & Hardware Matrix](https://jtdubs.github.io/leaf/reference/protocols.html) and [docs/roadmap.md](docs/roadmap.md).
+> [!WARNING]
+> **Early-Stage / Experimental:** `leaf` is a single-maintainer project, **not** production-ready software. It is actively used and tested primarily on two machines (an NVIDIA RTX 4070 Ti 4K desktop and a HiDPI laptop). Many hardware features and protocols (such as touchscreens, graphics tablets, multi-GPU docks, and other GPU/distro combinations) are implemented on a best-effort basis with limited or no real-hardware testing. Expect rough edges—bug reports with logs are welcome! See the [Protocol & Hardware Matrix](https://jtdubs.github.io/leaf/reference/protocols.html) and [docs/roadmap.md](docs/roadmap.md).
 
 <!--
 Hero preview clip: once uploaded to the rolling `docs-media` release or GitHub attachment,

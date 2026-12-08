@@ -1,6 +1,10 @@
 # Supported Wayland Protocols & Hardware Matrix
 
-This page breaks down what `leaf` supports today across backends, Wayland protocols, input, XWayland, and packaging—followed by what is still planned for future milestones.
+This page lists what is implemented in `leaf` today across backends, Wayland protocols, input, XWayland, and packaging—followed by what is still planned for future milestones.
+
+<div class="callout callout-warn">
+<strong>Testing Scope:</strong> <code>leaf</code> is maintained by a single developer and tested on real hardware primarily across two devices (an NVIDIA RTX 4070 Ti desktop and a HiDPI laptop). While all listed protocols are covered by automated headless tests where possible, hardware-dependent features outside those two machines—such as touchscreens, graphics tablets, multi-GPU docks, and other GPU drivers—are best-effort and lightly tested or untested on real hardware.
+</div>
 
 ---
 

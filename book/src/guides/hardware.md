@@ -1,6 +1,6 @@
 # NVIDIA, HiDPI & Multi-GPU
 
-`leaf` is tested as a daily driver on both **NVIDIA RTX 4070 Ti 4K desktops** and **HiDPI fractional-scale laptops**, including hybrid / multi-GPU docks.
+`leaf` is primarily tested on the maintainer’s two machines—an **NVIDIA RTX 4070 Ti 4K desktop** and a **HiDPI fractional-scale laptop**. Other GPU, dock, and multi-GPU configurations are supported on a best-effort basis.
 
 ---
 
