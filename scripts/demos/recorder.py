@@ -1,23 +1,21 @@
-#!/usr/bin/env python3
-"""Hermetic, privacy-safe automated demo recorder for `leaf`.
+"""Reusable hermetic demo recording harness for `leaf`.
 
 Launches a nested `winit` instance of `leaf` inside an isolated temporary
-environment (sanitized HOME/XDG dirs, synthetic terminal panes, no host
-dotfiles/paths/username/hostname), drives interaction-model scenarios over
-`$LEAF_SOCKET`, captures crisp frames via `grim` (`zwlr_screencopy_manager_v1`),
-overlays keycap step captions, and encodes GitHub-ready H.264 `.mp4` clips.
+environment (sanitized HOME/XDG dirs, synthetic terminal panes, optional
+minimal `waybar`, zero host dotfiles/paths/username/hostname), exposes a
+synchronous NDJSON IPC client (`LeafIpcClient`), and provides a `ClipRecorder`
+that captures `grim` frames, appends a keycap/caption footer, and encodes
+GitHub-compatible H.264 `.mp4` clips.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -25,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 
-DEMO_CONFIG_KDL = """\
+DEFAULT_DEMO_CONFIG_KDL = """\
 general {
     focus-follows-mouse #false
     floating-modifier "Mod4"
@@ -153,7 +151,7 @@ window#waybar {
 }
 """
 
-PANE_CONTENT: dict[str, tuple[str, str, list[str]]] = {
+PANE_PRESETS: dict[str, tuple[str, str, list[str]]] = {
     "A": (
         "34",  # Nord frost blue
         "editor  src/tree_ops.rs",
@@ -226,6 +224,8 @@ class FrameStep:
 
 
 class LeafIpcClient:
+    """Minimal synchronous NDJSON Unix-socket client for `$LEAF_SOCKET`."""
+
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
 
@@ -287,7 +287,11 @@ def find_font(pattern: str) -> str:
     return out
 
 
-def locate_binaries(repo_root: Path, leaf_bin: Path | None, leafctl_bin: Path | None) -> tuple[Path, Path]:
+def locate_binaries(
+    repo_root: Path,
+    leaf_bin: Path | None = None,
+    leafctl_bin: Path | None = None,
+) -> tuple[Path, Path]:
     def pick(explicit: Path | None, name: str) -> Path:
         if explicit is not None:
             return explicit.resolve()
@@ -303,7 +307,7 @@ def locate_binaries(repo_root: Path, leaf_bin: Path | None, leafctl_bin: Path | 
     return pick(leaf_bin, "leaf"), pick(leafctl_bin, "leafctl")
 
 
-def write_pane_script(path: Path) -> None:
+def _write_pane_script(path: Path) -> None:
     script = """#!/usr/bin/env bash
 set -euo pipefail
 KEY="${1:-A}"
@@ -326,20 +330,58 @@ exec sleep infinity
     path.chmod(0o755)
 
 
+class ClipRecorder:
+    """Collects captioned frames for a single scenario and encodes the output clip."""
+
+    def __init__(self, session: DemoSession, name: str) -> None:
+        self.session = session
+        self.name = name
+        self.steps: list[FrameStep] = []
+
+    def capture(self, duration: float, keys: str, caption: str, *, settle: float = 0.22) -> Path:
+        raw_png = self.session.capture_raw(settle=settle)
+        self.steps.append(FrameStep(image_path=raw_png, duration=duration, keys=keys, caption=caption))
+        return raw_png
+
+    def save_snapshot(self, filename: str, *, frame: Path | None = None) -> Path:
+        """Copy the most recently captured raw frame (or `frame`) into `out_dir/filename`."""
+        src = frame if frame is not None else self.steps[-1].image_path
+        self.session.out_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.session.out_dir / filename
+        shutil.copyfile(src, dst)
+        print(f"  -> {dst} ({dst.stat().st_size // 1024} KiB)")
+        return dst
+
+    def save(self) -> Path:
+        out_mp4 = self.session.encode_clip(self.name, self.steps)
+        print(f"  -> {out_mp4} ({out_mp4.stat().st_size // 1024} KiB)")
+        return out_mp4
+
+
 class DemoSession:
+    """Hermetic nested `leaf` session shared across one or more demo scenarios."""
+
     def __init__(
         self,
         repo_root: Path,
         leaf_bin: Path,
         leafctl_bin: Path,
         out_dir: Path,
-        use_waybar: bool,
+        *,
+        use_waybar: bool = True,
+        size: str = "1280x720",
+        config_kdl: str = DEFAULT_DEMO_CONFIG_KDL,
     ) -> None:
         self.repo_root = repo_root
         self.leaf_bin = leaf_bin
         self.leafctl_bin = leafctl_bin
         self.out_dir = out_dir
-        self.use_waybar = use_waybar and shutil.which("waybar") is not None and shutil.which("jq") is not None
+        self.size = size
+        self.use_waybar = (
+            use_waybar
+            and shutil.which("waybar") is not None
+            and shutil.which("jq") is not None
+        )
 
         self.tmp = Path(tempfile.mkdtemp(prefix="leaf-demo-"))
         self.home_dir = self.tmp / "home"
@@ -351,9 +393,9 @@ class DemoSession:
         self.demo_kdl = self.cfg_dir / "demo.kdl"
         self.foot_ini = self.cfg_dir / "foot.ini"
         self.pane_sh = self.cfg_dir / "pane.sh"
-        self.demo_kdl.write_text(DEMO_CONFIG_KDL, encoding="utf-8")
+        self.demo_kdl.write_text(config_kdl, encoding="utf-8")
         self.foot_ini.write_text(FOOT_INI, encoding="utf-8")
-        write_pane_script(self.pane_sh)
+        _write_pane_script(self.pane_sh)
 
         self.mono_font = find_font("monospace:bold")
         self.sans_font = find_font("sans-serif")
@@ -364,8 +406,17 @@ class DemoSession:
         self.child_procs: list[subprocess.Popen[Any]] = []
         self.nested_wayland_display: str = ""
         self.leaf_socket: Path | None = None
-        self.ipc: LeafIpcClient | None = None
+        self._ipc: LeafIpcClient | None = None
         self.frame_counter = 0
+
+    @property
+    def ipc(self) -> LeafIpcClient:
+        if self._ipc is None:
+            raise RuntimeError("DemoSession has not been started")
+        return self._ipc
+
+    def clip(self, name: str) -> ClipRecorder:
+        return ClipRecorder(self, name)
 
     def _sanitized_env(self, *, nested: bool) -> dict[str, str]:
         env: dict[str, str] = {
@@ -386,7 +437,6 @@ class DemoSession:
                 env["LEAF_SOCKET"] = str(self.leaf_socket)
             env["LEAFCTL"] = str(self.leafctl_bin)
         else:
-            # Host session variables needed only to open the nested winit window.
             for key in ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
                 if key in os.environ:
                     env[key] = os.environ[key]
@@ -394,7 +444,7 @@ class DemoSession:
 
     def start(self) -> None:
         # When running inside a host `leaf` session, float the nested winit window
-        # at a crisp 16:9 landscape size instead of tiling it into a narrow host column.
+        # at a crisp widescreen size instead of tiling it into a narrow host column.
         host_leaf_sock = os.environ.get("LEAF_SOCKET")
         if host_leaf_sock and Path(host_leaf_sock).is_socket():
             subprocess.run(
@@ -409,7 +459,7 @@ class DemoSession:
                     r"^leaf \(",
                     "--floating",
                     "--size",
-                    "1280x720",
+                    self.size,
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -436,7 +486,6 @@ class DemoSession:
             text=True,
         )
 
-        # Wait for the new `leaf-<wayland-N>.sock` to appear.
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if self.leaf_proc.poll() is not None:
@@ -450,18 +499,16 @@ class DemoSession:
             if new_socks:
                 sock = new_socks[0]
                 self.leaf_socket = sock
-                # Socket filename is `leaf-<WAYLAND_DISPLAY>.sock`.
                 stem = sock.name.removeprefix("leaf-").removesuffix(".sock")
                 self.nested_wayland_display = stem
-                self.ipc = LeafIpcClient(sock)
+                self._ipc = LeafIpcClient(sock)
                 break
             time.sleep(0.1)
 
-        if self.ipc is None:
+        if self._ipc is None:
             raise RuntimeError("timed out waiting for nested leaf IPC socket")
 
-        # Verify IPC responds and winit has rendered its first frame.
-        self.ipc.window_count()
+        self._ipc.window_count()
         time.sleep(0.4)
 
         if self.use_waybar:
@@ -500,10 +547,18 @@ class DemoSession:
         )
         time.sleep(0.5)
 
-    def spawn_pane(self, label: str) -> None:
-        assert self.ipc is not None
+    def spawn_pane(
+        self,
+        label: str,
+        *,
+        color: str | None = None,
+        title: str | None = None,
+        lines: list[str] | None = None,
+    ) -> None:
         before = self.ipc.window_count()
-        color, title, lines = PANE_CONTENT[label]
+        preset_color, preset_title, preset_lines = PANE_PRESETS.get(
+            label, ("36", f"pane {label}", [f"Synthetic demo pane [{label}]"])
+        )
         cmd = [
             "foot",
             "-c",
@@ -512,9 +567,9 @@ class DemoSession:
             f"pane-{label}",
             str(self.pane_sh),
             label,
-            color,
-            title,
-            *lines,
+            color if color is not None else preset_color,
+            title if title is not None else preset_title,
+            *(lines if lines is not None else preset_lines),
         ]
         proc = subprocess.Popen(
             cmd,
@@ -533,8 +588,6 @@ class DemoSession:
         raise RuntimeError(f"timed out waiting for pane {label!r} to map")
 
     def reset_workspace(self) -> None:
-        assert self.ipc is not None
-        # Return to passthrough, clear mark/receptacles, close all panes.
         self.ipc.enter_mode("default")
         self.ipc.core("clear-mark")
         self.ipc.core("kill-receptacles")
@@ -555,7 +608,7 @@ class DemoSession:
             time.sleep(0.05)
         time.sleep(0.15)
 
-    def capture(self, steps: list[FrameStep], duration: float, keys: str, caption: str, settle: float = 0.22) -> Path:
+    def capture_raw(self, *, settle: float = 0.22) -> Path:
         time.sleep(settle)
         self.frame_counter += 1
         raw_png = self.frames_dir / f"raw_{self.frame_counter:04d}.png"
@@ -566,13 +619,12 @@ class DemoSession:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        steps.append(FrameStep(image_path=raw_png, duration=duration, keys=keys, caption=caption))
         return raw_png
 
-    def _overlay_caption(self, step: FrameStep, idx: int) -> Path:
-        out_png = self.frames_dir / f"cap_{idx:04d}.png"
-        keys_txt = self.frames_dir / f"keys_{idx:04d}.txt"
-        cap_txt = self.frames_dir / f"cap_{idx:04d}.txt"
+    def _overlay_caption(self, step: FrameStep, clip_name: str, idx: int) -> Path:
+        out_png = self.frames_dir / f"{clip_name}_cap_{idx:04d}.png"
+        keys_txt = self.frames_dir / f"{clip_name}_keys_{idx:04d}.txt"
+        cap_txt = self.frames_dir / f"{clip_name}_cap_{idx:04d}.txt"
         keys_txt.write_text(step.keys, encoding="utf-8")
         cap_txt.write_text(step.caption, encoding="utf-8")
 
@@ -609,11 +661,10 @@ class DemoSession:
         lines: list[str] = []
         captioned: list[Path] = []
         for idx, step in enumerate(steps, start=1):
-            cap_png = self._overlay_caption(step, idx)
+            cap_png = self._overlay_caption(step, name, idx)
             captioned.append(cap_png)
             lines.append(f"file '{cap_png}'")
             lines.append(f"duration {step.duration:.2f}")
-        # ffmpeg concat demuxer requires repeating the final image without duration.
         if captioned:
             lines.append(f"file '{captioned[-1]}'")
         concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -650,9 +701,9 @@ class DemoSession:
 
     def close(self) -> None:
         try:
-            if self.ipc is not None and self.leaf_proc is not None and self.leaf_proc.poll() is None:
+            if self._ipc is not None and self.leaf_proc is not None and self.leaf_proc.poll() is None:
                 try:
-                    self.ipc.shell_action("exit")
+                    self._ipc.shell_action("exit")
                 except Exception:
                     pass
         finally:
@@ -675,260 +726,3 @@ class DemoSession:
                     except subprocess.TimeoutExpired:
                         self.leaf_proc.kill()
             shutil.rmtree(self.tmp, ignore_errors=True)
-
-
-def scenario_receptacles(session: DemoSession) -> list[FrameStep]:
-    """Layout mode, receptacles, and canonical alternating N-ary strip normalization."""
-    assert session.ipc is not None
-    ipc = session.ipc
-    steps: list[FrameStep] = []
-
-    session.spawn_pane("A")
-    session.capture(steps, 1.0, "Passthrough", "Default mode — single tiled window [A]")
-
-    ipc.enter_mode("layout")
-    session.capture(steps, 1.1, "Mod4 + Esc", "Latch Layout mode (always-visible blue mode border)")
-
-    ipc.core("open-receptacle", direction="east")
-    session.capture(steps, 1.2, "a", "Open East receptacle (empty structural slot)")
-
-    session.spawn_pane("B")
-    session.capture(steps, 1.1, "Return", "Launch terminal [B] directly into focused receptacle")
-
-    ipc.core("open-receptacle", direction="east")
-    session.capture(steps, 1.3, "a", "Canonical N-ary strip — automatically normalizes to 33% / 33% / 33%")
-
-    session.spawn_pane("C")
-    session.capture(steps, 1.1, "Return", "Launch terminal [C] into 3rd column")
-
-    ipc.core("open-receptacle", direction="south")
-    session.capture(steps, 1.2, "o", "Open South receptacle below [C]")
-
-    session.spawn_pane("D")
-    session.capture(steps, 1.2, "Return", "Launch terminal [D] into South receptacle")
-
-    ipc.enter_mode("default")
-    session.capture(steps, 1.3, "Esc", "Return to Passthrough mode")
-    return steps
-
-
-def scenario_visual_mark_move(session: DemoSession) -> tuple[list[FrameStep], Path | None]:
-    """README flagship workflow: Mark A -> Visual select [B, C] -> North receptacle -> Move A."""
-    assert session.ipc is not None
-    ipc = session.ipc
-    steps: list[FrameStep] = []
-    preview_raw: Path | None = None
-
-    # Build a clean 4-column N-ary strip H[A, B, C, D] and focus A.
-    session.spawn_pane("A")
-    ipc.core("open-receptacle", direction="east")
-    session.spawn_pane("B")
-    ipc.core("open-receptacle", direction="east")
-    session.spawn_pane("C")
-    ipc.core("open-receptacle", direction="east")
-    session.spawn_pane("D")
-    ipc.core("focus", direction="west")
-    ipc.core("focus", direction="west")
-    ipc.core("focus", direction="west")
-
-    ipc.enter_mode("layout")
-    session.capture(steps, 1.1, "Layout Mode", "4-column strip H[A, B, C, D] — cursor on [A]")
-
-    ipc.core("toggle-mark")
-    session.capture(steps, 1.2, "Space", "Drop persistent Mark on [A] (gold border)")
-
-    ipc.core("focus", direction="east")
-    session.capture(steps, 0.9, "l", "Move cursor east to [B]")
-
-    ipc.enter_mode("visual")
-    ipc.core("visual-start")
-    session.capture(steps, 1.0, "v", "Enter Visual mode — anchor slice on [B]")
-
-    ipc.core("visual-move", direction="east")
-    preview_raw = session.capture(
-        steps, 1.4, "l", "Extend Visual slice to contiguous siblings [B, C]"
-    )
-
-    ipc.core("visual-exit")
-    ipc.enter_mode("layout")
-    ipc.core("open-receptacle", direction="north")
-    session.capture(steps, 1.3, "O", "Open North receptacle wrapping [B, C]")
-
-    ipc.core("move-mark-to-focused")
-    session.capture(steps, 1.5, "m", "Move marked [A] into receptacle -> H[V[A, H[B, C]], D]")
-
-    ipc.enter_mode("default")
-    session.capture(steps, 1.2, "Esc", "Return to Passthrough")
-    return steps, preview_raw
-
-
-def scenario_resize_mode(session: DemoSession) -> list[FrameStep]:
-    """Resize mode: edge selection + directional push with active-edge highlight."""
-    assert session.ipc is not None
-    ipc = session.ipc
-    steps: list[FrameStep] = []
-
-    # Build H[A, V[B, C]] and focus A.
-    session.spawn_pane("A")
-    ipc.core("open-receptacle", direction="east")
-    session.spawn_pane("B")
-    ipc.core("open-receptacle", direction="south")
-    session.spawn_pane("C")
-    ipc.core("focus", direction="west")
-
-    ipc.enter_mode("layout")
-    session.capture(steps, 1.0, "Layout Mode", "Cursor on [A] in H[A, V[B, C]]")
-
-    ipc.enter_mode("resize")
-    ipc.core("resize-auto-edge")
-    session.capture(steps, 1.2, "z", "Enter Resize mode — active East edge highlighted in cyan")
-
-    for _ in range(3):
-        ipc.core("resize-push-edge", direction="east", delta_px=55)
-        session.capture(steps, 0.45, "L", "Push East edge right", settle=0.14)
-
-    for _ in range(2):
-        ipc.core("resize-push-edge", direction="west", delta_px=55)
-        session.capture(steps, 0.45, "H", "Push East edge left", settle=0.14)
-
-    ipc.core("resize-exit")
-    ipc.enter_mode("layout")
-    ipc.core("focus", direction="east")
-    session.capture(steps, 0.9, "Esc, l", "Focus [B]")
-
-    ipc.enter_mode("resize")
-    ipc.core("resize-select-edge", direction="south")
-    session.capture(steps, 1.2, "z, j", "Select South edge of [B]")
-
-    for _ in range(3):
-        ipc.core("resize-push-edge", direction="south", delta_px=45)
-        session.capture(steps, 0.45, "J", "Push South edge down", settle=0.14)
-
-    ipc.core("resize-exit")
-    ipc.enter_mode("default")
-    session.capture(steps, 1.2, "Esc, Esc", "Return to Passthrough")
-    return steps
-
-
-def scenario_subtree_mark_swap(session: DemoSession) -> list[FrameStep]:
-    """Sticky-depth parent selection, subtree Mark, Swap, Rotate, and Equalize."""
-    assert session.ipc is not None
-    ipc = session.ipc
-    steps: list[FrameStep] = []
-
-    # Build H[V[A, B], C] and focus A.
-    session.spawn_pane("A")
-    ipc.core("open-receptacle", direction="east")
-    session.spawn_pane("C")
-    ipc.core("focus", direction="west")
-    ipc.core("open-receptacle", direction="south")
-    session.spawn_pane("B")
-    ipc.core("focus", direction="north")
-
-    ipc.enter_mode("layout")
-    session.capture(steps, 1.0, "Layout Mode", "Cursor on [A] inside V[A, B]")
-
-    ipc.core("focus", direction="parent")
-    session.capture(steps, 1.2, "u", "Step up to parent Split V[A, B] (elevated subtree selection)")
-
-    ipc.core("toggle-mark")
-    session.capture(steps, 1.2, "Space", "Mark entire V[A, B] subtree")
-
-    ipc.core("focus", direction="east")
-    session.capture(steps, 1.0, "l", "Navigate east to [C]")
-
-    ipc.core("swap-with-mark")
-    session.capture(steps, 1.3, "s", "Swap [C] <-> marked V[A, B] in place")
-
-    ipc.core("focus", direction="east")
-    ipc.core("focus", direction="parent")
-    session.capture(steps, 1.0, "l, u", "Select V[A, B] subtree")
-
-    ipc.core("rotate", angle="90", target=None)
-    session.capture(steps, 1.3, "/", "Rotate 90 deg -> flattens canonically into H[C, A, B]")
-
-    ipc.core("equalize", target=None)
-    session.capture(steps, 1.2, "=", "Equalize weights across strip (33% / 33% / 33%)")
-
-    ipc.enter_mode("default")
-    session.capture(steps, 1.2, "Esc", "Return to Passthrough")
-    return steps
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Record hermetic interaction-model demo clips for leaf.")
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=Path("target/demos"),
-        help="Directory to write generated .mp4 clips and preview PNG (default: target/demos)",
-    )
-    parser.add_argument("--leaf-bin", type=Path, default=None, help="Explicit path to leaf binary")
-    parser.add_argument("--leafctl-bin", type=Path, default=None, help="Explicit path to leafctl binary")
-    parser.add_argument("--no-waybar", action="store_true", help="Do not launch minimal waybar inside demo")
-    parser.add_argument(
-        "--only",
-        choices=["receptacles", "visual", "resize", "subtree"],
-        default=None,
-        help="Record only a single scenario",
-    )
-    args = parser.parse_args()
-
-    require_tools()
-    repo_root = Path(__file__).resolve().parent.parent
-    leaf_bin, leafctl_bin = locate_binaries(repo_root, args.leaf_bin, args.leafctl_bin)
-    out_dir = args.out_dir if args.out_dir.is_absolute() else (repo_root / args.out_dir)
-
-    session = DemoSession(
-        repo_root=repo_root,
-        leaf_bin=leaf_bin,
-        leafctl_bin=leafctl_bin,
-        out_dir=out_dir,
-        use_waybar=not args.no_waybar,
-    )
-
-    try:
-        print(f"Starting hermetic nested leaf ({leaf_bin})...")
-        session.start()
-        print(f"Connected: WAYLAND_DISPLAY={session.nested_wayland_display} LEAF_SOCKET={session.leaf_socket}")
-
-        if args.only in (None, "receptacles"):
-            print("Recording 01-receptacles...")
-            session.reset_workspace()
-            steps = scenario_receptacles(session)
-            mp4 = session.encode_clip("01-receptacles", steps)
-            print(f"  -> {mp4} ({mp4.stat().st_size // 1024} KiB)")
-
-        if args.only in (None, "visual"):
-            print("Recording 02-visual-mark-move...")
-            session.reset_workspace()
-            steps, preview_raw = scenario_visual_mark_move(session)
-            mp4 = session.encode_clip("02-visual-mark-move", steps)
-            print(f"  -> {mp4} ({mp4.stat().st_size // 1024} KiB)")
-            if preview_raw is not None:
-                preview_png = out_dir / "preview-visual-mark.png"
-                shutil.copyfile(preview_raw, preview_png)
-                print(f"  -> {preview_png} ({preview_png.stat().st_size // 1024} KiB)")
-
-        if args.only in (None, "resize"):
-            print("Recording 03-resize-mode...")
-            session.reset_workspace()
-            steps = scenario_resize_mode(session)
-            mp4 = session.encode_clip("03-resize-mode", steps)
-            print(f"  -> {mp4} ({mp4.stat().st_size // 1024} KiB)")
-
-        if args.only in (None, "subtree"):
-            print("Recording 04-subtree-mark-swap...")
-            session.reset_workspace()
-            steps = scenario_subtree_mark_swap(session)
-            mp4 = session.encode_clip("04-subtree-mark-swap", steps)
-            print(f"  -> {mp4} ({mp4.stat().st_size // 1024} KiB)")
-
-        print(f"All demo clips written to {out_dir}")
-        return 0
-    finally:
-        session.close()
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -20,7 +20,8 @@ run-nested config="contrib/config.kdl":
     cargo run --bin leaf -- --config {{config}} --nested-mod alt 2>&1 | tee leaf.log
 
 # Record hermetic, privacy-safe interaction-model demo clips into `target/demos/`.
-record-demos out_dir="target/demos" *args:
+# Pass optional scenario names/filters or flags (e.g., `just record-demos --list`, `just record-demos visual`).
+record-demos *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ ! -x target/release/leaf && ! -x target/debug/leaf ]]; then
@@ -28,7 +29,7 @@ record-demos out_dir="target/demos" *args:
     elif [[ ! -x target/release/leafctl && ! -x target/debug/leafctl ]]; then
         cargo build --bin leafctl
     fi
-    python3 scripts/record-demos.py --out-dir "{{out_dir}}" {{args}}
+    python3 scripts/demos/run.py {{args}}
 
 run:
     RUST_LOG=info cargo run --bin leaf -- --backend drm 2>&1 | tee leaf.log
