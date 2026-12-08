@@ -23,10 +23,10 @@ pub mod workspace;
 
 pub use action::{CoreAction, CoreError, CoreEvent, CoreMessage, NodeSelector, SplitDividerUpdate};
 pub use effect::{CoreIpcEvent, Effect};
-pub use geometry::{MAX_RATIO, MIN_RATIO, Point, Rect, Size, clamp_ratio};
+pub use geometry::{MAX_RATIO, MIN_RATIO, Point, Rect, Size, clamp_dim, clamp_ratio};
 pub use id::{MonitorId, NodeId, WindowId, WorkspaceId};
 pub use layout::{
-    FloatingLayout, LeafLayout, SplitDivider, WorkspaceLayout, compute_layout,
+    FloatingLayout, LeafLayout, MonocleLayout, SplitDivider, WorkspaceLayout, compute_layout,
     compute_workspace_layout,
 };
 pub use layout_template::{
@@ -35,7 +35,8 @@ pub use layout_template::{
 };
 pub use monitor::Monitor;
 pub use rules::{
-    CompiledRuleMatcher, RuleAction, RuleMatcher, WindowRule, evaluate_compiled_rules,
+    CompiledRuleMatcher, InhibitIdleRule, RuleAction, RuleMatcher, WindowBorder, WindowRule,
+    evaluate_compiled_rules,
 };
 pub use state::State;
 pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};

@@ -150,7 +150,7 @@ impl State {
     /// workspaces on switch-away.
     ///
     /// Returns `Some((target_ws, changed, swapped_monitor))`.
-    fn focus_workspace_by_id(
+    pub(crate) fn focus_workspace_by_id(
         &mut self,
         target_ws: WorkspaceId,
     ) -> Option<(WorkspaceId, bool, Option<MonitorId>)> {

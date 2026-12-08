@@ -8,7 +8,7 @@ Operational batch plan for **Phase 9** of [docs/roadmap.md](../roadmap.md).
 
 ## Batches
 
-- [ ] **Batch 1: Urgency & Multi-Monitor Workspace Actions, Floating Size Constraints & Expanded `window-rule` Directives**
+- [x] **Batch 1: Urgency & Multi-Monitor Workspace Actions, Floating Size Constraints & Expanded `window-rule` Directives**
   - **Scope & Primary Files:**
     - `crates/leaf-core/src/action.rs`, `crates/leaf-core/src/state.rs`, `crates/leaf-core/src/focus.rs`, `crates/leaf-core/src/workspace.rs`, `crates/leaf-core/src/monitor.rs`:
       - Add `CoreAction::FocusUrgent` (tracks urgency recency deterministically via a pure monotonic counter `next_urgent_seq: u64` on `State` and `urgent_seq: Option<u64>` on `Window` — no `Instant` or wall-clock IO — ignoring `WindowLifecycle::Pending` windows; focuses the `Active` urgent window with the highest `urgent_seq` across workspaces/monitors, bringing its workspace onto the focused monitor or focusing the monitor currently displaying it, surfacing it if it is in the scratchpad, clearing `urgent`/`urgent_seq` on focus, and returning a clean no-op when no active urgent window exists).

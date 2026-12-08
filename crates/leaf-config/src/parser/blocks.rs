@@ -2,7 +2,10 @@
 //! `output`, `workspace`, `switches`, `window-rule`, and `mode`).
 
 use kdl::KdlNode;
-use leaf_core::{AutomaticScheme, Point, RuleAction, RuleMatcher, WindowRule};
+use leaf_core::{
+    AutomaticScheme, InhibitIdleRule, Point, Rect, RuleAction, RuleMatcher, WindowBorder,
+    WindowRule,
+};
 
 use crate::schema::{
     AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
@@ -19,7 +22,7 @@ use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
     ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_no_args,
     expect_single_bool, expect_single_color, expect_single_f64, expect_single_i32,
-    expect_single_str, parse_size_node, parse_window_type,
+    expect_single_str, parse_size_node, parse_window_type, positional_entries,
 };
 
 pub(super) struct ParsedMode {
@@ -1154,6 +1157,23 @@ pub(super) fn parse_window_rule(
                         spans.size = Some(ctx.loc(child.span()));
                     }
                 }
+                "floating-rect" => {
+                    if let Some(rect) = parse_floating_rect_node(child, ctx) {
+                        action.floating_rect = Some(rect);
+                        spans.floating_rect = Some(ctx.loc(child.span()));
+                    }
+                }
+                "border" => {
+                    if let Some(border) = parse_window_border_node(child, ctx) {
+                        action.border = Some(border);
+                        spans.border = Some(ctx.loc(child.span()));
+                    }
+                }
+                "inhibit-idle" => {
+                    if let Some(rule) = parse_inhibit_idle_node(child, ctx) {
+                        action.inhibit_idle = Some(rule);
+                    }
+                }
                 other => {
                     ctx.error(
                         format!("unknown directive '{other}' in `window-rule` block"),
@@ -1173,6 +1193,177 @@ pub(super) fn parse_window_rule(
         },
         spans,
     )
+}
+
+fn parse_floating_rect_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<Rect> {
+    if node.children().is_some() {
+        ctx.error(
+            "`floating-rect` does not accept a child block",
+            "unexpected child block",
+            node.span(),
+        );
+        return None;
+    }
+    let mut x = None;
+    let mut y = None;
+    let mut width = None;
+    let mut height = None;
+    for entry in node.entries() {
+        match entry.name().map(|n| n.value()) {
+            Some("x") => x = entry_as_i32(entry, ctx),
+            Some("y") => y = entry_as_i32(entry, ctx),
+            Some("width") => width = entry_as_i32(entry, ctx),
+            Some("height") => height = entry_as_i32(entry, ctx),
+            Some(other) => ctx.error(
+                format!("unknown property '{other}' on `floating-rect`"),
+                "unknown property",
+                entry.span(),
+            ),
+            None => ctx.error(
+                "`floating-rect` expects named properties `x=<i32> y=<i32> width=<i32> height=<i32>`",
+                "unexpected positional argument",
+                entry.span(),
+            ),
+        }
+    }
+    match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => Some(Rect::new(x, y, width, height)),
+        _ => {
+            ctx.error_with_help(
+                "`floating-rect` requires `x`, `y`, `width`, and `height` integer properties",
+                "missing floating-rect properties",
+                node.span(),
+                "example: `floating-rect x=100 y=50 width=800 height=600`",
+            );
+            None
+        }
+    }
+}
+
+fn parse_window_border_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<WindowBorder> {
+    if node.children().is_some() {
+        ctx.error(
+            "`border` does not accept a child block",
+            "unexpected child block",
+            node.span(),
+        );
+        return None;
+    }
+    let pos = positional_entries(node, ctx);
+    match pos.as_slice() {
+        [entry] => {
+            if let Some(s) = entry.value().as_string() {
+                if s == "none" {
+                    Some(WindowBorder::None)
+                } else {
+                    ctx.error_with_help(
+                        format!("unknown border style '{s}'"),
+                        "invalid border style",
+                        entry.span(),
+                        "expected `border \"none\"`, `border \"pixel\" <width>`, or `border <width>`",
+                    );
+                    None
+                }
+            } else if let Some(n) = entry.value().as_integer() {
+                match i32::try_from(n) {
+                    Ok(w) => Some(WindowBorder::Pixel(w)),
+                    Err(_) => {
+                        ctx.error(
+                            format!("border width {n} is out of range for i32"),
+                            "integer out of range",
+                            entry.span(),
+                        );
+                        None
+                    }
+                }
+            } else {
+                ctx.error_with_help(
+                    "`border` expects \"none\", `\"pixel\" <width>`, or an integer width",
+                    "invalid border argument",
+                    entry.span(),
+                    "example: `border \"none\"`, `border \"pixel\" 4`, or `border 0`",
+                );
+                None
+            }
+        }
+        [style_entry, width_entry] => {
+            let style = entry_as_str(style_entry, ctx)?;
+            if style != "pixel" {
+                ctx.error_with_help(
+                    format!("unknown border style '{style}' (only \"pixel\" takes a width)"),
+                    "invalid border style",
+                    style_entry.span(),
+                    "expected `border \"pixel\" <width>`",
+                );
+                return None;
+            }
+            let width = entry_as_i32(width_entry, ctx)?;
+            Some(WindowBorder::Pixel(width))
+        }
+        _ => {
+            ctx.error_with_help(
+                "`border` expects \"none\", `\"pixel\" <width>`, or `<width>`",
+                "invalid number of arguments",
+                node.span(),
+                "example: `border \"none\"`, `border \"pixel\" 4`, or `border 0`",
+            );
+            None
+        }
+    }
+}
+
+fn parse_inhibit_idle_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<InhibitIdleRule> {
+    if node.children().is_some() {
+        ctx.error(
+            "`inhibit-idle` does not accept a child block",
+            "unexpected child block",
+            node.span(),
+        );
+        return None;
+    }
+    let pos = positional_entries(node, ctx);
+    if pos.len() != 1 {
+        ctx.error_with_help(
+            "`inhibit-idle` expects a single mode string or boolean",
+            "expected 1 argument",
+            node.span(),
+            "expected \"none\", \"visible\", \"focus\", \"fullscreen\", \"open\", #true, or #false",
+        );
+        return None;
+    }
+    let entry = pos[0];
+    if let Some(b) = entry.value().as_bool() {
+        return Some(if b {
+            InhibitIdleRule::Visible
+        } else {
+            InhibitIdleRule::None
+        });
+    }
+    if let Some(s) = entry.value().as_string() {
+        return match s {
+            "none" => Some(InhibitIdleRule::None),
+            "visible" => Some(InhibitIdleRule::Visible),
+            "focus" => Some(InhibitIdleRule::Focus),
+            "fullscreen" => Some(InhibitIdleRule::Fullscreen),
+            "open" => Some(InhibitIdleRule::Open),
+            other => {
+                ctx.error_with_help(
+                    format!("unknown inhibit-idle mode '{other}'"),
+                    "invalid inhibit-idle mode",
+                    entry.span(),
+                    "expected \"none\", \"visible\", \"focus\", \"fullscreen\", \"open\", #true, or #false",
+                );
+                None
+            }
+        };
+    }
+    ctx.error_with_help(
+        "`inhibit-idle` must be a mode string or boolean",
+        "expected string or boolean",
+        entry.span(),
+        "expected \"none\", \"visible\", \"focus\", \"fullscreen\", \"open\", #true, or #false",
+    );
+    None
 }
 
 pub(super) fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ParsedMode> {

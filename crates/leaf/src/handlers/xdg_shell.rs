@@ -442,18 +442,10 @@ pub fn toplevel_size_hints(toplevel: &ToplevelSurface) -> (Size<i32, Logical>, S
     })
 }
 
-/// Clamp `dim` against optional Wayland `min`/`max` hints (`0` means unconstrained).
+/// Clamp `dim` against optional Wayland/X11 `min`/`max` hints (`0` means unconstrained).
 #[must_use]
 pub fn clamp_dim(dim: i32, min: i32, max: i32) -> i32 {
-    let mut out = dim.max(1);
-    if min > 0 {
-        out = out.max(min);
-    }
-    if max > 0 {
-        let effective_max = if min > 0 { max.max(min) } else { max };
-        out = out.min(effective_max);
-    }
-    out
+    leaf_core::clamp_dim(dim, min, max)
 }
 
 impl XdgDecorationHandler for LeafState {
@@ -547,6 +539,7 @@ pub fn handle_surface_commit(
                 .mapped_windows
                 .insert(win_id, ManagedWindow::Wayland(toplevel.clone()));
             state.surface_to_window.insert(surface_id.clone(), win_id);
+            state.sync_window_size_hints(win_id);
 
             if want_initial_fs {
                 let already_fs = state
@@ -575,6 +568,9 @@ pub fn handle_surface_commit(
             }
             win_id
         };
+
+        // Keep size hints synchronized on subsequent pending commits (e.g. before first buffer).
+        state.sync_window_size_hints(win_id);
 
         // Stage 2: First non-null buffer commit -> promote window to Active.
         if buffer_commit == BufferCommit::NewBuffer {
@@ -618,6 +614,16 @@ pub fn handle_surface_commit(
             );
         }
         return;
+    }
+
+    // Forward updated `xdg_toplevel` min_size/max_size hints into `leaf-core` on commit.
+    if let Some(&win_id) = state.surface_to_window.get(&surface_id)
+        && matches!(
+            state.mapped_windows.get(&win_id),
+            Some(ManagedWindow::Wayland(_))
+        )
+    {
+        state.sync_window_size_hints(win_id);
     }
 
     // Initial configure for `xdg_popup` on its first commit.

@@ -1,6 +1,6 @@
 //! Floating layer management and per-workspace fullscreen toggling.
 
-use crate::geometry::Rect;
+use crate::geometry::{self, Rect};
 use crate::id::{WindowId, WorkspaceId};
 use crate::state::State;
 use crate::types::{Direction, FocusTarget};
@@ -110,41 +110,71 @@ impl State {
         true
     }
 
-    /// Resize a floating window's edge (`dir`) by `delta_px` logical pixels.
+    /// Resize a floating window's edge (`dir`) by `delta_px` logical pixels, clamping against
+    /// client `min_size`/`max_size` content bounds plus `2 * effective_border_width`.
+    /// Returns `false` if the window is not floating or the clamped `floating_rect` is unchanged.
     pub(crate) fn resize_floating_edge(
         &mut self,
         wid: WindowId,
         dir: Direction,
         delta_px: i32,
     ) -> bool {
+        let border2 = self.effective_floating_border_width(wid).saturating_mul(2);
         let Some(win) = self.windows.get_mut(wid) else {
             return false;
         };
         if !win.floating {
             return false;
         }
+        let min_content_w = win.min_size.map_or(0, |s| s.width).max(0);
+        let max_content_w = win.max_size.map_or(0, |s| s.width).max(0);
+        let min_content_h = win.min_size.map_or(0, |s| s.height).max(0);
+        let max_content_h = win.max_size.map_or(0, |s| s.height).max(0);
+
+        let min_w = if min_content_w > 0 {
+            min_content_w.saturating_add(border2)
+        } else {
+            0
+        };
+        let max_w = if max_content_w > 0 {
+            max_content_w.saturating_add(border2)
+        } else {
+            0
+        };
+        let min_h = if min_content_h > 0 {
+            min_content_h.saturating_add(border2)
+        } else {
+            0
+        };
+        let max_h = if max_content_h > 0 {
+            max_content_h.saturating_add(border2)
+        } else {
+            0
+        };
+
+        let old_rect = win.floating_rect;
         let r = &mut win.floating_rect;
         match dir {
             Direction::East => {
-                r.width = r.width.saturating_add(delta_px).max(1);
+                r.width = geometry::clamp_dim(r.width.saturating_add(delta_px), min_w, max_w);
             }
             Direction::South => {
-                r.height = r.height.saturating_add(delta_px).max(1);
+                r.height = geometry::clamp_dim(r.height.saturating_add(delta_px), min_h, max_h);
             }
             Direction::West => {
-                let new_w = r.width.saturating_add(delta_px).max(1);
+                let new_w = geometry::clamp_dim(r.width.saturating_add(delta_px), min_w, max_w);
                 let applied = new_w.saturating_sub(r.width);
                 r.x = r.x.saturating_sub(applied);
                 r.width = new_w;
             }
             Direction::North => {
-                let new_h = r.height.saturating_add(delta_px).max(1);
+                let new_h = geometry::clamp_dim(r.height.saturating_add(delta_px), min_h, max_h);
                 let applied = new_h.saturating_sub(r.height);
                 r.y = r.y.saturating_sub(applied);
                 r.height = new_h;
             }
         }
-        true
+        win.floating_rect != old_rect
     }
 
     /// Compute a centered default workspace-local floating rect for `wid` on `ws_id`.

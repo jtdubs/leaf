@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use leaf_core::{
-    CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection, MAX_RATIO, MIN_RATIO,
-    MonitorTarget, NodeId, NodeSelector, RotationAngle, RuleAction, RuleMatcher, Size, SwapTarget,
-    WindowId, WindowRule, WindowType,
+    CoreAction, Direction, FlipAxis, FocusDirection, InhibitIdleRule, LayoutSelection, MAX_RATIO,
+    MIN_RATIO, MonitorTarget, NodeId, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher,
+    Size, SwapTarget, WindowBorder, WindowId, WindowRule, WindowType,
 };
 use leaf_ipc::{EventKind, Query, Request, ShellAction, XkbLayoutTarget};
 
@@ -179,6 +179,8 @@ pub enum NodeCommand {
     },
     /// Jump to the most recently focused other window in focus history.
     FocusMru,
+    /// Jump to the most recently urgent active window across workspaces and monitors.
+    FocusUrgent,
     /// Collapse an elevated split/slice selection back to its MRU leaf (preserving mark).
     Collapse,
     /// Rotate the target subtree clockwise by 90, 180, or 270 degrees.
@@ -217,6 +219,8 @@ pub enum WorkspaceCommand {
     Next,
     /// Cycle focus to the previous workspace in workspace order.
     Prev,
+    /// Move the active workspace to another monitor (`west|south|north|east|next|prev|<name>`).
+    MoveToOutput { target: String },
     /// Move the focused (or explicitly targeted) window to a named workspace.
     SendWindow {
         name: String,
@@ -307,7 +311,7 @@ pub struct RuleArgs {
 #[derive(Debug, Subcommand)]
 pub enum RuleCommand {
     /// Add an ephemeral one-shot window rule evaluated on the next matching window.
-    Add(RuleAddArgs),
+    Add(Box<RuleAddArgs>),
     /// List configured static rules and active ephemeral one-shot rules.
     List {
         /// Output machine-readable JSON instead of human-readable text.
@@ -359,6 +363,15 @@ pub struct RuleAddArgs {
     /// Initial floating size as `<width>x<height>` (e.g. `800x600`).
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     pub size: Option<Size>,
+    /// Initial floating rectangle as `<x>,<y>,<width>x<height>` (e.g. `100,50,800x600`).
+    #[arg(long, value_name = "X,Y,WxH", allow_hyphen_values = true, value_parser = parse_floating_rect)]
+    pub floating_rect: Option<Rect>,
+    /// Per-window border override (`none` or a non-negative integer pixel width).
+    #[arg(long, value_name = "NONE|PX", value_parser = parse_window_border)]
+    pub border: Option<WindowBorder>,
+    /// Per-window idle-inhibition policy (`none`, `visible`, `focus`, `fullscreen`, or `open`).
+    #[arg(long, value_name = "MODE")]
+    pub inhibit_idle: Option<InhibitIdleArg>,
     /// Place the matched window on the named workspace.
     #[arg(long, value_name = "NAME")]
     pub workspace: Option<String>,
@@ -630,6 +643,27 @@ impl From<WindowTypeArg> for WindowType {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum InhibitIdleArg {
+    None,
+    Visible,
+    Focus,
+    Fullscreen,
+    Open,
+}
+
+impl From<InhibitIdleArg> for InhibitIdleRule {
+    fn from(arg: InhibitIdleArg) -> Self {
+        match arg {
+            InhibitIdleArg::None => Self::None,
+            InhibitIdleArg::Visible => Self::Visible,
+            InhibitIdleArg::Focus => Self::Focus,
+            InhibitIdleArg::Fullscreen => Self::Fullscreen,
+            InhibitIdleArg::Open => Self::Open,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum EventKindArg {
     Monitor,
     Workspace,
@@ -817,6 +851,10 @@ pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
             reject_selector("focus-mru")?;
             CoreAction::FocusMru
         }
+        NodeCommand::FocusUrgent => {
+            reject_selector("focus-urgent")?;
+            CoreAction::FocusUrgent
+        }
         NodeCommand::Collapse => {
             reject_selector("collapse")?;
             CoreAction::CollapseToLeaf
@@ -853,6 +891,9 @@ pub fn request_from_workspace(cmd: WorkspaceCommand) -> Request {
         WorkspaceCommand::Focus { name } => CoreAction::FocusWorkspace { name },
         WorkspaceCommand::Next => CoreAction::FocusWorkspaceNext,
         WorkspaceCommand::Prev => CoreAction::FocusWorkspacePrev,
+        WorkspaceCommand::MoveToOutput { target } => CoreAction::MoveWorkspaceToOutput {
+            target: parse_monitor_target(&target),
+        },
         WorkspaceCommand::SendWindow { name, target } => CoreAction::MoveToWorkspace {
             name,
             target: target.to_selector(),
@@ -958,8 +999,10 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
             fullscreen: args.fullscreen.then_some(true),
             scratchpad: args.scratchpad.then_some(true),
             size: args.size,
-            floating_rect: None,
+            floating_rect: args.floating_rect,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),
+            border: args.border,
+            inhibit_idle: args.inhibit_idle.map(Into::into),
         },
         one_shot: true,
     })
@@ -993,6 +1036,36 @@ fn parse_size(raw: &str) -> Result<Size, String> {
         return Err(format!("size '{raw}' must have positive width and height"));
     }
     Ok(Size::new(width, height))
+}
+
+fn parse_floating_rect(raw: &str) -> Result<Rect, String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid floating-rect '{raw}': expected <x>,<y>,<width>x<height> (e.g. 100,50,800x600)"
+        ));
+    }
+    let x: i32 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid x '{}' in floating-rect '{raw}'", parts[0]))?;
+    let y: i32 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid y '{}' in floating-rect '{raw}'", parts[1]))?;
+    let size = parse_size(parts[2])?;
+    Ok(Rect::new(x, y, size.width, size.height))
+}
+
+fn parse_window_border(raw: &str) -> Result<WindowBorder, String> {
+    if raw.eq_ignore_ascii_case("none") {
+        return Ok(WindowBorder::None);
+    }
+    let width: i32 = raw.parse().map_err(|_| {
+        format!("invalid border '{raw}': expected 'none' or a non-negative integer pixel width")
+    })?;
+    if width < 0 {
+        return Err(format!("border width must be non-negative (got {width})"));
+    }
+    Ok(WindowBorder::Pixel(width))
 }
 
 #[cfg(test)]
@@ -1095,7 +1168,7 @@ mod tests {
         else {
             panic!("expected rule add");
         };
-        let rule = rule_from_add_args(add).expect("valid rule");
+        let rule = rule_from_add_args(*add).expect("valid rule");
         assert!(rule.one_shot);
         assert_eq!(rule.matcher.app_id.as_deref(), Some("^pavucontrol$"));
         assert_eq!(rule.action.floating, Some(true));
@@ -1112,7 +1185,7 @@ mod tests {
         else {
             panic!("expected rule add");
         };
-        assert!(rule_from_add_args(bad_add).is_err());
+        assert!(rule_from_add_args(*bad_add).is_err());
     }
 
     #[test]
@@ -1361,5 +1434,81 @@ mod tests {
                 source: None,
             })
         );
+    }
+
+    #[test]
+    fn parse_focus_urgent_move_to_output_and_expanded_rule_flags() {
+        // node focus-urgent
+        let cli = Cli::try_parse_from(["leafctl", "node", "focus-urgent"]).unwrap();
+        let Command::Node(args) = cli.command else {
+            panic!("expected node command");
+        };
+        assert_eq!(
+            request_from_node(args).unwrap(),
+            Request::Action(ShellAction::Core(CoreAction::FocusUrgent))
+        );
+
+        // node focus-urgent rejects --window
+        let cli_bad =
+            Cli::try_parse_from(["leafctl", "node", "focus-urgent", "--window", "1"]).unwrap();
+        let Command::Node(bad_args) = cli_bad.command else {
+            panic!("expected node command");
+        };
+        assert!(request_from_node(bad_args).is_err());
+
+        // workspace move-to-output
+        for (raw, expected) in [
+            ("east", MonitorTarget::Direction(Direction::East)),
+            ("next", MonitorTarget::Next),
+            ("DP-2", MonitorTarget::Name("DP-2".into())),
+        ] {
+            let cli = Cli::try_parse_from(["leafctl", "workspace", "move-to-output", raw]).unwrap();
+            let Command::Workspace(ws_args) = cli.command else {
+                panic!("expected workspace command");
+            };
+            assert_eq!(
+                request_from_workspace(ws_args.command),
+                Request::Action(ShellAction::Core(CoreAction::MoveWorkspaceToOutput {
+                    target: expected,
+                }))
+            );
+        }
+
+        // rule add --floating-rect --border --inhibit-idle
+        let cli = Cli::try_parse_from([
+            "leafctl",
+            "rule",
+            "add",
+            "--app-id",
+            "^mpv$",
+            "--floating",
+            "--floating-rect",
+            "-10,20,640x480",
+            "--border",
+            "none",
+            "--inhibit-idle",
+            "fullscreen",
+        ])
+        .unwrap();
+        let Command::Rule(RuleArgs {
+            command: RuleCommand::Add(add_args),
+        }) = cli.command
+        else {
+            panic!("expected rule add");
+        };
+        let rule = rule_from_add_args(*add_args).unwrap();
+        assert_eq!(
+            rule.action.floating_rect,
+            Some(Rect::new(-10, 20, 640, 480))
+        );
+        assert_eq!(rule.action.border, Some(WindowBorder::None));
+        assert_eq!(rule.action.inhibit_idle, Some(InhibitIdleRule::Fullscreen));
+
+        // Numeric border width and invalid negative border rejection
+        assert_eq!(parse_window_border("4"), Ok(WindowBorder::Pixel(4)));
+        assert_eq!(parse_window_border("0"), Ok(WindowBorder::Pixel(0)));
+        assert!(parse_window_border("-1").is_err());
+        assert!(parse_floating_rect("10,20,0x100").is_err());
+        assert!(parse_floating_rect("bad").is_err());
     }
 }

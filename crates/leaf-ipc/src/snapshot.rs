@@ -446,8 +446,8 @@ fn insert_layout_window_rects(computed: &WorkspaceLayout, rects: &mut HashMap<Wi
     for fl in &computed.floating {
         rects.insert(fl.window_id, fl.content_rect);
     }
-    if let Some((wid, rect)) = computed.monocle_window {
-        rects.insert(wid, rect);
+    if let Some(monocle) = computed.monocle_window {
+        rects.insert(monocle.window_id, monocle.content_rect);
     }
     if let Some((wid, rect)) = computed.fullscreen {
         rects.insert(wid, rect);

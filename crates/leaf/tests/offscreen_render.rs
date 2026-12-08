@@ -4590,3 +4590,124 @@ fn offscreen_persistent_mirror_cache_incremental_damage_resize_and_lock_transiti
         "first frame after unlock must perform fresh age=0 render"
     );
 }
+
+#[test]
+fn per_window_border_override_renders_in_tiled_and_monocle_layouts() {
+    use leaf_core::{
+        CoreAction, FocusDirection, LayoutSelection, RuleAction, RuleMatcher, WindowBorder,
+        WindowRule,
+    };
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(0, 0, 0, 255);
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.general.smart_borders = true;
+    cfg.general.smart_gaps = true;
+    cfg.theme.border_width = 4;
+    cfg.theme.focused_border = Color::from_rgba(255, 255, 0, 255); // Yellow
+    cfg.theme.unfocused_border = Color::from_rgba(0, 255, 255, 255); // Cyan
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (400, 200), 1.0, (0, 0));
+    let mut client = TestClient::connect(&mut comp);
+
+    // Window 1: explicit border = Pixel(10) (overrides smart_borders and global border_width=4).
+    comp.state_mut()
+        .apply_core_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher::default(),
+                action: RuleAction {
+                    border: Some(WindowBorder::Pixel(10)),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    let _w1 = client.map_solid_window(&mut comp, [20, 40, 220, 255]); // Blue
+
+    // Window 2: explicit border = None (0px border).
+    comp.state_mut()
+        .apply_core_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher::default(),
+                action: RuleAction {
+                    border: Some(WindowBorder::None),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    let _w2 = client.map_solid_window(&mut comp, [220, 40, 20, 255]); // Red
+
+    // Tiled layout (400x200 split horizontally into [0..200) blue w1 and [200..400) red w2):
+    // w2 is focused with border 0 -> pixel (200, 100) must be red (no border).
+    // w1 is unfocused with border 10 -> pixel (5, 100) must be cyan border, pixel (15, 100) must be blue content.
+    let tiled_img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        tiled_img.pixel(5, 100),
+        [0, 255, 255],
+        2,
+        "w1 custom 10px unfocused border at x=5 must be cyan",
+    );
+    assert_rgb_near(
+        tiled_img.pixel(15, 100),
+        [20, 40, 220],
+        2,
+        "w1 content inside 10px border at x=15 must be blue",
+    );
+    assert_rgb_near(
+        tiled_img.pixel(200, 100),
+        [220, 40, 20],
+        2,
+        "w2 border=none must render red content right at x=200 with zero border pixels",
+    );
+
+    // Switch to Monocle layout:
+    // Focused window is w2 (border = None) -> pixel (2, 100) must be red (0px border).
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    let monocle_none_img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        monocle_none_img.pixel(2, 100),
+        [220, 40, 20],
+        2,
+        "monocle window with border=none must render red right at edge x=2",
+    );
+
+    // Focus w1 in Monocle (border = Pixel(10), overriding smart_borders=true!):
+    // Re-attach buffer for w1 at its new monocle content size (380x180) so it fills the monocle slot.
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: FocusDirection::Prev,
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    let (pool, buf) = client.create_shm_buffer_fn(380, 180, |_, _| [20, 40, 220, 255]);
+    _w1.surface.attach(Some(&buf), 0, 0);
+    _w1.surface.damage_buffer(0, 0, 380, 180);
+    _w1.surface.commit();
+    client.roundtrip(&mut comp);
+    let _keep = (pool, buf);
+
+    let monocle_thick_img = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        monocle_thick_img.pixel(5, 100),
+        [255, 255, 0],
+        2,
+        "monocle window with border=Pixel(10) must render 10px yellow focused border at x=5",
+    );
+    assert_rgb_near(
+        monocle_thick_img.pixel(15, 100),
+        [20, 40, 220],
+        2,
+        "monocle window with border=Pixel(10) must render blue content inside border at x=15",
+    );
+}

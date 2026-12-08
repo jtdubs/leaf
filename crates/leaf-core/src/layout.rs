@@ -5,12 +5,14 @@ use slotmap::SlotMap;
 
 use crate::geometry::Rect;
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
+use crate::rules::WindowBorder;
 use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, for_each_split_child_rect, node_rect_in_tree, slice_rect_in_tree,
     target_rect_in_tree,
 };
 use crate::types::{FocusTarget, LayoutMode, SplitAxis};
+use crate::window::Window;
 
 /// Computed geometry for a single tiling leaf (window or receptacle).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,15 @@ pub struct FloatingLayout {
     pub above_fullscreen: bool,
 }
 
+/// Computed geometry for the active monocle window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonocleLayout {
+    pub window_id: WindowId,
+    /// Inner surface configure rect (after subtracting `border_width`, always `width >= 1 && height >= 1`).
+    pub content_rect: Rect,
+    pub border_width: i32,
+}
+
 /// Complete layout snapshot for a workspace on a specific output.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WorkspaceLayout {
@@ -56,7 +67,7 @@ pub struct WorkspaceLayout {
     pub dividers: Vec<SplitDivider>,
     pub floating: Vec<FloatingLayout>,
     pub fullscreen: Option<(WindowId, Rect)>,
-    pub monocle_window: Option<(WindowId, Rect)>,
+    pub monocle_window: Option<MonocleLayout>,
     pub preselect_rect: Option<Rect>,
     /// Bounding rect of the currently focused internal `NodeKind::Split` or `TiledSlice`, if any.
     pub selected_split_rect: Option<Rect>,
@@ -140,6 +151,7 @@ pub fn compute_workspace_layout(
 
         partition_tree(
             &state.nodes,
+            &state.windows,
             root,
             workarea,
             metrics,
@@ -192,21 +204,27 @@ pub fn compute_workspace_layout(
         if ws.layout == LayoutMode::Monocle
             && let Some(monocle_wid) = state.derived_monocle_window(ws_id)
         {
-            let monocle_border = if state.config.smart_borders {
+            let default_monocle_border = if state.config.smart_borders {
                 0
             } else {
                 state.config.border_width.max(0)
             };
+            let monocle_border = state.resolve_window_border(monocle_wid, default_monocle_border);
             let content_rect = workarea.inset_clamped(monocle_border);
-            layout.monocle_window = Some((monocle_wid, content_rect));
+            layout.monocle_window = Some(MonocleLayout {
+                window_id: monocle_wid,
+                content_rect,
+                border_width: monocle_border,
+            });
         }
     }
 
     // Floating windows (workspace-local coords translated to workarea and clamped).
     layout.floating.reserve(ws.floating.len());
-    let float_border = state.config.border_width.max(0);
+    let default_float_border = state.config.border_width.max(0);
     for &wid in &ws.floating {
         if let Some(win) = state.windows.get(wid) {
+            let float_border = win.border.map_or(default_float_border, WindowBorder::width);
             let local = clamp_floating_to_workarea(win.floating_rect, workarea);
             let frame_rect = Rect::new(
                 workarea.x + local.x,
@@ -239,6 +257,7 @@ pub fn compute_workspace_layout(
 
 fn partition_tree(
     nodes: &SlotMap<NodeId, Node>,
+    windows: &SlotMap<WindowId, Window>,
     node_id: NodeId,
     area: Rect,
     metrics: LayoutMetrics,
@@ -270,15 +289,22 @@ fn partition_tree(
             } else {
                 metrics.rem_inner
             };
+            let border_width = match content {
+                LeafContent::Window(wid) => windows
+                    .get(*wid)
+                    .and_then(|w| w.border)
+                    .map_or(metrics.border, WindowBorder::width),
+                LeafContent::Receptacle => metrics.border,
+            };
             let frame_rect = area.inset_sides_clamped(gap_l, gap_t, gap_r, gap_b);
-            let content_rect = frame_rect.inset_clamped(metrics.border);
+            let content_rect = frame_rect.inset_clamped(border_width);
             leaves.push(LeafLayout {
                 node_id,
                 content: *content,
                 raw_rect: area,
                 frame_rect,
                 content_rect,
-                border_width: metrics.border,
+                border_width,
             });
         }
         NodeKind::Split { axis, children } => {
@@ -310,7 +336,9 @@ fn partition_tree(
                         rect: div_rect,
                     });
                 }
-                partition_tree(nodes, ch.node, child_rect, metrics, leaves, dividers);
+                partition_tree(
+                    nodes, windows, ch.node, child_rect, metrics, leaves, dividers,
+                );
             });
         }
     }

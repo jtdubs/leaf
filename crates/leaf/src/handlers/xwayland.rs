@@ -741,6 +741,7 @@ impl XwmHandler for LeafState {
         if let Some(wl_surface) = window.wl_surface() {
             self.surface_to_window.insert(wl_surface.id(), win_id);
         }
+        self.sync_window_size_hints(win_id);
         self.execute_effects(pending_effects);
         self.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
         if window.hints().is_some_and(|h| h.urgent) {
@@ -847,7 +848,7 @@ impl XwmHandler for LeafState {
                     .and_then(|ws| self.core.monitor_for_workspace(ws))
                     .and_then(|mid| self.core.monitors.get(mid))
                     .map(|m| m.workarea);
-                let border = self.core.config.border_width.max(0);
+                let border = self.core.effective_floating_border_width(win_id);
                 let new_rect = match workarea {
                     Some(workarea) => x11_configure_request_to_local_floating_rect(
                         current_local,
@@ -965,11 +966,20 @@ impl XwmHandler for LeafState {
                     });
                 }
             }
+            WmWindowProperty::NormalHints => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
+                    let meta = extract_x11_window_meta(self, &window);
+                    self.apply_core_event(CoreEvent::WindowMetaUpdated {
+                        window_id: win_id,
+                        meta,
+                    });
+                    self.sync_window_size_hints(win_id);
+                }
+            }
             WmWindowProperty::Title
             | WmWindowProperty::Class
             | WmWindowProperty::WindowType
-            | WmWindowProperty::TransientFor
-            | WmWindowProperty::NormalHints => {
+            | WmWindowProperty::TransientFor => {
                 if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
                     let meta = extract_x11_window_meta(self, &window);
                     self.apply_core_event(CoreEvent::WindowMetaUpdated {

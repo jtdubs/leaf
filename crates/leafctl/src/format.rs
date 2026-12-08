@@ -458,6 +458,23 @@ fn format_rule(rule: &WindowRule) -> String {
     if let Some(rect) = rule.action.floating_rect {
         action_parts.push(format!("floating-rect={}", format_rect(rect)));
     }
+    if let Some(border) = rule.action.border {
+        let s = match border {
+            leaf_core::WindowBorder::None => "none".to_string(),
+            leaf_core::WindowBorder::Pixel(w) => format!("pixel:{w}"),
+        };
+        action_parts.push(format!("border={s}"));
+    }
+    if let Some(inhibit) = rule.action.inhibit_idle {
+        let s = match inhibit {
+            leaf_core::InhibitIdleRule::None => "none",
+            leaf_core::InhibitIdleRule::Visible => "visible",
+            leaf_core::InhibitIdleRule::Focus => "focus",
+            leaf_core::InhibitIdleRule::Fullscreen => "fullscreen",
+            leaf_core::InhibitIdleRule::Open => "open",
+        };
+        action_parts.push(format!("inhibit-idle={s}"));
+    }
     if let Some(nid) = rule.action.target_receptacle {
         action_parts.push(format!("receptacle={}", nid.to_ffi()));
     }

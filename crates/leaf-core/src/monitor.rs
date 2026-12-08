@@ -128,12 +128,13 @@ impl State {
         true
     }
 
-    /// Move `focused_monitor` according to `target`. Returns `true` if focus changed.
-    pub(crate) fn focus_monitor(&mut self, target: &MonitorTarget) -> bool {
-        let Some(current) = self.focused_monitor else {
-            return false;
-        };
-        let next = match target {
+    /// Resolve `target` relative to `current` into a destination [`MonitorId`].
+    fn resolve_monitor_target(
+        &self,
+        current: MonitorId,
+        target: &MonitorTarget,
+    ) -> Option<MonitorId> {
+        match target {
             MonitorTarget::Name(name) => self
                 .monitors
                 .iter()
@@ -145,12 +146,10 @@ impl State {
                     .map(|(mid, m)| (m.geometry.x, m.geometry.y, mid))
                     .collect();
                 ordered.sort_by_key(|&(x, y, mid)| (x, y, mid.to_ffi()));
-                let Some(pos) = ordered.iter().position(|&(_, _, mid)| mid == current) else {
-                    return false;
-                };
+                let pos = ordered.iter().position(|&(_, _, mid)| mid == current)?;
                 let len = ordered.len();
                 if len <= 1 {
-                    return false;
+                    return None;
                 }
                 let next_pos = match target {
                     MonitorTarget::Next => (pos + 1) % len,
@@ -160,15 +159,48 @@ impl State {
                 Some(ordered[next_pos].2)
             }
             MonitorTarget::Direction(dir) => self.find_monitor_in_direction(current, *dir),
-        };
+        }
+    }
 
-        if let Some(target_mid) = next
+    /// Move `focused_monitor` according to `target`. Returns `true` if focus changed.
+    pub(crate) fn focus_monitor(&mut self, target: &MonitorTarget) -> bool {
+        let Some(current) = self.focused_monitor else {
+            return false;
+        };
+        if let Some(target_mid) = self.resolve_monitor_target(current, target)
             && target_mid != current
         {
             self.focused_monitor = Some(target_mid);
             return true;
         }
         false
+    }
+
+    /// Move the active workspace on `focused_monitor` to the resolved target monitor,
+    /// swapping active workspaces to preserve monitor↔workspace bijection and following the
+    /// moved workspace with `focused_monitor`.
+    ///
+    /// Returns `Some((src_mid, dst_mid, moved_ws, swapped_ws))` on success, or `None` if no
+    /// monitor is focused or `target` resolves to the same or a non-existent monitor.
+    pub(crate) fn move_workspace_to_output(
+        &mut self,
+        target: &MonitorTarget,
+    ) -> Option<(MonitorId, MonitorId, WorkspaceId, WorkspaceId)> {
+        let src_mid = self.focused_monitor?;
+        let dst_mid = self.resolve_monitor_target(src_mid, target)?;
+        if dst_mid == src_mid {
+            return None;
+        }
+        let src_ws = self.monitors.get(src_mid)?.active_workspace;
+        let dst_ws = self.monitors.get(dst_mid)?.active_workspace;
+        if let Some(dst) = self.monitors.get_mut(dst_mid) {
+            dst.active_workspace = src_ws;
+        }
+        if let Some(src) = self.monitors.get_mut(src_mid) {
+            src.active_workspace = dst_ws;
+        }
+        self.focused_monitor = Some(dst_mid);
+        Some((src_mid, dst_mid, src_ws, dst_ws))
     }
 
     fn find_monitor_in_direction(&self, current: MonitorId, dir: Direction) -> Option<MonitorId> {

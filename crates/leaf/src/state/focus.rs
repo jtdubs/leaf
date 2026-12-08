@@ -1,6 +1,6 @@
 //! Shell-level keyboard focus arbitration, surface visibility, and window geometry lookup.
 
-use leaf_core::{LeafContent, MonitorId, Rect, WindowId};
+use leaf_core::{InhibitIdleRule, LeafContent, MonitorId, Rect, WindowId};
 use smithay::desktop::{self, PopupKind, WindowSurfaceType};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
@@ -290,8 +290,9 @@ impl LeafState {
                         .iter()
                         .any(|f| f.window_id == wid && f.above_fullscreen);
             }
-            if let Some((monocle_wid, _)) = layout.monocle_window {
-                return wid == monocle_wid || layout.floating.iter().any(|f| f.window_id == wid);
+            if let Some(monocle) = layout.monocle_window {
+                return wid == monocle.window_id
+                    || layout.floating.iter().any(|f| f.window_id == wid);
             }
             return layout
                 .leaves
@@ -327,14 +328,58 @@ impl LeafState {
         })
     }
 
-    /// Reconcile `ext_idle_notifier_v1` inhibition state against live, visible inhibiting surfaces.
+    /// Reconcile `ext_idle_notifier_v1` inhibition state against live, visible protocol-level
+    /// `zwp_idle_inhibit_manager_v1` surfaces and per-window `inhibit-idle` rules.
     pub fn update_idle_inhibit_state(&mut self) {
         self.idle_inhibiting_surfaces
             .retain(|_, (s, count)| s.is_alive() && *count > 0);
-        let inhibited = self
+        let protocol_inhibited = self
             .idle_inhibiting_surfaces
             .values()
             .any(|(s, _)| self.is_surface_visible(s));
+
+        let inhibited = if protocol_inhibited {
+            true
+        } else {
+            let focused_wid = self.core.derived_focused_window();
+            let locked = self.is_session_locked();
+            self.core.windows.iter().any(|(wid, win)| {
+                if !win.is_active() {
+                    return false;
+                }
+                let Some(rule) = win.inhibit_idle else {
+                    return false;
+                };
+                match rule {
+                    InhibitIdleRule::None => false,
+                    InhibitIdleRule::Open => !locked,
+                    InhibitIdleRule::Visible => self
+                        .mapped_windows
+                        .get(&wid)
+                        .and_then(ManagedWindow::wl_surface)
+                        .is_some_and(|s| self.is_surface_visible(&s)),
+                    InhibitIdleRule::Focus => {
+                        focused_wid == Some(wid)
+                            && self
+                                .mapped_windows
+                                .get(&wid)
+                                .and_then(ManagedWindow::wl_surface)
+                                .is_some_and(|s| self.is_surface_visible(&s))
+                    }
+                    InhibitIdleRule::Fullscreen => {
+                        win.workspace
+                            .and_then(|ws_id| self.core.workspaces.get(ws_id))
+                            .is_some_and(|ws| ws.fullscreen == Some(wid))
+                            && self
+                                .mapped_windows
+                                .get(&wid)
+                                .and_then(ManagedWindow::wl_surface)
+                                .is_some_and(|s| self.is_surface_visible(&s))
+                    }
+                }
+            })
+        };
+
         self.idle_notifier_state.set_is_inhibited(inhibited);
     }
 
@@ -413,10 +458,10 @@ impl LeafState {
         {
             return Some((mid, fs_rect));
         }
-        if let Some((monocle_wid, monocle_rect)) = layout.monocle_window
-            && monocle_wid == win_id
+        if let Some(monocle) = layout.monocle_window
+            && monocle.window_id == win_id
         {
-            return Some((mid, monocle_rect));
+            return Some((mid, monocle.content_rect));
         }
         if let Some(fl) = layout.floating.iter().find(|f| f.window_id == win_id) {
             return Some((mid, fl.content_rect));

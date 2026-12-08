@@ -522,14 +522,38 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
             let base_min_w = MIN_FLOATING_DIM.min(start_rect.width.max(1));
             let base_min_h = MIN_FLOATING_DIM.min(start_rect.height.max(1));
 
-            let (hint_min_w, hint_max_w, hint_min_h, hint_max_h) =
-                match state.mapped_windows.get(&window_id) {
-                    Some(ManagedWindow::Wayland(toplevel)) => {
-                        let (min_size, max_size) = xdg_shell::toplevel_size_hints(toplevel);
-                        (min_size.w, max_size.w, min_size.h, max_size.h)
-                    }
-                    _ => (0, 0, 0, 0),
-                };
+            let border2 = state
+                .core
+                .effective_floating_border_width(window_id)
+                .saturating_mul(2);
+            let (hint_min_w, hint_max_w, hint_min_h, hint_max_h) = state
+                .mapped_windows
+                .get(&window_id)
+                .map(ManagedWindow::size_hints)
+                .map_or((0, 0, 0, 0), |(min_size, max_size)| {
+                    (
+                        if min_size.w > 0 {
+                            min_size.w.saturating_add(border2)
+                        } else {
+                            0
+                        },
+                        if max_size.w > 0 {
+                            max_size.w.saturating_add(border2)
+                        } else {
+                            0
+                        },
+                        if min_size.h > 0 {
+                            min_size.h.saturating_add(border2)
+                        } else {
+                            0
+                        },
+                        if max_size.h > 0 {
+                            max_size.h.saturating_add(border2)
+                        } else {
+                            0
+                        },
+                    )
+                });
 
             let min_w = if hint_min_w > 0 {
                 hint_min_w

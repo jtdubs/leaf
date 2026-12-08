@@ -16,6 +16,21 @@ pub fn clamp_ratio(ratio: f32) -> f32 {
     ratio.clamp(MIN_RATIO, MAX_RATIO)
 }
 
+/// Clamp a logical dimension against optional `min`/`max` bounds (`<= 0` means unconstrained),
+/// always returning at least `1`.
+#[must_use]
+pub fn clamp_dim(dim: i32, min: i32, max: i32) -> i32 {
+    let mut out = dim.max(1);
+    if min > 0 {
+        out = out.max(min);
+    }
+    if max > 0 {
+        let effective_max = if min > 0 { max.max(min) } else { max };
+        out = out.min(effective_max);
+    }
+    out
+}
+
 /// 2D point in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct Point {

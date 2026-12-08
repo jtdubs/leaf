@@ -442,9 +442,9 @@ fn visible_window_content_rect(state: &LeafState, root: &WlSurface) -> Option<(W
             .find(|f| f.window_id == win_id && f.above_fullscreen)
             .map(|f| (win_id, f.content_rect));
     }
-    if let Some((monocle_wid, monocle_rect)) = layout.monocle_window {
-        if win_id == monocle_wid {
-            return Some((win_id, monocle_rect));
+    if let Some(monocle) = layout.monocle_window {
+        if win_id == monocle.window_id {
+            return Some((win_id, monocle.content_rect));
         }
         return layout
             .floating

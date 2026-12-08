@@ -43,7 +43,7 @@ use smithay::reexports::wayland_server::backend::{
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER, Serial, Size, Transform};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
@@ -108,6 +108,7 @@ use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::tearing::TearingControlManagerState;
 use crate::handlers::virtual_input::{VirtualKeyboardState, VirtualPointerState};
+use crate::handlers::xdg_shell;
 use crate::handlers::xwayland::{self, XWaylandStatus};
 use crate::input;
 use crate::input::gestures::GestureState;
@@ -251,6 +252,25 @@ impl ManagedWindow {
         match self {
             Self::Wayland(toplevel) => Some(toplevel),
             Self::X11(_) => None,
+        }
+    }
+
+    /// Return committed `(min_size, max_size)` client content hints in logical pixels
+    /// (`0` in an axis means unconstrained), shared across Wayland `xdg_toplevel` and
+    /// XWayland `WM_NORMAL_HINTS`.
+    #[must_use]
+    pub fn size_hints(&self) -> (Size<i32, Logical>, Size<i32, Logical>) {
+        match self {
+            Self::Wayland(toplevel) => xdg_shell::toplevel_size_hints(toplevel),
+            Self::X11(x11) => {
+                let min_size = x11
+                    .min_size()
+                    .map_or(Size::from((0, 0)), |s| Size::from((s.w.max(0), s.h.max(0))));
+                let max_size = x11
+                    .max_size()
+                    .map_or(Size::from((0, 0)), |s| Size::from((s.w.max(0), s.h.max(0))));
+                (min_size, max_size)
+            }
         }
     }
 

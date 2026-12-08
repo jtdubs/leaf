@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Size};
 use crate::id::{MonitorId, NodeId, WindowId};
 use crate::rules::WindowRule;
 use crate::types::{
@@ -34,6 +34,8 @@ pub enum CoreAction {
     Focus {
         direction: FocusDirection,
     },
+    /// Jump to the most recently urgent `Active` window across workspaces and monitors.
+    FocusUrgent,
     SelectExtend {
         direction: Direction,
     },
@@ -107,6 +109,10 @@ pub enum CoreAction {
     FocusWorkspaceNext,
     /// Cycle focus to the previous workspace in `workspace_order` (wrapping around).
     FocusWorkspacePrev,
+    /// Move the active workspace on `focused_monitor` to the resolved target monitor (swapping on conflict).
+    MoveWorkspaceToOutput {
+        target: MonitorTarget,
+    },
     MoveToWorkspace {
         name: String,
         target: Option<NodeSelector>,
@@ -206,6 +212,11 @@ pub enum CoreEvent {
     WindowUrgencyChanged {
         window_id: WindowId,
         urgent: bool,
+    },
+    WindowSizeHintsChanged {
+        window_id: WindowId,
+        min_size: Option<Size>,
+        max_size: Option<Size>,
     },
     PointerFocusWindow {
         window_id: WindowId,

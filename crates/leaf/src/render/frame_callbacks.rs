@@ -45,8 +45,8 @@ fn for_each_visible_window(layout: &WorkspaceLayout, mut f: impl FnMut(WindowId)
         for fl in &layout.floating {
             f(fl.window_id);
         }
-        if let Some((monocle_wid, _)) = layout.monocle_window {
-            f(monocle_wid);
+        if let Some(monocle) = layout.monocle_window {
+            f(monocle.window_id);
         } else {
             for leaf in &layout.leaves {
                 if let LeafContent::Window(wid) = leaf.content {

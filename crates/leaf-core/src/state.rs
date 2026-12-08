@@ -6,11 +6,11 @@ use slotmap::{SecondaryMap, SlotMap};
 
 use crate::action::{CoreAction, CoreError, CoreEvent, CoreMessage, NodeSelector};
 use crate::effect::{CoreIpcEvent, Effect};
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Size};
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::compute_workspace_layout;
 use crate::monitor::Monitor;
-use crate::rules::{CompiledRuleMatcher, WindowRule, evaluate_compiled_rules};
+use crate::rules::{CompiledRuleMatcher, WindowBorder, WindowRule, evaluate_compiled_rules};
 use crate::tree::{LeafContent, Node, NodeKind, PreselectTarget};
 use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
@@ -43,6 +43,8 @@ pub struct State {
     /// Callers must mutate [`State`] through its public transition methods so cached
     /// layouts stay in sync with this generation counter.
     layout_generation: u64,
+    /// Monotonic counter assigning deterministic urgency recency order (`Window.urgent_seq`).
+    next_urgent_seq: u64,
 }
 
 impl Default for State {
@@ -73,9 +75,26 @@ impl State {
             compiled_one_shot_rules: Vec::new(),
             config,
             layout_generation: 0,
+            next_urgent_seq: 0,
         };
         state.create_workspace("1".to_string(), true, None);
         state
+    }
+
+    /// Resolve a window's effective border width in logical pixels, honoring any per-window
+    /// `WindowBorder` override over `default_border` and clamping to `>= 0`.
+    #[must_use]
+    pub fn resolve_window_border(&self, wid: WindowId, default_border: i32) -> i32 {
+        self.windows
+            .get(wid)
+            .and_then(|w| w.border)
+            .map_or(default_border.max(0), WindowBorder::width)
+    }
+
+    /// Resolve the effective border width in logical pixels for a floating window.
+    #[must_use]
+    pub fn effective_floating_border_width(&self, wid: WindowId) -> i32 {
+        self.resolve_window_border(wid, self.config.border_width)
     }
 
     /// Returns `true` if any non-scratchpad window on `ws_id` currently has `urgent == true`.
@@ -240,9 +259,14 @@ impl State {
                 scratchpad_tagged: true,
                 explicit_workspace_rule,
                 urgent: false,
+                urgent_seq: None,
                 floating_rect: Rect::new(0, 0, 1, 1),
                 last_floating_rect: None,
                 requested_size: resolved.size,
+                min_size: None,
+                max_size: None,
+                border: resolved.border,
+                inhibit_idle: resolved.inhibit_idle,
                 focus_on_activate,
                 fullscreen_on_activate: false,
             });
@@ -288,9 +312,14 @@ impl State {
             scratchpad_tagged: false,
             explicit_workspace_rule,
             urgent: false,
+            urgent_seq: None,
             floating_rect: Rect::new(0, 0, 1, 1),
             last_floating_rect: None,
             requested_size: resolved.size,
+            min_size: None,
+            max_size: None,
+            border: resolved.border,
+            inhibit_idle: resolved.inhibit_idle,
             focus_on_activate,
             fullscreen_on_activate,
         });
@@ -485,8 +514,15 @@ impl State {
                     return effects;
                 }
                 let was_ws_urgent = ws_opt.is_some_and(|ws_id| self.workspace_has_urgent(ws_id));
+                let next_seq = if urgent {
+                    self.next_urgent_seq = self.next_urgent_seq.saturating_add(1);
+                    Some(self.next_urgent_seq)
+                } else {
+                    None
+                };
                 if let Some(win) = self.windows.get_mut(window_id) {
                     win.urgent = urgent;
+                    win.urgent_seq = next_seq;
                 }
                 effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                     window_id,
@@ -500,6 +536,24 @@ impl State {
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
                     }
+                }
+            }
+            CoreEvent::WindowSizeHintsChanged {
+                window_id,
+                min_size,
+                max_size,
+            } => {
+                let normalize = |opt: Option<Size>| -> Option<Size> {
+                    let s = opt?;
+                    let w = s.width.max(0);
+                    let h = s.height.max(0);
+                    (w > 0 || h > 0).then_some(Size::new(w, h))
+                };
+                let norm_min = normalize(min_size);
+                let norm_max = normalize(max_size);
+                if let Some(win) = self.windows.get_mut(window_id) {
+                    win.min_size = norm_min;
+                    win.max_size = norm_max;
                 }
             }
             CoreEvent::PointerFocusWindow { window_id } => {
@@ -580,6 +634,9 @@ impl State {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
                     }
                 }
+            }
+            CoreAction::FocusUrgent => {
+                self.focus_most_recent_urgent(&mut effects);
             }
             CoreAction::SelectExtend { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
@@ -893,6 +950,34 @@ impl State {
                     self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
+            CoreAction::MoveWorkspaceToOutput { target } => {
+                if let Some((src_mid, dst_mid, moved_ws, swapped_ws)) =
+                    self.move_workspace_to_output(&target)
+                {
+                    self.emit_workspace_configures(moved_ws, &mut effects);
+                    self.emit_workspace_configures(swapped_ws, &mut effects);
+                    effects.push(Effect::RequestRedraw {
+                        monitor_id: src_mid,
+                    });
+                    effects.push(Effect::RequestRedraw {
+                        monitor_id: dst_mid,
+                    });
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                        workspace_id: moved_ws,
+                    }));
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                        workspace_id: swapped_ws,
+                    }));
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
+                        monitor_id: src_mid,
+                    }));
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
+                        monitor_id: dst_mid,
+                    }));
+                    effects.push(self.focus_changed_event());
+                }
+            }
             CoreAction::MoveToWorkspace { name, target } => {
                 if let Some((_, wid)) = self.resolve_concrete_window(target)?
                     && let Some((src_ws, dst_ws)) = self.move_window_to_workspace(wid, &name)
@@ -961,6 +1046,29 @@ impl State {
                     return Err(CoreError::InvalidRule(
                         "rule workspace name cannot be empty".to_string(),
                     ));
+                }
+                if let Some(size) = rule.action.size
+                    && (size.width <= 0 || size.height <= 0)
+                {
+                    return Err(CoreError::InvalidRule(format!(
+                        "rule size must have positive dimensions (got {}x{})",
+                        size.width, size.height
+                    )));
+                }
+                if let Some(rect) = rule.action.floating_rect
+                    && (rect.width <= 0 || rect.height <= 0)
+                {
+                    return Err(CoreError::InvalidRule(format!(
+                        "rule floating-rect must have positive dimensions (got {}x{})",
+                        rect.width, rect.height
+                    )));
+                }
+                if let Some(WindowBorder::Pixel(width)) = rule.action.border
+                    && width < 0
+                {
+                    return Err(CoreError::InvalidRule(format!(
+                        "rule border width must be non-negative (got {width})"
+                    )));
                 }
                 rule.one_shot = true;
                 self.push_one_shot_rule(rule);
@@ -1281,25 +1389,83 @@ impl State {
         }
     }
 
-    /// Auto-clear urgency on the currently derived focused window, emitting `WindowChanged`,
-    /// `WorkspaceChanged` (when the workspace's aggregate urgency clears), and `RequestRedraw`.
-    fn clear_urgency_on_derived_focused(&mut self, effects: &mut Vec<Effect>) {
-        let Some(focused_wid) = self.derived_focused_window() else {
-            return;
-        };
-        let Some((ws_opt, true)) = self
+    /// Focus the most recently urgent `Active` window across all workspaces, monitors, and the
+    /// scratchpad drawer. No-op when no active urgent window exists.
+    fn focus_most_recent_urgent(&mut self, effects: &mut Vec<Effect>) {
+        let Some(target_wid) = self
             .windows
-            .get(focused_wid)
-            .map(|w| (w.workspace, w.urgent))
+            .iter()
+            .filter(|(_, w)| w.is_active() && w.urgent)
+            .max_by_key(|(wid, w)| (w.urgent_seq.unwrap_or(0), wid.to_ffi()))
+            .map(|(wid, _)| wid)
         else {
             return;
         };
-        if let Some(win) = self.windows.get_mut(focused_wid) {
-            win.urgent = false;
+
+        let Some(target_ws) = self.windows.get(target_wid).and_then(|w| w.workspace) else {
+            // Urgent window is hidden in the scratchpad drawer -> surface and focus it.
+            if let Some(idx) = self.scratchpad.iter().position(|&id| id == target_wid) {
+                self.show_scratchpad_window(idx, effects);
+                if self.focused_monitor.is_none() {
+                    self.clear_urgency_on_window(target_wid, effects);
+                }
+            }
+            return;
+        };
+
+        if let Some(target_mon) = self.monitor_for_workspace(target_ws) {
+            let prev_mon = self.focused_monitor;
+            self.focused_monitor = Some(target_mon);
+            let _ = self.focus_window_in_workspace(target_ws, target_wid);
+            if prev_mon != Some(target_mon)
+                && let Some(prev) = prev_mon
+                && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
+                && prev_ws != target_ws
+            {
+                self.emit_workspace_configures(prev_ws, effects);
+                effects.push(Effect::RequestRedraw { monitor_id: prev });
+            }
+            self.emit_workspace_configures(target_ws, effects);
+            effects.push(Effect::ReevaluateFocus);
+            effects.push(self.focus_changed_event());
+            effects.push(Effect::RequestRedraw {
+                monitor_id: target_mon,
+            });
+        } else if self.focused_monitor.is_some() {
+            if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_by_id(target_ws) {
+                let _ = self.focus_window_in_workspace(ws_id, target_wid);
+                if changed {
+                    self.emit_workspace_switch_effects(ws_id, swapped_mon, effects);
+                } else {
+                    self.emit_workspace_configures(ws_id, effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+        } else {
+            // 0-monitor mode: focus inside the target workspace and clear urgency explicitly.
+            let _ = self.focus_window_in_workspace(target_ws, target_wid);
+            self.emit_workspace_configures(target_ws, effects);
+            effects.push(Effect::ReevaluateFocus);
+            effects.push(self.focus_changed_event());
+            self.clear_urgency_on_window(target_wid, effects);
         }
-        let win_ev = Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
-            window_id: focused_wid,
-        });
+    }
+
+    /// Clear urgency on a specific window, emitting `WindowChanged`, `WorkspaceChanged` (when
+    /// the workspace's aggregate urgency clears), and `RequestRedraw`.
+    fn clear_urgency_on_window(&mut self, wid: WindowId, effects: &mut Vec<Effect>) {
+        let Some((ws_opt, true)) = self.windows.get(wid).map(|w| (w.workspace, w.urgent)) else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(wid) {
+            win.urgent = false;
+            win.urgent_seq = None;
+        }
+        let win_ev = Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged { window_id: wid });
         if !effects.contains(&win_ev) {
             effects.push(win_ev);
         }
@@ -1318,6 +1484,14 @@ impl State {
                     effects.push(redraw);
                 }
             }
+        }
+    }
+
+    /// Auto-clear urgency on the currently derived focused window, emitting `WindowChanged`,
+    /// `WorkspaceChanged` (when the workspace's aggregate urgency clears), and `RequestRedraw`.
+    fn clear_urgency_on_derived_focused(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(focused_wid) = self.derived_focused_window() {
+            self.clear_urgency_on_window(focused_wid, effects);
         }
     }
 
@@ -1410,8 +1584,8 @@ impl State {
                 } else if is_monocle {
                     layout
                         .monocle_window
-                        .filter(|&(mwid, _)| mwid == wid)
-                        .map_or(leaf.content_rect, |(_, r)| r)
+                        .filter(|m| m.window_id == wid)
+                        .map_or(leaf.content_rect, |m| m.content_rect)
                 } else {
                     leaf.content_rect
                 };

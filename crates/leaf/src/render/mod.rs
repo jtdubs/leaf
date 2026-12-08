@@ -1096,10 +1096,11 @@ fn push_output_elements<R>(
     if let Some(mark) = state.core.mark
         && mark.workspace_id == ws_id
     {
-        let mark_rect = if let Some((monocle_wid, _)) = layout.monocle_window {
+        let mark_rect = if let Some(monocle) = layout.monocle_window {
             match mark.target {
                 PreselectTarget::Node(nid)
-                    if state.core.nodes.get(nid).and_then(Node::window_id) == Some(monocle_wid) =>
+                    if state.core.nodes.get(nid).and_then(Node::window_id)
+                        == Some(monocle.window_id) =>
                 {
                     Some(monitor_workarea)
                 }
@@ -1184,12 +1185,9 @@ fn push_output_elements<R>(
     }
 
     // 5. Unclipped popups for tiled/monocle windows, followed by the tiled/monocle layer.
-    if let Some((monocle_wid, _monocle_content_rect)) = layout.monocle_window {
-        let monocle_border = if state.core.config.smart_borders {
-            0
-        } else {
-            state.core.config.border_width.max(0)
-        };
+    if let Some(monocle) = layout.monocle_window {
+        let monocle_wid = monocle.window_id;
+        let monocle_border = monocle.border_width;
         let frame = PhysicalWindowFrame::from_logical(
             monitor_workarea,
             output_origin,

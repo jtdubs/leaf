@@ -278,7 +278,9 @@ fn hit_test_with_layout(
     }
 
     // 4. Monocle or tiled windows (popups first, then window surfaces).
-    if let Some((monocle_wid, monocle_rect)) = layout.monocle_window {
+    if let Some(monocle) = layout.monocle_window {
+        let monocle_wid = monocle.window_id;
+        let monocle_rect = monocle.content_rect;
         if has_popups
             && let Some(hit) = hit_test_window_popups(state, monocle_wid, monocle_rect, pos)
         {

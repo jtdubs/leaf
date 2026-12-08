@@ -41,6 +41,43 @@ impl RuleMatcher {
     }
 }
 
+/// Per-window border override set by a `window-rule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "style", content = "width", rename_all = "kebab-case")]
+pub enum WindowBorder {
+    /// Hide borders completely (`border_width = 0`).
+    None,
+    /// Explicit border width in logical pixels (`>= 0`).
+    Pixel(i32),
+}
+
+impl WindowBorder {
+    /// Resolve the effective non-negative logical pixel width.
+    #[must_use]
+    pub fn width(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Pixel(w) => w.max(0),
+        }
+    }
+}
+
+/// Per-window idle-inhibition policy set by a `window-rule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InhibitIdleRule {
+    /// Never inhibit idle via window rule.
+    None,
+    /// Inhibit idle whenever the window is visible on a DPMS-on output.
+    Visible,
+    /// Inhibit idle whenever the window is focused and visible on a DPMS-on output.
+    Focus,
+    /// Inhibit idle whenever the window is fullscreen and visible on a DPMS-on output.
+    Fullscreen,
+    /// Inhibit idle whenever the window is active/open (mapped, regardless of workspace visibility).
+    Open,
+}
+
 /// Placement overrides applied when a [`WindowRule`] matches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleAction {
@@ -54,6 +91,10 @@ pub struct RuleAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_rect: Option<Rect>,
     pub target_receptacle: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<WindowBorder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inhibit_idle: Option<InhibitIdleRule>,
 }
 
 impl RuleAction {
@@ -82,6 +123,12 @@ impl RuleAction {
         }
         if self.target_receptacle.is_none() {
             self.target_receptacle = other.target_receptacle;
+        }
+        if self.border.is_none() {
+            self.border = other.border;
+        }
+        if self.inhibit_idle.is_none() {
+            self.inhibit_idle = other.inhibit_idle;
         }
     }
 }

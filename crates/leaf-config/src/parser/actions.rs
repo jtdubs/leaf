@@ -126,6 +126,7 @@ fn parse_zero_arg_action(name: &str) -> Option<ShellAction> {
         "move-mark" => ShellAction::Core(CoreAction::MoveMarkToFocused),
         "collapse-to-leaf" => ShellAction::Core(CoreAction::CollapseToLeaf),
         "focus-mru" => ShellAction::Core(CoreAction::FocusMru),
+        "focus-urgent" => ShellAction::Core(CoreAction::FocusUrgent),
         "visual-start" => ShellAction::Core(CoreAction::VisualStart),
         "visual-exit" => ShellAction::Core(CoreAction::VisualExit),
         "resize-auto-edge" => ShellAction::Core(CoreAction::ResizeAutoEdge),
@@ -482,56 +483,14 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
             }))
         }
         "focus-monitor" => {
-            let mut target = None;
-            for entry in node.entries() {
-                match entry.name().map(|n| n.value()) {
-                    None => {
-                        if target.is_some() {
-                            ctx.error(
-                                "`focus-monitor` accepts only one target",
-                                "extra target argument",
-                                entry.span(),
-                            );
-                        } else if let Some(s) = entry_as_str(entry, ctx) {
-                            target = match s {
-                                "next" => Some(MonitorTarget::Next),
-                                "prev" => Some(MonitorTarget::Prev),
-                                _ => match parse_direction(s) {
-                                    Some(d) => Some(MonitorTarget::Direction(d)),
-                                    None => Some(MonitorTarget::Name(s.to_string())),
-                                },
-                            };
-                        }
-                    }
-                    Some("name") => {
-                        if target.is_some() {
-                            ctx.error(
-                                "`focus-monitor` accepts only one target",
-                                "duplicate target",
-                                entry.span(),
-                            );
-                        } else if let Some(s) = entry_as_str(entry, ctx) {
-                            target = Some(MonitorTarget::Name(s.to_string()));
-                        }
-                    }
-                    Some(other) => ctx.error(
-                        format!("unknown property '{other}' on `focus-monitor`"),
-                        "unknown property",
-                        entry.span(),
-                    ),
-                }
-            }
-            match target {
-                Some(target) => Some(ShellAction::Core(CoreAction::FocusMonitor { target })),
-                None => {
-                    ctx.error(
-                        "`focus-monitor` requires a direction, \"next\", \"prev\", or output name",
-                        "missing monitor target",
-                        node.span(),
-                    );
-                    None
-                }
-            }
+            let target = parse_monitor_target_node(node, "focus-monitor", ctx)?;
+            Some(ShellAction::Core(CoreAction::FocusMonitor { target }))
+        }
+        "move-workspace-to-output" => {
+            let target = parse_monitor_target_node(node, "move-workspace-to-output", ctx)?;
+            Some(ShellAction::Core(CoreAction::MoveWorkspaceToOutput {
+                target,
+            }))
         }
         "open-receptacle" => {
             let direction = expect_single_direction(node, "open-receptacle", ctx)?;
@@ -632,4 +591,58 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
             None
         }
     }
+}
+
+fn parse_monitor_target_node(
+    node: &KdlNode,
+    action_name: &str,
+    ctx: &mut ParseCtx,
+) -> Option<MonitorTarget> {
+    let mut target = None;
+    for entry in node.entries() {
+        match entry.name().map(|n| n.value()) {
+            None => {
+                if target.is_some() {
+                    ctx.error(
+                        format!("`{action_name}` accepts only one target"),
+                        "extra target argument",
+                        entry.span(),
+                    );
+                } else if let Some(s) = entry_as_str(entry, ctx) {
+                    target = match s {
+                        "next" => Some(MonitorTarget::Next),
+                        "prev" => Some(MonitorTarget::Prev),
+                        _ => match parse_direction(s) {
+                            Some(d) => Some(MonitorTarget::Direction(d)),
+                            None => Some(MonitorTarget::Name(s.to_string())),
+                        },
+                    };
+                }
+            }
+            Some("name") => {
+                if target.is_some() {
+                    ctx.error(
+                        format!("`{action_name}` accepts only one target"),
+                        "duplicate target",
+                        entry.span(),
+                    );
+                } else if let Some(s) = entry_as_str(entry, ctx) {
+                    target = Some(MonitorTarget::Name(s.to_string()));
+                }
+            }
+            Some(other) => ctx.error(
+                format!("unknown property '{other}' on `{action_name}`"),
+                "unknown property",
+                entry.span(),
+            ),
+        }
+    }
+    if target.is_none() {
+        ctx.error(
+            format!("`{action_name}` requires a direction, \"next\", \"prev\", or output name"),
+            "missing monitor target",
+            node.span(),
+        );
+    }
+    target
 }

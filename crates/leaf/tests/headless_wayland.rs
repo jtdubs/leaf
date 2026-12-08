@@ -6222,14 +6222,19 @@ fn floating_min_max_size_clamps_configure_and_interactive_resize() {
     toplevel.resize(&seat, serial, xdg_toplevel::ResizeEdge::TopLeft);
     client.roundtrip(&mut comp);
 
-    // Drag inward by (+250, +200) -> raw size (50, 20), clamped to min_size (200, 150).
+    let border2 = comp.state().core.effective_floating_border_width(win_id) * 2;
+
+    // Drag inward by (+250, +200) -> raw size (50, 20), clamped to min_size (200, 150) + 2*border.
     pointer::handle_pointer_motion_at(
         comp.state_mut(),
         Point::from((500.0, 400.0)),
         InputTime::from_millis(12),
     );
     let min_clamped = comp.state().core.windows[win_id].floating_rect;
-    assert_eq!((min_clamped.width, min_clamped.height), (200, 150));
+    assert_eq!(
+        (min_clamped.width, min_clamped.height),
+        (200 + border2, 150 + border2)
+    );
     assert_eq!(
         min_clamped.right(),
         start_rect.right(),
@@ -6241,14 +6246,17 @@ fn floating_min_max_size_clamps_configure_and_interactive_resize() {
         "anchored bottom edge must not slide when hitting min_size"
     );
 
-    // Drag outward by (-250, -200) -> raw size (550, 420), clamped to max_size (400, 300).
+    // Drag outward by (-250, -200) -> raw size (550, 420), clamped to max_size (400, 300) + 2*border.
     pointer::handle_pointer_motion_at(
         comp.state_mut(),
         Point::from((0.0, 0.0)),
         InputTime::from_millis(13),
     );
     let max_clamped = comp.state().core.windows[win_id].floating_rect;
-    assert_eq!((max_clamped.width, max_clamped.height), (400, 300));
+    assert_eq!(
+        (max_clamped.width, max_clamped.height),
+        (400 + border2, 300 + border2)
+    );
     assert_eq!(
         max_clamped.right(),
         start_rect.right(),
@@ -11164,4 +11172,272 @@ fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanu
 
     lock.unlock_and_destroy();
     lock_client.roundtrip(&mut comp);
+}
+
+#[test]
+fn floating_size_hints_clamping_configure_keyboard_and_pointer_agree() {
+    use leaf_core::{Direction, NodeSelector, Rect, Size};
+
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 4;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let _mid = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (wl, _xdg, tl, _dec, _file, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "float.hints", "Hints");
+    client.roundtrip(&mut comp);
+    let win_id = comp.state().core.derived_focused_window().unwrap();
+
+    // Float the window with outer frame 408x308 (content 400x300 at border_width = 4).
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(win_id)),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(100, 100, 408, 308),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    // Client commits min_size = 300x200, max_size = 500x400 (content dimensions).
+    tl.set_min_size(300, 200);
+    tl.set_max_size(500, 400);
+    wl.commit();
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        comp.state().core.windows[win_id].min_size,
+        Some(Size::new(300, 200))
+    );
+    assert_eq!(
+        comp.state().core.windows[win_id].max_size,
+        Some(Size::new(500, 400))
+    );
+
+    // 1. Configure clamping: setting a floating rect smaller than min still configures >= 300x200.
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(100, 100, 120, 100),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.last_toplevel_configure.width, 300);
+    assert_eq!(client.data.last_toplevel_configure.height, 200);
+
+    // Restore to 408x308 (content 400x300).
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(100, 100, 408, 308),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    // 2. Keyboard resize: shrink East by -500 -> clamps outer frame width to 308 (300 + 2*4).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: -500,
+            target: Some(NodeSelector::Window(win_id)),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.windows[win_id].floating_rect.width, 308);
+    assert_eq!(client.data.last_toplevel_configure.width, 300);
+
+    // Grow East by +500 -> clamps outer frame width to 508 (500 + 2*4).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: 500,
+            target: Some(NodeSelector::Window(win_id)),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.windows[win_id].floating_rect.width, 508);
+    assert_eq!(client.data.last_toplevel_configure.width, 500);
+
+    // 3. Interactive pointer resize (client BottomRight resize_request) agrees to the exact pixel
+    // (outer frame 308..=508, 208..=408; content 300..=500, 200..=400).
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: win_id,
+            rect: Rect::new(100, 100, 408, 308),
+        })
+        .unwrap();
+    client.roundtrip(&mut comp);
+
+    let seat = client.data.seat.as_ref().unwrap().clone();
+    let start_x = 450.0;
+    let start_y = 350.0;
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((start_x, start_y)),
+        InputTime::from_millis(1),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(2),
+    );
+    client.roundtrip(&mut comp);
+    let serial = client.data.last_pointer_button_serial.unwrap();
+    tl.resize(&seat, serial, xdg_toplevel::ResizeEdge::BottomRight);
+    client.roundtrip(&mut comp);
+
+    // Drag far right & down (+400, +400) -> clamps to max outer frame 508x408.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((start_x + 400.0, start_y + 400.0)),
+        InputTime::from_millis(3),
+    );
+    assert_eq!(
+        comp.state().core.windows[win_id].floating_rect,
+        Rect::new(100, 100, 508, 408)
+    );
+    // Drag far left & up (-400, -400) -> clamps to min outer frame 308x208.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((start_x - 400.0, start_y - 400.0)),
+        InputTime::from_millis(4),
+    );
+    assert_eq!(
+        comp.state().core.windows[win_id].floating_rect,
+        Rect::new(100, 100, 308, 208)
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(5),
+    );
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.last_toplevel_configure.width, 300);
+    assert_eq!(client.data.last_toplevel_configure.height, 200);
+}
+
+#[test]
+fn window_rule_inhibit_idle_toggles_ext_idle_notifier_and_respects_dpms_and_unmap() {
+    use leaf_core::{InhibitIdleRule, NodeSelector, RuleAction, RuleMatcher, WindowRule};
+
+    let mut cfg = Config::default();
+    cfg.window_rules.push(WindowRule {
+        matcher: RuleMatcher {
+            app_id: Some("^video\\.player$".into()),
+            ..Default::default()
+        },
+        action: RuleAction {
+            inhibit_idle: Some(InhibitIdleRule::Visible),
+            ..Default::default()
+        },
+        one_shot: false,
+    });
+    cfg.window_rules.push(WindowRule {
+        matcher: RuleMatcher {
+            app_id: Some("^fs\\.game$".into()),
+            ..Default::default()
+        },
+        action: RuleAction {
+            inhibit_idle: Some(InhibitIdleRule::Fullscreen),
+            ..Default::default()
+        },
+        one_shot: false,
+    });
+    let mut comp = HeadlessCompositor::new(cfg);
+    let _mid = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.qh();
+    let notifier = client
+        .data
+        .idle_notifier
+        .clone()
+        .expect("ext_idle_notifier_v1 must be advertised");
+    let seat = client.data.seat.clone().expect("wl_seat must exist");
+    let _notification = notifier.get_idle_notification(60, &seat, &qh, ());
+    client.roundtrip(&mut comp);
+
+    // 1. Map `video.player` (inhibit-idle "visible") -> idle notification must stay suppressed.
+    let (vid_wl, vid_xdg, vid_tl, vid_dec, _vf, _vp, _vb) =
+        client.create_mapped_toplevel(&mut comp, "video.player", "Video");
+    std::thread::sleep(Duration::from_millis(120));
+    client.roundtrip(&mut comp);
+    assert!(
+        client.data.idle_events.is_empty(),
+        "visible inhibit-idle window must suppress ext_idle_notifier_v1 idled"
+    );
+
+    // 2. DPMS off on DP-1 -> window is no longer visible, so idled must fire!
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.last() == Some(&"idled")
+        }),
+        "DPMS-off must release visible inhibit-idle rule and allow idled"
+    );
+
+    // Restore DPMS on and reset idle activity.
+    assert!(comp.state_mut().set_output_power("DP-1", true));
+    comp.state_mut().notify_idle_activity();
+    client.roundtrip(&mut comp);
+    let events_after_resume = client.data.idle_events.len();
+
+    // 3. Unmap `video.player` -> inhibition clears cleanly and idled fires.
+    vid_dec.destroy();
+    vid_tl.destroy();
+    vid_xdg.destroy();
+    vid_wl.destroy();
+    client.roundtrip(&mut comp);
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() > events_after_resume
+                && client.data.idle_events.last() == Some(&"idled")
+        }),
+        "unmapping inhibit-idle window must clear inhibition and allow idled"
+    );
+
+    // 4. `inhibit-idle "fullscreen"` inhibits only while fullscreen.
+    comp.state_mut().notify_idle_activity();
+    let (_game_wl, _gx, _gt, _gd, _gf, _gp, _gb) =
+        client.create_mapped_toplevel(&mut comp, "fs.game", "Game");
+    client.roundtrip(&mut comp);
+    let game_wid = comp.state().core.derived_focused_window().unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(game_wid)),
+        })
+        .unwrap();
+    comp.state_mut().notify_idle_activity();
+    client.roundtrip(&mut comp);
+    let events_in_fs = client.data.idle_events.len();
+    std::thread::sleep(Duration::from_millis(120));
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.idle_events.len(),
+        events_in_fs,
+        "fullscreen inhibit-idle window must suppress idled while fullscreen"
+    );
+
+    // Exit fullscreen -> inhibition releases and idled fires.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(game_wid)),
+        })
+        .unwrap();
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.len() > events_in_fs
+                && client.data.idle_events.last() == Some(&"idled")
+        }),
+        "exiting fullscreen must release fullscreen inhibit-idle rule"
+    );
 }

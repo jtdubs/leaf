@@ -185,6 +185,17 @@ enum Op {
         target_ws_idx: Option<u8>,
         replace: bool,
     },
+    FocusUrgent,
+    MoveWorkspaceToOutput {
+        idx: u8,
+    },
+    WindowSizeHintsChanged {
+        idx: usize,
+        min_w: i32,
+        min_h: i32,
+        max_w: i32,
+        max_h: i32,
+    },
 }
 
 fn arb_direction() -> impl Strategy<Value = Direction> {
@@ -350,6 +361,16 @@ fn arb_op() -> impl Strategy<Value = Op> {
             .prop_map(|(name_idx, output_idx)| Op::WorkspacePreferredOutputUpdated { name_idx, output_idx }),
         1 => (option::of(0u8..6), any::<bool>())
             .prop_map(|(target_ws_idx, replace)| Op::RestoreLayout { target_ws_idx, replace }),
+        3 => Just(Op::FocusUrgent),
+        3 => (0u8..6).prop_map(|idx| Op::MoveWorkspaceToOutput { idx }),
+        2 => (0usize..12, 0i32..600, 0i32..400, 0i32..1200, 0i32..900)
+            .prop_map(|(idx, min_w, min_h, max_w, max_h)| Op::WindowSizeHintsChanged {
+                idx,
+                min_w,
+                min_h,
+                max_w,
+                max_h,
+            }),
     ]
 }
 
@@ -787,6 +808,35 @@ fn apply_op(state: &mut State, op: Op) {
             if let Ok(tpl) = state.export_layout(Some(&active_ws_name)) {
                 let target_ws = target_ws_idx.map(ws_name);
                 let _ = state.restore_layout(&tpl, target_ws.as_deref(), replace);
+            }
+        }
+        Op::FocusUrgent => {
+            let _ = state.apply_action(CoreAction::FocusUrgent);
+        }
+        Op::MoveWorkspaceToOutput { idx } => {
+            let target = match idx {
+                0 => MonitorTarget::Next,
+                1 => MonitorTarget::Prev,
+                2 => MonitorTarget::Direction(Direction::East),
+                3 => MonitorTarget::Direction(Direction::West),
+                _ => MonitorTarget::Name(monitor_name(idx - 4)),
+            };
+            let _ = state.apply_action(CoreAction::MoveWorkspaceToOutput { target });
+        }
+        Op::WindowSizeHintsChanged {
+            idx,
+            min_w,
+            min_h,
+            max_w,
+            max_h,
+        } => {
+            if !window_ids.is_empty() {
+                let wid = window_ids[idx % window_ids.len()];
+                state.apply_event(CoreEvent::WindowSizeHintsChanged {
+                    window_id: wid,
+                    min_size: Some(Size::new(min_w, min_h)),
+                    max_size: Some(Size::new(max_w, max_h)),
+                });
             }
         }
     }

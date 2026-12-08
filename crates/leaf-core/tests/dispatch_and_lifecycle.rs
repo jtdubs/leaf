@@ -4,9 +4,9 @@
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, CoreIpcEvent, Direction,
     DropPlacement, Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection,
-    MIN_RATIO, NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, RuleAction,
-    RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle,
-    WindowMeta, WindowRule, WindowType, compute_layout,
+    LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, PreselectTarget, Rect,
+    RotationAngle, RuleAction, RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget,
+    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -1607,5 +1607,407 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
 
     // Ensure anchor window on ws1 is still intact and all invariants hold.
     assert_eq!(state.windows[w_ws1].workspace, Some(ws1));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_scratchpad_and_clears() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".into(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    assert_eq!(state.focused_monitor, Some(m1));
+
+    // Clean no-op when no window is urgent.
+    let noop_eff = state.apply(CoreAction::FocusUrgent).unwrap();
+    assert!(noop_eff.is_empty());
+
+    // Map w1 on ws1 (m1), w2 on ws2 (m2), w3 on unviewed ws3, w_sp in scratchpad, and w_pending (Pending).
+    let w1 = map_active_window(&mut state, "w1");
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    let w2 = map_active_window(&mut state, "w2");
+    state
+        .apply(CoreAction::FocusWorkspace { name: "3".into() })
+        .unwrap();
+    let w3 = map_active_window(&mut state, "w3");
+    // Switch m2 back to ws2 so ws3 is unviewed.
+    state
+        .apply(CoreAction::FocusWorkspace { name: "2".into() })
+        .unwrap();
+
+    // Scratchpad window.
+    let w_sp = map_active_window(&mut state, "w_sp");
+    state
+        .apply(CoreAction::ScratchpadMove {
+            target: Some(NodeSelector::Window(w_sp)),
+        })
+        .unwrap();
+    assert!(state.scratchpad.contains(&w_sp));
+
+    // Focus back on m1/w1.
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".into()),
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // Create a Pending window on ws1 and mark it urgent -> must be ignored by FocusUrgent.
+    let (w_pending, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("pending".into()),
+        ..Default::default()
+    });
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: w_pending,
+        urgent: true,
+    });
+    assert!(state.windows[w_pending].urgent);
+    let pending_only_eff = state.apply(CoreAction::FocusUrgent).unwrap();
+    assert!(
+        pending_only_eff.is_empty(),
+        "Pending urgent windows must be ignored"
+    );
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // Mark w2 urgent (seq 2), then w3 urgent (seq 3), then w_sp urgent (seq 4).
+    for wid in [w2, w3, w_sp] {
+        state.apply_event(CoreEvent::WindowUrgencyChanged {
+            window_id: wid,
+            urgent: true,
+        });
+    }
+    assert!(state.windows[w2].urgent_seq < state.windows[w3].urgent_seq);
+    assert!(state.windows[w3].urgent_seq < state.windows[w_sp].urgent_seq);
+
+    // 1st FocusUrgent: picks w_sp (highest urgent_seq), surfaces it from scratchpad and clears urgency.
+    state.apply(CoreAction::FocusUrgent).unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w_sp));
+    assert!(!state.scratchpad.contains(&w_sp));
+    assert!(!state.windows[w_sp].urgent);
+    assert_eq!(state.windows[w_sp].urgent_seq, None);
+
+    // 2nd FocusUrgent: picks w3 (unviewed ws3), brings ws3 onto focused monitor (m1), clears urgency.
+    state.apply(CoreAction::FocusUrgent).unwrap();
+    assert_eq!(state.focused_monitor, Some(m1));
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    assert!(!state.windows[w3].urgent);
+    assert_eq!(state.windows[w3].urgent_seq, None);
+
+    // 3rd FocusUrgent: picks w2 (displayed on m2), focuses m2 and w2, clears urgency.
+    state.apply(CoreAction::FocusUrgent).unwrap();
+    assert_eq!(state.focused_monitor, Some(m2));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    assert!(!state.windows[w2].urgent);
+    assert_eq!(state.windows[w2].urgent_seq, None);
+
+    // 4th FocusUrgent: only w_pending remains urgent -> clean no-op.
+    assert!(state.apply(CoreAction::FocusUrgent).unwrap().is_empty());
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn move_workspace_to_output_swaps_bijection_follows_workspace_and_noops_on_same_or_missing() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "HDMI-A-1".into(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let ws1 = state.monitors[m1].active_workspace;
+    let ws2 = state.monitors[m2].active_workspace;
+    assert_ne!(ws1, ws2);
+    assert_eq!(state.focused_monitor, Some(m1));
+
+    // Same monitor -> no-op.
+    assert!(
+        state
+            .apply(CoreAction::MoveWorkspaceToOutput {
+                target: MonitorTarget::Name("DP-1".into()),
+            })
+            .unwrap()
+            .is_empty()
+    );
+    // Missing monitor -> no-op.
+    assert!(
+        state
+            .apply(CoreAction::MoveWorkspaceToOutput {
+                target: MonitorTarget::Name("NONEXISTENT".into()),
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Move ws1 from DP-1 to east (HDMI-A-1): swaps ws1 <-> ws2 and follows ws1 onto m2.
+    let eff = state
+        .apply(CoreAction::MoveWorkspaceToOutput {
+            target: MonitorTarget::Direction(Direction::East),
+        })
+        .unwrap();
+    assert!(!eff.is_empty());
+    assert_eq!(state.monitors[m2].active_workspace, ws1);
+    assert_eq!(state.monitors[m1].active_workspace, ws2);
+    assert_eq!(state.focused_monitor, Some(m2));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn floating_size_hints_clamp_resize_and_push_edge_with_border_and_return_false_at_bounds() {
+    let mut state = State::new(CoreConfig {
+        border_width: 4,
+        ..Default::default()
+    });
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+
+    let wid = map_active_window(&mut state, "float-hints");
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    // Set initial outer frame to 408x308 (content 400x300 with border_width = 4 => 2*4 = 8).
+    state
+        .apply(CoreAction::SetFloatingRect {
+            window_id: wid,
+            rect: Rect::new(100, 100, 408, 308),
+        })
+        .unwrap();
+
+    // Client sets content min_size = 300x200, max_size = 500x400.
+    // Expected outer frame bounds: min = 308x208, max = 508x408.
+    state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: wid,
+        min_size: Some(Size::new(300, 200)),
+        max_size: Some(Size::new(500, 400)),
+    });
+
+    // Shrink East beyond min -> clamps to width 308 (content 300).
+    let eff = state
+        .apply(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: -500,
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    assert!(!eff.is_empty());
+    assert_eq!(
+        state.windows[wid].floating_rect,
+        Rect::new(100, 100, 308, 308)
+    );
+    let layout = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout.floating[0].content_rect.width, 300);
+
+    // Further shrink at min bound -> returns false (empty effects).
+    let at_min_eff = state
+        .apply(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: -20,
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    assert!(
+        at_min_eff.is_empty(),
+        "resize already clamped at min bound should emit no effects"
+    );
+
+    // Grow West beyond max -> clamps to width 508 and anchors right edge (100 + 308 = 408 => x = -100).
+    let right_before = state.windows[wid].floating_rect.right();
+    state
+        .apply(CoreAction::Resize {
+            direction: Direction::West,
+            delta_px: 500,
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    assert_eq!(state.windows[wid].floating_rect.width, 508);
+    assert_eq!(state.windows[wid].floating_rect.right(), right_before);
+
+    // Further grow West via ResizePushEdge at max bound -> no-op.
+    state
+        .apply(CoreAction::ResizeSelectEdge {
+            direction: Direction::West,
+        })
+        .unwrap();
+    let at_max_eff = state
+        .apply(CoreAction::ResizePushEdge {
+            direction: Direction::West,
+            delta_px: 40,
+        })
+        .unwrap();
+    assert!(at_max_eff.is_empty());
+
+    // Grow North beyond max -> clamps to height 408 and anchors bottom edge.
+    let bottom_before = state.windows[wid].floating_rect.bottom();
+    state
+        .apply(CoreAction::Resize {
+            direction: Direction::North,
+            delta_px: 500,
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    assert_eq!(state.windows[wid].floating_rect.height, 408);
+    assert_eq!(state.windows[wid].floating_rect.bottom(), bottom_before);
+
+    // Tiled window with size hints remains strictly governed by exact-partition invariant.
+    let t1 = map_active_window(&mut state, "tiled-hints");
+    let t2 = map_active_window(&mut state, "tiled-peer");
+    state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: t1,
+        min_size: Some(Size::new(1500, 900)),
+        max_size: Some(Size::new(1500, 900)),
+    });
+    let layout = compute_layout(&state, mid).unwrap();
+    let sum_w: i32 = layout.leaves.iter().map(|l| l.raw_rect.width).sum();
+    assert_eq!(sum_w, 1920);
+    assert_ne!(t1, t2);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn window_rule_border_and_inhibit_idle_apply_to_tiled_floating_and_monocle_layouts() {
+    use leaf_core::{InhibitIdleRule, WindowBorder};
+
+    let mut state = State::new(CoreConfig {
+        border_width: 4,
+        smart_borders: true,
+        ..Default::default()
+    });
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1000, 800),
+        Rect::new(0, 0, 1000, 800),
+    );
+    state.set_static_rules(vec![
+        WindowRule {
+            matcher: RuleMatcher {
+                app_id: Some("^noborder$".into()),
+                ..Default::default()
+            },
+            action: RuleAction {
+                border: Some(WindowBorder::None),
+                inhibit_idle: Some(InhibitIdleRule::Visible),
+                ..Default::default()
+            },
+            one_shot: false,
+        },
+        WindowRule {
+            matcher: RuleMatcher {
+                app_id: Some("^thick$".into()),
+                ..Default::default()
+            },
+            action: RuleAction {
+                border: Some(WindowBorder::Pixel(10)),
+                inhibit_idle: Some(InhibitIdleRule::Fullscreen),
+                ..Default::default()
+            },
+            one_shot: false,
+        },
+        WindowRule {
+            matcher: RuleMatcher {
+                app_id: Some("^floatbox$".into()),
+                ..Default::default()
+            },
+            action: RuleAction {
+                floating: Some(true),
+                floating_rect: Some(Rect::new(40, 50, 420, 320)),
+                border: Some(WindowBorder::Pixel(6)),
+                inhibit_idle: Some(InhibitIdleRule::Focus),
+                ..Default::default()
+            },
+            one_shot: false,
+        },
+    ]);
+
+    let w_thick = map_active_window(&mut state, "thick");
+    // Even with smart_borders=true and single leaf, explicit border=Pixel(10) wins!
+    let layout1 = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout1.leaves[0].border_width, 10);
+    assert_eq!(layout1.leaves[0].content_rect, Rect::new(10, 10, 980, 780));
+    assert_eq!(
+        state.windows[w_thick].inhibit_idle,
+        Some(InhibitIdleRule::Fullscreen)
+    );
+
+    // Monocle layout: MonocleLayout carries resolved border_width overriding smart_borders.
+    state
+        .apply(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+    let monocle_layout = compute_layout(&state, mid).unwrap();
+    let monocle = monocle_layout.monocle_window.expect("monocle window");
+    assert_eq!(monocle.window_id, w_thick);
+    assert_eq!(monocle.border_width, 10);
+    assert_eq!(monocle.content_rect, Rect::new(10, 10, 980, 780));
+
+    // Add noborder window -> in monocle (focused on w_noborder), border_width is 0.
+    let w_noborder = map_active_window(&mut state, "noborder");
+    let monocle_layout2 = compute_layout(&state, mid).unwrap();
+    let monocle2 = monocle_layout2.monocle_window.expect("monocle window 2");
+    assert_eq!(monocle2.window_id, w_noborder);
+    assert_eq!(monocle2.border_width, 0);
+    assert_eq!(monocle2.content_rect, Rect::new(0, 0, 1000, 800));
+    assert_eq!(
+        state.windows[w_noborder].inhibit_idle,
+        Some(InhibitIdleRule::Visible)
+    );
+
+    // Back to tiled: w_thick has border 10, w_noborder has border 0.
+    state
+        .apply(CoreAction::SetLayout {
+            selection: LayoutSelection::Tiled,
+        })
+        .unwrap();
+    let tiled = compute_layout(&state, mid).unwrap();
+    let thick_leaf = tiled
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(w_thick))
+        .unwrap();
+    let noborder_leaf = tiled
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(w_noborder))
+        .unwrap();
+    assert_eq!(thick_leaf.border_width, 10);
+    assert_eq!(noborder_leaf.border_width, 0);
+
+    // Floating rule with floating_rect and border=Pixel(6).
+    let w_float = map_active_window(&mut state, "floatbox");
+    let with_float = compute_layout(&state, mid).unwrap();
+    assert_eq!(with_float.floating.len(), 1);
+    assert_eq!(with_float.floating[0].window_id, w_float);
+    assert_eq!(
+        with_float.floating[0].frame_rect,
+        Rect::new(40, 50, 420, 320)
+    );
+    assert_eq!(with_float.floating[0].border_width, 6);
+    assert_eq!(
+        with_float.floating[0].content_rect,
+        Rect::new(46, 56, 408, 308)
+    );
+    assert_eq!(
+        state.windows[w_float].inhibit_idle,
+        Some(InhibitIdleRule::Focus)
+    );
     state.check_invariants().unwrap();
 }

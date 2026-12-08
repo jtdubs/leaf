@@ -1864,3 +1864,153 @@ fn rejects_whitespace_only_workspace_output_and_parameterless_block_args() {
         );
     }
 }
+
+#[test]
+fn parses_focus_urgent_move_workspace_to_output_and_expanded_window_rules() {
+    use leaf_core::{InhibitIdleRule, MonitorTarget, Rect, WindowBorder};
+
+    let kdl = r#"
+        binds {
+            Mod4+u { focus-urgent }
+            Mod4+Shift+h { move-workspace-to-output "west" }
+            Mod4+Shift+n { move-workspace-to-output "next" }
+            Mod4+Shift+d { move-workspace-to-output name="DP-2" }
+        }
+        window-rule {
+            match app-id="^mpv$"
+            floating #true
+            floating-rect x=100 y=50 width=800 height=600
+            border "none"
+            inhibit-idle "visible"
+        }
+        window-rule {
+            match app-id="^firefox$"
+            border "pixel" 4
+            inhibit-idle "fullscreen"
+        }
+        window-rule {
+            match app-id="^zoom$"
+            border 0
+            inhibit-idle #true
+        }
+        window-rule {
+            match app-id="^notes$"
+            inhibit-idle #false
+        }
+        window-rule {
+            match app-id="^vm$"
+            inhibit-idle "open"
+        }
+        window-rule {
+            match app-id="^term$"
+            inhibit-idle "focus"
+        }
+    "#;
+
+    let cfg = parse_and_validate("test.kdl", kdl).expect("valid Phase 9 Batch 1 config");
+    let default_binds = &cfg.modes["default"].binds;
+    assert_eq!(default_binds.len(), 4);
+    assert_eq!(
+        default_binds[0].action,
+        ShellAction::Core(CoreAction::FocusUrgent)
+    );
+    assert_eq!(
+        default_binds[1].action,
+        ShellAction::Core(CoreAction::MoveWorkspaceToOutput {
+            target: MonitorTarget::Direction(Direction::West),
+        })
+    );
+    assert_eq!(
+        default_binds[2].action,
+        ShellAction::Core(CoreAction::MoveWorkspaceToOutput {
+            target: MonitorTarget::Next,
+        })
+    );
+    assert_eq!(
+        default_binds[3].action,
+        ShellAction::Core(CoreAction::MoveWorkspaceToOutput {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+    );
+
+    assert_eq!(cfg.window_rules.len(), 6);
+    assert_eq!(
+        cfg.window_rules[0].action.floating_rect,
+        Some(Rect::new(100, 50, 800, 600))
+    );
+    assert_eq!(cfg.window_rules[0].action.border, Some(WindowBorder::None));
+    assert_eq!(
+        cfg.window_rules[0].action.inhibit_idle,
+        Some(InhibitIdleRule::Visible)
+    );
+    assert_eq!(
+        cfg.window_rules[1].action.border,
+        Some(WindowBorder::Pixel(4))
+    );
+    assert_eq!(
+        cfg.window_rules[1].action.inhibit_idle,
+        Some(InhibitIdleRule::Fullscreen)
+    );
+    assert_eq!(
+        cfg.window_rules[2].action.border,
+        Some(WindowBorder::Pixel(0))
+    );
+    assert_eq!(
+        cfg.window_rules[2].action.inhibit_idle,
+        Some(InhibitIdleRule::Visible)
+    );
+    assert_eq!(
+        cfg.window_rules[3].action.inhibit_idle,
+        Some(InhibitIdleRule::None)
+    );
+    assert_eq!(
+        cfg.window_rules[4].action.inhibit_idle,
+        Some(InhibitIdleRule::Open)
+    );
+    assert_eq!(
+        cfg.window_rules[5].action.inhibit_idle,
+        Some(InhibitIdleRule::Focus)
+    );
+}
+
+#[test]
+fn rejects_invalid_floating_rect_border_and_inhibit_idle_rules() {
+    let errs_rect = expect_validation_errors(
+        r#"
+        window-rule {
+            match app-id="foo"
+            floating-rect x=0 y=0 width=0 height=100
+        }
+        "#,
+    );
+    assert!(
+        errs_rect.iter().any(|m| m.contains("floating-rect")),
+        "expected floating-rect error, got {errs_rect:?}"
+    );
+
+    let errs_border = expect_validation_errors(
+        r#"
+        window-rule {
+            match app-id="foo"
+            border "pixel" -2
+        }
+        "#,
+    );
+    assert!(
+        errs_border.iter().any(|m| m.contains("border width")),
+        "expected negative border error, got {errs_border:?}"
+    );
+
+    let errs_idle = expect_validation_errors(
+        r#"
+        window-rule {
+            match app-id="foo"
+            inhibit-idle "always"
+        }
+        "#,
+    );
+    assert!(
+        errs_idle.iter().any(|m| m.contains("inhibit-idle")),
+        "expected inhibit-idle error, got {errs_idle:?}"
+    );
+}

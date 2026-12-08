@@ -122,6 +122,38 @@ impl LeafState {
             foreign_toplevel::sync_foreign_toplevels(self);
         }
         self.reconcile_suspended_states();
+        self.update_idle_inhibit_state();
+    }
+
+    /// Forward committed client `(min_size, max_size)` hints for `win_id` into `leaf-core`
+    /// whenever they change, so keyboard floating resize clamps identically to pointer resize.
+    pub fn sync_window_size_hints(&mut self, win_id: WindowId) {
+        let Some((min_size, max_size)) = self
+            .mapped_windows
+            .get(&win_id)
+            .map(ManagedWindow::size_hints)
+        else {
+            return;
+        };
+        let to_core = |s: smithay::utils::Size<i32, smithay::utils::Logical>| {
+            let w = s.w.max(0);
+            let h = s.h.max(0);
+            (w > 0 || h > 0).then_some(leaf_core::Size::new(w, h))
+        };
+        let min_opt = to_core(min_size);
+        let max_opt = to_core(max_size);
+        let unchanged = self
+            .core
+            .windows
+            .get(win_id)
+            .is_some_and(|w| w.min_size == min_opt && w.max_size == max_opt);
+        if !unchanged {
+            self.apply_core_event(CoreEvent::WindowSizeHintsChanged {
+                window_id: win_id,
+                min_size: min_opt,
+                max_size: max_opt,
+            });
+        }
     }
 
     /// Reconcile `xdg_toplevel::State::Suspended` for all mapped `xdg_toplevel` v6+ windows
@@ -221,6 +253,15 @@ impl LeafState {
         let needs_output_sync = self.window_synced_output.get(&id) != Some(&sync_key);
 
         let clamped = cfg.rect.clamp_min_one();
+        let (target_w, target_h) = if !cfg.tiled && !cfg.fullscreen {
+            let (min_size, max_size) = window.size_hints();
+            (
+                xdg_shell::clamp_dim(clamped.width, min_size.w, max_size.w),
+                xdg_shell::clamp_dim(clamped.height, min_size.h, max_size.h),
+            )
+        } else {
+            (clamped.width, clamped.height)
+        };
 
         match window {
             ManagedWindow::Wayland(toplevel) => {
@@ -230,16 +271,6 @@ impl LeafState {
                     self.sync_surface_output(toplevel.wl_surface(), host_monitor);
                     self.window_synced_output.insert(id, sync_key);
                 }
-
-                let (target_w, target_h) = if !cfg.tiled && !cfg.fullscreen {
-                    let (min_size, max_size) = xdg_shell::toplevel_size_hints(&toplevel);
-                    (
-                        xdg_shell::clamp_dim(clamped.width, min_size.w, max_size.w),
-                        xdg_shell::clamp_dim(clamped.height, min_size.h, max_size.h),
-                    )
-                } else {
-                    (clamped.width, clamped.height)
-                };
 
                 let supports_suspended = toplevel.xdg_toplevel().version() >= 6;
                 let suspended =
@@ -309,10 +340,8 @@ impl LeafState {
 
                 // Pass global logical coordinates so X11 popups/menus (e.g. Steam dropdowns)
                 // anchor accurately relative to their parent window.
-                let x11_rect = Rectangle::new(
-                    (clamped.x, clamped.y).into(),
-                    (clamped.width, clamped.height).into(),
-                );
+                let x11_rect =
+                    Rectangle::new((clamped.x, clamped.y).into(), (target_w, target_h).into());
                 if let Err(err) = x11.configure(x11_rect) {
                     warn!("failed to configure X11 window {}: {err}", x11.window_id());
                 }

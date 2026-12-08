@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 
-use leaf_core::{CoreAction, MAX_RATIO, MIN_RATIO};
+use leaf_core::{CoreAction, MAX_RATIO, MIN_RATIO, WindowBorder};
 use leaf_ipc::ShellAction;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
@@ -238,6 +238,8 @@ pub struct WindowRuleSpans {
     pub role: Option<LocatedSpan>,
     pub workspace: Option<LocatedSpan>,
     pub size: Option<LocatedSpan>,
+    pub floating_rect: Option<LocatedSpan>,
+    pub border: Option<LocatedSpan>,
 }
 
 impl WindowRuleSpans {
@@ -252,6 +254,8 @@ impl WindowRuleSpans {
             role: None,
             workspace: None,
             size: None,
+            floating_rect: None,
+            border: None,
         }
     }
 }
@@ -680,6 +684,31 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 ),
                 "width and height must be >= 1",
                 rule_spans.and_then(|s| s.size).unwrap_or(node_span),
+                None,
+            ));
+        }
+        if let Some(rect) = rule.action.floating_rect
+            && (rect.width <= 0 || rect.height <= 0)
+        {
+            issues.push(ValidationIssue::new(
+                format!(
+                    "window-rule floating-rect must have positive dimensions (got {}x{})",
+                    rect.width, rect.height
+                ),
+                "width and height must be >= 1",
+                rule_spans
+                    .and_then(|s| s.floating_rect)
+                    .unwrap_or(node_span),
+                None,
+            ));
+        }
+        if let Some(WindowBorder::Pixel(width)) = rule.action.border
+            && width < 0
+        {
+            issues.push(ValidationIssue::new(
+                format!("window-rule border width must be non-negative (got {width})"),
+                "must be >= 0",
+                rule_spans.and_then(|s| s.border).unwrap_or(node_span),
                 None,
             ));
         }
