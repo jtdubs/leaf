@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use leaf_core::{CoreAction, CoreEvent};
+use leaf_core::{CoreAction, CoreEvent, NodeSelector, WindowId};
 use smithay::input::Seat;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -16,15 +16,26 @@ use smithay::wayland::xdg_activation::{
 };
 use tracing::debug;
 
-use crate::state::LeafState;
+use crate::state::{LeafState, PendingSurfaceActivation};
 
 const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
+const STARTUP_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(60);
 const MAX_LIVE_ACTIVATION_TOKENS: usize = 256;
 
-fn prune_expired_activation_tokens(state: &mut LeafState) {
+const fn token_max_age(is_startup: bool) -> Duration {
+    if is_startup {
+        STARTUP_ACTIVATION_TOKEN_AGE
+    } else {
+        MAX_ACTIVATION_TOKEN_AGE
+    }
+}
+
+pub(crate) fn prune_expired_activation_tokens(state: &mut LeafState) {
     let mut expired_tokens = Vec::new();
+    let startup_tokens = &state.startup_activation_tokens;
     state.xdg_activation_state.retain_tokens(|tok, data| {
-        let keep = data.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE;
+        let max_age = token_max_age(startup_tokens.contains_key(tok));
+        let keep = data.timestamp.elapsed() <= max_age;
         if !keep {
             expired_tokens.push(tok.clone());
         }
@@ -32,6 +43,71 @@ fn prune_expired_activation_tokens(state: &mut LeafState) {
     });
     for expired in expired_tokens {
         state.verified_activation_tokens.remove(&expired);
+        state.startup_activation_tokens.remove(&expired);
+    }
+    state
+        .pending_surface_activations
+        .retain(|_, pending| pending.surface.is_alive());
+}
+
+/// Mint a compositor-owned startup notification token (`XDG_ACTIVATION_TOKEN`) bound to the
+/// currently active workspace, respecting session lock and the live token cap.
+pub(crate) fn mint_startup_activation_token(state: &mut LeafState) -> Option<XdgActivationToken> {
+    prune_expired_activation_tokens(state);
+
+    if state.is_session_locked() {
+        debug!("skipping startup xdg_activation_v1 token minting while session is locked");
+        return None;
+    }
+
+    let live_count = state.xdg_activation_state.tokens().count();
+    if live_count >= MAX_LIVE_ACTIVATION_TOKENS {
+        debug!(
+            live_count,
+            "skipping startup xdg_activation_v1 token minting (live token cap reached)"
+        );
+        return None;
+    }
+
+    let origin_ws = state.core.active_or_fallback_workspace();
+    let (token, _) = state
+        .xdg_activation_state
+        .create_external_token(XdgActivationTokenData::default());
+    let token = token.clone();
+    state
+        .startup_activation_tokens
+        .insert(token.clone(), origin_ws);
+    Some(token)
+}
+
+/// Immediately revoke a compositor-minted startup token (e.g. if `Command::spawn` fails).
+pub(crate) fn revoke_startup_activation_token(state: &mut LeafState, token: &XdgActivationToken) {
+    state.xdg_activation_state.remove_token(token);
+    state.startup_activation_tokens.remove(token);
+}
+
+/// Switch workspace (or pop from scratchpad) and focus an already-mapped window for a verified
+/// client-to-client `xdg_activation_v1` request.
+pub(crate) fn activate_mapped_window_focus(state: &mut LeafState, window_id: WindowId) {
+    if let Some(ws_id) = state.core.windows.get(window_id).and_then(|w| w.workspace) {
+        state.dismiss_popup_grabs_without_reevaluate();
+
+        // If the target window lives on an unviewed workspace, switch to that workspace first.
+        if state.core.monitor_for_workspace(ws_id).is_none()
+            && let Some(ws_name) = state.core.workspaces.get(ws_id).map(|w| w.name.clone())
+        {
+            let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
+        }
+
+        // Release any OnDemand layer-shell focus so the activated window takes keyboard focus.
+        state.focus_arbiter.on_demand_layer_surface = None;
+        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
+        state.reevaluate_focus();
+    } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == window_id) {
+        state.dismiss_popup_grabs_without_reevaluate();
+        state.focus_arbiter.on_demand_layer_surface = None;
+        let _ = state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+        state.reevaluate_focus();
     }
 }
 
@@ -122,11 +198,13 @@ impl XdgActivationHandler for LeafState {
         surface: WlSurface,
     ) {
         // Consume token so activation tokens are single-use, and prune expired tokens.
+        let startup_ws = self.startup_activation_tokens.remove(&token);
         let was_verified = self.verified_activation_tokens.remove(&token);
         self.xdg_activation_state.remove_token(&token);
         prune_expired_activation_tokens(self);
 
-        if token_data.timestamp.elapsed() > MAX_ACTIVATION_TOKEN_AGE {
+        let max_age = token_max_age(startup_ws.is_some());
+        if token_data.timestamp.elapsed() > max_age {
             debug!("ignoring expired xdg_activation_v1 token");
             return;
         }
@@ -137,10 +215,69 @@ impl XdgActivationHandler for LeafState {
             return;
         }
 
-        let Some(&window_id) = self.surface_to_window.get(&surface.id()) else {
-            debug!("ignoring xdg_activation_v1 request for unmapped surface");
+        let surface_id = surface.id();
+        let Some(&window_id) = self.surface_to_window.get(&surface_id) else {
+            debug!(
+                ?surface_id,
+                startup = startup_ws.is_some(),
+                verified = was_verified,
+                "queuing pre-commit xdg_activation_v1 request for pending surface"
+            );
+            let entry = self
+                .pending_surface_activations
+                .entry(surface_id)
+                .or_insert_with(|| PendingSurfaceActivation {
+                    surface: surface.clone(),
+                    startup_workspace: None,
+                    focus_on_map: false,
+                    mark_urgent: false,
+                });
+            if let Some(ws_id) = startup_ws {
+                entry.startup_workspace = Some(ws_id);
+            } else if was_verified {
+                entry.focus_on_map = true;
+            } else {
+                entry.mark_urgent = true;
+            }
             return;
         };
+
+        if let Some(target_ws) = startup_ws {
+            let Some(win) = self.core.windows.get(window_id) else {
+                return;
+            };
+            if !win.scratchpad_tagged
+                && !win.explicit_workspace_rule
+                && win.workspace != Some(target_ws)
+                && let Some(ws_name) = self.core.workspaces.get(target_ws).map(|w| w.name.clone())
+            {
+                let _ = self.apply_core_action(CoreAction::MoveToWorkspace {
+                    name: ws_name,
+                    target: Some(NodeSelector::Window(window_id)),
+                });
+            }
+
+            // If the window is already active on the currently focused monitor's active workspace,
+            // focus it normally; never yank focus away if the user switched to another workspace.
+            let active_ws = self
+                .core
+                .focused_monitor
+                .and_then(|mid| self.core.monitors.get(mid))
+                .map(|m| m.active_workspace);
+            let win_ws_active = self
+                .core
+                .windows
+                .get(window_id)
+                .filter(|w| w.is_active())
+                .and_then(|w| w.workspace);
+            if active_ws.is_some() && win_ws_active == active_ws {
+                self.dismiss_popup_grabs_without_reevaluate();
+                self.focus_arbiter.on_demand_layer_surface = None;
+                self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
+                self.reevaluate_focus();
+            }
+            return;
+        }
 
         if !was_verified {
             debug!(
@@ -154,26 +291,26 @@ impl XdgActivationHandler for LeafState {
             return;
         }
 
-        if let Some(ws_id) = self.core.windows.get(window_id).and_then(|w| w.workspace) {
-            self.dismiss_popup_grabs_without_reevaluate();
-
-            // If the target window lives on an unviewed workspace, switch to that workspace first.
-            if self.core.monitor_for_workspace(ws_id).is_none()
-                && let Some(ws_name) = self.core.workspaces.get(ws_id).map(|w| w.name.clone())
-            {
-                let _ = self.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
-            }
-
-            // Release any OnDemand layer-shell focus so the activated window takes keyboard focus.
-            self.focus_arbiter.on_demand_layer_surface = None;
-            self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
-            self.reevaluate_focus();
-        } else if let Some(idx) = self.core.scratchpad.iter().position(|&id| id == window_id) {
-            self.dismiss_popup_grabs_without_reevaluate();
-            self.focus_arbiter.on_demand_layer_surface = None;
-            let _ = self.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
-            self.reevaluate_focus();
+        if self
+            .core
+            .windows
+            .get(window_id)
+            .is_some_and(|w| !w.is_active())
+        {
+            let entry = self
+                .pending_surface_activations
+                .entry(surface_id)
+                .or_insert_with(|| PendingSurfaceActivation {
+                    surface: surface.clone(),
+                    startup_workspace: None,
+                    focus_on_map: false,
+                    mark_urgent: false,
+                });
+            entry.focus_on_map = true;
+            return;
         }
+
+        activate_mapped_window_focus(self, window_id);
     }
 }
 
@@ -257,6 +394,92 @@ mod tests {
         assert!(
             !state.token_created(overflow_tok, XdgActivationTokenData::default()),
             "token_created must reject new tokens once MAX_LIVE_ACTIVATION_TOKENS is reached"
+        );
+    }
+
+    #[test]
+    fn startup_token_uses_longer_ttl_and_prunes_in_lockstep() {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let state = comp.state_mut();
+        let ws = state.core.active_or_fallback_workspace();
+
+        // 15s-old client token (> 10s MAX_ACTIVATION_TOKEN_AGE) -> must be pruned.
+        let (expired_client_tok, _) =
+            state
+                .xdg_activation_state
+                .create_external_token(XdgActivationTokenData {
+                    timestamp: Instant::now() - MAX_ACTIVATION_TOKEN_AGE - Duration::from_secs(5),
+                    ..XdgActivationTokenData::default()
+                });
+        let expired_client_tok = expired_client_tok.clone();
+        state
+            .verified_activation_tokens
+            .insert(expired_client_tok.clone());
+
+        // 30s-old startup token (> 10s client TTL, < 60s startup TTL) -> must survive pruning.
+        let (live_startup_tok, _) =
+            state
+                .xdg_activation_state
+                .create_external_token(XdgActivationTokenData {
+                    timestamp: Instant::now() - Duration::from_secs(30),
+                    ..XdgActivationTokenData::default()
+                });
+        let live_startup_tok = live_startup_tok.clone();
+        state
+            .startup_activation_tokens
+            .insert(live_startup_tok.clone(), ws);
+
+        // 65s-old startup token (> 60s STARTUP_ACTIVATION_TOKEN_AGE) -> must be pruned in lockstep.
+        let (expired_startup_tok, _) =
+            state
+                .xdg_activation_state
+                .create_external_token(XdgActivationTokenData {
+                    timestamp: Instant::now()
+                        - STARTUP_ACTIVATION_TOKEN_AGE
+                        - Duration::from_secs(5),
+                    ..XdgActivationTokenData::default()
+                });
+        let expired_startup_tok = expired_startup_tok.clone();
+        state
+            .startup_activation_tokens
+            .insert(expired_startup_tok.clone(), ws);
+
+        prune_expired_activation_tokens(state);
+
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&expired_client_tok)
+                .is_none()
+        );
+        assert!(
+            !state
+                .verified_activation_tokens
+                .contains(&expired_client_tok)
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&live_startup_tok)
+                .is_some(),
+            "startup token within 60s TTL must survive pruning"
+        );
+        assert_eq!(
+            state.startup_activation_tokens.get(&live_startup_tok),
+            Some(&ws)
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&expired_startup_tok)
+                .is_none(),
+            "startup token past 60s TTL must be pruned from xdg_activation_state"
+        );
+        assert!(
+            !state
+                .startup_activation_tokens
+                .contains_key(&expired_startup_tok),
+            "startup token past 60s TTL must be pruned from startup_activation_tokens in lockstep"
         );
     }
 }

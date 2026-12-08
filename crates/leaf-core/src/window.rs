@@ -27,6 +27,8 @@ pub struct Window {
     pub floating: bool,
     /// True once moved to or spawned in the scratchpad drawer so toggling while focused hides it back.
     pub scratchpad_tagged: bool,
+    /// True when a `window-rule` explicitly assigned this window to a `workspace` at Stage 1.
+    pub explicit_workspace_rule: bool,
     /// True when the window has an active urgency hint (always `false` on the derived focused window).
     pub urgent: bool,
     /// Workspace-local floating rect relative to the hosting monitor's `workarea` origin.

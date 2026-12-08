@@ -43,7 +43,7 @@ Operational batch plan for **Phase 8** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 3: Bare-Metal TTY Hardware Gate`
   - **Suggested Worktree Name:** `.worktrees/p8-edid-vrr`
 
-- [ ] **Batch 3: `xdg_activation_v1` Startup Notification & Pre-Commit Queuing**
+- [x] **Batch 3: `xdg_activation_v1` Startup Notification & Pre-Commit Queuing**
   - **Scope & Primary Files:**
     - `crates/leaf-core/src/state.rs` & `crates/leaf-core/src/window.rs` (wherever `Window` is defined): Add `pub explicit_workspace_rule: bool` on `leaf_core::Window` (set during Stage-1 when a `window-rule` explicitly matched `workspace`), and add an optional workspace-hint entry point (e.g., `on_window_pending_in_workspace(&mut self, meta: WindowMeta, preferred_workspace: Option<WorkspaceId>)` or parameter on `on_window_pending`, updating call sites in lockstep) so startup-notification tokens can target their originating `WorkspaceId` while explicit `window-rule` `workspace` and `scratchpad #true` directives still take precedence.
     - `crates/leaf/src/state/mod.rs`: Track compositor-minted startup tokens (`startup_activation_tokens: HashMap<XdgActivationToken, WorkspaceId>`) and queued pre-commit surface activations (`pending_surface_activations: HashMap<ObjectId, PendingSurfaceActivation>`), pruned on expiry, consumption, and surface/toplevel destruction.

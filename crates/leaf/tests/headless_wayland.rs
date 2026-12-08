@@ -10760,3 +10760,408 @@ fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
         "after dead inhibiting client disconnects, idle notification must fire idled"
     );
 }
+
+#[test]
+fn xdg_activation_startup_spawn_exports_token_cleans_up_on_failure_and_respects_lock() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let ws1 = comp.state().core.workspace_by_name("1").unwrap();
+
+    // 1. Successful spawn mints a startup token bound to ws1 and exports XDG_ACTIVATION_TOKEN.
+    let out_path = unique_temp_path("leaf-startup-token", "txt");
+    let _ = fs::remove_file(&out_path);
+    let script = format!(
+        "printf '%s' \"$XDG_ACTIVATION_TOKEN\" > '{}'",
+        out_path.display()
+    );
+    let argv = vec!["sh".to_string(), "-c".to_string(), script];
+    leaf::input::spawn_command_in_dir(comp.state_mut(), &argv, None)
+        .expect("spawn_command_in_dir should succeed");
+
+    assert_eq!(
+        comp.state().startup_activation_tokens.len(),
+        1,
+        "successful spawn must record one startup activation token"
+    );
+    let (minted_tok, &bound_ws) = comp
+        .state()
+        .startup_activation_tokens
+        .iter()
+        .next()
+        .unwrap();
+    let minted_str = minted_tok.as_str().to_string();
+    assert_eq!(bound_ws, ws1);
+
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            comp.dispatch();
+            fs::read_to_string(&out_path)
+                .map(|s| s == minted_str)
+                .unwrap_or(false)
+        }),
+        "spawned child must inherit XDG_ACTIVATION_TOKEN matching the minted compositor token"
+    );
+    let _ = fs::remove_file(&out_path);
+
+    // 2. Failed spawn immediately cleans up the minted token from both xdg_activation_state and
+    //    startup_activation_tokens.
+    let tokens_before = comp.state().xdg_activation_state.tokens().count();
+    let startup_before = comp.state().startup_activation_tokens.len();
+    let bad_argv = vec!["/nonexistent-leaf-startup-test-binary-xyz".to_string()];
+    assert!(
+        leaf::input::spawn_command_in_dir(comp.state_mut(), &bad_argv, None).is_err(),
+        "spawning a non-existent binary must fail"
+    );
+    assert_eq!(
+        comp.state().xdg_activation_state.tokens().count(),
+        tokens_before,
+        "failed spawn must immediately remove minted token from xdg_activation_state"
+    );
+    assert_eq!(
+        comp.state().startup_activation_tokens.len(),
+        startup_before,
+        "failed spawn must immediately remove minted token from startup_activation_tokens"
+    );
+
+    // 3. While session is locked, spawn_command_in_dir must not mint a token or export
+    //    XDG_ACTIVATION_TOKEN.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock_qh = lock_client.qh();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    let locked_path = unique_temp_path("leaf-startup-token-locked", "txt");
+    let _ = fs::remove_file(&locked_path);
+    let locked_script = format!(
+        "printf 'val=%s' \"${{XDG_ACTIVATION_TOKEN:-}}\" > '{}'",
+        locked_path.display()
+    );
+    let locked_argv = vec!["sh".to_string(), "-c".to_string(), locked_script];
+    leaf::input::spawn_command_in_dir(comp.state_mut(), &locked_argv, None)
+        .expect("spawn while locked still executes command without minting activation token");
+    assert_eq!(
+        comp.state().startup_activation_tokens.len(),
+        startup_before,
+        "session-locked spawn must not mint a startup activation token"
+    );
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            comp.dispatch();
+            fs::read_to_string(&locked_path)
+                .map(|s| s == "val=")
+                .unwrap_or(false)
+        }),
+        "session-locked child must not receive XDG_ACTIVATION_TOKEN"
+    );
+    let _ = fs::remove_file(&locked_path);
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+}
+
+#[test]
+fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanup() {
+    use std::time::Instant;
+
+    use leaf_core::{RuleAction, RuleMatcher, WindowRule};
+    use smithay::wayland::xdg_activation::XdgActivationTokenData;
+
+    let cfg = Config {
+        window_rules: vec![
+            WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^ruled-ws$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    workspace: Some("3".to_string()),
+                    ..Default::default()
+                },
+                one_shot: false,
+            },
+            WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^ruled-sp$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    scratchpad: Some(true),
+                    ..Default::default()
+                },
+                one_shot: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let ws1 = comp.state().core.workspace_by_name("1").unwrap();
+
+    // Anchor window on workspace "1" so ws1 stays alive when switching to "2".
+    let (_w1_wl, _x1, _t1, _d1, _f1, _p1, _b1) =
+        client.create_mapped_toplevel(&mut comp, "ws1-anchor", "WS1");
+
+    // Switch to workspace "2" and map a focused window there.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let ws2 = comp.state().core.workspace_by_name("2").unwrap();
+    let (w2_wl, _x2, _t2, _d2, _f2, _p2, _b2) =
+        client.create_mapped_toplevel(&mut comp, "ws2-focused", "WS2");
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&w2_wl));
+    let w2_id = comp.state().core.derived_focused_window().unwrap();
+
+    // Helper to seed a compositor startup token bound to `ws` with a custom age.
+    let seed_startup_token = |comp: &mut HeadlessCompositor, ws, age: Duration| -> String {
+        let data = XdgActivationTokenData {
+            timestamp: Instant::now() - age,
+            ..XdgActivationTokenData::default()
+        };
+        let (tok, _) = comp
+            .state_mut()
+            .xdg_activation_state
+            .create_external_token(data);
+        let tok = tok.clone();
+        let tok_str = tok.as_str().to_string();
+        comp.state_mut().startup_activation_tokens.insert(tok, ws);
+        tok_str
+    };
+
+    // Helper to create an uncommitted xdg_toplevel (before Stage-1 empty commit).
+    let create_uncommitted_toplevel = |client: &mut TestClient, app_id: &str| {
+        let qh = client.qh();
+        let wl_surface = client
+            .data
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&qh, ());
+        let xdg_surface =
+            client
+                .data
+                .wm_base
+                .as_ref()
+                .unwrap()
+                .get_xdg_surface(&wl_surface, &qh, false);
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_app_id(app_id.to_string());
+        toplevel.set_title(app_id.to_string());
+        (wl_surface, xdg_surface, toplevel)
+    };
+
+    // Helper to finish Stage-1 + Stage-2 on an uncommitted toplevel.
+    let finish_two_stage_map =
+        |client: &mut TestClient, comp: &mut HeadlessCompositor, wl_surface: &WlSurface| {
+            wl_surface.commit();
+            client.roundtrip(comp);
+            let w = client.data.last_toplevel_configure.width.max(1);
+            let h = client.data.last_toplevel_configure.height.max(1);
+            let (pool, buf) = client.create_shm_buffer(w, h);
+            wl_surface.attach(Some(&buf), 0, 0);
+            wl_surface.commit();
+            client.roundtrip(comp);
+            (pool, buf)
+        };
+
+    let act = client.data.xdg_activation.clone().unwrap();
+
+    // 1. Pre-commit startup activation with 30s-old token (> 10s client TTL, < 60s startup TTL):
+    //    window lands on ws1 without stealing focus from ws2.
+    let tok_30s = seed_startup_token(&mut comp, ws1, Duration::from_secs(30));
+    let (pre_wl, _pre_xdg, _pre_tl) = create_uncommitted_toplevel(&mut client, "precommit-app");
+    act.activate(tok_30s, &pre_wl);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().pending_surface_activations.len(),
+        1,
+        "pre-commit activate must queue PendingSurfaceActivation"
+    );
+    let (_pre_pool, _pre_buf) = finish_two_stage_map(&mut client, &mut comp, &pre_wl);
+    assert!(
+        comp.state().pending_surface_activations.is_empty(),
+        "Stage-1/Stage-2 must consume queued startup activation"
+    );
+    let pre_win = comp
+        .state()
+        .core
+        .windows
+        .values()
+        .find(|w| w.meta.app_id.as_deref() == Some("precommit-app"))
+        .expect("precommit-app must be mapped");
+    assert_eq!(
+        pre_win.workspace,
+        Some(ws1),
+        "30s-old startup token must place pre-commit window on originating workspace ws1"
+    );
+    assert!(!pre_win.explicit_workspace_rule);
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(w2_id),
+        "startup placement on unviewed ws1 must not steal focus from ws2"
+    );
+    assert_eq!(client.data.keyboard_focus.as_ref(), Some(&w2_wl));
+
+    // 2. Expired startup token (65s old > 60s startup TTL) is ignored; window lands on active ws2.
+    let tok_expired = seed_startup_token(&mut comp, ws1, Duration::from_secs(65));
+    let (exp_wl, _exp_xdg, _exp_tl) = create_uncommitted_toplevel(&mut client, "expired-app");
+    act.activate(tok_expired, &exp_wl);
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pending_surface_activations.is_empty(),
+        "expired startup token must not queue activation"
+    );
+    let (_exp_pool, _exp_buf) = finish_two_stage_map(&mut client, &mut comp, &exp_wl);
+    let exp_win = comp
+        .state()
+        .core
+        .windows
+        .values()
+        .find(|w| w.meta.app_id.as_deref() == Some("expired-app"))
+        .expect("expired-app must be mapped");
+    assert_eq!(
+        exp_win.workspace,
+        Some(ws2),
+        "expired startup token must fall back to active workspace ws2"
+    );
+
+    // Re-focus w2_id on ws2 before testing post-map startup token placement.
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: w2_id });
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.derived_focused_window(), Some(w2_id));
+
+    // 3. Post-map startup token moves plain window to ws1 without stealing focus from ws2.
+    let (post_wl, _post_xdg, _post_tl, _post_d, _post_f, _post_p, _post_b) =
+        client.create_mapped_toplevel(&mut comp, "postmap-app", "PostMap");
+    client.roundtrip(&mut comp);
+    let tok_post = seed_startup_token(&mut comp, ws1, Duration::from_secs(2));
+    act.activate(tok_post, &post_wl);
+    client.roundtrip(&mut comp);
+    let post_win = comp
+        .state()
+        .core
+        .windows
+        .values()
+        .find(|w| w.meta.app_id.as_deref() == Some("postmap-app"))
+        .expect("postmap-app must exist");
+    assert_eq!(
+        post_win.workspace,
+        Some(ws1),
+        "post-map startup token must move plain window to originating workspace ws1"
+    );
+    assert_eq!(
+        comp.state().core.monitors[comp.state().core.focused_monitor.unwrap()].active_workspace,
+        ws2,
+        "post-map startup token must not switch the active workspace away from ws2"
+    );
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(w2_id),
+        "focus must remain on ws2 after moving postmap-app to ws1"
+    );
+
+    // 4. Explicit window-rule `workspace "3"` takes precedence over startup token (both pre-commit
+    //    and post-map).
+    let tok_rule_ws_pre = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    let (rws_wl, _rws_xdg, _rws_tl) = create_uncommitted_toplevel(&mut client, "ruled-ws");
+    act.activate(tok_rule_ws_pre, &rws_wl);
+    client.roundtrip(&mut comp);
+    let (_rws_pool, _rws_buf) = finish_two_stage_map(&mut client, &mut comp, &rws_wl);
+    let ws3 = comp.state().core.workspace_by_name("3").unwrap();
+    let rws_win_id = comp
+        .state()
+        .core
+        .windows
+        .values()
+        .find(|w| w.meta.app_id.as_deref() == Some("ruled-ws"))
+        .expect("ruled-ws must exist")
+        .id;
+    assert_eq!(comp.state().core.windows[rws_win_id].workspace, Some(ws3));
+    assert!(comp.state().core.windows[rws_win_id].explicit_workspace_rule);
+
+    let tok_rule_ws_post = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    act.activate(tok_rule_ws_post, &rws_wl);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[rws_win_id].workspace,
+        Some(ws3),
+        "post-map startup token must not override explicit_workspace_rule"
+    );
+
+    // 5. Explicit window-rule `scratchpad #true` takes precedence over startup token (pre-commit
+    //    and post-map).
+    let tok_rule_sp_pre = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    let (rsp_wl, _rsp_xdg, _rsp_tl) = create_uncommitted_toplevel(&mut client, "ruled-sp");
+    act.activate(tok_rule_sp_pre, &rsp_wl);
+    client.roundtrip(&mut comp);
+    let (_rsp_pool, _rsp_buf) = finish_two_stage_map(&mut client, &mut comp, &rsp_wl);
+    let rsp_win_id = comp
+        .state()
+        .core
+        .windows
+        .values()
+        .find(|w| w.meta.app_id.as_deref() == Some("ruled-sp"))
+        .expect("ruled-sp must exist")
+        .id;
+    assert_eq!(comp.state().core.windows[rsp_win_id].workspace, None);
+    assert!(comp.state().core.windows[rsp_win_id].scratchpad_tagged);
+
+    let tok_rule_sp_post = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    act.activate(tok_rule_sp_post, &rsp_wl);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[rsp_win_id].workspace,
+        None,
+        "post-map startup token must not pull scratchpad-tagged window out of scratchpad"
+    );
+
+    // 6. `toplevel_destroyed` cleans up queued pre-commit activations without leaking.
+    let tok_destroy = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    let (dst_wl, dst_xdg, dst_tl) = create_uncommitted_toplevel(&mut client, "destroyed-app");
+    act.activate(tok_destroy, &dst_wl);
+    client.roundtrip(&mut comp);
+    assert_eq!(comp.state().pending_surface_activations.len(), 1);
+    dst_tl.destroy();
+    dst_xdg.destroy();
+    dst_wl.destroy();
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pending_surface_activations.is_empty(),
+        "toplevel_destroyed must clean up queued pending_surface_activations"
+    );
+
+    // 7. Session-locked request_activation ignores startup tokens without queuing or moving.
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock_qh = lock_client.qh();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&lock_qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    let tok_locked = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
+    let (lck_wl, _lck_xdg, _lck_tl) = create_uncommitted_toplevel(&mut client, "locked-app");
+    act.activate(tok_locked, &lck_wl);
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().pending_surface_activations.is_empty(),
+        "request_activation must be ignored while session is locked"
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+}

@@ -25,7 +25,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use tracing::warn;
 
-use crate::handlers::pointer_constraints;
+use crate::handlers::{desktop_protocols, pointer_constraints};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab};
 use crate::state::{GrabbedPopup, LeafState, ManagedWindow, PendingToplevel};
 
@@ -60,6 +60,7 @@ impl XdgShellHandler for LeafState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
         self.pending_toplevels.remove(&id);
+        self.pending_surface_activations.remove(&id);
         self.dismiss_popup_grabs_for_root(surface.wl_surface());
         if let Some(&win_id) = self.surface_to_window.get(&id) {
             self.cleanup_unmapped_window(win_id);
@@ -523,7 +524,20 @@ pub fn handle_surface_commit(
         } else {
             let is_remap = toplevel.is_initial_configure_sent();
             let meta = extract_window_meta(state, &toplevel);
-            let (win_id, mut effects) = state.core.on_window_pending(meta);
+            let startup_workspace = state
+                .pending_surface_activations
+                .get_mut(&surface_id)
+                .and_then(|pending| pending.startup_workspace.take());
+            if state
+                .pending_surface_activations
+                .get(&surface_id)
+                .is_some_and(|pending| !pending.focus_on_map && !pending.mark_urgent)
+            {
+                state.pending_surface_activations.remove(&surface_id);
+            }
+            let (win_id, mut effects) = state
+                .core
+                .on_window_pending_in_workspace(meta, startup_workspace);
             state.solid_elements.prune_stale_receptacles(&state.core);
             if let Some(pending) = state.pending_toplevels.get_mut(&surface_id) {
                 pending.core_window_id = Some(win_id);
@@ -566,6 +580,18 @@ pub fn handle_surface_commit(
         if buffer_commit == BufferCommit::NewBuffer {
             state.pending_toplevels.remove(&surface_id);
             state.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
+            if let Some(pending_act) = state.pending_surface_activations.remove(&surface_id)
+                && !state.is_session_locked()
+            {
+                if pending_act.focus_on_map {
+                    desktop_protocols::activate_mapped_window_focus(state, win_id);
+                } else if pending_act.mark_urgent {
+                    state.apply_core_event(CoreEvent::WindowUrgencyChanged {
+                        window_id: win_id,
+                        urgent: true,
+                    });
+                }
+            }
         }
         return;
     }

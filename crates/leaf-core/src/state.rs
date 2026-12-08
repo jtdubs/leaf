@@ -202,6 +202,20 @@ impl State {
     /// `self.scratchpad` when matched by a `scratchpad #true` rule), and emit its initial
     /// `ConfigureWindow` without stealing focus.
     pub fn on_window_pending(&mut self, meta: WindowMeta) -> (WindowId, Vec<Effect>) {
+        self.on_window_pending_in_workspace(meta, None)
+    }
+
+    /// Stage 1 of the two-stage `xdg_toplevel` lifecycle with an optional startup-notification
+    /// workspace hint.
+    ///
+    /// Explicit `window-rule` `scratchpad #true` and `workspace` directives always take
+    /// precedence over `preferred_workspace`. If `preferred_workspace` refers to a removed
+    /// workspace, placement falls back to [`Self::active_or_fallback_workspace`].
+    pub fn on_window_pending_in_workspace(
+        &mut self,
+        meta: WindowMeta,
+        preferred_workspace: Option<WorkspaceId>,
+    ) -> (WindowId, Vec<Effect>) {
         let resolved = evaluate_compiled_rules(
             &meta,
             &mut self.one_shot_rules,
@@ -211,6 +225,7 @@ impl State {
         );
 
         let start_in_scratchpad = resolved.scratchpad == Some(true);
+        let explicit_workspace_rule = resolved.workspace.is_some();
         let focus_on_activate = resolved.focus.unwrap_or(true);
         let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
 
@@ -223,6 +238,7 @@ impl State {
                 lifecycle: WindowLifecycle::Pending,
                 floating: true,
                 scratchpad_tagged: true,
+                explicit_workspace_rule,
                 urgent: false,
                 floating_rect: Rect::new(0, 0, 1, 1),
                 last_floating_rect: None,
@@ -253,7 +269,9 @@ impl State {
 
         let target_ws = match resolved.workspace {
             Some(ref name) => self.get_or_create_workspace(name),
-            None => self.active_or_fallback_workspace(),
+            None => preferred_workspace
+                .filter(|ws_id| self.workspaces.contains_key(*ws_id))
+                .unwrap_or_else(|| self.active_or_fallback_workspace()),
         };
 
         let is_floating = resolved.floating.unwrap_or(matches!(
@@ -268,6 +286,7 @@ impl State {
             lifecycle: WindowLifecycle::Pending,
             floating: is_floating,
             scratchpad_tagged: false,
+            explicit_workspace_rule,
             urgent: false,
             floating_rect: Rect::new(0, 0, 1, 1),
             last_floating_rect: None,

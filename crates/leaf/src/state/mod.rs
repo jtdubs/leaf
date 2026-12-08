@@ -198,6 +198,19 @@ pub enum SessionLockState {
     LockedClientDied,
 }
 
+/// Queued `xdg_activation_v1.activate` request received before a surface's Stage-1 empty commit
+/// (or deferred until Stage-2 first buffer commit).
+#[derive(Debug, Clone)]
+pub struct PendingSurfaceActivation {
+    pub surface: WlSurface,
+    /// Originating workspace bound to a compositor-minted startup notification token.
+    pub startup_workspace: Option<WorkspaceId>,
+    /// Verified client-to-client activation that should switch workspace and focus once mapped.
+    pub focus_on_map: bool,
+    /// Unverified client activation that should mark the window urgent once mapped.
+    pub mark_urgent: bool,
+}
+
 /// Shell-level window surface adapter bridging Wayland `xdg_toplevel` and XWayland `X11Surface`.
 ///
 /// `leaf-core` never sees this type; it tracks opaque [`WindowId`]s only.
@@ -350,6 +363,12 @@ pub struct LeafState {
     /// `xdg_activation_v1` tokens that passed serial or focused-client verification (eligible to
     /// steal focus); unverified tokens trigger urgency instead.
     pub verified_activation_tokens: HashSet<XdgActivationToken>,
+    /// Compositor-minted startup notification tokens (`XDG_ACTIVATION_TOKEN`) bound to their
+    /// originating [`WorkspaceId`].
+    pub startup_activation_tokens: HashMap<XdgActivationToken, WorkspaceId>,
+    /// Queued `xdg_activation_v1.activate` requests arriving before a surface's Stage-1 empty
+    /// commit (or deferred until Stage-2 first buffer commit).
+    pub pending_surface_activations: HashMap<ObjectId, PendingSurfaceActivation>,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notifier_state: IdleNotifierState<Self>,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
@@ -697,6 +716,8 @@ impl LeafState {
             alpha_modifier_state,
             xdg_activation_state,
             verified_activation_tokens: HashSet::new(),
+            startup_activation_tokens: HashMap::new(),
+            pending_surface_activations: HashMap::new(),
             idle_inhibit_manager_state,
             idle_notifier_state,
             keyboard_shortcuts_inhibit_state,
@@ -1003,6 +1024,7 @@ impl LeafState {
         let window = self.mapped_windows.remove(&win_id);
         if let Some(surface) = window.as_ref().and_then(ManagedWindow::wl_surface) {
             self.surface_to_window.remove(&surface.id());
+            self.pending_surface_activations.remove(&surface.id());
             pointer_constraints::deactivate_constraint_for_surface(self, &surface);
         }
         self.surface_to_window.retain(|_, &mut w| w != win_id);

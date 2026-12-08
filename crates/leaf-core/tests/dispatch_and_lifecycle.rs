@@ -1487,3 +1487,125 @@ fn count_window_leaves_matches_collect_window_leaves() {
     assert_eq!(counted, 3);
     assert_eq!(counted, collected.len());
 }
+
+#[test]
+fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
+    let (mut state, mid) = setup_single_monitor();
+    let ws1 = state.monitors[mid].active_workspace;
+    // Keep ws1 alive when switching away by placing a window on it.
+    let w_ws1 = map_active_window(&mut state, "ws1-anchor");
+
+    // Configure rules: explicit workspace rule for "chat" -> "3", scratchpad rule for "dropdown".
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: CoreConfig::default(),
+        static_rules: vec![
+            WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^chat$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    workspace: Some("3".to_string()),
+                    ..Default::default()
+                },
+                one_shot: false,
+            },
+            WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^dropdown$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    scratchpad: Some(true),
+                    ..Default::default()
+                },
+                one_shot: false,
+            },
+        ],
+    });
+
+    // Switch to workspace "2" with an active window focused.
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let ws2 = state.monitors[mid].active_workspace;
+    assert_ne!(ws1, ws2);
+    let w_ws2 = map_active_window(&mut state, "ws2-focused");
+    assert_eq!(state.derived_focused_window(), Some(w_ws2));
+
+    // 1. Plain window with preferred_workspace = Some(ws1) lands on ws1 without stealing focus
+    //    from ws2, and has explicit_workspace_rule == false.
+    let (w_hinted, _) = state.on_window_pending_in_workspace(
+        WindowMeta {
+            app_id: Some("slow-app".to_string()),
+            ..Default::default()
+        },
+        Some(ws1),
+    );
+    assert_eq!(state.windows[w_hinted].workspace, Some(ws1));
+    assert!(!state.windows[w_hinted].explicit_workspace_rule);
+    assert!(!state.windows[w_hinted].scratchpad_tagged);
+    state.apply_event(CoreEvent::WindowActivated {
+        window_id: w_hinted,
+    });
+    assert_eq!(state.monitors[mid].active_workspace, ws2);
+    assert_eq!(state.derived_focused_window(), Some(w_ws2));
+
+    // 2. Explicit window-rule `workspace` overrides preferred_workspace and sets
+    //    explicit_workspace_rule == true.
+    let (w_rule_ws, _) = state.on_window_pending_in_workspace(
+        WindowMeta {
+            app_id: Some("chat".to_string()),
+            ..Default::default()
+        },
+        Some(ws1),
+    );
+    let ws3 = state.workspace_by_name("3").unwrap();
+    assert_eq!(state.windows[w_rule_ws].workspace, Some(ws3));
+    assert!(state.windows[w_rule_ws].explicit_workspace_rule);
+    assert!(!state.windows[w_rule_ws].scratchpad_tagged);
+
+    // 3. Explicit window-rule `scratchpad #true` overrides preferred_workspace.
+    let (w_rule_sp, _) = state.on_window_pending_in_workspace(
+        WindowMeta {
+            app_id: Some("dropdown".to_string()),
+            ..Default::default()
+        },
+        Some(ws1),
+    );
+    assert_eq!(state.windows[w_rule_sp].workspace, None);
+    assert!(state.windows[w_rule_sp].scratchpad_tagged);
+    assert!(!state.windows[w_rule_sp].explicit_workspace_rule);
+    assert!(state.scratchpad.contains(&w_rule_sp));
+
+    // 4. Stale/removed preferred_workspace safely falls back to active_or_fallback_workspace().
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "ephemeral".to_string(),
+        })
+        .unwrap();
+    let stale_ws = state.monitors[mid].active_workspace;
+    // Switch back to ws2 -> empty non-persistent "ephemeral" workspace is GC'd.
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    assert!(!state.workspaces.contains_key(stale_ws));
+
+    let (w_fallback, _) = state.on_window_pending_in_workspace(
+        WindowMeta {
+            app_id: Some("fallback-app".to_string()),
+            ..Default::default()
+        },
+        Some(stale_ws),
+    );
+    assert_eq!(state.windows[w_fallback].workspace, Some(ws2));
+    assert!(!state.windows[w_fallback].explicit_workspace_rule);
+
+    // Ensure anchor window on ws1 is still intact and all invariants hold.
+    assert_eq!(state.windows[w_ws1].workspace, Some(ws1));
+    state.check_invariants().unwrap();
+}

@@ -17,6 +17,7 @@ use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, Swi
 use tracing::{info, warn};
 
 use crate::config_reload;
+use crate::handlers::desktop_protocols;
 use crate::render::cursor;
 use crate::state::LeafState;
 
@@ -235,6 +236,13 @@ pub fn spawn_command_in_dir(
     }
     cmd.env("XCURSOR_SIZE", cursor_size.to_string());
 
+    let startup_token = desktop_protocols::mint_startup_activation_token(state);
+    if let Some(ref token) = startup_token {
+        cmd.env("XDG_ACTIVATION_TOKEN", token.as_str());
+    } else {
+        cmd.env_remove("XDG_ACTIVATION_TOKEN");
+    }
+
     match cmd.spawn() {
         Ok(child) => {
             info!("spawned '{program}' (pid {})", child.id());
@@ -242,6 +250,9 @@ pub fn spawn_command_in_dir(
             Ok(())
         }
         Err(err) => {
+            if let Some(ref token) = startup_token {
+                desktop_protocols::revoke_startup_activation_token(state, token);
+            }
             warn!("failed to spawn '{program}': {err}");
             Err(format!("failed to spawn '{program}': {err}"))
         }
