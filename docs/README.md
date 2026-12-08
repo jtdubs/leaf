@@ -25,3 +25,7 @@ Actionable, batch-level execution plans generated via `/plan-work` from a roadma
 
 ## 3. Architectural Decision Records (`docs/adr/` — On-Demand, Permanent)
 Created only when we hit a non-obvious architectural fork worth preserving rationale for (e.g., explicit sync strategy, keybinding ergonomics, or deliberate non-unifications).
+
+## 4. Hardware & Manual Test Plans (`docs/testing/` — Permanent)
+Structured hardware-scoped validation plans pairing a shared hardware-agnostic core suite with machine/hardware profiles (e.g., single-GPU NVIDIA desktop, HiDPI laptop + multi-monitor). See [docs/testing/README.md](testing/README.md).
+
