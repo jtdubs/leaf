@@ -6,18 +6,38 @@ pub mod action;
 pub mod protocol;
 pub mod snapshot;
 
-pub use action::{ShellAction, XkbLayoutTarget};
+pub use action::{ShellAction, XkbLayoutTarget, format_shell_action};
 pub use leaf_core;
 pub use protocol::{
     EventKind, IpcEvent, ProtocolError, Query, Request, Response, ResponseData, decode_line,
     encode_line, execute_query,
 };
 pub use snapshot::{
-    FocusedSnapshot, InputsSnapshot, KeyboardInputSnapshot, MonitorSnapshot, PreselectSnapshot,
-    RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot,
-    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules,
-    snapshot_tree, snapshot_windows, snapshot_workspaces,
+    FocusedSnapshot, InputsSnapshot, KeybindEntrySnapshot, KeybindModeSnapshot, KeybindsSnapshot,
+    KeyboardInputSnapshot, MonitorSnapshot, PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot,
+    TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot, WindowSnapshot,
+    WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules, snapshot_tree,
+    snapshot_windows, snapshot_workspaces,
 };
+
+/// Cargo package version (SemVer).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Optional short VCS commit SHA captured at build time (via `LEAF_GIT_SHA`, `git`, or `jj`).
+pub const GIT_COMMIT: Option<&str> = option_env!("LEAF_BUILD_GIT_SHA");
+
+/// Full human-readable version string (`"<version> (<sha>)"` or `"<version>"`).
+pub const VERSION_STRING: &str = env!("LEAF_BUILD_VERSION_STRING");
+
+/// Construct a [`VersionSnapshot`] for the currently executing binary.
+#[must_use]
+pub fn current_version_snapshot() -> VersionSnapshot {
+    VersionSnapshot {
+        version: VERSION.to_string(),
+        git_commit: GIT_COMMIT.map(str::to_string),
+        full: VERSION_STRING.to_string(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -631,5 +651,67 @@ mod tests {
         };
         assert_eq!(all_wins.len(), 2);
         assert_eq!(all_wins.iter().filter(|w| w.in_scratchpad).count(), 1);
+    }
+
+    #[test]
+    fn version_and_keybinds_protocol_roundtrip() {
+        assert!(!Request::Query(Query::Version).is_mutating());
+        assert!(!Request::Query(Query::Keybinds { mode: None }).is_mutating());
+
+        let ver = current_version_snapshot();
+        assert_eq!(ver.version, VERSION);
+        assert_eq!(ver.full, VERSION_STRING);
+        assert_eq!(ver.git_commit.as_deref(), GIT_COMMIT);
+
+        let ver_resp = Response::ok(ResponseData::Version(ver.clone()));
+        let ver_line = encode_line(&ver_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&ver_line).unwrap(), ver_resp);
+
+        let kb_req = Request::Query(Query::Keybinds {
+            mode: Some("layout".to_string()),
+        });
+        let kb_req_line = encode_line(&kb_req).unwrap();
+        assert_eq!(decode_line::<Request>(&kb_req_line).unwrap(), kb_req);
+
+        let action = ShellAction::Core(CoreAction::Focus {
+            direction: FocusDirection::West,
+        });
+        assert_eq!(format_shell_action(&action), "focus-direction west");
+        assert_eq!(
+            format_shell_action(&ShellAction::Spawn {
+                argv: vec!["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+            }),
+            "spawn sh -c \"echo hi\""
+        );
+        assert_eq!(
+            format_shell_action(&ShellAction::SwitchXkbLayout {
+                target: XkbLayoutTarget::Next,
+            }),
+            "switch-xkb-layout next"
+        );
+
+        let kb_snap = KeybindsSnapshot {
+            active_mode: "default".to_string(),
+            quasi_modifier: Some("Mod4".to_string()),
+            quasi_mode: "layout".to_string(),
+            nested_mod: None,
+            modes: vec![KeybindModeSnapshot {
+                name: "layout".to_string(),
+                one_shot: false,
+                active: false,
+                binds: vec![KeybindEntrySnapshot {
+                    chord: "h".to_string(),
+                    raw_chord: "h".to_string(),
+                    action_label: format_shell_action(&action),
+                    action,
+                    allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: true,
+                }],
+            }],
+        };
+        let kb_resp = Response::ok(ResponseData::Keybinds(kb_snap));
+        let kb_resp_line = encode_line(&kb_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&kb_resp_line).unwrap(), kb_resp);
     }
 }

@@ -7,8 +7,11 @@ use std::time::Duration;
 
 use calloop::RegistrationToken;
 use calloop::timer::{TimeoutAction, Timer};
-use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
-use leaf_ipc::{InputsSnapshot, KeyboardInputSnapshot, ShellAction, XkbLayoutTarget};
+use leaf_config::{KeyChord, KeyboardConfig, ModeConfig, Modifier};
+use leaf_ipc::{
+    InputsSnapshot, KeybindEntrySnapshot, KeybindModeSnapshot, KeybindsSnapshot,
+    KeyboardInputSnapshot, ShellAction, XkbLayoutTarget, format_shell_action,
+};
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::keyboard::{
     FilterResult, KeyboardHandle, KeyboardSource, Keycode, Keysym, Layout, ModifiersState,
@@ -365,6 +368,113 @@ pub fn snapshot_inputs(state: &mut LeafState) -> InputsSnapshot {
     InputsSnapshot {
         keyboard: keyboard_snap,
     }
+}
+
+fn modifier_label(modifier: Modifier) -> &'static str {
+    match modifier {
+        Modifier::Super => "Mod4",
+        Modifier::Ctrl => "Ctrl",
+        Modifier::Alt => "Alt",
+        Modifier::Shift => "Shift",
+    }
+}
+
+fn effective_chord_label(chord: &KeyChord, nested_mod: Option<Modifier>) -> String {
+    let Some(nm) = nested_mod else {
+        return chord.raw.clone();
+    };
+    if nm == Modifier::Super || !chord.modifiers.contains(&Modifier::Super) {
+        return chord.raw.clone();
+    }
+    let mut mods = Vec::with_capacity(chord.modifiers.len());
+    for &m in &chord.modifiers {
+        let mapped = effective_modifier(m, nested_mod);
+        if !mods.contains(&mapped) {
+            mods.push(mapped);
+        }
+    }
+    let mut parts = Vec::with_capacity(mods.len() + 1);
+    for m in [
+        Modifier::Super,
+        Modifier::Ctrl,
+        Modifier::Alt,
+        Modifier::Shift,
+    ] {
+        if mods.contains(&m) {
+            parts.push(modifier_label(m));
+        }
+    }
+    parts.push(&chord.key);
+    parts.join("+")
+}
+
+/// Build a shell-populated [`KeybindsSnapshot`] reflecting the live keybinding configuration,
+/// active mode, quasi-mode settings, and any `--nested-mod` override.
+pub fn snapshot_keybinds(
+    state: &LeafState,
+    mode_filter: Option<&str>,
+) -> Result<KeybindsSnapshot, String> {
+    if let Some(name) = mode_filter
+        && !state.config.modes.contains_key(name)
+    {
+        return Err(format!("unknown keybind mode '{name}'"));
+    }
+
+    let nested_mod = state.nested_mod;
+    let quasi_modifier = state
+        .config
+        .general
+        .quasi_modifier
+        .map(|m| modifier_label(effective_modifier(m, nested_mod)).to_string());
+    let quasi_mode = state.config.general.quasi_mode.clone();
+
+    let mut ordered_names: Vec<&str> = Vec::with_capacity(state.config.modes.len());
+    if let Some(name) = mode_filter {
+        ordered_names.push(name);
+    } else {
+        if state.config.modes.contains_key(DEFAULT_MODE) {
+            ordered_names.push(DEFAULT_MODE);
+        }
+        if quasi_mode != DEFAULT_MODE && state.config.modes.contains_key(&quasi_mode) {
+            ordered_names.push(quasi_mode.as_str());
+        }
+        for name in state.config.modes.keys() {
+            if !ordered_names.contains(&name.as_str()) {
+                ordered_names.push(name.as_str());
+            }
+        }
+    }
+
+    let modes = ordered_names
+        .into_iter()
+        .filter_map(|name| state.config.modes.get(name))
+        .map(|mode_cfg| KeybindModeSnapshot {
+            name: mode_cfg.name.clone(),
+            one_shot: mode_cfg.one_shot,
+            active: state.keybinds.current_mode == mode_cfg.name,
+            binds: mode_cfg
+                .binds
+                .iter()
+                .map(|bind| KeybindEntrySnapshot {
+                    chord: effective_chord_label(&bind.chord, nested_mod),
+                    raw_chord: bind.chord.raw.clone(),
+                    action_label: format_shell_action(&bind.action),
+                    action: bind.action.clone(),
+                    allow_when_locked: bind.allow_when_locked,
+                    allow_when_inhibited: bind.allow_when_inhibited,
+                    repeat: bind.repeat,
+                })
+                .collect(),
+        })
+        .collect();
+
+    Ok(KeybindsSnapshot {
+        active_mode: state.keybinds.current_mode.clone(),
+        quasi_modifier,
+        quasi_mode,
+        nested_mod: nested_mod.map(|m| modifier_label(m).to_string()),
+        modes,
+    })
 }
 
 /// If `sym` is `XF86Switch_VT_1..=XF86Switch_VT_12`, return the 1-based VT number (`1..=12`).

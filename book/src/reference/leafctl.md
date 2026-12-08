@@ -17,6 +17,8 @@ leafctl query windows [--workspace <name>] [--floating] [--scratchpad] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
+leafctl query version [--json]
+leafctl query keybinds [--mode <name>] [--json]
 ```
 
 ### Tree & Window Manipulation
@@ -104,6 +106,7 @@ leafctl subscribe workspace focus mode
 
 # Offline tools (no running compositor required)
 leafctl validate [--config <path>]
+leafctl version [--json]
 leafctl completions <bash|zsh|fish>
 leafctl man <out-dir>
 ```

@@ -69,7 +69,11 @@ fn resolve_backend(
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "leaf", version, about = "BSP Wayland tiling compositor")]
+#[command(
+    name = "leaf",
+    version = leaf_ipc::VERSION_STRING,
+    about = "BSP Wayland tiling compositor"
+)]
 struct Cli {
     /// Path to a KDL configuration file (defaults to $XDG_CONFIG_HOME/leaf/config.kdl,
     /// then /etc/leaf/config.kdl, then built-in fallback defaults).

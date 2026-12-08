@@ -308,6 +308,8 @@ leafctl query windows [--workspace <name>] [--floating] [--scratchpad] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
+leafctl query version [--json]
+leafctl query keybinds [--mode <name>] [--json]
 
 # Tree & window manipulation (all targetable ops accept optional --node <id> or --window <id>)
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
@@ -362,8 +364,9 @@ leafctl reload
 leafctl exit
 leafctl subscribe <event-types...>   # Streams NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)
 
-# Offline config validation, shell completions & man pages (zero-Smithay, no running compositor needed)
+# Offline config validation, version info, shell completions & man pages (zero-Smithay, no running compositor needed)
 leafctl validate [--config <path>]
+leafctl version [--json]
 leafctl completions <bash|zsh|fish>
 leafctl man <out-dir>
 ```

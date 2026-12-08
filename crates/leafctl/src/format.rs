@@ -7,8 +7,9 @@ use leaf_core::{
     WindowRule, WindowType,
 };
 use leaf_ipc::{
-    FocusedSnapshot, InputsSnapshot, IpcEvent, MonitorSnapshot, ResponseData, RulesSnapshot,
-    TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    FocusedSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, MonitorSnapshot, ResponseData,
+    RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, VersionSnapshot,
+    WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Format a query [`ResponseData`] payload as either pretty JSON or human-readable text.
@@ -22,6 +23,8 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
             ResponseData::Focused(v) => serde_json::to_string_pretty(v),
             ResponseData::Rules(v) => serde_json::to_string_pretty(v),
             ResponseData::Inputs(v) => serde_json::to_string_pretty(v),
+            ResponseData::Version(v) => serde_json::to_string_pretty(v),
+            ResponseData::Keybinds(v) => serde_json::to_string_pretty(v),
             ResponseData::Layout(v) => serde_json::to_string_pretty(v),
         };
     }
@@ -34,6 +37,8 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
         ResponseData::Focused(focused) => format_focused(focused),
         ResponseData::Rules(rules) => format_rules(rules),
         ResponseData::Inputs(inputs) => format_inputs(inputs),
+        ResponseData::Version(version) => format_compositor_version(version),
+        ResponseData::Keybinds(keybinds) => format_keybinds(keybinds),
         ResponseData::Layout(layout) => serde_json::to_string_pretty(layout)?,
     })
 }
@@ -407,6 +412,97 @@ fn format_inputs(inputs: &InputsSnapshot) -> String {
     )
 }
 
+/// Format `leafctl version` output (client + optional running compositor version).
+pub fn format_version_summary(
+    leafctl: &VersionSnapshot,
+    leaf: Option<&VersionSnapshot>,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "leafctl": leafctl,
+            "leaf": leaf,
+        }));
+    }
+
+    let compositor = leaf.map_or("not running", |v| v.full.as_str());
+    Ok(format!("leafctl {}\nleaf    {compositor}", leafctl.full))
+}
+
+fn format_compositor_version(version: &VersionSnapshot) -> String {
+    format!("leaf {}", version.full)
+}
+
+fn format_keybinds(keybinds: &KeybindsSnapshot) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "Active mode: {}", keybinds.active_mode);
+    if let Some(ref qm) = keybinds.quasi_modifier {
+        let _ = write!(out, " | Quasi-mode: {qm} -> {}", keybinds.quasi_mode);
+    }
+    if let Some(ref nm) = keybinds.nested_mod {
+        let _ = write!(out, " | Nested mod: {nm}");
+    }
+
+    if keybinds.modes.is_empty() {
+        out.push_str("\n(no keybinding modes configured)");
+        return out;
+    }
+
+    for mode in &keybinds.modes {
+        let mut flags = Vec::new();
+        if mode.active {
+            flags.push("active");
+        }
+        if mode.one_shot {
+            flags.push("one-shot");
+        }
+        let suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        let _ = write!(out, "\n\nMode \"{}\"{suffix}:", mode.name);
+
+        if mode.binds.is_empty() {
+            out.push_str("\n  (no bindings)");
+            continue;
+        }
+
+        let chord_width = mode
+            .binds
+            .iter()
+            .map(|b| b.chord.len())
+            .max()
+            .unwrap_or(0)
+            .clamp(8, 28);
+
+        for bind in &mode.binds {
+            let mut badges = Vec::new();
+            if bind.allow_when_locked {
+                badges.push("locked");
+            }
+            if bind.allow_when_inhibited {
+                badges.push("inhibited");
+            }
+            if bind.repeat {
+                badges.push("repeat");
+            }
+            let badge_str = if badges.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", badges.join(", "))
+            };
+            let _ = write!(
+                out,
+                "\n  {:<chord_width$}  {}{badge_str}",
+                bind.chord, bind.action_label,
+            );
+        }
+    }
+
+    out
+}
+
 fn format_rule(rule: &WindowRule) -> String {
     let mut match_parts = Vec::new();
     if let Some(v) = &rule.matcher.app_id {
@@ -601,5 +697,87 @@ mod tests {
         let mon_parsed: serde_json::Value = serde_json::from_str(&mon_json).unwrap();
         assert_eq!(mon_parsed[0]["mirrors"][0], "HDMI-A-1");
         assert_eq!(mon_parsed[0]["mirrors"][1], "DP-2");
+
+        // Verify VersionSnapshot & KeybindsSnapshot human + JSON formatting.
+        let ver = VersionSnapshot {
+            version: "0.1.0".to_string(),
+            git_commit: Some("abc1234".to_string()),
+            full: "0.1.0 (abc1234)".to_string(),
+        };
+        let summary_online = format_version_summary(&ver, Some(&ver), false).unwrap();
+        assert_eq!(
+            summary_online,
+            "leafctl 0.1.0 (abc1234)\nleaf    0.1.0 (abc1234)"
+        );
+        let summary_offline = format_version_summary(&ver, None, false).unwrap();
+        assert_eq!(
+            summary_offline,
+            "leafctl 0.1.0 (abc1234)\nleaf    not running"
+        );
+        let summary_json: serde_json::Value =
+            serde_json::from_str(&format_version_summary(&ver, None, true).unwrap()).unwrap();
+        assert_eq!(summary_json["leafctl"]["version"], "0.1.0");
+        assert_eq!(summary_json["leafctl"]["git_commit"], "abc1234");
+        assert!(summary_json["leaf"].is_null());
+
+        let ver_query_human = format_response_data(&ResponseData::Version(ver), false).unwrap();
+        assert_eq!(ver_query_human, "leaf 0.1.0 (abc1234)");
+
+        use leaf_core::{CoreAction, FocusDirection};
+        use leaf_ipc::{KeybindEntrySnapshot, KeybindModeSnapshot, ShellAction};
+
+        let kb_data = ResponseData::Keybinds(KeybindsSnapshot {
+            active_mode: "default".to_string(),
+            quasi_modifier: Some("Alt".to_string()),
+            quasi_mode: "layout".to_string(),
+            nested_mod: Some("Alt".to_string()),
+            modes: vec![
+                KeybindModeSnapshot {
+                    name: "default".to_string(),
+                    one_shot: false,
+                    active: true,
+                    binds: vec![KeybindEntrySnapshot {
+                        chord: "Alt+Print".to_string(),
+                        raw_chord: "Mod4+Print".to_string(),
+                        action: ShellAction::Spawn {
+                            argv: vec!["grim".to_string()],
+                        },
+                        action_label: "spawn grim".to_string(),
+                        allow_when_locked: true,
+                        allow_when_inhibited: false,
+                        repeat: false,
+                    }],
+                },
+                KeybindModeSnapshot {
+                    name: "layout".to_string(),
+                    one_shot: false,
+                    active: false,
+                    binds: vec![KeybindEntrySnapshot {
+                        chord: "h".to_string(),
+                        raw_chord: "h".to_string(),
+                        action: ShellAction::Core(CoreAction::Focus {
+                            direction: FocusDirection::West,
+                        }),
+                        action_label: "focus-direction west".to_string(),
+                        allow_when_locked: false,
+                        allow_when_inhibited: false,
+                        repeat: true,
+                    }],
+                },
+            ],
+        });
+        let kb_human = format_response_data(&kb_data, false).unwrap();
+        assert!(
+            kb_human.contains("Active mode: default | Quasi-mode: Alt -> layout | Nested mod: Alt")
+        );
+        assert!(kb_human.contains("Mode \"default\" [active]:"));
+        assert!(kb_human.contains("Alt+Print"));
+        assert!(kb_human.contains("spawn grim  [locked]"));
+        assert!(kb_human.contains("Mode \"layout\":"));
+        assert!(kb_human.contains("focus-direction west  [repeat]"));
+        let kb_json: serde_json::Value =
+            serde_json::from_str(&format_response_data(&kb_data, true).unwrap()).unwrap();
+        assert_eq!(kb_json["active_mode"], "default");
+        assert_eq!(kb_json["modes"][0]["binds"][0]["raw_chord"], "Mod4+Print");
     }
 }

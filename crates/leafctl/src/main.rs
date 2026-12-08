@@ -13,7 +13,7 @@ use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 use clap_mangen::Man;
 use leaf_core::{CoreAction, LayoutTemplate};
-use leaf_ipc::{Query, Request, ShellAction};
+use leaf_ipc::{Query, Request, ResponseData, ShellAction, VersionSnapshot};
 use miette::Report;
 
 use crate::cli::{Cli, Command, LayoutCommand, RuleCommand};
@@ -58,6 +58,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             println!("Configuration valid: {}", path.display());
             Ok(())
         }
+        Command::Version => execute_version_command(cli.socket.as_deref(), cli.json),
         Command::Completions(args) => {
             let shell = Shell::from(args.shell);
             let mut cmd = Cli::command();
@@ -205,6 +206,35 @@ fn run(cli: Cli) -> Result<(), AppError> {
             &Request::Action(ShellAction::Exit),
             cli.json,
         ),
+    }
+}
+
+fn execute_version_command(socket_override: Option<&Path>, json: bool) -> Result<(), AppError> {
+    let client_version = leaf_ipc::current_version_snapshot();
+    let compositor_version = match query_compositor_version(socket_override) {
+        Ok(ver) => Some(ver),
+        Err(err) if socket_override.is_some() => return Err(err),
+        Err(_) => None,
+    };
+    let rendered =
+        format::format_version_summary(&client_version, compositor_version.as_ref(), json)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn query_compositor_version(socket_override: Option<&Path>) -> Result<VersionSnapshot, AppError> {
+    let socket_path = client::resolve_socket_path(socket_override)?;
+    let resp = client::send_request(&socket_path, &Request::Query(Query::Version))?;
+    if !resp.is_ok() {
+        return Err(AppError::Message(resp.error.unwrap_or_else(|| {
+            "compositor returned an unspecified error".to_string()
+        })));
+    }
+    match resp.data {
+        Some(ResponseData::Version(ver)) => Ok(ver),
+        _ => Err(AppError::Message(
+            "compositor returned an unexpected response to version query".to_string(),
+        )),
     }
 }
 

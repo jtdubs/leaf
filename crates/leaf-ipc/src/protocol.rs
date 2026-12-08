@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::action::ShellAction;
 use crate::snapshot::{
-    self, FocusedSnapshot, InputsSnapshot, MonitorSnapshot, RulesSnapshot, TreeSnapshot,
-    WindowSnapshot, WorkspaceSnapshot,
+    self, FocusedSnapshot, InputsSnapshot, KeybindsSnapshot, MonitorSnapshot, RulesSnapshot,
+    TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Errors produced when encoding or decoding NDJSON IPC frames.
@@ -41,6 +41,11 @@ pub enum Query {
     Focused,
     Rules,
     Inputs,
+    Version,
+    Keybinds {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
 }
 
 /// Subscription event categories requested by `leafctl subscribe`.
@@ -108,6 +113,8 @@ pub enum ResponseData {
     Focused(FocusedSnapshot),
     Rules(RulesSnapshot),
     Inputs(InputsSnapshot),
+    Version(VersionSnapshot),
+    Keybinds(KeybindsSnapshot),
     Layout(LayoutTemplate),
 }
 
@@ -268,6 +275,10 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
         Query::Focused => Response::ok(ResponseData::Focused(snapshot::snapshot_focused(state))),
         Query::Rules => Response::ok(ResponseData::Rules(snapshot::snapshot_rules(state))),
         Query::Inputs => Response::err("inputs query must be populated by the compositor shell"),
+        Query::Version => Response::err("version query must be populated by the compositor shell"),
+        Query::Keybinds { .. } => {
+            Response::err("keybinds query must be populated by the compositor shell")
+        }
     }
 }
 

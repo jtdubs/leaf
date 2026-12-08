@@ -61,6 +61,23 @@ fn leaf_generate_man_succeeds_in_empty_env_without_logging_or_hardware() {
 }
 
 #[test]
+fn leaf_version_flag_outputs_full_version_string() {
+    let output = Command::new(env!("CARGO_BIN_EXE_leaf"))
+        .env_clear()
+        .arg("--version")
+        .output()
+        .expect("failed to execute leaf --version");
+
+    assert!(
+        output.status.success(),
+        "leaf --version failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), format!("leaf {}", leaf_ipc::VERSION_STRING));
+}
+
+#[test]
 fn leaf_config_5_man_page_is_valid_roff_and_documents_all_blocks() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let man_path = manifest_dir

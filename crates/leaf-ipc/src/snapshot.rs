@@ -9,6 +9,8 @@ use leaf_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::action::ShellAction;
+
 /// Snapshot of a connected monitor viewport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSnapshot {
@@ -149,6 +151,60 @@ pub struct KeyboardInputSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InputsSnapshot {
     pub keyboard: KeyboardInputSnapshot,
+}
+
+/// Snapshot of compositor or CLI version and optional VCS commit metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionSnapshot {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    pub full: String,
+}
+
+#[inline]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Snapshot of a single configured keybinding entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeybindEntrySnapshot {
+    /// Effective human-readable key chord (with `--nested-mod` remapping applied).
+    pub chord: String,
+    /// Original key chord as written in config before any `--nested-mod` override.
+    pub raw_chord: String,
+    /// Structured action dispatched by this keybinding.
+    pub action: ShellAction,
+    /// Concise human-readable summary of `action`.
+    pub action_label: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_when_locked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_when_inhibited: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeat: bool,
+}
+
+/// Snapshot of a named keybinding mode and its bindings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeybindModeSnapshot {
+    pub name: String,
+    pub one_shot: bool,
+    pub active: bool,
+    pub binds: Vec<KeybindEntrySnapshot>,
+}
+
+/// Snapshot of the compositor's live keybinding configuration (shell-populated in `leaf`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KeybindsSnapshot {
+    pub active_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quasi_modifier: Option<String>,
+    pub quasi_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_mod: Option<String>,
+    pub modes: Vec<KeybindModeSnapshot>,
 }
 
 /// Build a sorted snapshot of all connected monitors.

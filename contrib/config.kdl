@@ -168,6 +168,8 @@ mode "layout" {
     Shift+c { reload-config }
     Ctrl+Shift+l { spawn "swaylock" }
     Shift+q { exit }
+    // Keybind cheat-sheet (example using fuzzel or any dmenu-compatible viewer):
+    // Shift+slash { spawn "sh" "-c" "leafctl query keybinds | fuzzel --dmenu --prompt='keybinds> ' >/dev/null" }
 
     // Mode escape hatch (latches from Quasi-Layout; exits from Latched Layout)
     Escape { step-back-mode }

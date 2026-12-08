@@ -13,7 +13,7 @@ use leaf_ipc::{EventKind, Query, Request, ShellAction, XkbLayoutTarget};
 
 /// `leafctl` — IPC client and offline config validator for the `leaf` Wayland compositor.
 #[derive(Debug, Parser)]
-#[command(name = "leafctl", version, about)]
+#[command(name = "leafctl", version = leaf_ipc::VERSION_STRING, about)]
 pub struct Cli {
     /// Override the compositor IPC Unix socket path (defaults to $LEAF_SOCKET or
     /// $XDG_RUNTIME_DIR/leaf-$WAYLAND_DISPLAY.sock).
@@ -58,6 +58,8 @@ pub enum Command {
     Subscribe(SubscribeArgs),
     /// Validate a KDL configuration file offline (no running compositor needed).
     Validate(ValidateArgs),
+    /// Print `leafctl` and running `leaf` compositor versions.
+    Version,
     /// Generate shell completion scripts for bash, zsh, or fish.
     Completions(CompletionsArgs),
     /// Generate the `leafctl(1)` man page into an output directory.
@@ -110,6 +112,14 @@ pub enum QueryCommand {
     Focused,
     /// Show active input device / keyboard XKB layout state.
     Inputs,
+    /// Show the running compositor's version and build commit.
+    Version,
+    /// List live configured keybindings grouped by mode.
+    Keybinds {
+        /// Restrict results to a single keybinding mode by name.
+        #[arg(long, value_name = "NAME")]
+        mode: Option<String>,
+    },
 }
 
 /// Optional explicit target override (`--node <id>` or `--window <id>`).
@@ -744,6 +754,8 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
         QueryCommand::Tree { workspace } => Query::Tree { workspace },
         QueryCommand::Focused => Query::Focused,
         QueryCommand::Inputs => Query::Inputs,
+        QueryCommand::Version => Query::Version,
+        QueryCommand::Keybinds { mode } => Query::Keybinds { mode },
     }
 }
 
@@ -1576,5 +1588,28 @@ mod tests {
         let sub_json = Cli::try_parse_from(["leafctl", "subscribe", "focus", "--json"]).unwrap();
         assert!(sub_json.json);
         assert!(matches!(sub_json.command, Command::Subscribe(_)));
+
+        // Version and keybinds queries parse cleanly (with optional --mode / --json).
+        let ver_cmd = Cli::try_parse_from(["leafctl", "version", "--json"]).unwrap();
+        assert!(ver_cmd.json);
+        assert!(matches!(ver_cmd.command, Command::Version));
+
+        let q_ver = Cli::try_parse_from(["leafctl", "query", "version"]).unwrap();
+        let Command::Query(q_ver_args) = q_ver.command else {
+            panic!("expected query command");
+        };
+        assert_eq!(query_from_command(q_ver_args.target), Query::Version);
+
+        let q_kb =
+            Cli::try_parse_from(["leafctl", "query", "keybinds", "--mode", "layout"]).unwrap();
+        let Command::Query(q_kb_args) = q_kb.command else {
+            panic!("expected query command");
+        };
+        assert_eq!(
+            query_from_command(q_kb_args.target),
+            Query::Keybinds {
+                mode: Some("layout".to_string()),
+            }
+        );
     }
 }
