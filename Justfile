@@ -60,14 +60,15 @@ publish-demos:
         exit 1
     fi
     ARCHIVE="target/demos-media.tar.gz"
+    REPO="${GH_REPO:-jtdubs/leaf}"
     tar -czf "$ARCHIVE" -C target/demos .
-    if ! gh release view docs-media >/dev/null 2>&1; then
-        gh release create docs-media "$ARCHIVE" \
+    if ! gh release view docs-media -R "$REPO" >/dev/null 2>&1; then
+        gh release create docs-media "$ARCHIVE" -R "$REPO" \
             --title "Documentation Media Assets" \
             --notes "Rolling interactive slide-deck asset bundle for the leaf mdBook documentation site." \
             --prerelease
     else
-        gh release upload docs-media "$ARCHIVE" --clobber
+        gh release upload docs-media "$ARCHIVE" -R "$REPO" --clobber
     fi
 
 run:
