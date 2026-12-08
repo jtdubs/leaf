@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use leaf_config::{Config, ConfigError, load_from_path};
@@ -518,50 +519,108 @@ fn export_reloaded_environment(state: &mut LeafState, old_env: &BTreeMap<String,
     }
 }
 
+/// Maximum time [`stop_session_target`] waits for `systemctl --user stop` to finish stopping
+/// `PartOf=graphical-session.target` services before closing the Wayland display socket.
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Best-effort, non-blocking activation of `leaf-session.target` via `systemctl --user`.
 ///
 /// Silently ignored on non-systemd systems or when the unit is not installed.
 fn start_session_target() {
-    run_systemctl_targets("start", &[SESSION_TARGET]);
+    run_systemctl_targets("start", &[SESSION_TARGET], None);
 }
 
-/// Best-effort, non-blocking deactivation of `leaf-session.target` and `graphical-session.target`
-/// via `systemctl --user` on clean compositor exit.
+/// Best-effort deactivation of `leaf-session.target` and `graphical-session.target` via
+/// `systemctl --user` on compositor exit.
 ///
-/// Stopping `graphical-session.target` explicitly (using systemd's default `replace` job mode)
-/// avoids relying on `StopWhenUnneeded=yes`, which can silently abort if another unit has a queued
-/// start job and leave `PartOf=graphical-session.target` services crash-looping across logout.
+/// Called before dropping the Wayland display socket and waited on with a bounded timeout
+/// ([`SESSION_STOP_TIMEOUT`]) so `PartOf=graphical-session.target` services (e.g. `waybar`,
+/// `mako`, `swayidle`) receive `SIGTERM` from systemd while the socket is still alive rather than
+/// hitting `Broken pipe`, crash-looping via `Restart=on-failure`, and tripping `StartLimitBurst`
+/// on a fast re-login.
 ///
-/// Never blocks teardown or fails exit on non-systemd systems, and is a no-op if
-/// [`export_session_environment`] never started session services (e.g., early startup failure).
+/// Never hangs teardown or fails exit on non-systemd systems, and is a no-op if
+/// [`export_session_environment`] never started session services (e.g., early startup failure)
+/// or if already called during backend shutdown.
 pub fn stop_session_target() {
     if !SESSION_SERVICES_STARTED.swap(false, Ordering::AcqRel) {
         return;
     }
-    run_systemctl_targets("stop", &[SESSION_TARGET, GRAPHICAL_SESSION_TARGET]);
+    run_systemctl_targets(
+        "stop",
+        &[SESSION_TARGET, GRAPHICAL_SESSION_TARGET],
+        Some(SESSION_STOP_TIMEOUT),
+    );
 }
 
-fn run_systemctl_targets(verb: &str, targets: &[&str]) {
+fn run_systemctl_targets(verb: &str, targets: &[&str], wait_timeout: Option<Duration>) {
     let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", verb, "--no-block"])
-        .args(targets)
+    cmd.args(["--user", verb]);
+    if wait_timeout.is_none() {
+        cmd.arg("--no-block");
+    }
+    cmd.args(targets)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::state::reset_child_signals(&mut cmd);
     let target_list = targets.join(" ");
-    match cmd.status() {
-        Ok(status) if status.success() => {
-            debug!("systemctl --user {verb} --no-block {target_list} succeeded");
-        }
-        Ok(status) => {
-            debug!(
-                "best-effort systemctl --user {verb} --no-block {target_list} exited with {status}"
-            );
-        }
-        Err(err) => {
-            debug!("best-effort systemctl --user {verb} --no-block {target_list} skipped: {err}");
-        }
+
+    match wait_timeout {
+        None => match cmd.status() {
+            Ok(status) if status.success() => {
+                debug!("systemctl --user {verb} --no-block {target_list} succeeded");
+            }
+            Ok(status) => {
+                debug!(
+                    "best-effort systemctl --user {verb} --no-block {target_list} exited with {status}"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    "best-effort systemctl --user {verb} --no-block {target_list} skipped: {err}"
+                );
+            }
+        },
+        Some(timeout) => match cmd.spawn() {
+            Ok(mut child) => {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if status.success() {
+                                debug!("systemctl --user {verb} {target_list} succeeded");
+                            } else {
+                                debug!(
+                                    "best-effort systemctl --user {verb} {target_list} exited with {status}"
+                                );
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                debug!(
+                                    "best-effort systemctl --user {verb} {target_list} timed out after {timeout:?}; detaching"
+                                );
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(err) => {
+                            debug!(
+                                "best-effort systemctl --user {verb} {target_list} wait failed: {err}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                debug!("best-effort systemctl --user {verb} {target_list} skipped: {err}");
+            }
+        },
     }
 }
 

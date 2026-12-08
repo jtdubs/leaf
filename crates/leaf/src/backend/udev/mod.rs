@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 use crate::backend;
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
-use crate::config_reload::ConfigSource;
+use crate::config_reload::{self, ConfigSource};
 use crate::handlers::pointer_constraints;
 use crate::input as leaf_input;
 use crate::logging;
@@ -519,6 +519,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         display.flush_clients()?;
     }
 
+    config_reload::stop_session_target();
     logging::clear_teardown_callback();
     info!("leaf DRM/udev backend exited cleanly");
     Ok(())
