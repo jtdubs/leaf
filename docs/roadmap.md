@@ -110,7 +110,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ### Internationalization & Rich Input
 - [x] **Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`):** Full `fcitx5` / `ibus` support for CJK input, emoji pickers, and compose workflows, including IME popup placement and keyboard-grab coordination with compositor keybinds.
 - [x] **Touchscreen & Touchpad Gestures (`wl_touch`, `zwp_pointer_gestures_v1`):** Wire `InputEvent::Touch*` to `wl_touch` surfaces; forward pinch/hold/swipe gestures to clients (browser/PDF pinch-to-zoom) and support configurable compositor swipe bindings (e.g. 3-finger workspace switching).
-- [x] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool events (`zwp_tablet_v2` / `zwp_tablet_tool_v2`) through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++). *(Note: `zwp_tablet_pad_v2` express-key pads/rings/strips are deferred until upstream Smithay adds pad support beyond pinned rev `cb93115`.)*
+- [x] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool events (`zwp_tablet_v2` / `zwp_tablet_tool_v2`) through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++). *(Note: `zwp_tablet_pad_v2` express-key pads/rings/strips are deferred until upstream Smithay adds pad support beyond pinned rev `73a71f65`.)*
 
 ### Modern Wayland & Flatpak Protocols
 - [x] **`xdg_foreign_v2` & `xdg_dialog_v1`:** Proper cross-process modal dialog parenting (Flatpak file pickers, portals) and modal dialog hints.
@@ -136,7 +136,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ### Zero-Copy Capture & Gaming Protocols
 - [x] **GPU-accelerated screen capture:** Implement `wlr-export-dmabuf-v1` and `ext-image-copy-capture-v1` to avoid CPU readback overhead during 4K OBS/WebRTC screen sharing.
-- [x] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`. *(Note: DRM `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip support beyond pinned rev `cb93115`; protocol negotiation, config gating, fullscreen eligibility, and capability probing are complete and safely fall back to VSync/VRR scanout.)*
+- [x] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`. *(Note: DRM `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip support beyond pinned rev `73a71f65`; protocol negotiation, config gating, fullscreen eligibility, and capability probing are complete and safely fall back to VSync/VRR scanout.)*
 
 ### Remote Desktop, Automation & Expanded Packaging
 - [x] **Virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`):** Enable `wayvnc`, `wtype`, `espanso`, and `deskflow`/`input-leap` KVM sharing.
@@ -146,16 +146,88 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 8: Long-Term / Next-Gen Explorations (Post-1.0) — **Backlog**
-**Goal:** Track high-complexity next-generation Wayland features without blocking public releases.
+## Phase 8: Pre-Public Polish & Session Correctness — **Planned (P0)**
+**Goal:** Eliminate high-friction day-1 bugs, power/lifecycle leaks, and packaging nits before opening the repository publicly.
 
-- [ ] **HDR & Color Management:** `wp_color_management_v1`, 10-bit/16-bit scanout pipelines, and ICC profile support.
-- [ ] **VR DRM Leasing:** `wp_drm_lease_v1` for direct HMD output leasing.
+### Session Lifecycle & Power Efficiency
+- [ ] **Clean signal shutdown (`SIGTERM`/`SIGINT`/`SIGHUP`):** Extend process-wide signal masking in `mask_sigchld_for_process()` (`crates/leaf/src/state/mod.rs`) before spawning worker threads so `calloop::signals::Signals` catches termination signals reliably (`reset_child_signals()` already clears the mask before `exec`). Ensure `config_reload::stop_session_target()` runs on both `Ok` and `Err` exits from `run_winit`/`run_udev`, alongside IPC socket cleanup and DRM teardown.
+- [ ] **`xdg_toplevel::State::Suspended`:** Add a compositor-side visibility reconciliation pass with cached last-sent `suspended: bool` state (`crates/leaf/src/state/effects.rs`) so occluded (monocle/fullscreen), unviewed-workspace, scratchpad, and DPMS-off windows receive `State::Suspended` (xdg-shell v6) without spamming redundant configures. Trigger reconciliation on workspace switches, scratchpad moves, monocle/fullscreen transitions, and DPMS power changes.
+- [ ] **Idle-inhibit DPMS visibility & deduplication:** Update `is_surface_visible()` (`crates/leaf/src/state/focus.rs`) to check `is_output_powered_on()` across tiled, floating, layer-shell, and override-redirect surfaces; invoke `update_idle_inhibit_state()` on `set_output_power()` (`crates/leaf/src/state/outputs.rs`); and deduplicate `idle_inhibiting_surfaces` (`crates/leaf/src/handlers/desktop_protocols.rs`) so duplicate inhibitors on one surface cannot leak inhibition on uninhibit.
+
+### Output & Startup Notification Interop
+- [ ] **EDID `make`/`model`/`serial_number` parsing:** Parse DRM connector EDID blobs into `PhysicalProperties` (`crates/leaf/src/backend/udev/drm/connector.rs`) instead of hardcoding `"Unknown"` so `kanshi` laptop profiles can match displays across dock/connector renumbering. Preserve EDID `model` in `disambiguate_connectors()` instead of overwriting it on multi-GPU connector-name collisions (`handlers/output_management/heads.rs` already builds descriptions from non-`"Unknown"` fields).
+- [ ] **`zwlr_output_manager_v1` `adaptive_sync` (VRR):** Add `adaptive_sync`/`vrr` state to `OutputHeadState`, `RequestedHeadConfig`, and `RuntimeOutputOverride`; expose current VRR state and track diffs in `send_head_diff()` (not only when `just_enabled`); gate `Enabled` requests on DRM `vrr_capable`; and define a clean mapping between `leaf`'s 3-state `VrrMode` (`Off`/`On`/`OnDemand`) and the protocol's binary `Enabled`/`Disabled`.
+- [ ] **`xdg_activation_v1` startup notification:** Mint and export `XDG_ACTIVATION_TOKEN` (bound to the originating `WorkspaceId`) in `spawn_command_in_dir()` (`crates/leaf/src/input/mod.rs`), and queue `request_activation` calls arriving before a surface's Stage-1 empty commit (`crates/leaf/src/handlers/desktop_protocols.rs`) so fast-activating apps and slow-launching apps reliably land on their originating workspace.
+
+### First-Run & Release Hygiene
+- [ ] **Starter config terminal fallback:** Update `contrib/config.kdl` (shipped to `/etc/leaf/config.kdl`) so `Mod4+Return` probes `$TERMINAL` and common terminals (`alacritty`, `foot`, `kitty`, `wezterm`, `ghostty`, `gnome-terminal`, `xterm`) matching `Config::fallback_default()` (`crates/leaf-config/src/schema.rs`).
+- [ ] **Packaging & reference docs:** Populate `packaging/aur/PKGBUILD` `sha256sums` in `.github/workflows/release.yml` (replacing `'SKIP'`), align `aarch64` release build/packaging declarations across `release.yml`/`PKGBUILD`/`leaf.spec`/`flake.nix`, and document `wp_presentation` plus exact Wayland global interface names (`*_manager_v1`) in `book/src/reference/protocols.md`.
+
+**Exit criteria:** Clean shutdown under display managers/systemd, zero background CPU/battery burn from suspended Wayland apps, working `kanshi` EDID + VRR profiles on docked laptops, reliable startup-notification workspace placement, and out-of-the-box terminal launch without `alacritty`.
+
+---
+
+## Phase 9: Daily-Driver Ergonomics (WM, Config, Input & `leafctl`) — **Planned (P1)**
+**Goal:** Close high-value everyday window-management, cursor, declarative-config, keybinding, and `leafctl` gaps while preserving `leaf-core`'s invariants and simple noun/verb vocabulary.
+
+### Window Management & Floating Constraints (`leaf-core` + Shell)
+- [ ] **Urgency & multi-monitor workspace actions:** Add `focus-urgent` (jump to latest/next urgent window, completing the urgency workflow alongside `Window.urgent` and `theme.urgent_border`) and `move-workspace-to-output` (push the active workspace to a target output).
+- [ ] **Floating min/max size constraints:** Enforce XWayland `WM_NORMAL_HINTS` in `send_window_configure` (`crates/leaf/src/state/effects.rs`) and interactive pointer resize (`crates/leaf/src/input/pointer/grab.rs`), and clamp keyboard floating resize (`CoreAction::Resize`) to client `min_size`/`max_size` bounds while keeping tiled slots strictly governed by the exact-partition invariant.
+- [ ] **Expanded `window-rule` actions:** Expose existing `floating-rect` in KDL (`crates/leaf-config/src/parser/blocks.rs`) and add `border` (style/width override) and `inhibit-idle` rule directives (`crates/leaf-core/src/rules.rs`).
+
+### Cursor & Focus Ergonomics
+- [ ] **Cursor auto-hide:** Add `cursor { hide-when-typing; hide-after-inactive-ms }` (`CursorConfig` in `crates/leaf-config/src/schema.rs`) driving `CursorImageStatus::Hidden` (`crates/leaf/src/render/cursor.rs`) on typing and pointer inactivity, unhiding cleanly on pointer motion/button input.
+- [ ] **Pointer & focus polish:** Fix `general.focus-follows-mouse` (`crates/leaf/src/input/pointer/mod.rs`) so moving the pointer onto an empty monitor focuses that monitor, and add optional pointer warping to the newly focused window/monitor on keyboard focus switches.
+
+### Declarative KDL Config, Keybindings & `leafctl`
+- [ ] **Session environment & reload hooks (`leaf-config` + Shell):** Add an `environment { ... }` block exported alongside standard Wayland/XDG vars in `export_session_environment()` (`crates/leaf/src/config_reload.rs`) and spawned processes (e.g. `QT_QPA_PLATFORM`, `MOZ_ENABLE_WAYLAND`, `NVD_BACKEND`), add `spawn-on-reload` (`exec_always`) for companion reload hooks, and add `xwayland { enabled false }` to allow pure-Wayland sessions without launching `Xwayland`.
+- [ ] **Keybinding repeat & inhibit bypass:** Add `--repeat` (hold-to-repeat for volume/brightness/resize binds) and per-bind `--inhibited` (bypass `zwp_keyboard_shortcuts_inhibit_v1` for media/lock keys while inside VMs or remote-desktop clients) while preserving the single-trigger, single-verb binding model.
+- [ ] **`leafctl` scripting polish:** Expose existing `ShellAction::Spawn` as `leafctl spawn` (`crates/leafctl/src/cli.rs`) and include `changed: bool` in `Request::Action` JSON responses (keeping `ok: true` for non-fatal boundary no-ops).
+
+**Exit criteria:** `leaf-core` property tests remain green; everyday urgency jump, floating size constraints, cursor auto-hide, custom session env vars, `--repeat`/`--inhibited` keybinds, and `leafctl spawn` work seamlessly.
+
+---
+
+## Phase 10: Wayland Ecosystem, Capture & Backend Hardening — **Planned (P2)**
+**Goal:** Close remaining client-visible protocol, capture-efficiency, XWayland EWMH, input-device, and DRM/GPU resilience gaps using capabilities already available in pinned Smithay (`73a71f65`) or self-contained dispatch in `leaf` (no Smithay fork changes required).
+
+### Modern Wayland Protocols
+- [ ] **Tab tear-off (`xdg_toplevel_drag_v1`):** Implement `xdg_toplevel_drag_v1` via self-contained Wayland dispatch in `leaf` (protocol present in `wayland-protocols 0.32`) to enable browser/IDE tab tear-off into new windows (Chrome, Firefox, VS Code).
+- [ ] **Pinned-Smithay client protocols:** Wire `wp_pointer_warp_v1` (`PointerWarpManager`, for games/Blender/CAD) and `wp_content_type_v1` (`ContentTypeState`, game/video/photo surface hints for displays and VRR `on-demand` heuristics), both already available in pinned Smithay `73a71f65`.
+
+### Capture, XWayland EWMH & Input Hardware Polish
+- [ ] **`ext_image_copy_capture_manager_v1` efficiency & cursor:** Replace `full_damage` (`crates/leaf/src/handlers/image_capture.rs`) with cross-frame damage tracking to avoid re-encoding static 4K frames, and support `draw_cursor` for `Toplevel` capture sources.
+- [ ] **XWayland EWMH/ICCCM parity:** Wire properties/requests already parsed by pinned Smithay `X11Surface`/`XwmHandler` in `crates/leaf/src/handlers/xwayland.rs`: `_NET_STARTUP_ID` (startup workspace binding), `_NET_WM_STATE_DEMANDS_ATTENTION` (urgency), `_NET_WM_STATE_ABOVE`, and `configure_request` stacking `_reorder`.
+- [ ] **Input hardware polish:** Add touchscreen `input.touch.output` / per-device `map-to-output` (`crates/leaf/src/input/touch.rs`) for multi-monitor setups and `scroll-button-lock` (`config_scroll_set_button_lock` in `crates/leaf/src/backend/udev/input.rs`).
+
+### DRM / GPU Backend Resilience (Tier 3)
+- [ ] **Hardware overlay plane scanout:** Enable `FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT` in `compute_frame_flags()` (`crates/leaf/src/backend/udev/surface.rs`, guarded by config/fallback; `DrmCompositor::new(..., planes: None)` already registers all planes) for laptop windowed-video power savings.
+- [ ] **GPU reset recovery & damage refinement:** Add full EGL display / `GpuManager` teardown-and-rebuild recovery when `SwapBuffersError::ContextLost` permanently invalidates a context without a udev remove/add, and scope untracked/X11 override-redirect damage (`handlers/compositor.rs`, `handlers/xwayland.rs`) to affected outputs rather than redrawing all outputs.
+
+**Exit criteria:** Browser tab tear-off, pointer warping, damage-tracked 4K capture with toplevel cursors, XWayland EWMH hints, and multi-monitor touch mapping work cleanly; overlay plane scanout and GPU reset recovery are validated at Tier 3.
+
+---
+
+## Phase 11: Long-Term / Next-Gen Explorations (Post-1.0) — **Backlog (P3)**
+**Goal:** Track high-complexity next-generation Wayland features and deferred upstream-Smithay items without blocking public releases.
+
+- [ ] **HDR & Color Management:** `wp_color_management_v1`, `wp_color_representation_v1`, 10-bit/16-bit scanout pipelines, and ICC profile support.
+- [ ] **VR DRM Leasing:** `wp_drm_lease_v1` *(available in pinned Smithay `DrmLeaseState` whenever prioritized)*.
+- [ ] **Headless / Virtual Outputs & Remote Desktop:** Runtime `create_output` virtual displays + headless renderer backend and `ext_transient_seat_v1` for headless `wayvnc` / Sunshine / Moonlight streaming.
+- [ ] **Session Restore:** `xdg_session_management_v1` (and `xdg_toplevel_tag_v1` once session restore or rule-matching consumes tags).
 - [ ] **Accessibility:** AT-SPI / `accesskit` integration as Wayland accessibility protocols mature.
+- [ ] **Deferred Upstream-Smithay Capabilities:** True `PAGE_FLIP_ASYNC` tearing, `zwp_tablet_pad_v2` express keys/rings/strips, `X11Surface` `WM_WINDOW_ROLE`, and `ext_idle_notifier_v1` `new_with_filter` (revisited when converging with upstream Smithay).
 
 ---
 
 ## Explicit Non-Goals
 
-- **Visual eye candy (backdrop blur, rounded corners, drop shadows, window animations):** `leaf` intentionally prioritizes instant, minimalist, zero-distraction tiling in the spirit of `bspwm` and `sway`.
+- **Visual eye candy (backdrop blur, rounded corners, drop shadows, window animations, compositor-forced window opacity):** `leaf` intentionally prioritizes instant, minimalist, zero-distraction tiling in the spirit of `bspwm` and `sway` (clients that want transparency already use native ARGB alpha or `wp_alpha_modifier_v1`).
+- **Minimized/maximized window states & sticky windows:** `leaf`'s spatial model uses canonical alternating N-ary tiling, monocle, floating, and the scratchpad rather than minimize/maximize or cross-workspace sticky layers.
+- **Spatial wrap-around & implicit workspace toggling (`focus-wrapping`, `workspace-auto-back-and-forth`):** Navigation and workspace selection are explicit and deterministic — pressing `2` goes to `2`, and pressing left at an edge does not teleport to the opposite edge.
+- **Macro / multi-action keybinds & KDL templating (`$set` variables):** Keybindings intentionally map one trigger to one verb in `leaf`'s noun/verb vocabulary, and `config.kdl` stays strictly standard KDL (complex sequences belong in external scripts driving `leafctl`, and modularity uses `include`).
+- **Runtime config mutation via `leafctl`:** `config.kdl` + atomic `leafctl reload` is the sole source of truth for configuration; `leafctl` is for queries, window/workspace actions, and subscriptions.
+- **Deprecated protocols & out-of-envelope topologies:** Superseded Wayland protocols (`wl_drm`, `org_kde_kwin_idle`, `xdg_foreign_v1`, `zwp_linux_explicit_synchronization_v1`, legacy IME `v1`/`v2`, `zwlr_screencopy` v3 dmabuf), `PixmanRenderer` software-only VM fallbacks, multi-seat beyond `seat0`, non-`winit` nested backends, and custom CVT/GTF modelines are out of scope unless concrete daily-driver needs arise.
+
+
 
