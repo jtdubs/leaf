@@ -17,7 +17,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, RegistrationToken};
 use leaf_config::Config;
 use smithay::backend::drm::{DrmEvent, DrmEventMetadata, DrmNode, NodeType};
-use smithay::backend::input::{InputEvent, InputTime};
+use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -27,14 +27,12 @@ use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::input as libinput;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::SERIAL_COUNTER;
 use tracing::{debug, error, info, warn};
 
 use crate::backend;
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
 use crate::config_reload::{self, ConfigSource};
-use crate::handlers::pointer_constraints;
 use crate::input as leaf_input;
 use crate::logging;
 use crate::render;
@@ -208,7 +206,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut session_active = session.is_active();
     let mut fallback_timer_token: Option<RegistrationToken> = None;
     let mut pending_added_devices: Vec<(DrmNode, PathBuf)> = Vec::new();
-    let mut last_fallback_check: Option<(u64, usize, bool, bool)> = None;
+    let mut last_fallback_check: Option<(u64, usize, usize, usize, bool, bool)> = None;
     let mut fallback_topology_dirty = true;
 
     while state.running {
@@ -241,24 +239,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     }
                     state.keybinds.clear_suppressed();
                     state.reset_interaction_mode();
-                    state.gestures.reset();
-                    leaf_input::pointer::cancel_active_grab(&mut state);
-                    if let Some(pointer) = state.seat.get_pointer() {
-                        pointer.unset_grab(
-                            &mut state,
-                            SERIAL_COUNTER.next_serial(),
-                            InputTime::from_millis(0),
-                        );
-                    }
-                    if let Some(touch) = state.seat.get_touch() {
-                        touch.cancel(&mut state);
-                        touch.unset_grab(&mut state);
-                    }
-                    leaf_input::tablet::cancel_all_tools(&mut state);
-                    state.dnd_icon = None;
-                    pointer_constraints::deactivate_active_constraint(&mut state, false);
-                    state.pointer.suppressed_buttons.clear();
-                    state.pointer.pressed_buttons.clear();
+                    state.cancel_all_input_grabs();
                 }
                 UdevLoopEvent::Session(SessionEvent::ActivateSession) => {
                     info!("libseat session activated (VT switch back)");
@@ -471,11 +452,22 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         } else {
             let layout_gen = state.core.layout_generation();
             let mapped_len = state.mapped_windows.len();
+            let layer_len = state.layer_surface_to_monitor.len();
+            let lock_surface_len = state.lock_surface_count();
             let is_locked = state.is_session_locked();
             if !fallback_topology_dirty
-                && let Some((last_gen, last_len, last_locked, cached)) = last_fallback_check
+                && let Some((
+                    last_gen,
+                    last_len,
+                    last_layer_len,
+                    last_lock_len,
+                    last_locked,
+                    cached,
+                )) = last_fallback_check
                 && last_gen == layout_gen
                 && last_len == mapped_len
+                && last_layer_len == layer_len
+                && last_lock_len == lock_surface_len
                 && last_locked == is_locked
             {
                 cached
@@ -483,7 +475,14 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 let need = render::has_occluded_or_unviewed_windows(&state, |mid| {
                     drm_manager.is_monitor_active(mid)
                 });
-                last_fallback_check = Some((layout_gen, mapped_len, is_locked, need));
+                last_fallback_check = Some((
+                    layout_gen,
+                    mapped_len,
+                    layer_len,
+                    lock_surface_len,
+                    is_locked,
+                    need,
+                ));
                 fallback_topology_dirty = false;
                 need
             }

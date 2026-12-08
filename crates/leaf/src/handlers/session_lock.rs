@@ -3,13 +3,11 @@
 use std::collections::HashMap;
 
 use leaf_core::MonitorId;
-use smithay::backend::input::InputTime;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::image_copy_capture::CaptureFailureReason;
 use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::session_lock::{
@@ -17,10 +15,7 @@ use smithay::wayland::session_lock::{
 };
 use tracing::{debug, info, warn};
 
-use crate::handlers::{
-    export_dmabuf, image_capture, pointer_constraints, shortcuts_inhibit, toplevel_drag,
-};
-use crate::input::{pointer, tablet};
+use crate::handlers::{export_dmabuf, image_capture, shortcuts_inhibit};
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
 impl SessionLockHandler for LeafState {
@@ -39,32 +34,15 @@ impl SessionLockHandler for LeafState {
 
         info!("locking session via ext-session-lock-v1");
 
-        // Cancel any active compositor pointer grab and Smithay seat pointer grab (e.g. DnD),
-        // release any IME keyboard grab, deactivate pointer constraints and keyboard shortcuts
-        // inhibitors, and clear all non-lock focus tiers.
-        pointer::cancel_active_grab(self);
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.unset_grab(
-                self,
-                SERIAL_COUNTER.next_serial(),
-                InputTime::from_millis(0),
-            );
-        }
-        if let Some(touch) = self.seat.get_touch() {
-            touch.cancel(self);
-            touch.unset_grab(self);
-        }
-        tablet::cancel_all_tools(self);
-        self.gestures.reset();
+        // Cancel any active pointer/touch/tablet/gesture/DnD/toplevel-drag/constraint grabs,
+        // release any IME keyboard grab, deactivate keyboard shortcuts inhibitors, and clear
+        // all non-lock focus tiers.
+        self.cancel_all_input_grabs();
         if self.seat.input_method().keyboard_grabbed()
             && let Some(keyboard) = self.seat.get_keyboard()
         {
             keyboard.unset_grab(self);
         }
-        self.dnd_grab_active = false;
-        toplevel_drag::cancel_active_drag(self);
-        self.dnd_icon = None;
-        pointer_constraints::deactivate_active_constraint(self, false);
         shortcuts_inhibit::deactivate_active_inhibitor(self);
         self.dismiss_popup_grabs_without_reevaluate();
         self.focus_arbiter.exclusive_layer_surface = None;
@@ -75,10 +53,11 @@ impl SessionLockHandler for LeafState {
         self.reset_interaction_mode();
         self.clear_pointer_focus();
 
-        // Suppress any in-flight GPU/SHM screen capture frames so unlocked desktop/toplevel
-        // pixels can never be exported after the session locks.
+        // Suppress any in-flight GPU/SHM screen capture frames and evict cached screencopy
+        // renderbuffers so unlocked desktop/toplevel pixels can never be exported after lock.
         image_capture::fail_all_pending_frames(self, CaptureFailureReason::Unknown);
         export_dmabuf::cancel_all_pending(self, CancelReason::Temporary);
+        self.screencopy_manager_state.clear_cache();
 
         let lock = confirmation.ext_session_lock().clone();
         if let Some(client) = lock.client()

@@ -337,7 +337,10 @@ fn handle_pointer_motion_inner(
                         state.reevaluate_focus();
                     }
                 }
-            } else if let Some(mid) = current_monitor
+            } else if !hit
+                .as_ref()
+                .is_some_and(|h| h.is_above_workspace_layer() || h.is_popup)
+                && let Some(mid) = current_monitor
                 && prev_hovered_monitor != Some(mid)
                 && state.core.focused_monitor != Some(mid)
                 && let Some(mon_name) = state.core.monitors.get(mid).map(|m| m.output_name.clone())

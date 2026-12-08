@@ -88,6 +88,7 @@ input {
         left-handed #false
         middle-emulation #false
         scroll-method "two-finger"       // "two-finger", "edge", "on-button-down", or "no-scroll"
+        scroll-button-lock #false        // Lock scroll-on-button-down on click instead of hold
         scroll-factor 1.0                // > 0.0
     }
     pointer {
@@ -96,6 +97,7 @@ input {
         natural-scroll #false
         left-handed #false
         middle-emulation #false
+        scroll-button-lock #false
         scroll-factor 1.0
     }
     trackpoint {
@@ -103,15 +105,24 @@ input {
         accel-speed 0.3
         scroll-method "on-button-down"
         scroll-button 274                // Linux evdev button code (274 = BTN_MIDDLE)
+        scroll-button-lock #false
     }
     tablet {
         output "DP-1"                    // Optional output connector to map stylus coordinates onto
     }
-    // Per-device rules override type-level settings (matched by regex `name` and/or `type`)
+    touch {
+        output "eDP-1"                   // Optional output connector to map touchscreen coordinates onto
+    }
+    // Per-device rules override type-level settings (matched by regex `name` and/or `type`:
+    // "touchpad", "pointer", "trackpoint", or "touch")
     device {
         match name="Logitech.*MX.*" type="pointer"
         accel-profile "flat"
         scroll-factor 1.5
+    }
+    device {
+        match name="ELAN.*Touchscreen" type="touch"
+        map-to-output "eDP-1"
     }
 }
 
@@ -135,6 +146,7 @@ output "DP-1" {
     scale 2.0
     vrr "on-demand"         // "off", "on", or "on-demand"
     allow-tearing #false    // Opt-in tearing for unoccluded fullscreen async clients
+    allow-overlay-scanout #false // Opt-in DRM overlay plane scanout (LEAF_NO_OVERLAY_SCANOUT=1 disables globally; LEAF_NO_HW_CURSOR=1 forces software cursor)
 }
 
 output "HDMI-A-1" {
@@ -253,7 +265,7 @@ binds {
 4. If validation fails: keep the existing live config untouched, skip `spawn-on-reload`, and return structured errors (logged + returned to `leafctl reload`).
 5. If valid, apply updates with explicit reconciliation rules:
    - **`general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices, cursor inactivity timers are re-armed/canceled); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user. (`xwayland.enabled` takes effect at session startup.)
-   - **`environment`**: Diffed against the previous environment block; updated values are exported via `dbus-update-activation-environment --systemd`, and keys set to `#null` or removed are unset via `systemctl --user unset-environment` (while keeping `WAYLAND_DISPLAY`, `LEAF_SOCKET`, and `XDG_ACTIVATION_TOKEN` authoritative).
+   - **`environment`**: Diffed against the previous environment block; updated values are exported via `dbus-update-activation-environment --systemd`, and keys set to `#null` or removed are unset via `systemctl --user unset-environment` (while keeping `WAYLAND_DISPLAY`, `LEAF_SOCKET`, `XDG_ACTIVATION_TOKEN`, and `DESKTOP_STARTUP_ID` authoritative).
    - **`output` blocks**: Diffed and applied (mode/position/scale); outputs whose block was removed fall back to preferred/auto mode.
    - **`workspace ... output=...`**: Updates `preferred_output` metadata only; never forcibly shuffles currently viewed workspaces.
    - **`window-rule`**: Applies to newly mapped windows only; never retroactively moves/floats existing windows.
@@ -283,7 +295,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `spawn`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default (silent exit 0 for actions); global `--json` flag outputs machine-readable JSON for queries, subscriptions, and action responses (`{"ok":true,"changed":...}`).

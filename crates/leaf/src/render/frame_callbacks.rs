@@ -67,11 +67,34 @@ pub fn has_occluded_or_unviewed_windows(
     state: &LeafState,
     is_monitor_active: impl Fn(MonitorId) -> bool,
 ) -> bool {
+    if state.is_session_locked() {
+        if !state.mapped_windows.is_empty() {
+            return true;
+        }
+        // Even with zero mapped windows, a lock surface on an inactive (DPMS-off) output needs
+        // throttled fallback frame callbacks so the locker never stalls.
+        for (&mid, output) in &state.outputs {
+            if !is_monitor_active(mid) && state.lock_surface_for_output(output).is_some() {
+                return true;
+            }
+        }
+    }
+
+    // Layer-shell surfaces on inactive (DPMS-off) outputs also need throttled fallback frame
+    // callbacks even when `mapped_windows` is empty.
+    for (&mid, output) in &state.outputs {
+        if !is_monitor_active(mid)
+            && desktop::layer_map_for_output(output)
+                .layers()
+                .next()
+                .is_some()
+        {
+            return true;
+        }
+    }
+
     if state.mapped_windows.is_empty() {
         return false;
-    }
-    if state.is_session_locked() {
-        return true;
     }
 
     for &wid in state.mapped_windows.keys() {
@@ -485,6 +508,37 @@ pub fn send_fallback_frame_callbacks(
             OCCLUDED_FRAME_THROTTLE
         };
         send_window_frames_throttled(window, fallback_output, elapsed, throttle);
+    }
+
+    // Deliver throttled fallback frame callbacks to lock surfaces and layer-shell surfaces
+    // (plus their popups) attached to inactive (DPMS-off) outputs so lockers and bars never
+    // stall while displays are powered off.
+    for (&mid, output) in &state.outputs {
+        if active_monitors.contains(&mid) {
+            continue;
+        }
+        if let Some(lock_surface) = state.lock_surface_for_output(output) {
+            send_frames_surface_tree(
+                lock_surface.wl_surface(),
+                output,
+                elapsed,
+                Some(OCCLUDED_FRAME_THROTTLE),
+                |_, _| None,
+            );
+        }
+        let map = desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            layer.send_frame(output, elapsed, Some(OCCLUDED_FRAME_THROTTLE), |_, _| None);
+            for (popup, _) in PopupManager::popups_for_surface(layer.wl_surface()) {
+                send_frames_surface_tree(
+                    popup.wl_surface(),
+                    output,
+                    elapsed,
+                    Some(OCCLUDED_FRAME_THROTTLE),
+                    |_, _| None,
+                );
+            }
+        }
     }
 }
 

@@ -21,7 +21,7 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
   - Edge-rounded fractional scaling (`1.5x`, `2x`, etc.) with zero 1px seams
   - Variable Refresh Rate (VRR: `off`, `on`, `on-demand`, plus `zwlr_output_manager_v1` `adaptive_sync`)
   - Output mirroring / cloning (`output { mirror }`, `leafctl output mirror`)
-  - Hardware cursor planes and opt-in hardware overlay plane scanout (`output { allow-overlay-scanout #true }`) with automatic software/GL fallback
+  - Hardware cursor planes (`LEAF_NO_HW_CURSOR=1` forces software fallback) and opt-in hardware overlay plane scanout (`output { allow-overlay-scanout #true }`, disable globally via `LEAF_NO_OVERLAY_SCANOUT=1`) with automatic software/GL fallback
 - **Development & testing backends:** Nested `winit` window (`--nested-mod`) and headless test backend with offscreen `GlesRenderer`.
 
 ---
@@ -63,7 +63,7 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 ### Clipboard, Activation, Idle & Security
 - `zwlr_data_control_manager_v1` & `ext_data_control_manager_v1` (`wl-clipboard`, `cliphist`)
 - `zwp_primary_selection_device_manager_v1` & DnD drag-icon rendering
-- `xdg_activation_v1` (startup notification, verified focus, and unverified urgency hints)
+- `xdg_activation_v1` (startup notification via `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`, verified focus, and unverified urgency hints)
 - `zwp_idle_inhibit_manager_v1` & `ext_idle_notifier_v1`
 - `wp_security_context_manager_v1` (Flatpak sandbox global isolation)
 

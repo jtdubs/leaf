@@ -44,6 +44,7 @@ struct CachedScreencopyTarget {
     transform: Transform,
     renderbuffer: GlesRenderbuffer,
     damage_tracker: OutputDamageTracker,
+    last_clear_color: Option<Color32F>,
     last_used: Instant,
 }
 
@@ -81,6 +82,11 @@ impl ScreencopyManagerState {
     #[must_use]
     pub fn has_cached_target(&self, monitor_id: MonitorId, overlay_cursor: bool) -> bool {
         self.cache.contains_key(&(monitor_id, overlay_cursor))
+    }
+
+    /// Evict all cached offscreen screencopy renderbuffers (e.g. on session lock).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
     }
 }
 
@@ -540,7 +546,10 @@ fn render_and_fulfill_group(
         });
 
     let (mut target, mut age) = match cached {
-        Some(entry) => (entry, 1usize),
+        Some(entry) => {
+            let age = usize::from(entry.last_clear_color == Some(clear_color));
+            (entry, age)
+        }
         None => {
             let renderbuffer: GlesRenderbuffer =
                 match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
@@ -562,6 +571,7 @@ fn render_and_fulfill_group(
                     transform: output_transform,
                     renderbuffer,
                     damage_tracker,
+                    last_clear_color: None,
                     last_used: Instant::now(),
                 },
                 0usize,
@@ -588,6 +598,7 @@ fn render_and_fulfill_group(
             target.renderbuffer = renderbuffer;
             target.damage_tracker =
                 OutputDamageTracker::new(phys_size, Scale::from(scale), output_transform);
+            target.last_clear_color = None;
             age = 0;
         }
     }
@@ -615,6 +626,7 @@ fn render_and_fulfill_group(
             }
             return;
         }
+        target.last_clear_color = Some(clear_color);
 
         let secs = timestamp.as_secs();
         let tv_sec_hi = (secs >> 32) as u32;

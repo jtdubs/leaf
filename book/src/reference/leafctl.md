@@ -113,4 +113,4 @@ leafctl man <out-dir>
 ## Event Stream & Session-Lock Policy
 
 - **Events:** `monitor_changed`, `workspace_changed`, `focus_changed`, `window_changed`, and `mode_changed` stream as NDJSON lines over a non-blocking, bounded per-client queue (slow subscribers are disconnected rather than stalling the compositor).
-- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed, while mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `spawn`, `reload`, `exit`) are rejected.
+- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed, while mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected.

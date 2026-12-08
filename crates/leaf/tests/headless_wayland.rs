@@ -11885,3 +11885,279 @@ fn xwayland_enabled_reload_true_false_true_preserves_startup_flag() {
         "reloading xwayland.enabled back to true must keep state.xwayland_enabled == true"
     );
 }
+
+#[test]
+fn empty_monitor_ffm_ignores_above_workspace_layer_and_popup() {
+    let mut cfg = Config::default();
+    cfg.general.focus_follows_mouse = true;
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+    let hdmi = comp.add_output("HDMI-A-1", (800, 600), 1.0, (800, 0));
+
+    // Map a window on DP-1 so DP-1 is focused.
+    let mut app = TestClient::connect(&mut comp);
+    let (_app_surf, _app_xdg, _app_tl, _app_dec, _app_fs, _app_pool, _app_buf) =
+        app.create_mapped_toplevel(&mut comp, "app.ffm", "FFM");
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+
+    // Map a Top layer surface on unfocused HDMI-A-1 (top bar: 800x40 at global x=800..1600, y=0..40).
+    let mut bar = TestClient::connect(&mut comp);
+    let layer_shell = bar
+        .data
+        .layer_shell
+        .clone()
+        .expect("zwlr_layer_shell_v1 must be advertised");
+    let hdmi_wl_out = bar.data.outputs[1].clone();
+    let bar_surf = bar
+        .data
+        .compositor
+        .clone()
+        .unwrap()
+        .create_surface(&bar.qh(), ());
+    let bar_layer = layer_shell.get_layer_surface(
+        &bar_surf,
+        Some(&hdmi_wl_out),
+        ClientLayer::Top,
+        "bar".to_string(),
+        &bar.qh(),
+        (),
+    );
+    bar_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar_layer.set_size(800, 40);
+    bar_surf.commit();
+    bar.roundtrip(&mut comp);
+    assert!(!bar.data.layer_configures.is_empty());
+    let (_bar_pool, bar_buf) = bar.create_shm_buffer(800, 40);
+    bar_surf.attach(Some(&bar_buf), 0, 0);
+    bar_surf.damage_buffer(0, 0, 800, 40);
+    bar_surf.commit();
+    bar.roundtrip(&mut comp);
+
+    // Move pointer inside DP-1 first, then onto the Top layer surface on HDMI-A-1.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((400.0, 300.0)),
+        InputTime::from_millis(10),
+    );
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((900.0, 20.0)),
+        InputTime::from_millis(20),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp1),
+        "hovering a Top layer surface on an unfocused empty monitor must not trigger empty-monitor FFM"
+    );
+
+    // Open an xdg_popup from the Top bar on HDMI-A-1 (e.g. tray menu at global x=850..1050, y=40..160).
+    let bar_wm_base = bar.data.wm_base.clone().unwrap();
+    let pos = bar_wm_base.create_positioner(&bar.qh(), ());
+    pos.set_size(200, 120);
+    pos.set_anchor_rect(50, 40, 1, 1);
+    pos.set_anchor(Anchor::TopLeft);
+    pos.set_gravity(Gravity::BottomRight);
+    let pop_surf = bar
+        .data
+        .compositor
+        .clone()
+        .unwrap()
+        .create_surface(&bar.qh(), ());
+    let pop_xdg = bar_wm_base.get_xdg_surface(&pop_surf, &bar.qh(), true);
+    let popup = pop_xdg.get_popup(None, &pos, &bar.qh(), ());
+    bar_layer.get_popup(&popup);
+    pop_surf.commit();
+    bar.roundtrip(&mut comp);
+    let (_pop_pool, pop_buf) = bar.create_shm_buffer(200, 120);
+    pop_surf.attach(Some(&pop_buf), 0, 0);
+    pop_surf.damage_buffer(0, 0, 200, 120);
+    pop_surf.commit();
+    bar.roundtrip(&mut comp);
+
+    // Return to DP-1, then hover the popup hanging below the bar on HDMI-A-1.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((400.0, 300.0)),
+        InputTime::from_millis(30),
+    );
+    let pop_hit = pointer::hit_test(comp.state(), Point::from((900.0, 100.0)))
+        .expect("pointer must hit bar popup");
+    assert!(pop_hit.is_popup, "hit at (900, 100) must land on xdg_popup");
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((900.0, 100.0)),
+        InputTime::from_millis(40),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp1),
+        "hovering an xdg_popup over an unfocused empty monitor must not trigger empty-monitor FFM"
+    );
+
+    // Moving onto genuinely empty desktop space on HDMI-A-1 DOES focus HDMI-A-1.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((400.0, 300.0)),
+        InputTime::from_millis(50),
+    );
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1200.0, 400.0)),
+        InputTime::from_millis(60),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(hdmi),
+        "hovering empty desktop space on an unfocused monitor must still trigger empty-monitor FFM"
+    );
+}
+
+#[test]
+fn dpms_off_lock_and_layer_surfaces_receive_fallback_frame_callbacks_with_no_windows() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    assert!(comp.state().mapped_windows.is_empty());
+
+    // Map a Top layer surface on DP-1 with zero mapped windows.
+    let mut bar = TestClient::connect(&mut comp);
+    let layer_shell = bar
+        .data
+        .layer_shell
+        .clone()
+        .expect("zwlr_layer_shell_v1 must be advertised");
+    let wl_out = bar.data.outputs[0].clone();
+    let bar_surf = bar
+        .data
+        .compositor
+        .clone()
+        .unwrap()
+        .create_surface(&bar.qh(), ());
+    let bar_layer = layer_shell.get_layer_surface(
+        &bar_surf,
+        Some(&wl_out),
+        ClientLayer::Top,
+        "bar".to_string(),
+        &bar.qh(),
+        (),
+    );
+    bar_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar_layer.set_size(1280, 32);
+    bar_surf.commit();
+    bar.roundtrip(&mut comp);
+    assert!(!bar.data.layer_configures.is_empty());
+    let (_bar_pool, bar_buf) = bar.create_shm_buffer(1280, 32);
+    bar_surf.attach(Some(&bar_buf), 0, 0);
+    bar_surf.damage_buffer(0, 0, 1280, 32);
+    let _bar_cb = bar_surf.frame(&bar.qh(), ());
+    bar_surf.commit();
+    bar.roundtrip(&mut comp);
+
+    // When DP-1 is active, no fallback timer is needed.
+    assert!(
+        !render::has_occluded_or_unviewed_windows(comp.state(), |m| m == dp1),
+        "active output with only visible layer surface must not need fallback timer"
+    );
+    // When DP-1 is inactive (DPMS-off), fallback timer MUST be armed even with 0 mapped windows.
+    assert!(
+        render::has_occluded_or_unviewed_windows(comp.state(), |_| false),
+        "DPMS-off output with a layer-shell surface must arm fallback frame timer even with 0 mapped windows"
+    );
+
+    let active_monitors = HashSet::new();
+    let fallback_output = Output::new(
+        "leaf-fallback".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "leaf".into(),
+            model: "fallback".into(),
+            serial_number: "0".into(),
+        },
+    );
+    render::send_fallback_frame_callbacks(
+        comp.state(),
+        &active_monitors,
+        &fallback_output,
+        Duration::from_millis(1000),
+    );
+    bar.roundtrip(&mut comp);
+    assert_eq!(
+        bar.data.frame_done_count, 1,
+        "layer-shell surface on DPMS-off output must receive fallback frame callback"
+    );
+
+    // Destroy the layer surface and lock the session with a lock surface on DP-1.
+    bar_layer.destroy();
+    bar_surf.destroy();
+    bar.roundtrip(&mut comp);
+    assert!(!render::has_occluded_or_unviewed_windows(
+        comp.state(),
+        |_| false
+    ));
+
+    let mut locker = TestClient::connect(&mut comp);
+    let lock_mgr = locker
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    assert!(locker.data.lock_locked);
+    assert_eq!(
+        comp.state().lock_surface_count(),
+        0,
+        "lock_surface_count must be 0 before get_lock_surface()"
+    );
+    let lock_out = locker.data.outputs[0].clone();
+    let lock_surf = locker
+        .data
+        .compositor
+        .clone()
+        .unwrap()
+        .create_surface(&locker.qh(), ());
+    let _lock_surface = lock.get_lock_surface(&lock_surf, &lock_out, &locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().lock_surface_count(),
+        1,
+        "lock_surface_count must increment when get_lock_surface() attaches a lock surface"
+    );
+
+    let (_lock_pool, lock_buf) = locker.create_shm_buffer(1280, 720);
+    lock_surf.attach(Some(&lock_buf), 0, 0);
+    let _lock_cb = lock_surf.frame(&locker.qh(), ());
+    lock_surf.commit();
+    locker.roundtrip(&mut comp);
+
+    assert!(
+        !render::has_occluded_or_unviewed_windows(comp.state(), |m| m == dp1),
+        "active output with lock surface and 0 mapped windows does not need fallback timer"
+    );
+    assert!(
+        render::has_occluded_or_unviewed_windows(comp.state(), |_| false),
+        "DPMS-off output with lock surface must arm fallback frame timer even with 0 mapped windows"
+    );
+
+    render::send_fallback_frame_callbacks(
+        comp.state(),
+        &active_monitors,
+        &fallback_output,
+        Duration::from_millis(3000),
+    );
+    locker.roundtrip(&mut comp);
+    assert_eq!(
+        locker.data.frame_done_count, 1,
+        "lock surface on DPMS-off output must receive fallback frame callback"
+    );
+
+    lock.unlock_and_destroy();
+    locker.roundtrip(&mut comp);
+}

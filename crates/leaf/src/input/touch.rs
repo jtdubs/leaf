@@ -40,10 +40,12 @@ pub fn resolve_touch_monitor(
             .map(|(mid, _)| mid)
     };
 
-    // 1. Per-device `map-to-output` (cached by sysname, or resolved by device name).
-    let per_device_output = device_id
-        .and_then(|id| state.touch_output_map.get(id).cloned())
-        .or_else(|| {
+    // 1. Per-device `map-to-output` (cached by sysname including negative `None` entries,
+    //    or resolved by device name when uncached).
+    let per_device_output =
+        if let Some(cached) = device_id.and_then(|id| state.touch_output_map.get(id)) {
+            cached.clone()
+        } else {
             device_name.and_then(|name| {
                 state
                     .config
@@ -51,7 +53,7 @@ pub fn resolve_touch_monitor(
                     .resolve_device(name, InputDeviceType::Touch)
                     .map_to_output
             })
-        });
+        };
     if let Some(ref output_name) = per_device_output
         && let Some(mid) = find_connected(output_name)
     {
@@ -99,10 +101,14 @@ fn map_touch_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
     event: &E,
     output_monitor: Option<MonitorId>,
 ) -> Option<Point<f64, Logical>> {
-    let device = event.device();
-    let dev_id = device.id();
-    let dev_name = device.name();
-    let monitor_id = resolve_touch_monitor(state, Some(&dev_id), Some(&dev_name), output_monitor)?;
+    let monitor_id = if state.touch_output_map.is_empty() && state.config.input.devices.is_empty() {
+        resolve_touch_monitor(state, None, None, output_monitor)?
+    } else {
+        let device = event.device();
+        let dev_id = device.id();
+        let dev_name = device.name();
+        resolve_touch_monitor(state, Some(&dev_id), Some(&dev_name), output_monitor)?
+    };
     let monitor = state.core.monitors.get(monitor_id)?;
     let g = monitor.geometry;
     let pos = event.position_transformed((g.width, g.height).into());

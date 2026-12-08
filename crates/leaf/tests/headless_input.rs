@@ -5885,10 +5885,26 @@ fn wl_touch_multi_monitor_routing_per_device_override_fallback_and_reload() {
     // 2b. Cached sysname entry in `state.touch_output_map` takes precedence even without a name.
     comp.state_mut()
         .touch_output_map
-        .insert("event9".to_string(), "HDMI-A-1".to_string());
+        .insert("event9".to_string(), Some("HDMI-A-1".to_string()));
     assert_eq!(
         resolve_touch_monitor(comp.state(), Some("event9"), None, Some(m_dp1)),
         Some(m_hdmi)
+    );
+
+    // 2c. Negative cache entry (`None`) in `state.touch_output_map` short-circuits
+    //     `resolve_device` even if the device name would otherwise match a `device` rule.
+    comp.state_mut()
+        .touch_output_map
+        .insert("event10".to_string(), None);
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event10"),
+            Some("ELAN9008:00 Touchscreen"),
+            Some(m_dp1),
+        ),
+        Some(m_edp1),
+        "negative cache entry must skip resolve_device and fall through to global input.touch.output"
     );
 
     // 3. Disconnecting the per-device target (`HDMI-A-1`) falls back cleanly to `input.touch.output`
@@ -5949,4 +5965,257 @@ fn wl_touch_multi_monitor_routing_per_device_override_fallback_and_reload() {
         Some(m_dp1),
         "reloaded input.touch.output must take effect immediately"
     );
+}
+
+#[test]
+fn cancel_all_input_grabs_unsets_grabs_before_releasing_held_buttons() {
+    use std::sync::{Arc, Mutex};
+
+    use leaf::state::{DndIcon, LeafState, PointerFocusTarget};
+    use smithay::input::pointer::{
+        AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+        GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+        GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+        MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+    };
+    use smithay::utils::{SERIAL_COUNTER, Serial};
+
+    #[derive(Default)]
+    struct GrabLog {
+        unset_called: bool,
+        button_called: bool,
+    }
+
+    struct RecordingDndGrab {
+        start_data: GrabStartData<LeafState>,
+        log: Arc<Mutex<GrabLog>>,
+    }
+
+    impl PointerGrab<LeafState> for RecordingDndGrab {
+        fn motion(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _focus: Option<(PointerFocusTarget, Point<f64, Logical>)>,
+            _event: &MotionEvent,
+        ) {
+        }
+
+        fn relative_motion(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _focus: Option<(PointerFocusTarget, Point<f64, Logical>)>,
+            _event: &RelativeMotionEvent,
+        ) {
+        }
+
+        fn button(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &ButtonEvent,
+        ) {
+            self.log.lock().unwrap().button_called = true;
+        }
+
+        fn axis(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _details: AxisFrame,
+        ) {
+        }
+
+        fn frame(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+        ) {
+        }
+
+        fn gesture_swipe_begin(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GestureSwipeBeginEvent,
+        ) {
+        }
+
+        fn gesture_swipe_update(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GestureSwipeUpdateEvent,
+        ) {
+        }
+
+        fn gesture_swipe_end(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GestureSwipeEndEvent,
+        ) {
+        }
+
+        fn gesture_pinch_begin(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GesturePinchBeginEvent,
+        ) {
+        }
+
+        fn gesture_pinch_update(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GesturePinchUpdateEvent,
+        ) {
+        }
+
+        fn gesture_pinch_end(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GesturePinchEndEvent,
+        ) {
+        }
+
+        fn gesture_hold_begin(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GestureHoldBeginEvent,
+        ) {
+        }
+
+        fn gesture_hold_end(
+            &mut self,
+            _data: &mut LeafState,
+            _handle: &mut PointerInnerHandle<'_, LeafState>,
+            _event: &GestureHoldEndEvent,
+        ) {
+        }
+
+        fn start_data(&self) -> &GrabStartData<LeafState> {
+            &self.start_data
+        }
+
+        fn unset(&mut self, _data: &mut LeafState) {
+            self.log.lock().unwrap().unset_called = true;
+        }
+    }
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+
+    // Hover the mapped window so the client holds pointer focus.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((500.0, 400.0)), ts(10));
+    client.roundtrip(&mut comp);
+    client.data.pointer_buttons.clear();
+
+    // Press BTN_LEFT (delivered to client), and also mark BTN_RIGHT as suppressed.
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(20));
+    comp.state_mut().pointer.pressed_buttons.insert(BTN_RIGHT);
+    comp.state_mut()
+        .pointer
+        .suppressed_buttons
+        .insert(BTN_RIGHT);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_buttons,
+        vec![(BTN_LEFT, wl_pointer::ButtonState::Pressed)]
+    );
+    client.data.pointer_buttons.clear();
+
+    // Install a recording seat pointer grab (simulating an active DnD grab) and set DnD state.
+    let log = Arc::new(Mutex::new(GrabLog::default()));
+    let grab = RecordingDndGrab {
+        start_data: GrabStartData {
+            focus: None,
+            button: BTN_LEFT,
+            location: Point::from((500.0, 400.0)),
+        },
+        log: Arc::clone(&log),
+    };
+    let pointer = comp.state().seat.get_pointer().expect("seat pointer");
+    let serial: Serial = SERIAL_COUNTER.next_serial();
+    pointer.set_grab(comp.state_mut(), grab, serial, Focus::Keep);
+    comp.state_mut().dnd_grab_active = true;
+    let icon_surf = comp
+        .state()
+        .mapped_windows
+        .values()
+        .next()
+        .and_then(|w| w.wl_surface())
+        .expect("mapped window surface");
+    comp.state_mut().dnd_icon = Some(DndIcon {
+        surface: icon_surf,
+        offset: Point::from((0, 0)),
+    });
+
+    // Tear down all input grabs.
+    comp.state_mut().cancel_all_input_grabs();
+    client.roundtrip(&mut comp);
+
+    let guard = log.lock().unwrap();
+    assert!(
+        guard.unset_called,
+        "cancel_all_input_grabs must unset active seat pointer grab"
+    );
+    assert!(
+        !guard.button_called,
+        "seat pointer grab must be unset BEFORE synthetic button releases (prevents unintended DnD drop)"
+    );
+    drop(guard);
+
+    assert_eq!(
+        client.data.pointer_buttons,
+        vec![(BTN_LEFT, wl_pointer::ButtonState::Released)],
+        "held non-suppressed button must receive synthetic Released; suppressed button must not"
+    );
+    assert!(comp.state().pointer.pressed_buttons.is_empty());
+    assert!(comp.state().pointer.suppressed_buttons.is_empty());
+    assert!(!comp.state().dnd_grab_active);
+    assert!(comp.state().dnd_icon.is_none());
+    assert!(
+        comp.state()
+            .toplevel_drag_state
+            .active_dragged_toplevel_window(comp.state())
+            .is_none()
+    );
+}
+
+#[test]
+fn touch_empty_config_fast_path_maps_without_device_rules() {
+    let mut cfg = Config::default();
+    cfg.input.devices.clear();
+    cfg.input.touch.output = Some("eDP-1".to_string());
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let m_dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    let m_edp1 = comp.add_output("eDP-1", (800, 600), 1.0, (1000, 0));
+
+    assert!(comp.state().touch_output_map.is_empty());
+    assert!(comp.state().config.input.devices.is_empty());
+    assert_eq!(
+        resolve_touch_monitor(comp.state(), None, None, Some(m_dp1)),
+        Some(m_edp1),
+        "empty device config fast path must still honor global input.touch.output"
+    );
+
+    // Without global `input.touch.output`, falls back to backend output / focused monitor.
+    comp.state_mut().config.input.touch.output = None;
+    assert_eq!(
+        resolve_touch_monitor(comp.state(), None, None, Some(m_dp1)),
+        Some(m_dp1)
+    );
+    let pt = map_touch_normalized(comp.state(), 0.5, 0.25, None, None, Some(m_dp1))
+        .expect("mapped onto DP-1");
+    assert!((pt.x - 500.0).abs() < 1e-3);
+    assert!((pt.y - 200.0).abs() < 1e-3);
 }

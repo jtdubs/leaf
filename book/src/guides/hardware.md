@@ -20,7 +20,7 @@
    cat /sys/module/nvidia_drm/parameters/modeset   # should print Y
    ```
 3. **Explicit sync:** Enabled automatically when the driver exposes DRM syncobj support.
-4. **Hardware cursor fallback:** If a cursor buffer format/modifier is rejected by the NVIDIA DRM cursor plane, `leaf` automatically falls back to software cursor rendering.
+4. **Hardware cursor fallback:** If a cursor buffer format/modifier is rejected by the NVIDIA DRM cursor plane, `leaf` automatically falls back to software cursor rendering (or set `LEAF_NO_HW_CURSOR=1` to force software cursors globally).
 
 ### Common NVIDIA Notes
 

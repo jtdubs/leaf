@@ -27,7 +27,7 @@ impl LibinputDeviceTracker {
         mut device: libinput::Device,
         input_cfg: &InputConfig,
         scroll_factors: &mut HashMap<String, f64>,
-        touch_output_map: &mut HashMap<String, String>,
+        touch_output_map: &mut HashMap<String, Option<String>>,
     ) {
         if device.has_capability(libinput::DeviceCapability::Pointer) {
             let dev_type = classify_device(&device);
@@ -44,15 +44,15 @@ impl LibinputDeviceTracker {
         }
         if device.has_capability(libinput::DeviceCapability::Touch) {
             let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
-            if let Some(output) = effective.map_to_output {
+            if let Some(ref output) = effective.map_to_output {
                 debug!(
                     "mapping touch device '{}' (sysname={}) to output '{}'",
                     device.name(),
                     device.sysname(),
                     output
                 );
-                touch_output_map.insert(device.sysname().to_string(), output);
             }
+            touch_output_map.insert(device.sysname().to_string(), effective.map_to_output);
         }
         self.devices.push(device);
     }
@@ -63,7 +63,7 @@ impl LibinputDeviceTracker {
         &mut self,
         device: &libinput::Device,
         scroll_factors: &mut HashMap<String, f64>,
-        touch_output_map: &mut HashMap<String, String>,
+        touch_output_map: &mut HashMap<String, Option<String>>,
     ) {
         scroll_factors.remove(device.sysname());
         touch_output_map.remove(device.sysname());
@@ -76,7 +76,7 @@ impl LibinputDeviceTracker {
         &mut self,
         input_cfg: &InputConfig,
         scroll_factors: &mut HashMap<String, f64>,
-        touch_output_map: &mut HashMap<String, String>,
+        touch_output_map: &mut HashMap<String, Option<String>>,
     ) {
         scroll_factors.clear();
         touch_output_map.clear();
@@ -96,15 +96,15 @@ impl LibinputDeviceTracker {
             }
             if device.has_capability(libinput::DeviceCapability::Touch) {
                 let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
-                if let Some(output) = effective.map_to_output {
+                if let Some(ref output) = effective.map_to_output {
                     debug!(
                         "re-applying touch output mapping for '{}' (sysname={}) -> '{}'",
                         device.name(),
                         device.sysname(),
                         output
                     );
-                    touch_output_map.insert(device.sysname().to_string(), output);
                 }
+                touch_output_map.insert(device.sysname().to_string(), effective.map_to_output);
             }
         }
     }

@@ -18,17 +18,18 @@ use smithay::backend::allocator::gbm::GbmAllocator;
 use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::CropRenderElement;
+use smithay::backend::renderer::element::{Id, Kind};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{MultiRenderer, MultiTexture};
+use smithay::backend::renderer::utils::{CommitCounter, DamageBag};
 use smithay::backend::renderer::{
     Bind, Color32F, ImportAll, ImportDma, ImportMem, Offscreen, Renderer,
 };
@@ -294,10 +295,12 @@ pub enum MirrorRenderTarget {
 /// Reallocated only when the mirrored source monitor, physical size, scale, or GPU route changes,
 /// allowing incremental `age = 1` damage tracking across frames.
 pub struct MirrorRenderCache {
+    id: Id,
     source_monitor: MonitorId,
     source_phys: Size<i32, Physical>,
     source_scale_bits: u64,
     tracker: OutputDamageTracker,
+    damage_bag: DamageBag<i32, Buffer>,
     target: MirrorRenderTarget,
     has_rendered: bool,
     last_render_had_damage: bool,
@@ -312,6 +315,7 @@ impl MirrorRenderCache {
         target: MirrorRenderTarget,
     ) -> Self {
         Self {
+            id: Id::new(),
             source_monitor,
             source_phys,
             source_scale_bits: source_scale.to_bits(),
@@ -320,9 +324,48 @@ impl MirrorRenderCache {
                 Scale::from(source_scale),
                 Transform::Normal,
             ),
+            damage_bag: DamageBag::default(),
             target,
             has_rendered: false,
             last_render_had_damage: false,
+        }
+    }
+
+    /// Record the outcome of an offscreen `render_output` pass into `damage_bag`.
+    ///
+    /// Only advances the internal [`CommitCounter`] on the initial render or when the offscreen
+    /// pass produced non-empty damage, so unchanged mirror frames report zero damage to the
+    /// mirror output's `OutputDamageTracker`.
+    fn record_render_result(&mut self, damage: Option<&Vec<Rectangle<i32, Physical>>>) {
+        let was_unrendered = !self.has_rendered;
+        let has_non_empty_damage = damage.is_some_and(|rects| !rects.is_empty());
+        self.has_rendered = true;
+        self.last_render_had_damage = has_non_empty_damage;
+
+        if was_unrendered || has_non_empty_damage {
+            let buf_size = Size::<i32, Buffer>::from((self.source_phys.w, self.source_phys.h));
+            let full_buf = Rectangle::from_size(buf_size);
+            let buf_damage: Vec<Rectangle<i32, Buffer>> = if was_unrendered {
+                vec![full_buf]
+            } else if let Some(rects) = damage {
+                // `OutputDamageTracker` reports damage in top-left physical coordinates while
+                // the FBO texture is sampled with `Transform::Flipped180`; pre-flip into buffer
+                // space so `TextureRenderElement::damage_since` maps back to the exact physical
+                // damaged regions.
+                rects
+                    .iter()
+                    .map(|r| {
+                        let r_buf = Rectangle::<i32, Buffer>::new(
+                            Point::from((r.loc.x, r.loc.y)),
+                            Size::from((r.size.w, r.size.h)),
+                        );
+                        Transform::Flipped180.transform_rect_in(r_buf, &buf_size)
+                    })
+                    .collect()
+            } else {
+                vec![full_buf]
+            };
+            self.damage_bag.add(buf_damage);
         }
     }
 
@@ -339,6 +382,19 @@ impl MirrorRenderCache {
             && self.source_phys == source_phys
             && self.source_scale_bits == source_scale.to_bits()
             && self.is_gles_texture() == want_gles_texture
+    }
+
+    /// Return the stable [`Id`] shared by all mirror [`TextureRenderElement`]s produced from
+    /// this cache.
+    #[must_use]
+    pub fn element_id(&self) -> Id {
+        self.id.clone()
+    }
+
+    /// Return the current [`CommitCounter`] of the mirror damage bag.
+    #[must_use]
+    pub fn commit_counter(&self) -> CommitCounter {
+        self.damage_bag.current_commit()
     }
 
     /// Return the source [`MonitorId`] currently cached.
@@ -459,40 +515,46 @@ pub fn assemble_mirror_output_elements(
         ));
     }
 
-    let texture = {
+    let rendered = {
         let entry = cache
             .as_mut()
             .expect("mirror render cache must be initialized");
         let age = usize::from(entry.has_rendered);
-        let MirrorRenderTarget::GlesTexture(ref mut tex) = entry.target else {
-            unreachable!("GlesRenderer mirror cache must hold GlesTexture");
-        };
-        let render_ok = match renderer.bind(tex) {
-            Ok(mut fb) => match entry.tracker.render_output(
-                renderer,
-                &mut fb,
-                age,
-                &source_elements,
-                source_clear,
-            ) {
-                Ok(res) => {
-                    entry.has_rendered = true;
-                    entry.last_render_had_damage = res.damage.is_some();
-                    true
-                }
+        let (tex_clone, render_damage) = {
+            let MirrorRenderTarget::GlesTexture(ref mut tex) = entry.target else {
+                unreachable!("GlesRenderer mirror cache must hold GlesTexture");
+            };
+            let render_damage = match renderer.bind(tex) {
+                Ok(mut fb) => match entry.tracker.render_output(
+                    renderer,
+                    &mut fb,
+                    age,
+                    &source_elements,
+                    source_clear,
+                ) {
+                    Ok(res) => Some(res.damage.cloned()),
+                    Err(err) => {
+                        warn!("mirror offscreen render_output failed: {err}");
+                        None
+                    }
+                },
                 Err(err) => {
-                    warn!("mirror offscreen render_output failed: {err}");
-                    false
+                    warn!("mirror offscreen texture bind failed: {err}");
+                    None
                 }
-            },
-            Err(err) => {
-                warn!("mirror offscreen texture bind failed: {err}");
-                false
-            }
+            };
+            let tex_clone = render_damage.as_ref().map(|_| tex.clone());
+            (tex_clone, render_damage)
         };
-        render_ok.then(|| tex.clone())
+        match (tex_clone, render_damage) {
+            (Some(texture), Some(damage)) => {
+                entry.record_render_result(damage.as_ref());
+                Some((texture, entry.id.clone(), entry.damage_bag.snapshot()))
+            }
+            _ => None,
+        }
     };
-    let Some(texture) = texture else {
+    let Some((texture, elem_id, damage_snapshot)) = rendered else {
         *cache = None;
         return Vec::new();
     };
@@ -500,13 +562,18 @@ pub fn assemble_mirror_output_elements(
     let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
     // `OutputDamageTracker` renders into the `GlesTexture` FBO in OpenGL bottom-up coordinates,
     // so `Transform::Flipped180` samples the mirrored texture upright.
-    let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
-    let elem = TextureRenderElement::from_texture_buffer(
+    let elem = TextureRenderElement::from_texture_with_damage(
+        elem_id,
+        renderer.context_id(),
         Point::from((f64::from(dest.loc.x), f64::from(dest.loc.y))),
-        &tex_buf,
+        texture,
+        1,
+        Transform::Flipped180,
         Some(1.0),
         None,
         Some(Size::from((dest.size.w, dest.size.h))),
+        None,
+        damage_snapshot,
         Kind::Unspecified,
     );
     vec![LeafRenderElement::Texture(elem)]
@@ -667,13 +734,13 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
         ));
     }
 
-    let texture = {
+    let rendered = {
         let entry = cache
             .as_mut()
             .expect("mirror render cache must be initialized");
         let age = usize::from(entry.has_rendered);
 
-        match &mut entry.target {
+        let (texture, render_damage) = match &mut entry.target {
             MirrorRenderTarget::GlesTexture(tex) => {
                 let primary_gles = renderer.as_mut();
                 let source_elements = assemble_output_elements_with_cursor(
@@ -683,7 +750,7 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
                     layout.as_deref(),
                     cursor_cache,
                 );
-                let render_ok = match primary_gles.bind(tex) {
+                let render_damage = match primary_gles.bind(tex) {
                     Ok(mut fb) => match entry.tracker.render_output(
                         primary_gles,
                         &mut fb,
@@ -691,22 +758,18 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
                         &source_elements,
                         source_clear,
                     ) {
-                        Ok(res) => {
-                            entry.has_rendered = true;
-                            entry.last_render_had_damage = res.damage.is_some();
-                            true
-                        }
+                        Ok(res) => Some(res.damage.cloned()),
                         Err(err) => {
                             warn!("same-GPU mirror offscreen render_output failed: {err}");
-                            false
+                            None
                         }
                     },
                     Err(err) => {
                         warn!("same-GPU mirror offscreen texture bind failed: {err}");
-                        false
+                        None
                     }
                 };
-                if render_ok {
+                let wrapped = if render_damage.is_some() {
                     let ctx_id = primary_gles.context_id();
                     let wrapped = MultiTexture::from_native_texture::<
                         GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
@@ -717,10 +780,11 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
                     wrapped
                 } else {
                     None
-                }
+                };
+                (wrapped, render_damage)
             }
             MirrorRenderTarget::Dmabuf(dmabuf) => {
-                let render_ok = {
+                let render_damage = {
                     let primary_gles = renderer.as_mut();
                     let source_elements = assemble_output_elements_with_cursor(
                         primary_gles,
@@ -739,30 +803,29 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
                         ) {
                             Ok(res) => {
                                 drop(fb);
-                                let had_damage = res.damage.is_some();
-                                entry.has_rendered = true;
-                                entry.last_render_had_damage = had_damage;
+                                let had_damage =
+                                    res.damage.as_ref().is_some_and(|rects| !rects.is_empty());
                                 if had_damage && let Err(err) = res.sync.wait() {
                                     warn!(
                                         "cross-GPU mirror offscreen Dmabuf sync wait interrupted: {err}"
                                     );
                                 }
-                                true
+                                Some(res.damage.cloned())
                             }
                             Err(err) => {
                                 warn!(
                                     "cross-GPU mirror offscreen Dmabuf render_output failed: {err}"
                                 );
-                                false
+                                None
                             }
                         },
                         Err(err) => {
                             warn!("cross-GPU mirror offscreen Dmabuf bind failed: {err}");
-                            false
+                            None
                         }
                     }
                 };
-                if render_ok {
+                let imported = if render_damage.is_some() {
                     match renderer.import_dmabuf(dmabuf, None) {
                         Ok(tex) => Some(tex),
                         Err(err) => {
@@ -774,11 +837,20 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
                     }
                 } else {
                     None
-                }
+                };
+                (imported, render_damage)
             }
+        };
+
+        match (texture, render_damage) {
+            (Some(texture), Some(damage)) => {
+                entry.record_render_result(damage.as_ref());
+                Some((texture, entry.id.clone(), entry.damage_bag.snapshot()))
+            }
+            _ => None,
         }
     };
-    let Some(texture) = texture else {
+    let Some((texture, elem_id, damage_snapshot)) = rendered else {
         *cache = None;
         return Vec::new();
     };
@@ -786,13 +858,18 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
     let dest = compute_mirror_dest_rect(source_phys, mirror_phys_size);
     // `OutputDamageTracker` renders into the bound FBO in OpenGL bottom-up coordinates,
     // so `Transform::Flipped180` samples the mirrored texture upright.
-    let tex_buf = TextureBuffer::from_texture(renderer, texture, 1, Transform::Flipped180, None);
-    let elem = TextureRenderElement::from_texture_buffer(
+    let elem = TextureRenderElement::from_texture_with_damage(
+        elem_id,
+        renderer.context_id(),
         Point::from((f64::from(dest.loc.x), f64::from(dest.loc.y))),
-        &tex_buf,
+        texture,
+        1,
+        Transform::Flipped180,
         Some(1.0),
         None,
         Some(Size::from((dest.size.w, dest.size.h))),
+        None,
+        damage_snapshot,
         Kind::Unspecified,
     );
     vec![LeafRenderElement::Texture(elem)]

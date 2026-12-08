@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use calloop::EventLoop;
 use leaf_config::{Config, Modifier};
-use smithay::backend::input::InputTime;
 use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -20,13 +19,13 @@ use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_e
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
-use smithay::utils::{SERIAL_COUNTER, Transform};
+use smithay::utils::Transform;
 use smithay::wayland::presentation::Refresh;
 use tracing::{debug, info, warn};
 
 use crate::backend;
 use crate::config_reload::{self, ConfigSource};
-use crate::handlers::{export_dmabuf, image_capture, pointer_constraints, screencopy};
+use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::input;
 use crate::render;
 use crate::render::cursor::CursorThemeCache;
@@ -118,25 +117,8 @@ pub fn run_winit(
                     }
                     state.keybinds.clear_suppressed();
                     state.reset_interaction_mode();
-                    state.gestures.reset();
-                    input::pointer::cancel_active_grab(state);
-                    if let Some(pointer) = state.seat.get_pointer() {
-                        pointer.unset_grab(
-                            state,
-                            SERIAL_COUNTER.next_serial(),
-                            InputTime::from_millis(0),
-                        );
-                    }
-                    if let Some(touch) = state.seat.get_touch() {
-                        touch.cancel(state);
-                        touch.unset_grab(state);
-                    }
-                    input::tablet::cancel_all_tools(state);
-                    state.dnd_icon = None;
-                    pointer_constraints::deactivate_active_constraint(state, false);
+                    state.cancel_all_input_grabs();
                     state.pointer.last_absolute_location = None;
-                    state.pointer.suppressed_buttons.clear();
-                    state.pointer.pressed_buttons.clear();
                 }
             }
             WinitEvent::Input(input_event) => {

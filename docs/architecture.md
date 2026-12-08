@@ -121,10 +121,10 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
 - **NVIDIA (RTX 4070 Ti)**:
   - Wire up `wp_linux_drm_syncobj_manager_v1` (explicit sync) end-to-end: pass acquire/release timeline sync points through `GlesRenderer` and hold release points until scanout/GL completion.
   - Per-output DRM page-flip / vblank scheduling (so a 60Hz output never throttles a higher-refresh output), with a fallback frame-callback timer for occluded/unviewed/DPMS-off outputs.
-  - Software cursor fallback when DRM cursor plane format/modifier constraints fail.
+  - Software cursor fallback when DRM cursor plane format/modifier constraints fail (or forced globally via `LEAF_NO_HW_CURSOR=1`).
   - Structured panic-hook logging (`$XDG_RUNTIME_DIR/leaf.log`) and clean TTY/libseat teardown in Phase 2 so bare-metal bring-up never fails silently.
 - **Laptop & Per-Device Input / Power**:
-  - Per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, plus regex/type `device` override rules covering `accel-profile`, `accel-speed`, `click-method`, `tap-button-map`, `drag`, `drag-lock`, `dwt`, `disable-while-trackpointing`, `natural-scroll`, `left-handed`, `middle-emulation`, `scroll-method`, `scroll-button`, and axis `scroll-factor`) re-applied live on `leafctl reload`.
+  - Per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, `touch`, plus regex/type `device` override rules covering `accel-profile`, `accel-speed`, `click-method`, `tap-button-map`, `drag`, `drag-lock`, `dwt`, `disable-while-trackpointing`, `natural-scroll`, `left-handed`, `middle-emulation`, `scroll-method`, `scroll-button`, `scroll-button-lock`, `map-to-output`, and axis `scroll-factor`) re-applied live on `leafctl reload`.
   - Multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`, `leafctl query inputs`) and keyboard options (`caps:escape`, `numlock`).
   - `libinput` switch events (`lid:on` / `lid:off`) wired into config actions (e.g., disable/enable `eDP-1`).
 
@@ -139,7 +139,7 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
   - `zwlr_output_manager_v1` & `zwlr_output_power_manager_v1` (`kanshi`, `wlr-randr`, DPMS power toggles)
   - `zwlr_screencopy_manager_v1` (for `grim`/`slurp`/`farge` and `xdg-desktop-portal-wlr` screencasting)
   - `zwlr_data_control_manager_v1` (`wl-copy`/`wl-paste` clipboard persistence)
-  - `zwp_primary_selection_device_manager_v1`, `xdg_activation_v1`, `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1`
+  - `zwp_primary_selection_device_manager_v1`, `xdg_activation_v1` (with `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID` export for spawned apps), `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1`
   - `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1` (pointer lock/confine and relative motion for games/3D apps)
   - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for `hyprpolkitagent` and portals.
 - **XWayland (Phase 4)**: `xwayland_shell_v1` (Smithay `XWayland` + `X11Wm` surface adapter).
@@ -174,8 +174,9 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
     - `zwlr_export_dmabuf_manager_v1` rendering outputs directly into GPU GBM `Dmabuf`s with zero CPU readback.
     - All capture globals are hidden from `wp_security_context_v1` sandboxed clients and strictly suppress desktop pixels while session-locked.
   - **Gaming & frame pacing (`handlers/tearing.rs`, `render/frame_callbacks.rs`)**:
+    - `wp_presentation` (`PresentationState`): per-output presentation-time feedback with `Kind::ZeroCopy` reporting for direct-scanout planes.
     - `wp_fifo_v1` (`FifoManagerState`) and `wp_commit_timing_v1` (`CommitTimingManagerState`): signaled across full surface trees (toplevels + subsurfaces) on both output vblank and the occluded/unviewed fallback timer, invoking `blocker_cleared` so blocked commits resume without deadlocking hidden windows.
-    - `wp_tearing_control_v1`: strictly opt-in (`output { allow-tearing #true }` + unoccluded fullscreen + client `PresentationHint::Async` + `!is_session_locked()`). Actual DRM `PAGE_FLIP_ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip flags beyond pinned rev `cb93115`, safely falling back to VSync/VRR scanout.
+    - `wp_tearing_control_v1`: strictly opt-in (`output { allow-tearing #true }` + unoccluded fullscreen + client `PresentationHint::Async` + `!is_session_locked()`). Actual DRM `PAGE_FLIP_ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip flags beyond pinned rev `73a71f65`, safely falling back to VSync/VRR scanout.
   - **Virtual input (`handlers/virtual_input.rs`)**:
     - `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` (filtered out of `wp_security_context_v1` sandboxed clients) routing through `leaf`'s standard keyboard/pointer pipelines, session-lock focus arbiter, and keybind filter, with custom keymap/cleanup handling and Smithay's IME grab loop guard (`input_forward_bypassing_grab`).
 - **Wayland Ecosystem, Capture Efficiency & DRM Resilience (Phase 10)**:

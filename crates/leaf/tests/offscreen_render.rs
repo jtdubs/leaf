@@ -4834,3 +4834,242 @@ fn window_surface_elements_carry_scanout_candidate_kind() {
         "expected at least one solid border element"
     );
 }
+
+#[test]
+fn mirror_render_cache_preserves_element_id_and_tracks_mirror_damage() {
+    use smithay::backend::renderer::element::Element;
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(0, 0, 0, 255);
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let source_mid = comp.add_output("DP-1", (320, 240), 1.0, (0, 0));
+    let mut client = TestClient::connect(&mut comp);
+    let win = client.map_solid_window(&mut comp, [220, 20, 20, 255]);
+    let shm = client.data.shm.clone().expect("wl_shm");
+    let qh = client.qh.clone();
+
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
+    let mut cache: Option<render::MirrorRenderCache> = None;
+    let mut mirror_tracker = OutputDamageTracker::new((320, 240), 1.0, Transform::Normal);
+    let mirror_phys = Size::from((320, 240));
+
+    // Frame 1: initial mirror render produces a stable Id and non-empty mirror damage.
+    let elems1 = render::assemble_mirror_output_elements(
+        &mut renderer,
+        comp.state_mut(),
+        source_mid,
+        mirror_phys,
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_eq!(elems1.len(), 1);
+    let id1 = elems1[0].id().clone();
+    let commit1 = cache.as_ref().expect("cache populated").commit_counter();
+    assert_eq!(
+        cache.as_ref().expect("cache populated").element_id(),
+        id1,
+        "mirror element Id must match MirrorRenderCache::element_id()"
+    );
+    let (dmg1, _) = mirror_tracker
+        .damage_output(0, &elems1)
+        .expect("mirror damage_output frame 1");
+    assert!(
+        dmg1.as_ref().is_some_and(|rects| !rects.is_empty()),
+        "initial mirror frame must report non-empty damage"
+    );
+
+    // Frame 2: source unchanged -> same Id, unchanged CommitCounter, zero mirror damage.
+    let elems2 = render::assemble_mirror_output_elements(
+        &mut renderer,
+        comp.state_mut(),
+        source_mid,
+        mirror_phys,
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_eq!(elems2.len(), 1);
+    assert_eq!(
+        elems2[0].id(),
+        &id1,
+        "unchanged mirror frame must preserve the same element Id"
+    );
+    let entry2 = cache.as_ref().expect("cache populated");
+    assert_eq!(
+        entry2.commit_counter(),
+        commit1,
+        "unchanged mirror frame must not advance damage_bag CommitCounter"
+    );
+    assert!(!entry2.last_render_had_damage());
+    let (dmg2, _) = mirror_tracker
+        .damage_output(1, &elems2)
+        .expect("mirror damage_output frame 2");
+    assert!(
+        dmg2.is_none(),
+        "unchanged mirror frame must report zero damage to mirror OutputDamageTracker"
+    );
+
+    // Frame 3: source commits a green buffer -> same Id, CommitCounter advances, non-empty mirror damage.
+    let (_pool2, buf2) = create_shm_buffer_fn(&shm, &qh, 320, 240, |_, _| [20, 210, 20, 255]);
+    win.surface.attach(Some(&buf2), 0, 0);
+    win.surface.damage_buffer(0, 0, 320, 240);
+    win.surface.commit();
+    client.roundtrip(&mut comp);
+
+    let elems3 = render::assemble_mirror_output_elements(
+        &mut renderer,
+        comp.state_mut(),
+        source_mid,
+        mirror_phys,
+        &mut cursor_cache,
+        &mut cache,
+    );
+    assert_eq!(elems3.len(), 1);
+    assert_eq!(
+        elems3[0].id(),
+        &id1,
+        "damaged mirror frame must preserve the same element Id"
+    );
+    let entry3 = cache.as_ref().expect("cache populated");
+    assert_ne!(
+        entry3.commit_counter(),
+        commit1,
+        "damaged mirror frame must advance damage_bag CommitCounter"
+    );
+    assert!(entry3.last_render_had_damage());
+    let (dmg3, _) = mirror_tracker
+        .damage_output(1, &elems3)
+        .expect("mirror damage_output frame 3");
+    assert!(
+        dmg3.as_ref().is_some_and(|rects| !rects.is_empty()),
+        "damaged mirror frame must report non-empty damage to mirror OutputDamageTracker"
+    );
+}
+
+#[test]
+fn screencopy_clear_color_change_invalidates_age_and_session_lock_evicts_cache() {
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.general.background = Color::from_rgba(20, 80, 220, 255); // Blue
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (200, 150), 1.0, (0, 0));
+
+    let mut capture_client = TestClient::connect(&mut comp);
+    let mut lock_client = TestClient::connect(&mut comp);
+    let sc_mgr = capture_client
+        .data
+        .screencopy_manager
+        .clone()
+        .expect("zwlr_screencopy_manager_v1");
+    let wl_out = capture_client.data.outputs[0].clone();
+    let mut cursor_cache = CursorThemeCache::with_fallback_only(24);
+
+    // Capture 1: blue background -> populates cached renderbuffer.
+    let frame1 = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.buffer_done);
+    let (_, w1, h1, _) = capture_client.data.screencopy.buffers[0];
+    let (mut file1, _pool1, buf1) =
+        create_readable_shm_buffer(&capture_client, w1, h1, wl_shm::Format::Xbgr8888);
+    frame1.copy(&buf1);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        mid,
+        Duration::from_millis(20),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready && !capture_client.data.screencopy.failed);
+    assert_eq!(
+        comp.state().screencopy_manager_state.cached_target_count(),
+        1
+    );
+
+    file1.seek(SeekFrom::Start(0)).unwrap();
+    let mut raw1 = vec![0u8; (w1 * h1 * 4) as usize];
+    file1.read_exact(&mut raw1).unwrap();
+    let img1 = RgbaImage {
+        width: w1,
+        height: h1,
+        rgba: raw1,
+    };
+    assert_rgb_near(
+        img1.pixel(100, 75),
+        [20, 80, 220],
+        2,
+        "initial screencopy must capture blue background",
+    );
+
+    // Change background clear_color without changing scene elements -> cached target must
+    // invalidate age (age = 0) and render the new green clear color instead of stale blue pixels.
+    comp.state_mut().config.general.background = Color::from_rgba(30, 210, 40, 255); // Green
+
+    capture_client.data.screencopy = ScreencopyFrameEvents::default();
+    let frame2 = sc_mgr.capture_output(0, &wl_out, &capture_client.qh, ());
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.buffer_done);
+    let (_, w2, h2, _) = capture_client.data.screencopy.buffers[0];
+    let (mut file2, _pool2, buf2) =
+        create_readable_shm_buffer(&capture_client, w2, h2, wl_shm::Format::Xbgr8888);
+    frame2.copy(&buf2);
+    capture_client.roundtrip(&mut comp);
+
+    screencopy::process_pending_screencopies(
+        comp.state_mut(),
+        &mut renderer,
+        &mut cursor_cache,
+        mid,
+        Duration::from_millis(40),
+        false,
+    );
+    capture_client.roundtrip(&mut comp);
+    assert!(capture_client.data.screencopy.ready && !capture_client.data.screencopy.failed);
+    assert_eq!(
+        comp.state().screencopy_manager_state.cached_target_count(),
+        1
+    );
+
+    file2.seek(SeekFrom::Start(0)).unwrap();
+    let mut raw2 = vec![0u8; (w2 * h2 * 4) as usize];
+    file2.read_exact(&mut raw2).unwrap();
+    let img2 = RgbaImage {
+        width: w2,
+        height: h2,
+        rgba: raw2,
+    };
+    assert_rgb_near(
+        img2.pixel(100, 75),
+        [30, 210, 40],
+        2,
+        "clear_color change must invalidate cached screencopy age and render exact green pixels",
+    );
+
+    // Locking the session must immediately evict cached unlocked screencopy renderbuffers.
+    let lock_mgr = lock_client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    assert_eq!(
+        comp.state().screencopy_manager_state.cached_target_count(),
+        0,
+        "SessionLockHandler::lock must evict all cached screencopy renderbuffers"
+    );
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+}

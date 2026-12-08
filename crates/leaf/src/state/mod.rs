@@ -32,9 +32,9 @@ use leaf_ipc::IpcEvent;
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::desktop::{LayerSurface as DesktopLayerSurface, PopupManager};
-use smithay::input::pointer::{CursorImageStatus, MotionEvent};
+use smithay::input::pointer::{ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
@@ -111,14 +111,14 @@ use crate::handlers::output_power::OutputPowerManagerState;
 use crate::handlers::pointer_constraints;
 use crate::handlers::screencopy::{PendingScreencopy, ScreencopyManagerState};
 use crate::handlers::tearing::TearingControlManagerState;
-use crate::handlers::toplevel_drag::ToplevelDragManagerState;
+use crate::handlers::toplevel_drag::{self, ToplevelDragManagerState};
 use crate::handlers::virtual_input::{VirtualKeyboardState, VirtualPointerState};
 use crate::handlers::xdg_shell;
 use crate::handlers::xwayland::{self, XWaylandStatus};
-use crate::input;
 use crate::input::gestures::GestureState;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
+use crate::input::tablet;
 use crate::ipc::{self, IpcServer};
 use crate::render::{SolidElementCache, geometry};
 
@@ -554,9 +554,11 @@ pub struct LeafState {
     /// Set whenever input config changes on reload and needs backend device reconciliation.
     pub input_config_dirty: bool,
     /// Cached per-device `map-to-output` mapping for `libinput` touch devices, keyed by
-    /// `device.sysname()` (matching Smithay's `Device::id()`). Populated by
-    /// `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live config reload.
-    pub touch_output_map: HashMap<String, String>,
+    /// `device.sysname()` (matching Smithay's `Device::id()`). Stores `Some(output)` when mapped
+    /// and `None` as a negative cache entry when unmapped so `TouchMotion` avoids re-evaluating
+    /// device rules. Populated by `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live
+    /// config reload.
+    pub touch_output_map: HashMap<String, Option<String>>,
     /// Set whenever `cursor` config changes on reload and requires rebuilding `CursorThemeCache`.
     pub cursor_config_dirty: bool,
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
@@ -990,6 +992,15 @@ impl LeafState {
         }
     }
 
+    /// Return the number of active `ext-session-lock-v1` surfaces registered on the current lock.
+    #[must_use]
+    pub fn lock_surface_count(&self) -> usize {
+        match &self.session_lock {
+            SessionLockState::Locked { lock, surfaces } if lock.is_alive() => surfaces.len(),
+            _ => 0,
+        }
+    }
+
     /// Look up the [`MonitorId`] hosting an active `ext-session-lock-v1` surface.
     #[must_use]
     pub fn monitor_for_lock_surface(&self, surface: &WlSurface) -> Option<MonitorId> {
@@ -1058,21 +1069,12 @@ impl LeafState {
             self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
-            input::pointer::cancel_active_grab(self);
-            if let Some(pointer) = self.seat.get_pointer() {
-                pointer.unset_grab(
-                    self,
-                    SERIAL_COUNTER.next_serial(),
-                    InputTime::from_millis(0),
-                );
-            }
+            self.cancel_all_input_grabs();
             if self.seat.input_method().keyboard_grabbed()
                 && let Some(keyboard) = self.seat.get_keyboard()
             {
                 keyboard.unset_grab(self);
             }
-            self.dnd_icon = None;
-            pointer_constraints::deactivate_active_constraint(self, false);
             self.clear_pointer_focus();
             self.reevaluate_focus();
             self.reconcile_suspended_states();
@@ -1080,6 +1082,67 @@ impl LeafState {
                 self.redraw_requested.insert(mid);
             }
         }
+    }
+
+    /// Tear down all active pointer, touch, tablet, gesture, DnD, toplevel-drag, and pointer
+    /// constraint grabs across VT switch, nested window focus loss, and session lock.
+    ///
+    /// Ordering is critical: compositor and Smithay seat pointer grabs are cancelled **before**
+    /// emitting synthetic `ButtonState::Released` events for held non-suppressed buttons so an
+    /// active DnD grab is aborted rather than receiving a drop-triggering release. Callers that
+    /// also clear pointer focus (e.g. session lock) must call [`Self::clear_pointer_focus`]
+    /// **after** this method so synthetic releases reach the previously focused client.
+    pub fn cancel_all_input_grabs(&mut self) {
+        // 1. Cancel compositor pointer grab and Smithay seat pointer grab first.
+        pointer::cancel_active_grab(self);
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.unset_grab(
+                self,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::from_millis(0),
+            );
+
+            // 2. Synthetically release any held non-suppressed pointer buttons so clients never
+            //    retain a latched button across VT switch, focus loss, or screen lock.
+            let mut held_buttons: Vec<u32> = self
+                .pointer
+                .pressed_buttons
+                .iter()
+                .copied()
+                .filter(|b| !self.pointer.suppressed_buttons.contains(b))
+                .collect();
+            held_buttons.sort_unstable();
+            if !held_buttons.is_empty() {
+                for button in held_buttons {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: ButtonState::Released,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: InputTime::from_millis(0),
+                        },
+                    );
+                }
+                pointer.frame(self);
+            }
+        }
+
+        // 3. Clear button tracking sets.
+        self.pointer.pressed_buttons.clear();
+        self.pointer.suppressed_buttons.clear();
+
+        // 4. Cancel touch, tablet tools, gestures, DnD, toplevel drag, and pointer constraints.
+        if let Some(touch) = self.seat.get_touch() {
+            touch.cancel(self);
+            touch.unset_grab(self);
+        }
+        tablet::cancel_all_tools(self);
+        self.gestures.reset();
+        self.dnd_grab_active = false;
+        toplevel_drag::cancel_active_drag(self);
+        self.dnd_icon = None;
+        pointer_constraints::deactivate_active_constraint(self, false);
     }
 
     /// Tear down shell-level tracking for an unmapped or destroyed managed window (Wayland or
@@ -1399,7 +1462,7 @@ impl LeafState {
     /// that displayed the cursor), ensuring cursor shape/position/visibility changes render
     /// without leaving ghost cursors on output transitions.
     pub fn request_cursor_redraw(&mut self) {
-        let current = input::pointer::monitor_at(self, self.pointer.location);
+        let current = pointer::monitor_at(self, self.pointer.location);
         self.request_cursor_redraw_on(current);
     }
 
