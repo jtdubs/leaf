@@ -34,7 +34,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slotmap = "1"
-smithay = { git = "https://github.com/jtdubs/smithay.git", rev = "73a71f65586544c45778300bfbc902c967d154db", default-features = false, features = [
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "908eee4889596c92edcba1a0d1b6d1f505fd4b66", default-features = false, features = [
     "backend_winit",
     "backend_drm",
     "backend_gbm",

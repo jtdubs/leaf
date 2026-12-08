@@ -722,6 +722,16 @@ impl XwmHandler for LeafState {
         }
 
         let xid = window.window_id();
+        // Tiling compositor does not support minimized/iconic windows; clear any initial
+        // `_NET_WM_STATE_HIDDEN` (e.g. from `WM_HINTS.initial_state = IconicState`) so
+        // `set_mapped(true)` publishes `WM_STATE = NormalState`.
+        if window.is_hidden() {
+            debug!(
+                xid,
+                "clearing initial Iconic/Hidden state before mapping X11 window"
+            );
+            let _ = window.set_hidden(false);
+        }
         if let Err(err) = window.set_mapped(true) {
             warn!("failed to map X11 window {xid}: {err}");
             return;
@@ -1134,6 +1144,25 @@ impl XwmHandler for LeafState {
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_maximized(false);
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // Tiling compositor does not minimize windows; re-assert `WM_STATE = NormalState`
+        // so clients awaiting a `PropertyNotify(WM_STATE)` (e.g. Wine) clear their pending
+        // WM_STATE transition and continue accepting `WM_TAKE_FOCUS`.
+        debug!(
+            xid = window.window_id(),
+            "declining X11 minimize_request; re-asserting NormalState"
+        );
+        let _ = window.set_hidden(false);
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        debug!(
+            xid = window.window_id(),
+            "acknowledging X11 unminimize_request with NormalState"
+        );
+        let _ = window.set_hidden(false);
     }
 
     fn above_request(&mut self, _xwm: XwmId, window: X11Surface) {
