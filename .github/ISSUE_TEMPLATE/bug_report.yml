@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue! Please check [docs/getting-started.md](https://github.com/jtdubs/leaf/blob/main/docs/getting-started.md) for common NVIDIA, portal, and session troubleshooting steps first.
+        Thanks for reporting an issue! Please check the [Troubleshooting & Hardware guides](https://jtdubs.github.io/leaf/guides/troubleshooting.html) for common NVIDIA, portal, and session troubleshooting steps first.
 
   - type: textarea
     id: description

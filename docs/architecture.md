@@ -72,7 +72,7 @@ In `xdg-shell`, clients create an `xdg_toplevel`, set `app_id`/`title`/`parent`,
 
 - **In-flight configures**: `leaf-core` owns desired `Rect`s. Until a client commits a buffer acknowledging a new serial, the shell renders the last committed buffer cleanly anchored/clipped inside the target slot.
 - **CSD `window_geometry` offset**: Always offset surface rendering and pointer hit-testing by `-xdg_surface.window_geometry.loc` so CSD clients (GTK4/libadwaita, Chrome) with shadow margins align flush with server borders.
-- **`min_size` / `max_size`**: BSP slot rects stay strictly independent of client min/max hints (preserving the exact partition invariant). Oversized buffers are clipped to the slot; undersized buffers are centered/anchored cleanly.
+- **`min_size` / `max_size`**: Tiled slot rects stay strictly independent of client min/max hints (preserving the exact partition invariant). Oversized buffers are clipped to the slot; undersized buffers are centered/anchored cleanly.
 - **Interactive resize throttling**: During pointer-drag resizing (`Mod4 + right-drag` or direct split-divider drag), coalesce intermediate motion deltas so at most **one pending configure is in flight** (or once per output frame) per window, preventing configure-flood lag.
 - **`xdg_popup` constraints**: Constrain `xdg_popup` positioners against the full monitor `geometry` (never the parent's narrow tiled slot) and render popups in a dedicated pass above their parent's layer, unclipped by sibling tiled windows.
 

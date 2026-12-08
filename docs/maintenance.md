@@ -7,13 +7,13 @@ Governance, scope boundaries, trust classes, and escalation rules for day-to-day
 `leaf` is a focused, reliable daily-driver Wayland tiling compositor built on Smithay:
 
 - **In Scope**:
-  - Canonical BSP tiling, preselection, receptacles, monocle, floating layer, global workspace pool, and monitors-as-viewports ([bsp-model.md](bsp-model.md)).
+  - Canonical alternating N-ary tiling, receptacles, monocle, floating layer, global workspace pool, and monitors-as-viewports ([tiling-model.md](tiling-model.md)).
   - Declarative KDL configuration with atomic reload, mode-capable keybindings, and `leafctl` NDJSON IPC ([config-and-ipc.md](config-and-ipc.md)).
   - Daily-driver reliability on our target hardware envelope: NVIDIA RTX 4070 Ti desktop (4K outputs, explicit sync) and HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), plus native Wayland & XWayland compatibility ([architecture.md](architecture.md)).
   - Spec-compliant Wayland protocol support, packaging, CI, and deterministic testing (Tier 1–3).
 - **Explicit Non-Goals** (polite pushback / `out-of-scope` unless a maintainer explicitly overrides):
   - Eye-candy compositing effects (window animations, blur shaders, rounded-corner drop shadows, wobbly windows).
-  - Alternative layout engines (scrolling/niri-style, dynamic master-stack, tabbed/stacked Sway containers outside BSP + monocle).
+  - Alternative layout engines (scrolling/niri-style, dynamic master-stack, tabbed/stacked Sway containers outside the N-ary tiling tree + monocle).
   - Non-Wayland backends (native X11 window manager mode, macOS/Windows).
   - Speculative hardware workarounds or compatibility shims outside the target envelope.
   - Backwards-compatibility shims for internal APIs.

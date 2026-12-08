@@ -20,7 +20,7 @@ Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](../../../
 
 ## Procedure
 
-1. **Read Context**: Read the relevant architecture docs (`docs/architecture.md`, `docs/bsp-model.md`, `docs/config-and-ipc.md`, `docs/roadmap.md`) and inspect existing code (if any) in the target crates.
+1. **Read Context**: Read the relevant architecture docs (`docs/architecture.md`, `docs/tiling-model.md`, `docs/config-and-ipc.md`, `docs/roadmap.md`) and inspect existing code (if any) in the target crates.
 2. **Decompose into Batches**:
    - Group work into numbered batches (`Batch 1`, `Batch 2`, ...).
    - For each batch, specify:

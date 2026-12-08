@@ -75,7 +75,7 @@ Use this workflow to review and manage GitHub pull requests according to [docs/m
      - No backwards-compatibility shims or `#[deprecated]` wrappers.
      - Atomic config reload preserved for `leaf-config` / reload changes.
      - Rust import conventions respected; PR title follows Conventional Commits.
-   - **Domain Invariants**: Verify against [docs/bsp-model.md](../../../docs/bsp-model.md), [docs/architecture.md](../../../docs/architecture.md), [docs/config-and-ipc.md](../../../docs/config-and-ipc.md), and [docs/interaction-model.md](../../../docs/interaction-model.md).
+   - **Domain Invariants**: Verify against [docs/tiling-model.md](../../../docs/tiling-model.md), [docs/architecture.md](../../../docs/architecture.md), [docs/config-and-ipc.md](../../../docs/config-and-ipc.md), and [docs/interaction-model.md](../../../docs/interaction-model.md).
    - **Verification Tier & Tests**:
      - Tag with `tier-1`, `tier-2`, or `tier-3-hardware`.
      - Confirm tests match the tier (unit/`proptest`, headless `wayland-client`, offscreen pixel tests, or hardware smoke-test checklist for Tier 3).

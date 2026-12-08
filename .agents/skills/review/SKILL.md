@@ -37,7 +37,7 @@ Use this workflow in a fresh conversation (or independent subagent) to perform a
    Read surrounding files inside `.worktrees/<name>` as needed to verify context and callers.
 3. **Verify Against Contracts**:
    - **Architecture & Boundaries**: `leaf-core` 100% pure, `leafctl` zero-Smithay, Zero Backwards Compatibility, Rust import conventions.
-   - **Domain Invariants**: Check against [docs/bsp-model.md](../../../docs/bsp-model.md), [docs/architecture.md](../../../docs/architecture.md), and [docs/config-and-ipc.md](../../../docs/config-and-ipc.md).
+   - **Domain Invariants**: Check against [docs/tiling-model.md](../../../docs/tiling-model.md), [docs/architecture.md](../../../docs/architecture.md), and [docs/config-and-ipc.md](../../../docs/config-and-ipc.md).
    - **Tests & Verification Tier**: Confirm the batch's acceptance criteria and Verification Tier tests (unit, `proptest`, headless `wayland-client`, offscreen pixel tests, or Tier 3 hardware gate) are present and meaningful.
 4. **Deliver Review Report**:
    - **Verdict**: `APPROVE` (ready for `/land`) or `REQUEST CHANGES` (blocked on P0/P1 items).

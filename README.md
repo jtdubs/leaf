@@ -69,7 +69,7 @@ just presubmit   # fmt, clippy, unit/proptest invariants, headless Wayland & off
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor guidelines and PR workflow
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, async `configure`/`commit` lifecycle, rendering, and hardware architecture
-- [docs/bsp-model.md](docs/bsp-model.md) — Domain model and property-tested invariants
+- [docs/tiling-model.md](docs/tiling-model.md) — Domain model and property-tested invariants
 - [docs/roadmap.md](docs/roadmap.md) — Completed phases and upcoming milestones
 
 ---

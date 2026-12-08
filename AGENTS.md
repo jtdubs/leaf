@@ -4,15 +4,15 @@ Guidance for coding agents and contributors working on `leaf`.
 
 ## Project Vision
 
-`leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (binary space partitioning, preselection, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC CLI (`leafctl`).
+`leaf` is a Wayland tiling compositor written in Rust on top of Smithay, inspired by the intuitive spatial model of `bspwm` (canonical alternating N-ary tiling tree, receptacles, monocle mode) paired with a modern declarative KDL configuration, a global workspace pool, and a clean subcommand IPC CLI (`leafctl`).
 
 The primary target is a reliable daily driver replacing `sway` on both a desktop (NVIDIA RTX 4070 Ti, 4K outputs) and a HiDPI laptop (`eDP-1` fractional scaling, touchpad, lid switch), with full native Wayland and XWayland support.
 
 ## Essential References
 
-- **Documentation Map**: [docs/README.md](docs/README.md) — Documentation layout and lifecycle.
+- **Documentation Map**: [docs/README.md](docs/README.md) — Documentation layout and lifecycle (`book/` for user docs, `docs/` for engineering canon).
 - **System Architecture**: [docs/architecture.md](docs/architecture.md) — Crate boundaries, async Wayland boundary, rendering, NVIDIA/HiDPI, and XWayland integration.
-- **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, canonical alternating N-ary tree, preselection, receptacles, monocle, floating, and core invariants.
+- **Spatial & Tiling Model**: [docs/tiling-model.md](docs/tiling-model.md) — Global workspace pool, monitors-as-viewports, canonical alternating N-ary tree, receptacles, monocle, floating, and core invariants.
 - **Interaction Model**: [docs/interaction-model.md](docs/interaction-model.md) — Quasi-mode, latched Layout/Visual/Resize modes, persistent Mark, receptacles, sticky-depth navigation, and unified mouse gestures.
 - **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
 - **Maintenance Policy**: [docs/maintenance.md](docs/maintenance.md) — Public-repo scope/non-goals, trust classes, label state machine, and agent escalation rules.
@@ -24,7 +24,7 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 
 1. **Keep `leaf-core` 100% pure.**
    - `leaf-core` MUST NOT depend on `smithay`, `wayland-server`, `drm`, `input`, or any async/IO runtime.
-   - All window-management logic (BSP tree, preselection, receptacles, workspaces, monitor viewports, floating layer, monocle mode, focus history, window rules, layout geometry) lives in `leaf-core` as a synchronous, deterministic state machine (`State + Command/Event -> Effects`).
+   - All window-management logic (canonical alternating N-ary tiling tree, receptacles, workspaces, monitor viewports, floating layer, monocle mode, focus history, window rules, layout geometry) lives in `leaf-core` as a synchronous, deterministic state machine (`State + Command/Event -> Effects`).
    - `leaf-core` owns *desired* layout geometry. The Smithay shell (`leaf`) owns the asynchronous Wayland `configure` / `commit` handshake and rendering.
 
 2. **Shared pure crates & lightweight `leafctl` CLI.**
@@ -75,7 +75,7 @@ Every change must pass its designated Verification Tier before landing:
 
 - **Tier 1 (Pure Host Logic)**: `leaf-core`, `leaf-config`, `leaf-ipc`.
   - *Criteria*: `just presubmit` (`cargo test` including `proptest` invariants, `clippy`, `fmt --check`).
-  - Maintain property-based tests asserting BSP tree validity (no orphans/cycles, ratios in bounds), non-overlapping workarea partition, monitor-to-workspace bijection, and focus consistency.
+  - Maintain property-based tests asserting tiling tree validity (no orphans/cycles, alternating axes, weights in bounds), non-overlapping workarea partition, monitor-to-workspace bijection, and focus consistency.
 - **Tier 2 (Headless & Nested Wayland)**: Smithay protocol wiring, rendering, IPC server, input/keybinding engine.
   - *Criteria*: Tier 1 checks + headless `wayland-client` integration tests (protocol, synthetic input, multi-output/hotplug, IPC) + **headless offscreen pixel-assertion render tests** (verifying fractional-scaling seams, uniform borders, CSD offsets, preselect/drop overlays, layer ordering, and session-lock opacity via offscreen `GlesRenderer` / `llvmpipe` FBO readback), plus nested `winit` smoke verification where interactive feel changed.
   - **Non-Blocking Rule**: Interactive `winit` compositor runs never exit on their own; never launch an interactive compositor and wait passively for it to terminate.

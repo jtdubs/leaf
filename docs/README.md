@@ -1,17 +1,21 @@
 # `leaf` Documentation
 
-Documentation in `leaf` is organized into a lightweight 3-tier layout:
+Documentation in `leaf` is split cleanly by audience:
+
+- **User-Facing Guide & Tutorial ([`book/`](../book/src/SUMMARY.md)):** An `mdBook` site deployed to GitHub Pages (`https://jtdubs.github.io/leaf/`) containing the overview, installation, step-by-step interaction model tutorial with demo videos, hardware/desktop guides, and keymap/config/`leafctl` references.
+- **Internal Engineering Canon (`docs/`):** Permanent architecture, domain-model, and governance specs read by contributors and coding agents alongside the code.
+
+---
 
 ## 1. Architecture & Design Canon (`docs/*.md` — Permanent)
 Living reference documents describing the system architecture, invariants, and interfaces. Update these directly whenever core designs evolve.
 
 | Document | Scope |
 | :--- | :--- |
-| [getting-started.md](getting-started.md) | Installation (`.deb` / source), quick-start, NVIDIA explicit sync, portals, polkit, night-light, VMs, troubleshooting |
 | [architecture.md](architecture.md) | Crate layout, `leaf-core` ↔ Smithay async boundary, rendering, NVIDIA/HiDPI, XWayland, Wayland protocol surface |
-| [bsp-model.md](bsp-model.md) | Global workspace pool, monitors-as-viewports, BSP tree, preselection, receptacles, monocle, floating, invariants |
-| [config-and-ipc.md](config-and-ipc.md) | Declarative KDL config schema, `include` & fallback config, atomic reload, mode-capable keybindings, `leafctl` CLI & NDJSON IPC |
+| [tiling-model.md](tiling-model.md) | Global workspace pool, monitors-as-viewports, canonical alternating N-ary tiling tree, receptacles, monocle, floating, invariants |
 | [interaction-model.md](interaction-model.md) | Quasi-mode + latched Layout mode, selection/mark lexicon, sticky-depth tree nav, Visual/Resize modes, unified mouse |
+| [config-and-ipc.md](config-and-ipc.md) | Declarative KDL config schema, `include` & fallback config, atomic reload, mode-capable keybindings, `leafctl` CLI & NDJSON IPC |
 | [releasing.md](releasing.md) | Local Debian/Ubuntu `.deb` packaging (`cargo-deb`) and tag-driven GitHub Releases |
 | [maintenance.md](maintenance.md) | Public-repo governance, non-goals, trust classes, label state machine, and agent escalation policy |
 | [roadmap.md](roadmap.md) | Phased implementation milestones from pure `leaf-core` to daily-driver `sway` parity, XWayland, and public release |

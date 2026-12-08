@@ -1,6 +1,6 @@
 //! Core invariant verification for `State`.
 //!
-//! Verifies all 7 core invariants from `docs/bsp-model.md#6-core-invariants-property-tested`.
+//! Verifies all 7 core invariants from `docs/tiling-model.md#6-core-invariants-property-tested`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,7 +15,7 @@ use crate::types::{FocusTarget, SplitAxis};
 use crate::window::Window;
 
 impl State {
-    /// Verify all 7 core invariants from `docs/bsp-model.md#6-core-invariants-property-tested`.
+    /// Verify all 7 core invariants from `docs/tiling-model.md#6-core-invariants-property-tested`.
     pub fn check_invariants(&self) -> Result<(), String> {
         // Invariant 7: Monitor focus.
         match self.focused_monitor {

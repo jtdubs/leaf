@@ -21,7 +21,7 @@ Please preserve these architectural invariants:
 - **Atomic config reloads.** Changes to `leaf-config` or `config_reload` must validate completely before mutating live state.
 - **No backwards-compatibility shims.** Update internal abstractions and call sites cleanly in lockstep.
 
-See [docs/architecture.md](docs/architecture.md) and [docs/bsp-model.md](docs/bsp-model.md) for the full design canon.
+See [docs/architecture.md](docs/architecture.md) and [docs/tiling-model.md](docs/tiling-model.md) for the full design canon.
 
 ## Development Setup
 
@@ -71,7 +71,7 @@ just presubmit
 This executes:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace` (unit tests, `proptest` BSP/workspace invariants, headless `wayland-client` protocol/input/IPC tests, and offscreen `GlesRenderer` pixel-assertion render tests)
+3. `cargo test --workspace` (unit tests, `proptest` tiling/workspace invariants, headless `wayland-client` protocol/input/IPC tests, and offscreen `GlesRenderer` pixel-assertion render tests)
 
 If running on a headless machine without a GPU, run tests with software GL:
 
@@ -87,11 +87,11 @@ LIBGL_ALWAYS_SOFTWARE=1 cargo test --workspace
   - `leaf-core` / `leaf-config` / `leaf-ipc`: unit tests and `proptest` invariants where applicable.
   - Wayland protocols / input / rendering: headless `wayland-client` integration tests and/or offscreen `GlesRenderer` pixel-assertion tests.
   - DRM/GBM/libinput bare-metal changes: note what was smoke-tested on real hardware in the PR description.
-- Update relevant documentation under `docs/` when changing config keys, CLI subcommands, or protocols.
+- Update relevant documentation under `book/` (user-facing) or `docs/` (engineering canon) when changing config keys, CLI subcommands, or protocols.
 
 ## Reporting Bugs & Security Issues
 
-Before filing a bug, please check [docs/getting-started.md](docs/getting-started.md) for NVIDIA, portal, and troubleshooting guidance, and include:
+Before filing a bug, please check the [Troubleshooting & Hardware guides](https://jtdubs.github.io/leaf/guides/troubleshooting.html) for NVIDIA, portal, and log-collection guidance, and include:
 - GPU model and driver version
 - Output of `leafctl validate`, `leafctl query monitors --json`, and `leafctl query inputs --json` (if applicable)
 - Relevant excerpt from `$XDG_RUNTIME_DIR/leaf.log` (reproduced with `RUST_LOG=leaf=debug` when possible)
