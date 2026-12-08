@@ -410,7 +410,10 @@ impl SimpleTestClient {
     }
 
     pub fn roundtrip(&mut self, comp: &mut HeadlessCompositor) {
-        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, comp, 1);
+        // Pump multiple iterations because Unix SOCK_STREAM recvmsg() stops at SCM_RIGHTS
+        // boundaries (e.g. wl_keyboard.keymap memfd), which can leave subsequent events
+        // like xdg_surface.configure unread after a single read.
+        roundtrip_client(&self.conn, &mut self.queue, &mut self.data, comp, 4);
     }
 
     pub fn spawn_mapped_window(
