@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::PoisonError;
+use std::time::Duration;
 
+use calloop::RegistrationToken;
+use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::{KeyboardConfig, ModeConfig, Modifier};
 use leaf_ipc::{InputsSnapshot, KeyboardInputSnapshot, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent};
@@ -77,6 +80,8 @@ struct CompiledBind {
     /// Lowercase ASCII character for Shift case-insensitive alphabetic matching.
     lower_ascii: Option<char>,
     allow_when_locked: bool,
+    allow_when_inhibited: bool,
+    repeat: bool,
     action: ShellAction,
 }
 
@@ -124,6 +129,8 @@ impl CompiledKeymap {
                     keysym,
                     lower_ascii,
                     allow_when_locked: bind.allow_when_locked,
+                    allow_when_inhibited: bind.allow_when_inhibited,
+                    repeat: bind.repeat,
                     action: bind.action.clone(),
                 });
             }
@@ -146,6 +153,26 @@ impl CompiledKeymap {
     }
 }
 
+/// Active compositor keybind repeat state tracked by hardware [`Keycode`] and required
+/// modifier mask.
+#[derive(Debug, Clone)]
+struct ActiveKeybindRepeat {
+    keycode: Keycode,
+    required_mod_mask: u8,
+    allow_when_inhibited: bool,
+    action: ShellAction,
+    interval: Duration,
+    timer_token: RegistrationToken,
+}
+
+/// Repeat metadata captured when a `repeat=#true` keybinding matches on key press.
+#[derive(Debug, Clone, Copy)]
+struct PendingRepeat {
+    keycode: Keycode,
+    required_mod_mask: u8,
+    allow_when_inhibited: bool,
+}
+
 /// Runtime state of the mode-capable keybinding engine.
 #[derive(Debug, Clone)]
 pub struct KeybindEngine {
@@ -158,6 +185,11 @@ pub struct KeybindEngine {
     /// Keycodes whose `Pressed` event was intercepted by the compositor so their
     /// corresponding `Released` event is also suppressed (zero key-leak to clients).
     suppressed_keycodes: HashSet<Keycode>,
+    /// Active repeating keybind timer tracked by hardware `Keycode` and required modifiers.
+    active_repeat: Option<ActiveKeybindRepeat>,
+    /// Guard set while dispatching a `repeat=#true` keybind action so its own focus change
+    /// (e.g. repeating directional focus) does not immediately self-cancel the repeat timer.
+    in_repeat_dispatch: bool,
     /// Pre-compiled keymap built at startup and rebuilt on every config reload.
     keymap: CompiledKeymap,
 }
@@ -168,6 +200,8 @@ impl Default for KeybindEngine {
             current_mode: DEFAULT_MODE.to_string(),
             quasi_active: false,
             suppressed_keycodes: HashSet::new(),
+            active_repeat: None,
+            in_repeat_dispatch: false,
             keymap: CompiledKeymap::default(),
         }
     }
@@ -203,6 +237,28 @@ impl KeybindEngine {
     pub fn clear_suppressed(&mut self) {
         self.suppressed_keycodes.clear();
     }
+
+    /// Returns `true` when a `repeat=#true` keybinding repeat timer is currently armed.
+    #[must_use]
+    pub fn has_active_repeat(&self) -> bool {
+        self.active_repeat.is_some()
+    }
+
+    pub(crate) fn take_active_repeat_token(&mut self) -> Option<RegistrationToken> {
+        self.active_repeat.take().map(|rep| rep.timer_token)
+    }
+
+    #[must_use]
+    pub(crate) fn is_in_repeat_dispatch(&self) -> bool {
+        self.in_repeat_dispatch
+    }
+
+    #[must_use]
+    pub(crate) fn active_repeat_allows_inhibited(&self) -> bool {
+        self.active_repeat
+            .as_ref()
+            .is_some_and(|rep| rep.allow_when_inhibited)
+    }
 }
 
 /// Outcome produced by the keyboard filter closure when a key event is intercepted.
@@ -212,6 +268,7 @@ enum KeybindDecision {
     Execute {
         action: Box<ShellAction>,
         auto_return_default: bool,
+        repeat: Option<PendingRepeat>,
     },
     /// Enter Quasi-Normal mode on `quasi_modifier` press.
     EnterQuasiMode { mode: String },
@@ -500,6 +557,14 @@ pub fn handle_key_event_from_source(
 
             // Suppress key releases for any key whose press was intercepted by the compositor.
             if key_state == KeyState::Released {
+                if let Some(ref active) = state.keybinds.active_repeat {
+                    let current_mask = modifiers_state_mask(modifiers);
+                    if keycode == active.keycode
+                        || (current_mask & active.required_mod_mask) != active.required_mod_mask
+                    {
+                        state.cancel_keybind_repeat();
+                    }
+                }
                 if state.keybinds.quasi_active
                     && let Some(qm) = quasi_mod
                     && !modifier_is_active(modifiers, qm)
@@ -511,6 +576,10 @@ pub fn handle_key_event_from_source(
                 }
                 return FilterResult::Forward;
             }
+
+            // Any new key press cancels an in-flight repeating keybind so stuck repeats are
+            // impossible.
+            state.cancel_keybind_repeat();
 
             let modified_sym = handle.modified_sym();
 
@@ -548,9 +617,101 @@ pub fn handle_key_event_from_source(
             }
 
             // When keyboard focus is on a surface with an active `zwp_keyboard_shortcuts_inhibit_v1`
-            // inhibitor (and the session is unlocked), bypass compositor keybinds and quasi-mode
-            // interception so all keys forward directly to the focused client.
+            // inhibitor (and the session is unlocked), allow explicitly opted-in
+            // `allow-when-inhibited=#true` bindings in the active/default mode, and forward
+            // everything else directly to the focused client.
             if !is_locked && shortcuts_inhibit::is_shortcuts_inhibited(state) {
+                let current_mode = state.keybinds.current_mode.as_str();
+                let raw_mask = modifiers_state_mask(modifiers);
+                let effective_mask = if current_mode != DEFAULT_MODE {
+                    quasi_mod.map_or(raw_mask, |qm| raw_mask & !modifier_bit(qm))
+                } else {
+                    raw_mask
+                };
+                let raw_syms = handle.raw_syms();
+                let mut mod_lower_ascii: Option<Option<char>> = None;
+
+                if let Some(mode_cfg) = state.keybinds.keymap.modes.get(current_mode) {
+                    let mode_one_shot = mode_cfg.one_shot;
+                    let matched = mode_cfg
+                        .binds
+                        .iter()
+                        .find(|bind| {
+                            bind.allow_when_inhibited
+                                && compiled_bind_matches(
+                                    bind,
+                                    effective_mask,
+                                    modified_sym,
+                                    &raw_syms,
+                                    &mut mod_lower_ascii,
+                                    nested_mod,
+                                )
+                        })
+                        .map(|bind| {
+                            let auto_return_default = mode_one_shot
+                                && current_mode != DEFAULT_MODE
+                                && !matches!(bind.action, ShellAction::EnterMode { .. });
+                            let mut required_mod_mask = apply_nested_mod(bind.mod_mask, nested_mod);
+                            if state.keybinds.quasi_active
+                                && current_mode != DEFAULT_MODE
+                                && let Some(qm) = quasi_mod
+                            {
+                                required_mod_mask |= modifier_bit(qm);
+                            }
+                            let repeat =
+                                (bind.repeat && !auto_return_default).then_some(PendingRepeat {
+                                    keycode,
+                                    required_mod_mask,
+                                    allow_when_inhibited: true,
+                                });
+                            (bind.action.clone(), auto_return_default, repeat)
+                        });
+                    if let Some((action, auto_return_default, repeat)) = matched {
+                        state.keybinds.suppressed_keycodes.insert(keycode);
+                        return FilterResult::Intercept(KeybindDecision::Execute {
+                            action: Box::new(action),
+                            auto_return_default,
+                            repeat,
+                        });
+                    }
+                }
+
+                if current_mode != DEFAULT_MODE
+                    && let Some(default_cfg) = state.keybinds.keymap.modes.get(DEFAULT_MODE)
+                {
+                    let default_match = default_cfg
+                        .binds
+                        .iter()
+                        .find(|bind| {
+                            bind.allow_when_inhibited
+                                && compiled_bind_matches(
+                                    bind,
+                                    raw_mask,
+                                    modified_sym,
+                                    &raw_syms,
+                                    &mut mod_lower_ascii,
+                                    nested_mod,
+                                )
+                        })
+                        .map(|bind| {
+                            let required_mod_mask = apply_nested_mod(bind.mod_mask, nested_mod);
+                            let repeat = bind.repeat.then_some(PendingRepeat {
+                                keycode,
+                                required_mod_mask,
+                                allow_when_inhibited: true,
+                            });
+                            (bind.action.clone(), repeat)
+                        });
+                    if let Some((action, repeat)) = default_match {
+                        state.keybinds.suppressed_keycodes.insert(keycode);
+                        return FilterResult::Intercept(KeybindDecision::Execute {
+                            action: Box::new(action),
+                            auto_return_default: false,
+                            repeat,
+                        });
+                    }
+                }
+
                 return FilterResult::Forward;
             }
 
@@ -606,14 +767,27 @@ pub fn handle_key_event_from_source(
                     let auto_return_default = mode_one_shot
                         && current_mode != DEFAULT_MODE
                         && !matches!(bind.action, ShellAction::EnterMode { .. });
-                    (bind.action.clone(), auto_return_default)
+                    let mut required_mod_mask = apply_nested_mod(bind.mod_mask, nested_mod);
+                    if state.keybinds.quasi_active
+                        && current_mode != DEFAULT_MODE
+                        && let Some(qm) = quasi_mod
+                    {
+                        required_mod_mask |= modifier_bit(qm);
+                    }
+                    let repeat = (bind.repeat && !auto_return_default).then_some(PendingRepeat {
+                        keycode,
+                        required_mod_mask,
+                        allow_when_inhibited: bind.allow_when_inhibited,
+                    });
+                    (bind.action.clone(), auto_return_default, repeat)
                 });
 
-            if let Some((action, auto_return_default)) = matched {
+            if let Some((action, auto_return_default, repeat)) = matched {
                 state.keybinds.suppressed_keycodes.insert(keycode);
                 return FilterResult::Intercept(KeybindDecision::Execute {
                     action: Box::new(action),
                     auto_return_default,
+                    repeat,
                 });
             }
 
@@ -637,12 +811,21 @@ pub fn handle_key_event_from_source(
                                 nested_mod,
                             )
                     })
-                    .map(|bind| bind.action.clone());
-                if let Some(action) = default_match {
+                    .map(|bind| {
+                        let required_mod_mask = apply_nested_mod(bind.mod_mask, nested_mod);
+                        let repeat = bind.repeat.then_some(PendingRepeat {
+                            keycode,
+                            required_mod_mask,
+                            allow_when_inhibited: bind.allow_when_inhibited,
+                        });
+                        (bind.action.clone(), repeat)
+                    });
+                if let Some((action, repeat)) = default_match {
                     state.keybinds.suppressed_keycodes.insert(keycode);
                     return FilterResult::Intercept(KeybindDecision::Execute {
                         action: Box::new(action),
                         auto_return_default: false,
+                        repeat,
                     });
                 }
             }
@@ -688,13 +871,27 @@ pub fn handle_key_event_from_source(
             KeybindDecision::Execute {
                 action,
                 auto_return_default,
+                repeat,
             } => {
+                let mode_before = state.keybinds.current_mode.clone();
+                let repeat_action = repeat.map(|_| (*action).clone());
                 debug!("executing keybind action: {action:?}");
-                if let Err(err) = input::dispatch_shell_action(state, *action) {
+                state.keybinds.in_repeat_dispatch = repeat.is_some();
+                let dispatch_res = input::dispatch_shell_action(state, *action);
+                state.keybinds.in_repeat_dispatch = false;
+                if let Err(err) = dispatch_res {
                     warn!("keybind action failed: {err}");
                 }
                 if auto_return_default {
                     state.reset_interaction_mode();
+                } else if let (Some(pending), Some(rep_action)) = (repeat, repeat_action)
+                    && state.running
+                    && !state.is_session_locked()
+                    && state.keybinds.current_mode == mode_before
+                    && (!shortcuts_inhibit::is_shortcuts_inhibited(state)
+                        || pending.allow_when_inhibited)
+                {
+                    arm_keybind_repeat(state, pending, rep_action);
                 }
             }
             KeybindDecision::SwitchVt(vt) => {
@@ -716,6 +913,63 @@ pub fn handle_key_event_from_source(
             KeybindDecision::EnterQuasiMode { .. }
             | KeybindDecision::ExitQuasiMode
             | KeybindDecision::Swallow => {}
+        }
+    }
+}
+
+/// Arm the `calloop::timer::Timer` for a matched `repeat=#true` keybinding using
+/// `input.keyboard.repeat_delay` (ms) and `repeat_rate` (Hz). Skips when `repeat_rate <= 0`.
+fn arm_keybind_repeat(state: &mut LeafState, pending: PendingRepeat, action: ShellAction) {
+    state.cancel_keybind_repeat();
+    let rate = state.config.input.keyboard.repeat_rate;
+    if rate <= 0 {
+        return;
+    }
+    let delay_ms = state.config.input.keyboard.repeat_delay.max(0) as u64;
+    let interval = Duration::from_micros((1_000_000u64 / rate as u64).max(1));
+    let timer = Timer::from_duration(Duration::from_millis(delay_ms));
+
+    match state.loop_handle.insert_source(timer, |_, _, state| {
+        if !state.running || state.is_session_locked() {
+            state.cancel_keybind_repeat();
+            return TimeoutAction::Drop;
+        }
+        let Some((action, interval, allow_when_inhibited)) = state
+            .keybinds
+            .active_repeat
+            .as_ref()
+            .map(|r| (r.action.clone(), r.interval, r.allow_when_inhibited))
+        else {
+            return TimeoutAction::Drop;
+        };
+        if shortcuts_inhibit::is_shortcuts_inhibited(state) && !allow_when_inhibited {
+            state.cancel_keybind_repeat();
+            return TimeoutAction::Drop;
+        }
+        state.keybinds.in_repeat_dispatch = true;
+        if let Err(err) = input::dispatch_shell_action(state, action) {
+            warn!("repeating keybind action failed: {err}");
+        }
+        state.keybinds.in_repeat_dispatch = false;
+        if state.running && !state.is_session_locked() && state.keybinds.active_repeat.is_some() {
+            TimeoutAction::ToDuration(interval)
+        } else {
+            state.cancel_keybind_repeat();
+            TimeoutAction::Drop
+        }
+    }) {
+        Ok(timer_token) => {
+            state.keybinds.active_repeat = Some(ActiveKeybindRepeat {
+                keycode: pending.keycode,
+                required_mod_mask: pending.required_mod_mask,
+                allow_when_inhibited: pending.allow_when_inhibited,
+                action,
+                interval,
+                timer_token,
+            });
+        }
+        Err(err) => {
+            warn!("failed to arm keybind repeat timer: {err}");
         }
     }
 }

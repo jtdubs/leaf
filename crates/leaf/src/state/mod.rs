@@ -908,6 +908,12 @@ impl LeafState {
     /// Spawn `/usr/bin/Xwayland` in rootless mode and attach `X11Wm` on `calloop` (non-fatal if
     /// `Xwayland` is unavailable). Enables automatic respawn on unexpected exit.
     pub fn start_xwayland(&mut self) -> io::Result<u32> {
+        if !self.config.xwayland.enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "XWayland is disabled by configuration (xwayland.enabled = false)",
+            ));
+        }
         self.xwayland_enabled = true;
         xwayland::start_xwayland(self)
     }
@@ -1018,6 +1024,7 @@ impl LeafState {
                  transitioning to LockedClientDied (outputs remain opaque black)"
             );
             self.session_lock = SessionLockState::LockedClientDied;
+            self.cancel_keybind_repeat();
             self.focus_arbiter.session_lock_surface = None;
             self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
@@ -1082,9 +1089,17 @@ impl LeafState {
         ipc::broadcast_events(self);
     }
 
+    /// Cancel any armed `repeat=#true` compositor keybinding timer.
+    pub fn cancel_keybind_repeat(&mut self) {
+        if let Some(token) = self.keybinds.take_active_repeat_token() {
+            self.loop_handle.remove(token);
+        }
+    }
+
     /// Update the active keybinding mode and emit [`IpcEvent::ModeChanged`] if it changed.
     pub fn set_keybind_mode(&mut self, mode: String) {
         if self.keybinds.current_mode != mode {
+            self.cancel_keybind_repeat();
             debug!(
                 "keybinding mode changed: '{}' -> '{}'",
                 self.keybinds.current_mode, mode
@@ -1098,8 +1113,10 @@ impl LeafState {
     }
 
     /// Reset Quasi-Normal / latched modal state back to Passthrough (`"default"`), cancelling
-    /// any active marquee grab and collapsing elevated selections/submodes (while preserving `Mark`).
+    /// any active marquee grab, keybind repeat timer, and collapsing elevated selections/submodes
+    /// (while preserving `Mark`).
     pub fn reset_interaction_mode(&mut self) {
+        self.cancel_keybind_repeat();
         self.keybinds.quasi_active = false;
         self.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
         if matches!(

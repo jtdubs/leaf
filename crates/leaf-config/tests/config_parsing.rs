@@ -561,11 +561,15 @@ fn standalone_validation_catches_programmatic_action_errors() {
                     name: "ghost".to_string(),
                 },
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             },
             Keybind {
                 chord: KeyChord::parse("Mod4+b").unwrap(),
                 action: ShellAction::Spawn { argv: vec![] },
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             },
             Keybind {
                 chord: KeyChord::parse("Mod4+c").unwrap(),
@@ -575,6 +579,8 @@ fn standalone_validation_catches_programmatic_action_errors() {
                     target: None,
                 }),
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             },
             Keybind {
                 chord: KeyChord::parse("Mod4+d").unwrap(),
@@ -582,6 +588,8 @@ fn standalone_validation_catches_programmatic_action_errors() {
                     name: " ".to_string(),
                 }),
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             },
             Keybind {
                 chord: KeyChord::parse("Mod4+e").unwrap(),
@@ -590,6 +598,8 @@ fn standalone_validation_catches_programmatic_action_errors() {
                     target: None,
                 }),
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             },
         ],
     };
@@ -1677,6 +1687,8 @@ fn keysym_syntax_validation_and_case_insensitive_duplicate_detection() {
                 },
                 action: ShellAction::Exit,
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             }],
         },
     );
@@ -2096,5 +2108,208 @@ fn rejects_invalid_cursor_auto_hide_and_warp_cursor_options() {
     assert!(
         errors.iter().any(|e| e.contains("hide-after-inactive-ms")),
         "expected standalone validation error for Some(0), got {errors:?}"
+    );
+}
+
+#[test]
+fn parses_environment_spawn_on_reload_xwayland_enabled_and_keybind_flags() {
+    let cfg = parse_and_validate(
+        "<test>",
+        r#"
+        environment {
+            QT_QPA_PLATFORM "wayland"
+            MOZ_ENABLE_WAYLAND "1"
+            DISPLAY #null
+        }
+        xwayland {
+            enabled #false
+            scale "auto"
+        }
+        spawn-on-reload "waybar" "--reload"
+        spawn-on-reload "makoctl" "reload"
+        binds {
+            XF86AudioRaiseVolume allow-when-locked=#true allow-when-inhibited=#true repeat=#true {
+                spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%+"
+            }
+            Mod4+h repeat=#true { focus "west" }
+            Mod4+q { close-window }
+        }
+        "#,
+    )
+    .expect("Batch 3 config directives should parse cleanly");
+
+    assert_eq!(
+        cfg.environment.get("QT_QPA_PLATFORM"),
+        Some(&Some("wayland".to_string()))
+    );
+    assert_eq!(
+        cfg.environment.get("MOZ_ENABLE_WAYLAND"),
+        Some(&Some("1".to_string()))
+    );
+    assert_eq!(cfg.environment.get("DISPLAY"), Some(&None));
+    assert!(!cfg.xwayland.enabled);
+    assert_eq!(
+        cfg.spawn_on_reload,
+        vec![
+            vec!["waybar".to_string(), "--reload".to_string()],
+            vec!["makoctl".to_string(), "reload".to_string()],
+        ]
+    );
+
+    let binds = &cfg.modes.get("default").unwrap().binds;
+    assert_eq!(binds.len(), 3);
+    assert!(binds[0].allow_when_locked);
+    assert!(binds[0].allow_when_inhibited);
+    assert!(binds[0].repeat);
+
+    assert!(!binds[1].allow_when_locked);
+    assert!(!binds[1].allow_when_inhibited);
+    assert!(binds[1].repeat);
+
+    assert!(!binds[2].allow_when_locked);
+    assert!(!binds[2].allow_when_inhibited);
+    assert!(!binds[2].repeat);
+
+    // Default xwayland.enabled is true.
+    assert!(Config::default().xwayland.enabled);
+}
+
+#[test]
+fn merges_environment_spawn_on_reload_and_xwayland_enabled_across_includes() {
+    let dir = temp_config_dir("p9_batch3_includes");
+    let child_path = dir.join("override.kdl");
+    let root_path = dir.join("config.kdl");
+
+    std::fs::write(
+        &child_path,
+        r#"
+        environment {
+            FOO "from-child"
+            BAR #null
+            BAZ "only-child"
+        }
+        spawn-on-reload "echo" "second"
+        xwayland {
+            enabled #false
+        }
+        "#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &root_path,
+        r#"
+        environment {
+            FOO "from-root"
+            BAR "was-set"
+        }
+        spawn-on-reload "echo" "first"
+        xwayland {
+            enabled #true
+        }
+        include "override.kdl"
+        "#,
+    )
+    .unwrap();
+
+    let cfg = load_from_path(&root_path).expect("included Batch 3 config should merge cleanly");
+    assert_eq!(
+        cfg.environment.get("FOO"),
+        Some(&Some("from-child".to_string()))
+    );
+    assert_eq!(cfg.environment.get("BAR"), Some(&None));
+    assert_eq!(
+        cfg.environment.get("BAZ"),
+        Some(&Some("only-child".to_string()))
+    );
+    assert_eq!(
+        cfg.spawn_on_reload,
+        vec![
+            vec!["echo".to_string(), "first".to_string()],
+            vec!["echo".to_string(), "second".to_string()],
+        ]
+    );
+    assert!(!cfg.xwayland.enabled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_invalid_environment_spawn_on_reload_and_keybind_properties() {
+    let env_errs = expect_validation_errors(
+        r#"
+        environment {
+            "BAD=KEY" "val"
+            "" "empty-key"
+            NUM_VAL 42
+        }
+        "#,
+    );
+    assert!(
+        env_errs.iter().any(|m| m.contains("BAD=KEY")),
+        "expected invalid env key with '=' error, got {env_errs:?}"
+    );
+    assert!(
+        env_errs
+            .iter()
+            .any(|m| m.contains("invalid environment variable name ''")),
+        "expected empty env key error, got {env_errs:?}"
+    );
+    assert!(
+        env_errs.iter().any(|m| m.contains("string or #null")),
+        "expected non-string/non-null env value error, got {env_errs:?}"
+    );
+
+    let reload_errs = expect_validation_errors(
+        r#"
+        spawn-on-reload
+        spawn-on-reload "   "
+        "#,
+    );
+    assert_eq!(
+        reload_errs
+            .iter()
+            .filter(|m| m.contains("spawn-on-reload"))
+            .count(),
+        2,
+        "expected 2 spawn-on-reload errors, got {reload_errs:?}"
+    );
+
+    let bind_errs = expect_validation_errors(
+        r#"
+        binds {
+            Mod4+a repeat="yes" { close-window }
+            Mod4+b allow-when-inhibited=1 { close-window }
+            Mod4+c bogus=#true { close-window }
+        }
+        "#,
+    );
+    assert!(
+        bind_errs.iter().any(|m| m.contains("expected boolean")),
+        "expected boolean property error, got {bind_errs:?}"
+    );
+    assert!(
+        bind_errs
+            .iter()
+            .any(|m| m.contains("unknown property 'bogus'")),
+        "expected unknown keybind property error, got {bind_errs:?}"
+    );
+
+    // Programmatic standalone validation catches NUL bytes in environment keys and values.
+    let mut cfg = Config::default();
+    cfg.environment
+        .insert("BAD\0KEY".to_string(), Some("ok".to_string()));
+    cfg.environment
+        .insert("GOOD_KEY".to_string(), Some("bad\0val".to_string()));
+    let standalone_errs = validate_config_standalone(&cfg).unwrap_err();
+    assert!(
+        standalone_errs
+            .iter()
+            .any(|m| m.contains("invalid environment variable name")),
+        "expected NUL key error, got {standalone_errs:?}"
+    );
+    assert!(
+        standalone_errs.iter().any(|m| m.contains("NUL")),
+        "expected NUL value error, got {standalone_errs:?}"
     );
 }

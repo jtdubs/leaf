@@ -887,6 +887,8 @@ fn test_keybind_config() -> Config {
                 direction: FocusDirection::West,
             }),
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
         },
         Keybind {
             chord: KeyChord::parse("Mod4+l").unwrap(),
@@ -894,11 +896,15 @@ fn test_keybind_config() -> Config {
                 direction: FocusDirection::East,
             }),
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
         },
         Keybind {
             chord: KeyChord::parse("Mod4+Shift+t").unwrap(),
             action: ShellAction::Core(CoreAction::ToggleFloating { target: None }),
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
         },
         Keybind {
             chord: KeyChord::parse("Mod4+p").unwrap(),
@@ -906,6 +912,8 @@ fn test_keybind_config() -> Config {
                 name: "preselect".into(),
             },
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
         },
         Keybind {
             chord: KeyChord::parse("Mod4+Space").unwrap(),
@@ -913,6 +921,8 @@ fn test_keybind_config() -> Config {
                 name: "leader".into(),
             },
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
         },
     ];
     cfg.modes.insert(
@@ -929,6 +939,8 @@ fn test_keybind_config() -> Config {
                         target: None,
                     }),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
                 Keybind {
                     chord: KeyChord::parse("Escape").unwrap(),
@@ -936,6 +948,8 @@ fn test_keybind_config() -> Config {
                         name: "default".into(),
                     },
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
             ],
         },
@@ -950,6 +964,8 @@ fn test_keybind_config() -> Config {
                     chord: KeyChord::parse("r").unwrap(),
                     action: ShellAction::Core(CoreAction::InsertReceptacle),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
                 Keybind {
                     chord: KeyChord::parse("Escape").unwrap(),
@@ -957,6 +973,8 @@ fn test_keybind_config() -> Config {
                         name: "default".into(),
                     },
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
             ],
         },
@@ -2265,6 +2283,8 @@ fn locked_pointer_pins_position_delivers_relative_motion_honors_hint_and_release
             direction: FocusDirection::East,
         }),
         allow_when_locked: false,
+        allow_when_inhibited: false,
+        repeat: false,
     });
 
     let mut comp = HeadlessCompositor::new(cfg);
@@ -3002,6 +3022,8 @@ fn multi_layout_xkb_switching_via_keybind_and_ipc_updates_keysyms_and_respects_l
             target: XkbLayoutTarget::Next,
         },
         allow_when_locked: false,
+        allow_when_inhibited: false,
+        repeat: false,
     });
 
     let mut comp = HeadlessCompositor::new(cfg);
@@ -3250,6 +3272,8 @@ fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and
                     },
                     action: ShellAction::Core(CoreAction::ToggleFullscreen { target: None }),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
                 Keybind {
                     chord: KeyChord {
@@ -3259,6 +3283,8 @@ fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and
                     },
                     action: ShellAction::Core(CoreAction::Close { target: None }),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
             ],
         },
@@ -3277,6 +3303,8 @@ fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and
                     },
                     action: ShellAction::Core(CoreAction::Close { target: None }),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
                 Keybind {
                     chord: KeyChord {
@@ -3286,6 +3314,8 @@ fn keyboard_shortcuts_inhibit_forwards_bound_keys_and_respects_focus_destroy_and
                     },
                     action: ShellAction::Core(CoreAction::ToggleFullscreen { target: None }),
                     allow_when_locked: false,
+                    allow_when_inhibited: false,
+                    repeat: false,
                 },
             ],
         },
@@ -3577,6 +3607,8 @@ fn keyboard_shortcuts_inhibit_mid_chord_drains_suppressed_releases_and_exits_qua
                 },
                 action: ShellAction::Core(CoreAction::Close { target: None }),
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             }],
         },
     );
@@ -4420,6 +4452,8 @@ fn shortcuts_inhibit_resets_modal_state_gates_pointer_gestures_and_honors_escape
                 },
                 action: ShellAction::Core(CoreAction::Close { target: None }),
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             }],
         },
     );
@@ -5210,4 +5244,458 @@ fn warp_cursor_on_keyboard_ipc_focus_and_suppressions() {
     );
     lock.unlock_and_destroy();
     client.roundtrip(&mut comp);
+}
+
+#[test]
+fn keybind_allow_when_inhibited_bypasses_shortcuts_inhibitor() {
+    let cfg = leaf_config::parse_and_validate(
+        "<test>",
+        r#"
+        binds {
+            Mod4+h { workspace "2" }
+            Mod4+r allow-when-inhibited=#true { workspace "3" }
+        }
+        "#,
+    )
+    .expect("inhibit test config should parse");
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surf, _xs, _tl, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let manager = client
+        .data
+        .shortcuts_inhibit_manager
+        .as_ref()
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1");
+    let seat = client.data.seat.as_ref().expect("wl_seat");
+    let _inhibitor = manager.inhibit_shortcuts(&surf, seat, &client.qh, ());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.shortcuts_inhibit_active_events, 1);
+
+    let active_ws_name = |comp: &HeadlessCompositor| -> String {
+        let ws_id = comp
+            .state()
+            .core
+            .monitors
+            .get(mid)
+            .unwrap()
+            .active_workspace;
+        comp.state()
+            .core
+            .workspaces
+            .get(ws_id)
+            .unwrap()
+            .name
+            .clone()
+    };
+    assert_eq!(active_ws_name(&comp), "1");
+
+    // 1. Regular bind (`Mod4+h`, allow-when-inhibited=#false) must forward to the client.
+    client.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(12),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(14),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(16),
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        active_ws_name(&comp),
+        "1",
+        "regular keybind must remain inhibited while shortcuts inhibitor is active"
+    );
+    let h_evdev = KEY_H - 8;
+    assert!(
+        client
+            .data
+            .received_keys
+            .iter()
+            .any(|&(k, s)| k == h_evdev && s == wl_keyboard::KeyState::Pressed),
+        "regular keybind key must forward to inhibiting client, got {:?}",
+        client.data.received_keys
+    );
+
+    // 2. Opt-in bind (`Mod4+r`, allow-when-inhibited=#true) must execute and not leak to client.
+    client.data.received_keys.clear();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(20),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Pressed,
+        ts(22),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Released,
+        ts(24),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(26),
+    );
+    client.roundtrip(&mut comp);
+
+    assert_eq!(
+        active_ws_name(&comp),
+        "3",
+        "allow-when-inhibited=#true keybind must execute even while shortcuts are inhibited"
+    );
+    let r_evdev = KEY_R - 8;
+    assert!(
+        !client.data.received_keys.iter().any(|&(k, _)| k == r_evdev),
+        "intercepted allow-when-inhibited key must not leak to inhibiting client, got {:?}",
+        client.data.received_keys
+    );
+}
+
+#[test]
+fn keybind_repeat_fires_and_cancels_on_release_modifier_mode_lock_and_reload() {
+    let base_kdl = r#"
+        input {
+            keyboard {
+                repeat-delay 30
+                repeat-rate 50
+            }
+        }
+        window-rule {
+            match window-type="normal"
+            floating #true
+            floating-rect x=100 y=100 width=400 height=300
+        }
+        binds {
+            Mod4+h repeat=#true { resize "east" 20 }
+            Mod4+r { resize "east" 20 }
+        }
+        mode "other" {
+            Escape { enter-mode "default" }
+        }
+    "#;
+    let cfg = leaf_config::parse_and_validate("<test>", base_kdl)
+        .expect("repeat test config should parse");
+
+    let mut comp = HeadlessCompositor::new(cfg.clone());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surf, _xs, _tl, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let wid = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("floating window should be focused");
+    let floating_width = |comp: &HeadlessCompositor| -> i32 {
+        comp.state()
+            .core
+            .windows
+            .get(wid)
+            .expect("window")
+            .floating_rect
+            .width
+    };
+    assert_eq!(floating_width(&comp), 400);
+
+    // 1. `repeat=#true` fires immediately on press, repeats after delay, and stops on Keycode release.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(12),
+    );
+    assert_eq!(floating_width(&comp), 420);
+    assert!(comp.state().keybinds.has_active_repeat());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while floating_width(&comp) < 460 && std::time::Instant::now() < deadline {
+        comp.dispatch();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        floating_width(&comp) >= 460,
+        "repeat=#true bind should fire multiple times while held (width={})",
+        floating_width(&comp)
+    );
+
+    // Release hardware Keycode `KEY_H` while `Mod4` stays held -> repeat stops immediately.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(20),
+    );
+    assert!(!comp.state().keybinds.has_active_repeat());
+    let width_after_release = floating_width(&comp);
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(
+        floating_width(&comp),
+        width_after_release,
+        "repeat must stop immediately after matching Keycode release"
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(22),
+    );
+
+    // 2. Modifier-first release cancels repeat even while the main key stays held.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(32),
+    );
+    assert!(comp.state().keybinds.has_active_repeat());
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(34),
+    );
+    assert!(
+        !comp.state().keybinds.has_active_repeat(),
+        "releasing required modifier must cancel repeat even while main key is held"
+    );
+    let width_after_mod_release = floating_width(&comp);
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_after_mod_release);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(36),
+    );
+
+    // 3. Mode switch cancels repeat.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(40),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(42),
+    );
+    assert!(comp.state().keybinds.has_active_repeat());
+    comp.state_mut().set_keybind_mode("other".to_string());
+    assert!(
+        !comp.state().keybinds.has_active_repeat(),
+        "mode change must cancel active repeat"
+    );
+    let width_after_mode = floating_width(&comp);
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_after_mode);
+    comp.state_mut().reset_interaction_mode();
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(44),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(46),
+    );
+
+    // 4. Session lock cancels repeat.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(50),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(52),
+    );
+    assert!(comp.state().keybinds.has_active_repeat());
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+    assert!(
+        !comp.state().keybinds.has_active_repeat(),
+        "session lock must cancel active repeat"
+    );
+    let width_after_lock = floating_width(&comp);
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_after_lock);
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(54),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(56),
+    );
+
+    // 5. Config reload cancels repeat.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(60),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(62),
+    );
+    assert!(comp.state().keybinds.has_active_repeat());
+    leaf::config_reload::apply_config(comp.state_mut(), cfg.clone())
+        .expect("reload should succeed");
+    assert!(
+        !comp.state().keybinds.has_active_repeat(),
+        "config reload must cancel active repeat"
+    );
+    let width_after_reload = floating_width(&comp);
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_after_reload);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(64),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(66),
+    );
+
+    // 6. `repeat=#false` never auto-repeats.
+    let width_before_no_repeat = floating_width(&comp);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(70),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Pressed,
+        ts(72),
+    );
+    assert_eq!(floating_width(&comp), width_before_no_repeat + 20);
+    assert!(!comp.state().keybinds.has_active_repeat());
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_before_no_repeat + 20);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_R),
+        KeyState::Released,
+        ts(74),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(76),
+    );
+
+    // 7. `repeat_rate == 0` disables repeat even on `repeat=#true` binds.
+    let mut zero_rate_cfg = cfg;
+    zero_rate_cfg.input.keyboard.repeat_rate = 0;
+    leaf::config_reload::apply_config(comp.state_mut(), zero_rate_cfg)
+        .expect("zero-rate reload should succeed");
+    let width_before_zero_rate = floating_width(&comp);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(80),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(82),
+    );
+    assert_eq!(floating_width(&comp), width_before_zero_rate + 20);
+    assert!(!comp.state().keybinds.has_active_repeat());
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    comp.dispatch();
+    assert_eq!(floating_width(&comp), width_before_zero_rate + 20);
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(84),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(86),
+    );
 }

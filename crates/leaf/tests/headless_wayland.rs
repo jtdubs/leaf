@@ -2936,6 +2936,8 @@ fn session_lock_keybinds_pointer_grab_and_ipc_security() {
             name: "2".to_string(),
         }),
         allow_when_locked: false,
+        allow_when_inhibited: false,
+        repeat: false,
     });
     default_mode.binds.push(Keybind {
         chord: KeyChord {
@@ -2947,6 +2949,8 @@ fn session_lock_keybinds_pointer_grab_and_ipc_security() {
             name: "DP-1".to_string(),
         },
         allow_when_locked: true,
+        allow_when_inhibited: false,
+        repeat: false,
     });
 
     let mut comp = HeadlessCompositor::new(cfg);
@@ -9570,6 +9574,8 @@ fn ime_keyboard_grab_forwarding_and_compositor_keybind_vt_precedence() {
                 raw: "Mod4+Return".to_string(),
             },
             allow_when_locked: false,
+            allow_when_inhibited: false,
+            repeat: false,
             action: ShellAction::Core(CoreAction::FocusWorkspace {
                 name: "2".to_string(),
             }),

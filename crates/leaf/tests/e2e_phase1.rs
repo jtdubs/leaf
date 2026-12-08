@@ -124,6 +124,8 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
             name: "resize".to_string(),
         },
         allow_when_locked: false,
+        allow_when_inhibited: false,
+        repeat: false,
     });
 
     let config_path = unique_temp_path("config", "kdl");
@@ -1528,6 +1530,8 @@ fn e2e_config_reload_atomic_invalid_keysym_mirror_overrides_and_non_xkb_keyboard
                 chord: KeyChord::parse("Mod4+DefinitelyNotAnXkbKeysym123").unwrap(),
                 action: ShellAction::Exit,
                 allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
             }],
         },
     );
@@ -1598,4 +1602,178 @@ fn e2e_config_reload_atomic_invalid_keysym_mirror_overrides_and_non_xkb_keyboard
             .num_lock,
         "numlock change must be applied on reload"
     );
+}
+
+#[test]
+fn environment_block_propagates_and_unsets_while_preserving_compositor_vars() {
+    let out_path = unique_temp_path("env-propagate", "txt");
+    let _ = fs::remove_file(&out_path);
+
+    let cfg = leaf_config::parse_and_validate(
+        "<test>",
+        r#"
+        environment {
+            LEAF_TEST_CUSTOM "hello_leaf"
+            HOME #null
+            WAYLAND_DISPLAY "bogus-override"
+            LEAF_SOCKET #null
+            XDG_ACTIVATION_TOKEN "bogus-token"
+        }
+        "#,
+    )
+    .expect("environment config should parse");
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+    comp.state_mut().wayland_display = Some("wayland-test-99".to_string());
+    comp.state_mut().leaf_socket = Some("/tmp/leaf-test-99.sock".to_string());
+
+    let script = format!(
+        "printf 'CUSTOM=%s\\nHOME=%s\\nWAYLAND=%s\\nSOCKET=%s\\nTOKEN=%s\\n' \
+         \"${{LEAF_TEST_CUSTOM:-<unset>}}\" \
+         \"${{HOME:-<unset>}}\" \
+         \"${{WAYLAND_DISPLAY:-<unset>}}\" \
+         \"${{LEAF_SOCKET:-<unset>}}\" \
+         \"${{XDG_ACTIVATION_TOKEN:-<unset>}}\" > '{}'",
+        out_path.display()
+    );
+    let argv = vec!["sh".to_string(), "-c".to_string(), script];
+    leaf::input::spawn_command_in_dir(comp.state_mut(), &argv, None)
+        .expect("spawn_command_in_dir should succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !out_path.exists() && Instant::now() < deadline {
+        comp.dispatch();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let contents = fs::read_to_string(&out_path).expect("child should write env dump");
+    let _ = fs::remove_file(&out_path);
+
+    assert!(
+        contents.contains("CUSTOM=hello_leaf\n"),
+        "expected custom env var, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("HOME=<unset>\n"),
+        "expected HOME to be unset by #null, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("WAYLAND=wayland-test-99\n"),
+        "WAYLAND_DISPLAY must remain authoritative, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("SOCKET=/tmp/leaf-test-99.sock\n"),
+        "LEAF_SOCKET must remain authoritative, got:\n{contents}"
+    );
+    assert!(
+        !contents.contains("TOKEN=bogus-token\n") && !contents.contains("TOKEN=<unset>\n"),
+        "XDG_ACTIVATION_TOKEN must remain compositor-minted and authoritative, got:\n{contents}"
+    );
+}
+
+#[test]
+fn spawn_on_reload_runs_on_startup_and_valid_reload_only() {
+    let config_path = unique_temp_path("spawn-on-reload", "kdl");
+    let counter_path = unique_temp_path("spawn-on-reload-count", "txt");
+    let _ = fs::remove_file(&counter_path);
+
+    let make_valid_kdl = |tag: &str| {
+        format!(
+            r#"
+            spawn-on-reload "sh" "-c" "echo {tag} >> '{}'"
+            "#,
+            counter_path.display()
+        )
+    };
+
+    fs::write(&config_path, make_valid_kdl("initial")).expect("write initial config");
+    let cfg = leaf_config::load_from_path(&config_path).expect("load initial config");
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+    comp.state_mut().config_source = Some(ConfigSource::Explicit(config_path.clone()));
+
+    let wait_for_lines = |comp: &mut HeadlessCompositor, expected: usize| -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            comp.dispatch();
+            if let Ok(text) = fs::read_to_string(&counter_path) {
+                let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                if lines.len() >= expected {
+                    return lines;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::read_to_string(&counter_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // 1. Startup runs `spawn-on-reload`.
+    config_reload::run_startup_commands(comp.state_mut());
+    assert_eq!(wait_for_lines(&mut comp, 1), vec!["initial"]);
+
+    // 2. Valid reload runs updated `spawn-on-reload`.
+    fs::write(&config_path, make_valid_kdl("reloaded")).expect("write reloaded config");
+    config_reload::reload_config(comp.state_mut()).expect("valid reload should succeed");
+    assert_eq!(wait_for_lines(&mut comp, 2), vec!["initial", "reloaded"]);
+
+    // 3. Invalid reload fails atomically and must NOT run `spawn-on-reload`.
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+            general {{ inner-gap -5 }}
+            spawn-on-reload "sh" "-c" "echo should-not-run >> '{}'"
+            "#,
+            counter_path.display()
+        ),
+    )
+    .expect("write invalid config");
+    config_reload::reload_config(comp.state_mut()).expect_err("invalid reload must fail");
+    thread::sleep(Duration::from_millis(100));
+    comp.dispatch();
+    let final_lines: Vec<String> = fs::read_to_string(&counter_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        final_lines,
+        vec!["initial", "reloaded"],
+        "invalid reload must never execute spawn-on-reload"
+    );
+
+    let _ = fs::remove_file(&config_path);
+    let _ = fs::remove_file(&counter_path);
+}
+
+#[test]
+fn xwayland_disabled_skips_startup_and_does_not_fabricate_display() {
+    let cfg = leaf_config::parse_and_validate(
+        "<test>",
+        r#"
+        xwayland {
+            enabled #false
+        }
+        "#,
+    )
+    .expect("xwayland disabled config should parse");
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let err = comp
+        .state_mut()
+        .start_xwayland()
+        .expect_err("start_xwayland must refuse when xwayland.enabled is false");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        comp.state().xwayland_status,
+        leaf::handlers::xwayland::XWaylandStatus::Stopped
+    );
+    assert_eq!(comp.state().xwayland_display, None);
+    assert!(!comp.state().xwayland_enabled);
 }

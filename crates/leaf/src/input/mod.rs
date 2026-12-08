@@ -322,21 +322,36 @@ pub fn spawn_command_in_dir(
             warn!("ignoring non-existent working directory '{dir}' when spawning '{program}'");
         }
     }
-    if let Some(ref wayland_display) = state.wayland_display {
-        cmd.env("WAYLAND_DISPLAY", wayland_display);
+    if state.wayland_display.is_some() {
         cmd.env("XDG_CURRENT_DESKTOP", "leaf");
     }
     if let Some(xwayland_display) = state.xwayland_display {
         cmd.env("DISPLAY", format!(":{xwayland_display}"));
-    }
-    if let Some(ref leaf_socket) = state.leaf_socket {
-        cmd.env("LEAF_SOCKET", leaf_socket);
     }
     let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
     if let Some(theme) = cursor_theme {
         cmd.env("XCURSOR_THEME", theme);
     }
     cmd.env("XCURSOR_SIZE", cursor_size.to_string());
+
+    for (key, value) in &state.config.environment {
+        match value {
+            Some(val) => {
+                cmd.env(key, val);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+
+    // Keep compositor-managed vars authoritative over user `environment { ... }` entries.
+    if let Some(ref wayland_display) = state.wayland_display {
+        cmd.env("WAYLAND_DISPLAY", wayland_display);
+    }
+    if let Some(ref leaf_socket) = state.leaf_socket {
+        cmd.env("LEAF_SOCKET", leaf_socket);
+    }
 
     let startup_token = desktop_protocols::mint_startup_activation_token(state);
     if let Some(ref token) = startup_token {

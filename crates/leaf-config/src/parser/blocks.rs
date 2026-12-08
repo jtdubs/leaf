@@ -1,6 +1,8 @@
 //! Top-level KDL configuration block parsers (`general`, `theme`, `cursor`, `input`,
 //! `output`, `workspace`, `switches`, `window-rule`, and `mode`).
 
+use std::collections::BTreeMap;
+
 use kdl::KdlNode;
 use leaf_core::{
     AutomaticScheme, InhibitIdleRule, Point, Rect, RuleAction, RuleMatcher, WindowBorder,
@@ -1469,6 +1471,58 @@ pub(super) fn parse_mode(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ParsedMod
     })
 }
 
+pub(super) fn parse_environment(
+    node: &KdlNode,
+    env_map: &mut BTreeMap<String, Option<String>>,
+    ctx: &mut ParseCtx,
+) {
+    expect_no_args(node, ctx);
+    let Some(children) = expect_children(node, "environment", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        let key = child.name().value();
+        if child.children().is_some() {
+            ctx.error(
+                format!("environment variable '{key}' does not accept a child block"),
+                "unexpected child block",
+                child.span(),
+            );
+            continue;
+        }
+        let pos = positional_entries(child, ctx);
+        if pos.len() != 1 {
+            ctx.error_with_help(
+                format!("environment variable '{key}' expects a single string or #null value"),
+                "expected 1 argument",
+                child.span(),
+                "example: `QT_QPA_PLATFORM \"wayland\"` or `DISPLAY #null`",
+            );
+            continue;
+        }
+        let entry = pos[0];
+        let val = entry.value();
+        if let Some(s) = val.as_string() {
+            env_map.insert(key.to_string(), Some(s.to_string()));
+            ctx.spans
+                .environment
+                .insert(key.to_string(), ctx.loc(child.span()));
+        } else if val.is_null() {
+            env_map.insert(key.to_string(), None);
+            ctx.spans
+                .environment
+                .insert(key.to_string(), ctx.loc(child.span()));
+        } else {
+            ctx.error_with_help(
+                format!("environment variable '{key}' value must be a string or #null"),
+                "expected string or #null",
+                entry.span(),
+                "quote string values (e.g. \"1\") or use #null to unset the variable",
+            );
+        }
+    }
+}
+
 pub(super) fn parse_xwayland(node: &KdlNode, xwayland: &mut XWaylandConfig, ctx: &mut ParseCtx) {
     expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "xwayland", ctx) else {
@@ -1476,6 +1530,19 @@ pub(super) fn parse_xwayland(node: &KdlNode, xwayland: &mut XWaylandConfig, ctx:
     };
     for child in children.nodes() {
         match child.name().value() {
+            "enabled" => {
+                if child.children().is_some() {
+                    ctx.error(
+                        "`enabled` in `xwayland` does not accept a child block",
+                        "unexpected child block",
+                        child.span(),
+                    );
+                    continue;
+                }
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    xwayland.enabled = v;
+                }
+            }
             "scale" => {
                 if child.children().is_some() {
                     ctx.error(

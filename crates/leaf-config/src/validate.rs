@@ -187,7 +187,9 @@ pub struct SpanTable {
     pub outputs: Vec<OutputSpans>,
     pub workspaces: Vec<LocatedSpan>,
     pub xwayland_scale: Option<LocatedSpan>,
+    pub environment: HashMap<String, LocatedSpan>,
     pub spawn_at_startup: Vec<LocatedSpan>,
+    pub spawn_on_reload: Vec<LocatedSpan>,
     pub window_rules: Vec<WindowRuleSpans>,
     pub mode_bind_spans: HashMap<String, Vec<LocatedSpan>>,
     pub mode_references: Vec<(String, LocatedSpan)>,
@@ -615,6 +617,31 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
+    // Session environment variables: non-empty keys without `=` or NUL, values without NUL.
+    for (key, value) in &config.environment {
+        let span = spans.environment.get(key).copied().unwrap_or(fallback_span);
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            issues.push(ValidationIssue::new(
+                format!(
+                    "invalid environment variable name '{key}': must be non-empty and cannot contain '=' or NUL"
+                ),
+                "invalid environment variable name",
+                span,
+                None,
+            ));
+        }
+        if let Some(val) = value
+            && val.contains('\0')
+        {
+            issues.push(ValidationIssue::new(
+                format!("environment variable '{key}' value cannot contain NUL bytes"),
+                "invalid environment variable value",
+                span,
+                None,
+            ));
+        }
+    }
+
     // Startup commands: non-empty argv.
     for (idx, argv) in config.spawn_at_startup.iter().enumerate() {
         if argv.is_empty() || argv[0].trim().is_empty() {
@@ -625,6 +652,23 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 .unwrap_or(fallback_span);
             issues.push(ValidationIssue::new(
                 "spawn-at-startup requires a non-empty command",
+                "missing executable name",
+                span,
+                None,
+            ));
+        }
+    }
+
+    // Reload commands: non-empty argv.
+    for (idx, argv) in config.spawn_on_reload.iter().enumerate() {
+        if argv.is_empty() || argv[0].trim().is_empty() {
+            let span = spans
+                .spawn_on_reload
+                .get(idx)
+                .copied()
+                .unwrap_or(fallback_span);
+            issues.push(ValidationIssue::new(
+                "spawn-on-reload requires a non-empty command",
                 "missing executable name",
                 span,
                 None,

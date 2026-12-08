@@ -61,7 +61,7 @@ Operational batch plan for **Phase 9** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p9-cursor-focus`
 
-- [ ] **Batch 3: Session `environment`, `spawn-on-reload`, Optional `xwayland` & Keybinding `repeat` / `allow-when-inhibited`**
+- [x] **Batch 3: Session `environment`, `spawn-on-reload`, Optional `xwayland` & Keybinding `repeat` / `allow-when-inhibited`**
   - **Scope & Primary Files:**
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/mod.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/parser/actions.rs`, `crates/leaf-config/src/validate.rs`:
       - Add `environment: BTreeMap<String, Option<String>>` to `Config`, parsed from `environment { ... }` blocks (`KEY "value"` to set, `KEY #null` to unset; merged last-wins across `include`d files; validate non-empty env var names without `=` or `\0`).

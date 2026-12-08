@@ -18,8 +18,8 @@ use crate::validate::{
 
 use self::actions::parse_binds_block;
 use self::blocks::{
-    parse_cursor, parse_general, parse_gestures, parse_input, parse_mode, parse_output,
-    parse_switches, parse_theme, parse_window_rule, parse_workspace, parse_xwayland,
+    parse_cursor, parse_environment, parse_general, parse_gestures, parse_input, parse_mode,
+    parse_output, parse_switches, parse_theme, parse_window_rule, parse_workspace, parse_xwayland,
 };
 
 /// Maximum allowed nesting depth for `include` directives (root file is depth 0).
@@ -184,10 +184,16 @@ fn parse_document_into(
                 }
             }
             "xwayland" => parse_xwayland(node, &mut config.xwayland, ctx),
+            "environment" => parse_environment(node, &mut config.environment, ctx),
             "spawn-at-startup" => {
                 let argv = parse_string_args(node, "spawn-at-startup", ctx);
                 config.spawn_at_startup.push(argv);
                 ctx.spans.spawn_at_startup.push(ctx.loc(node.span()));
+            }
+            "spawn-on-reload" => {
+                let argv = parse_string_args(node, "spawn-on-reload", ctx);
+                config.spawn_on_reload.push(argv);
+                ctx.spans.spawn_on_reload.push(ctx.loc(node.span()));
             }
             "switches" => parse_switches(node, &mut config.switches, ctx),
             "window-rule" => {

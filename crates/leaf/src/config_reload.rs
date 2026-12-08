@@ -1,7 +1,7 @@
 //! Atomic configuration reload, live-state reconciliation, and initial `spawn-at-startup`
 //! execution.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,6 +157,7 @@ pub fn reload_config(state: &mut LeafState) -> Result<(), String> {
 
     info!("reloading validated configuration from {}", path.display());
     apply_config(state, new_config)?;
+    run_reload_commands(state);
     Ok(())
 }
 
@@ -192,6 +193,8 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
         || state.config.cursor.size != new_config.cursor.size;
     let old_hide_when_typing = state.config.cursor.hide_when_typing;
     let old_inactive_ms = state.config.cursor.hide_after_inactive_ms;
+    let old_environment = state.config.environment.clone();
+    let old_xwayland_enabled = state.config.xwayland.enabled;
 
     if (xkb_changed || repeat_changed || numlock_changed)
         && let Some(keyboard) = state.seat.get_keyboard()
@@ -246,9 +249,17 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
         });
     }
 
-    // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `xwayland`, `switches`, `modes`).
+    // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `xwayland`, `environment`, `switches`, `modes`).
+    state.cancel_keybind_repeat();
     state.config = new_config;
     state.keybinds.set_keymap(compiled_keymap);
+    if old_xwayland_enabled != state.config.xwayland.enabled {
+        state.xwayland_enabled = state.xwayland_enabled && state.config.xwayland.enabled;
+        info!(
+            "xwayland.enabled changed on reload ({} -> {}); full XWayland startup/teardown takes effect on next session restart",
+            old_xwayland_enabled, state.config.xwayland.enabled
+        );
+    }
     xwayland::sync_xwayland_scale_and_dpi(state, false);
 
     // 4. Reconcile output mirror overrides and mark backend output, input, and cursor
@@ -261,6 +272,9 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     if cursor_theme_changed {
         state.cursor_config_dirty = true;
         export_cursor_activation_environment(state);
+    }
+    if old_environment != state.config.environment {
+        export_reloaded_environment(state, &old_environment);
     }
     state.reconcile_cursor_auto_hide(old_hide_when_typing, old_inactive_ms);
 
@@ -278,39 +292,56 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     Ok(())
 }
 
-/// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`, and
-/// (when XWayland is active) `DISPLAY=:<n>` to the D-Bus and systemd user activation environments
-/// on non-headless startup (best-effort, non-blocking) so companion services like
-/// `hyprpolkitagent` and `xdg-desktop-portal-*` connect cleanly.
+/// Returns `true` for compositor-managed environment variables that must remain authoritative
+/// even if a user specifies them in `environment { ... }`.
+#[must_use]
+fn is_compositor_managed_env(key: &str) -> bool {
+    matches!(
+        key,
+        "WAYLAND_DISPLAY" | "LEAF_SOCKET" | "XDG_ACTIVATION_TOKEN"
+    )
+}
+
+/// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`,
+/// (when XWayland is active) `DISPLAY=:<n>`, and user-configured `environment { ... }` variables
+/// to the D-Bus and systemd user activation environments on non-headless startup (best-effort,
+/// non-blocking) so companion services like `hyprpolkitagent` and `xdg-desktop-portal-*` connect
+/// cleanly.
 ///
-/// When XWayland is not active, also clears any stale `DISPLAY` left in `systemd --user`
-/// from a prior session (when `DISPLAY` is not set in `leaf`'s own environment) and refreshes
-/// `xdg-desktop-portal.service` so clients like `waybar` never block on stale portal timeouts.
+/// Also unsets any `environment { KEY #null }` variables (and stale `DISPLAY` when XWayland is
+/// inactive and `DISPLAY` is unset in `leaf`'s own environment) via
+/// `systemctl --user unset-environment` and refreshes `xdg-desktop-portal.service`.
 pub fn export_session_environment(state: &LeafState) {
     let Some(ref wayland_display) = state.wayland_display else {
         return;
     };
 
     let x11_display = state.xwayland_display.map(|n| format!(":{n}"));
-    let clear_stale_display = x11_display.is_none() && env::var_os("DISPLAY").is_none();
+    let clear_stale_display = x11_display.is_none()
+        && env::var_os("DISPLAY").is_none()
+        && !matches!(state.config.environment.get("DISPLAY"), Some(Some(_)));
     let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
 
     let mut cmd = Command::new("dbus-update-activation-environment");
-    let mut vars = vec![
-        "WAYLAND_DISPLAY",
-        "XDG_CURRENT_DESKTOP",
-        "XDG_SESSION_TYPE",
-        "XCURSOR_SIZE",
+    let mut vars: Vec<String> = vec![
+        "WAYLAND_DISPLAY".to_string(),
+        "XDG_CURRENT_DESKTOP".to_string(),
+        "XDG_SESSION_TYPE".to_string(),
+        "XCURSOR_SIZE".to_string(),
     ];
     if cursor_theme.is_some() {
-        vars.push("XCURSOR_THEME");
+        vars.push("XCURSOR_THEME".to_string());
     }
     if x11_display.is_some() {
-        vars.push("DISPLAY");
+        vars.push("DISPLAY".to_string());
     }
-    cmd.arg("--systemd").args(&vars);
-    cmd.env("WAYLAND_DISPLAY", wayland_display)
-        .env("XDG_CURRENT_DESKTOP", "leaf")
+
+    let mut unset_vars: Vec<String> = Vec::new();
+    if clear_stale_display {
+        unset_vars.push("DISPLAY".to_string());
+    }
+
+    cmd.env("XDG_CURRENT_DESKTOP", "leaf")
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XCURSOR_SIZE", cursor_size.to_string())
         .stdin(Stdio::null())
@@ -322,6 +353,30 @@ pub fn export_session_environment(state: &LeafState) {
     if let Some(ref display) = x11_display {
         cmd.env("DISPLAY", display);
     }
+
+    for (key, value) in &state.config.environment {
+        if is_compositor_managed_env(key) {
+            continue;
+        }
+        match value {
+            Some(val) => {
+                if !vars.iter().any(|v| v == key) {
+                    vars.push(key.clone());
+                }
+                cmd.env(key, val);
+            }
+            None => {
+                vars.retain(|v| v != key);
+                if !unset_vars.iter().any(|v| v == key) {
+                    unset_vars.push(key.clone());
+                }
+            }
+        }
+    }
+
+    // Keep compositor-managed `WAYLAND_DISPLAY` authoritative.
+    cmd.env("WAYLAND_DISPLAY", wayland_display);
+    cmd.arg("--systemd").args(&vars);
     crate::state::reset_child_signals(&mut cmd);
 
     match cmd.spawn() {
@@ -338,10 +393,11 @@ pub fn export_session_environment(state: &LeafState) {
                 .name("leaf-env-sync".into())
                 .spawn(move || {
                     let _ = child.wait();
-                    if clear_stale_display {
+                    if !unset_vars.is_empty() {
                         let mut unset_cmd = Command::new("systemctl");
                         unset_cmd
-                            .args(["--user", "unset-environment", "DISPLAY"])
+                            .args(["--user", "unset-environment"])
+                            .args(&unset_vars)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null());
@@ -388,6 +444,75 @@ pub fn export_session_environment(state: &LeafState) {
             warn!(
                 "best-effort dbus-update-activation-environment failed (continuing startup): {err}"
             );
+        }
+    }
+}
+
+/// Best-effort export of updated `environment { ... }` variables (and `systemctl --user
+/// unset-environment` for keys set to `#null` or removed from the previous config) after reload.
+fn export_reloaded_environment(state: &mut LeafState, old_env: &BTreeMap<String, Option<String>>) {
+    if state.wayland_display.is_none() {
+        return;
+    }
+
+    let mut set_vars: Vec<(String, String)> = Vec::new();
+    let mut unset_vars: Vec<String> = Vec::new();
+
+    for (key, value) in &state.config.environment {
+        if is_compositor_managed_env(key) {
+            continue;
+        }
+        match value {
+            Some(val) => {
+                if old_env.get(key) != Some(&Some(val.clone())) {
+                    set_vars.push((key.clone(), val.clone()));
+                }
+            }
+            None => {
+                if old_env.get(key) != Some(&None) {
+                    unset_vars.push(key.clone());
+                }
+            }
+        }
+    }
+
+    for key in old_env.keys() {
+        if is_compositor_managed_env(key) {
+            continue;
+        }
+        if !state.config.environment.contains_key(key) {
+            unset_vars.push(key.clone());
+        }
+    }
+
+    if !set_vars.is_empty() {
+        let mut cmd = Command::new("dbus-update-activation-environment");
+        cmd.arg("--systemd");
+        for (key, val) in &set_vars {
+            cmd.arg(key);
+            cmd.env(key, val);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::state::reset_child_signals(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => state.track_spawned_child(child),
+            Err(err) => warn!("best-effort reloaded environment export failed: {err}"),
+        }
+    }
+
+    if !unset_vars.is_empty() {
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["--user", "unset-environment"])
+            .args(&unset_vars)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::state::reset_child_signals(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => state.track_spawned_child(child),
+            Err(err) => warn!("best-effort reloaded environment unset failed: {err}"),
         }
     }
 }
@@ -471,13 +596,26 @@ fn export_cursor_activation_environment(state: &mut LeafState) {
     }
 }
 
-/// Execute `spawn-at-startup` commands once at compositor startup after both the Wayland
-/// listening socket (`WAYLAND_DISPLAY`) and IPC socket (`LEAF_SOCKET`) are bound.
+/// Execute `spawn-at-startup` commands followed by `spawn-on-reload` commands once at compositor
+/// startup after both the Wayland listening socket (`WAYLAND_DISPLAY`) and IPC socket
+/// (`LEAF_SOCKET`) are bound.
 pub fn run_startup_commands(state: &mut LeafState) {
     let commands = state.config.spawn_at_startup.clone();
     for argv in &commands {
         if let Err(err) = input::spawn_command(state, argv) {
             warn!("spawn-at-startup command failed: {err}");
+        }
+    }
+    run_reload_commands(state);
+}
+
+/// Execute `spawn-on-reload` commands (invoked at startup after `spawn-at-startup` and after
+/// every successful `reload_config()`).
+pub fn run_reload_commands(state: &mut LeafState) {
+    let commands = state.config.spawn_on_reload.clone();
+    for argv in &commands {
+        if let Err(err) = input::spawn_command(state, argv) {
+            warn!("spawn-on-reload command failed: {err}");
         }
     }
 }

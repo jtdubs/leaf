@@ -102,6 +102,9 @@ pub fn sync_shortcuts_inhibitor(state: &mut LeafState) {
             new_inh.activate();
         }
         state.active_shortcuts_inhibitor = Some(new_inh);
+        if !state.keybinds.active_repeat_allows_inhibited() {
+            state.cancel_keybind_repeat();
+        }
         if state.keybinds.is_modal_active() {
             state.reset_interaction_mode();
         }

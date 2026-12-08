@@ -186,6 +186,8 @@ pub struct Keybind {
     pub chord: KeyChord,
     pub action: ShellAction,
     pub allow_when_locked: bool,
+    pub allow_when_inhibited: bool,
+    pub repeat: bool,
 }
 
 /// Named keybinding mode (supporting chords in `"default"`, persistent modes, and one-shot leaders).
@@ -958,9 +960,19 @@ pub enum XWaylandScale {
 }
 
 /// XWayland server configuration (`xwayland { ... }`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct XWaylandConfig {
+    pub enabled: bool,
     pub scale: XWaylandScale,
+}
+
+impl Default for XWaylandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scale: XWaylandScale::default(),
+        }
+    }
 }
 
 /// Top-level validated `leaf` configuration.
@@ -974,7 +986,9 @@ pub struct Config {
     pub outputs: Vec<OutputConfig>,
     pub workspaces: Vec<WorkspaceConfig>,
     pub xwayland: XWaylandConfig,
+    pub environment: BTreeMap<String, Option<String>>,
     pub spawn_at_startup: Vec<Vec<String>>,
+    pub spawn_on_reload: Vec<Vec<String>>,
     pub switches: SwitchConfig,
     pub window_rules: Vec<WindowRule>,
     pub modes: BTreeMap<String, ModeConfig>,
@@ -1000,7 +1014,9 @@ impl Default for Config {
             outputs: Vec::new(),
             workspaces: Vec::new(),
             xwayland: XWaylandConfig::default(),
+            environment: BTreeMap::new(),
             spawn_at_startup: Vec::new(),
+            spawn_on_reload: Vec::new(),
             switches: SwitchConfig::default(),
             window_rules: Vec::new(),
             modes,

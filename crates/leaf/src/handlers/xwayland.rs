@@ -551,7 +551,7 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
                     Err(err) => {
                         error!("failed to attach X11Wm to XWayland :{display_number}: {err}");
                         cleanup_xwayland_state(data);
-                        if data.xwayland_enabled && data.running {
+                        if data.xwayland_enabled && data.config.xwayland.enabled && data.running {
                             schedule_xwayland_respawn(data);
                         }
                     }
@@ -560,7 +560,7 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
             XWaylandEvent::Error => {
                 warn!("XWayland exited with error on startup");
                 cleanup_xwayland_state(data);
-                if data.xwayland_enabled && data.running {
+                if data.xwayland_enabled && data.config.xwayland.enabled && data.running {
                     schedule_xwayland_respawn(data);
                 }
             }
@@ -594,7 +594,7 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
 
 /// Schedule a delayed XWayland respawn after an unexpected crash/disconnect.
 fn schedule_xwayland_respawn(state: &mut LeafState) {
-    if state.xwayland_status != XWaylandStatus::Stopped {
+    if !state.config.xwayland.enabled || state.xwayland_status != XWaylandStatus::Stopped {
         return;
     }
 
@@ -621,6 +621,7 @@ fn schedule_xwayland_respawn(state: &mut LeafState) {
             }
             data.xwayland_status = XWaylandStatus::Stopped;
             if data.xwayland_enabled
+                && data.config.xwayland.enabled
                 && data.running
                 && data.xwm.is_none()
                 && let Err(err) = start_xwayland(data)
@@ -1228,7 +1229,7 @@ impl XwmHandler for LeafState {
     fn disconnected(&mut self, _xwm: XwmId) {
         warn!("X11Wm disconnected from XWayland");
         cleanup_xwayland_state(self);
-        if self.xwayland_enabled && self.running {
+        if self.xwayland_enabled && self.config.xwayland.enabled && self.running {
             schedule_xwayland_respawn(self);
         }
     }

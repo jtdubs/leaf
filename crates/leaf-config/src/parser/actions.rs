@@ -41,11 +41,23 @@ pub(super) fn parse_binds_block(
         };
 
         let mut allow_when_locked = false;
+        let mut allow_when_inhibited = false;
+        let mut repeat = false;
         for entry in bind_node.entries() {
             match entry.name().map(|n| n.value()) {
                 Some("allow-when-locked") => {
                     if let Some(b) = entry_as_bool(entry, ctx) {
                         allow_when_locked = b;
+                    }
+                }
+                Some("allow-when-inhibited") => {
+                    if let Some(b) = entry_as_bool(entry, ctx) {
+                        allow_when_inhibited = b;
+                    }
+                }
+                Some("repeat") => {
+                    if let Some(b) = entry_as_bool(entry, ctx) {
+                        repeat = b;
                     }
                 }
                 Some(other) => ctx.error(
@@ -66,6 +78,8 @@ pub(super) fn parse_binds_block(
                 chord,
                 action,
                 allow_when_locked,
+                allow_when_inhibited,
+                repeat,
             });
             spans.push(ctx.loc(bind_node.span()));
         }

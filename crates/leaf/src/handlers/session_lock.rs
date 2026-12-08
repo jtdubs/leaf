@@ -66,6 +66,7 @@ impl SessionLockHandler for LeafState {
         self.focus_arbiter.exclusive_layer_surface = None;
         self.focus_arbiter.on_demand_layer_surface = None;
         self.focus_arbiter.session_lock_surface = None;
+        self.cancel_keybind_repeat();
         self.keybinds.clear_suppressed();
         self.reset_interaction_mode();
         self.clear_pointer_focus();

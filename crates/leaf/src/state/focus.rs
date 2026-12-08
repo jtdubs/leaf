@@ -220,6 +220,9 @@ impl LeafState {
         };
 
         if keyboard.current_focus() != target {
+            if !self.keybinds.is_in_repeat_dispatch() {
+                self.cancel_keybind_repeat();
+            }
             debug!(
                 "keyboard focus changed to {:?}",
                 target

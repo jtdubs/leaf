@@ -59,8 +59,14 @@ pub(crate) fn bind_wayland_and_ipc(
 /// (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`), and launch `spawn-at-startup`
 /// commands once Wayland, IPC, and outputs are initialized.
 pub(crate) fn start_session_services(state: &mut LeafState) {
-    if let Err(err) = state.start_xwayland() {
-        warn!("failed to start XWayland (continuing without X11 support): {err}");
+    if state.config.xwayland.enabled {
+        if let Err(err) = state.start_xwayland() {
+            warn!("failed to start XWayland (continuing without X11 support): {err}");
+        }
+    } else {
+        info!(
+            "XWayland disabled by configuration (xwayland.enabled = false); running pure-Wayland session"
+        );
     }
     config_reload::export_session_environment(state);
     config_reload::run_startup_commands(state);
