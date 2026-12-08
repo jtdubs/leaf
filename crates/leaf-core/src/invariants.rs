@@ -181,10 +181,18 @@ impl State {
             }
 
             // Floating windows in workspace.
+            let mut seen_ws_always_above = false;
             for &wid in &ws.floating {
-                if !self.windows.contains_key(wid) {
+                let Some(win) = self.windows.get(wid) else {
                     return Err(format!(
                         "Invariant 2 violated: floating list on {ws_id:?} references unknown window {wid:?}"
+                    ));
+                };
+                if win.always_above {
+                    seen_ws_always_above = true;
+                } else if seen_ws_always_above {
+                    return Err(format!(
+                        "Invariant 2 violated: ws.floating on {ws_id:?} places non-always_above window {wid:?} after an always_above window"
                     ));
                 }
                 if window_locations
@@ -490,11 +498,24 @@ impl State {
                     ));
                 }
             }
+            let mut seen_always_above = false;
             for fl in &layout.floating {
                 if fl.content_rect.width < 1 || fl.content_rect.height < 1 {
                     return Err(format!(
                         "Invariant 4 violated: floating window {:?} has non-positive content_rect {:?}",
                         fl.window_id, fl.content_rect
+                    ));
+                }
+                let is_above = self
+                    .windows
+                    .get(fl.window_id)
+                    .is_some_and(|w| w.always_above);
+                if is_above {
+                    seen_always_above = true;
+                } else if seen_always_above {
+                    return Err(format!(
+                        "Invariant 4 violated: non-always_above floating window {:?} ordered after always_above window",
+                        fl.window_id
                     ));
                 }
             }

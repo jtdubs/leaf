@@ -58,7 +58,7 @@ Operational batch plan for **Phase 10** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p10-image-capture`
 
-- [ ] **Batch 3: XWayland EWMH/ICCCM Parity (`_NET_STARTUP_ID`, `DEMANDS_ATTENTION`, `ABOVE`, `Reorder`)**
+- [x] **Batch 3: XWayland EWMH/ICCCM Parity (`_NET_STARTUP_ID`, `DEMANDS_ATTENTION`, `ABOVE`, `Reorder`)**
   - **Scope & Primary Files:**
     - `crates/leaf-core/src/window.rs`, `crates/leaf-core/src/layers.rs`, `crates/leaf-core/src/event.rs`, `crates/leaf-core/src/state.rs`, `crates/leaf-core/src/layout.rs`:
       - Keep `leaf-core` 100% pure (zero Smithay/X11 types):

@@ -180,6 +180,16 @@ pub enum CoreAction {
     },
 }
 
+/// Protocol-agnostic stacking reorder directive for a floating window within its workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FloatingReorder {
+    Top,
+    Bottom,
+    Above(WindowId),
+    Below(WindowId),
+}
+
 /// Shell-to-core lifecycle and environment events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -212,6 +222,14 @@ pub enum CoreEvent {
     WindowUrgencyChanged {
         window_id: WindowId,
         urgent: bool,
+    },
+    WindowAboveChanged {
+        window_id: WindowId,
+        above: bool,
+    },
+    FloatingReorder {
+        window_id: WindowId,
+        reorder: FloatingReorder,
     },
     WindowSizeHintsChanged {
         window_id: WindowId,

@@ -363,6 +363,15 @@ impl LeafState {
                     );
                 }
                 if cfg.activated
+                    && x11.demands_attention()
+                    && let Err(err) = x11.set_demands_attention(false)
+                {
+                    warn!(
+                        "failed to clear X11 demands_attention state for {}: {err}",
+                        x11.window_id()
+                    );
+                }
+                if cfg.activated
                     && x11.is_mapped()
                     && let Some(xwm) = self.xwm.as_mut()
                 {

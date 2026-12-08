@@ -2218,3 +2218,339 @@ fn explicit_action_outcome_changed_tracks_zero_effect_mutations_and_noops() {
     assert!(clamped_resize.effects.is_empty());
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn window_always_above_partitions_floating_layout_and_preserves_fullscreen_transients() {
+    let mut state = State::default();
+    let area = Rect::new(0, 0, 1920, 1080);
+    let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+
+    let spawn_floating = |state: &mut State, transient_for: Option<leaf_core::WindowId>| {
+        let (wid, _) = state.on_window_pending(WindowMeta {
+            window_type: WindowType::Dialog,
+            transient_for,
+            ..Default::default()
+        });
+        state.apply_event(CoreEvent::WindowActivated { window_id: wid });
+        wid
+    };
+
+    let f1 = spawn_floating(&mut state, None);
+    let f2 = spawn_floating(&mut state, None);
+    let f3 = spawn_floating(&mut state, None);
+
+    let order = |s: &State| -> Vec<leaf_core::WindowId> {
+        compute_layout(s, mid)
+            .unwrap()
+            .floating
+            .into_iter()
+            .map(|fl| fl.window_id)
+            .collect()
+    };
+    assert_eq!(order(&state), vec![f1, f2, f3]);
+
+    // Marking `f1` always_above moves it above regular floating windows `f2` and `f3`.
+    let prev_gen = state.layout_generation();
+    let effects = state.apply_event(CoreEvent::WindowAboveChanged {
+        window_id: f1,
+        above: true,
+    });
+    assert!(state.windows[f1].always_above);
+    assert!(state.layout_generation() > prev_gen);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == mid))
+    );
+    assert_eq!(order(&state), vec![f2, f3, f1]);
+
+    // Redundant WindowAboveChanged(true) is a no-op.
+    let gen_after = state.layout_generation();
+    assert!(
+        state
+            .apply_event(CoreEvent::WindowAboveChanged {
+                window_id: f1,
+                above: true,
+            })
+            .is_empty()
+    );
+    assert_eq!(state.layout_generation(), gen_after);
+
+    // Focusing regular `f2` raises it above `f3`, but still below `always_above` `f1`.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: f2 });
+    assert_eq!(order(&state), vec![f3, f2, f1]);
+
+    // Fullscreen isolation: `always_above` does NOT set `above_fullscreen`; only a transient of
+    // the fullscreen window gets `above_fullscreen = true`.
+    let (tiled_fs, _) = state.on_window_pending(WindowMeta::default());
+    state.apply_event(CoreEvent::WindowActivated {
+        window_id: tiled_fs,
+    });
+    state
+        .apply_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(tiled_fs)),
+        })
+        .unwrap();
+    let fs_transient = spawn_floating(&mut state, Some(tiled_fs));
+    let layout = compute_layout(&state, mid).unwrap();
+    assert_eq!(layout.fullscreen, Some((tiled_fs, area)));
+    let f1_layout = layout
+        .floating
+        .iter()
+        .find(|fl| fl.window_id == f1)
+        .unwrap();
+    let tr_layout = layout
+        .floating
+        .iter()
+        .find(|fl| fl.window_id == fs_transient)
+        .unwrap();
+    assert!(!f1_layout.above_fullscreen);
+    assert!(tr_layout.above_fullscreen);
+
+    // Clearing always_above on `f1` returns it to the regular floating partition.
+    state.apply_event(CoreEvent::WindowAboveChanged {
+        window_id: f1,
+        above: false,
+    });
+    assert!(!state.windows[f1].always_above);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn floating_reorder_handles_all_modes_and_ignores_invalid_targets() {
+    use leaf_core::FloatingReorder;
+
+    let mut state = State::default();
+    let area = Rect::new(0, 0, 1920, 1080);
+    let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+
+    let spawn_floating = |state: &mut State| {
+        let (wid, _) = state.on_window_pending(WindowMeta {
+            window_type: WindowType::Dialog,
+            ..Default::default()
+        });
+        state.apply_event(CoreEvent::WindowActivated { window_id: wid });
+        wid
+    };
+
+    let (tiled, _) = state.on_window_pending(WindowMeta::default());
+    state.apply_event(CoreEvent::WindowActivated { window_id: tiled });
+
+    let f1 = spawn_floating(&mut state);
+    let f2 = spawn_floating(&mut state);
+    let f3 = spawn_floating(&mut state);
+
+    let order = |s: &State| -> Vec<leaf_core::WindowId> {
+        compute_layout(s, mid)
+            .unwrap()
+            .floating
+            .into_iter()
+            .map(|fl| fl.window_id)
+            .collect()
+    };
+    assert_eq!(order(&state), vec![f1, f2, f3]);
+
+    // Top / Bottom / Above / Below within regular floating stack.
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f1,
+        reorder: FloatingReorder::Top,
+    });
+    assert_eq!(order(&state), vec![f2, f3, f1]);
+
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f1,
+        reorder: FloatingReorder::Bottom,
+    });
+    assert_eq!(order(&state), vec![f1, f2, f3]);
+
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f1,
+        reorder: FloatingReorder::Above(f2),
+    });
+    assert_eq!(order(&state), vec![f2, f1, f3]);
+
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f3,
+        reorder: FloatingReorder::Below(f1),
+    });
+    assert_eq!(order(&state), vec![f2, f3, f1]);
+
+    // Partitioning with always_above: regular window cannot rise above always_above window,
+    // and always_above window cannot drop below regular windows.
+    state.apply_event(CoreEvent::WindowAboveChanged {
+        window_id: f1,
+        above: true,
+    });
+    assert_eq!(order(&state), vec![f2, f3, f1]);
+
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f2,
+        reorder: FloatingReorder::Above(f1),
+    });
+    assert_eq!(order(&state), vec![f3, f2, f1]);
+
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: f1,
+        reorder: FloatingReorder::Bottom,
+    });
+    assert_eq!(order(&state), vec![f3, f2, f1]);
+
+    // Invalid targets are strict no-ops (no layout_generation bump, no effects):
+    let gen_before = state.layout_generation();
+    // 1. Self-target.
+    assert!(
+        state
+            .apply_event(CoreEvent::FloatingReorder {
+                window_id: f2,
+                reorder: FloatingReorder::Above(f2),
+            })
+            .is_empty()
+    );
+    // 2. Tiled window.
+    assert!(
+        state
+            .apply_event(CoreEvent::FloatingReorder {
+                window_id: tiled,
+                reorder: FloatingReorder::Top,
+            })
+            .is_empty()
+    );
+    // 3. Tiled sibling.
+    assert!(
+        state
+            .apply_event(CoreEvent::FloatingReorder {
+                window_id: f2,
+                reorder: FloatingReorder::Below(tiled),
+            })
+            .is_empty()
+    );
+    assert_eq!(state.layout_generation(), gen_before);
+
+    // 4. Cross-workspace sibling.
+    state
+        .apply_action(CoreAction::FocusWorkspace { name: "2".into() })
+        .unwrap();
+    let other_ws_float = spawn_floating(&mut state);
+    state
+        .apply_action(CoreAction::FocusWorkspace { name: "1".into() })
+        .unwrap();
+    let gen_before_cross = state.layout_generation();
+    assert!(
+        state
+            .apply_event(CoreEvent::FloatingReorder {
+                window_id: f2,
+                reorder: FloatingReorder::Above(other_ws_float),
+            })
+            .is_empty()
+    );
+    assert_eq!(state.layout_generation(), gen_before_cross);
+    assert_eq!(order(&state), vec![f3, f2, f1]);
+
+    // 5. Fullscreen floating window cannot be reordered.
+    state
+        .apply_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(f2)),
+        })
+        .unwrap();
+    let gen_before_fs = state.layout_generation();
+    assert!(
+        state
+            .apply_event(CoreEvent::FloatingReorder {
+                window_id: f2,
+                reorder: FloatingReorder::Bottom,
+            })
+            .is_empty()
+    );
+    assert_eq!(state.layout_generation(), gen_before_fs);
+
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn ws_floating_stays_partitioned_across_spawn_move_scratchpad_and_refocus() {
+    use leaf_core::FloatingReorder;
+
+    let mut state = State::default();
+    let area = Rect::new(0, 0, 1920, 1080);
+    let (mid, _) = state.on_monitor_added("DP-1".into(), area, area);
+    let ws1 = state.active_or_fallback_workspace();
+
+    let spawn_floating = |state: &mut State| {
+        let (wid, _) = state.on_window_pending(WindowMeta {
+            window_type: WindowType::Dialog,
+            ..Default::default()
+        });
+        state.apply_event(CoreEvent::WindowActivated { window_id: wid });
+        wid
+    };
+
+    // 1. Mark `above_win` always_above, then spawn regular floating windows `reg1`, `reg2`.
+    let above_win = spawn_floating(&mut state);
+    state.apply_event(CoreEvent::WindowAboveChanged {
+        window_id: above_win,
+        above: true,
+    });
+    let reg1 = spawn_floating(&mut state);
+    let reg2 = spawn_floating(&mut state);
+    assert_eq!(state.workspaces[ws1].floating, vec![reg1, reg2, above_win]);
+
+    // Reordering `reg1` Below(above_win) places it at the top of the regular partition
+    // (immediately below `above_win`).
+    state.apply_event(CoreEvent::FloatingReorder {
+        window_id: reg1,
+        reorder: FloatingReorder::Below(above_win),
+    });
+    assert_eq!(state.workspaces[ws1].floating, vec![reg2, reg1, above_win]);
+
+    // 2. Re-focusing `reg1` (already top of its regular partition, focused) under `above_win`
+    // must be a strict no-op (no spurious effects or layout_generation bump).
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: reg1 });
+    let gen_before_refocus = state.layout_generation();
+    let refocus_effects = state.apply_event(CoreEvent::PointerFocusWindow { window_id: reg1 });
+    assert!(
+        refocus_effects.is_empty(),
+        "re-focusing top-of-partition regular floating window under always_above must be a no-op"
+    );
+    assert_eq!(state.layout_generation(), gen_before_refocus);
+
+    // 3. Moving a regular floating window from another workspace onto ws1 keeps `above_win` on top.
+    state
+        .apply_action(CoreAction::FocusWorkspace { name: "2".into() })
+        .unwrap();
+    let moved_reg = spawn_floating(&mut state);
+    state
+        .apply_action(CoreAction::MoveToWorkspace {
+            name: "1".into(),
+            target: Some(NodeSelector::Window(moved_reg)),
+        })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws1].floating,
+        vec![reg2, reg1, moved_reg, above_win]
+    );
+
+    // 4. Showing a regular floating window from scratchpad onto ws1 keeps `above_win` on top.
+    state
+        .apply_action(CoreAction::FocusWorkspace { name: "1".into() })
+        .unwrap();
+    state
+        .apply_action(CoreAction::ScratchpadMove {
+            target: Some(NodeSelector::Window(reg2)),
+        })
+        .unwrap();
+    state
+        .apply_action(CoreAction::ScratchpadShow { index: None })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[ws1].floating,
+        vec![reg1, moved_reg, reg2, above_win]
+    );
+    let layout_order: Vec<_> = compute_layout(&state, mid)
+        .unwrap()
+        .floating
+        .into_iter()
+        .map(|fl| fl.window_id)
+        .collect();
+    assert_eq!(layout_order, vec![reg1, moved_reg, reg2, above_win]);
+    state.check_invariants().unwrap();
+}

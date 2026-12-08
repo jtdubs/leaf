@@ -2,8 +2,9 @@
 
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreEvent, Direction, DropPlacement, FlipAxis,
-    FocusDirection, LayoutSelection, MonitorTarget, NodeSelector, Rect, RotationAngle, RuleAction,
-    RuleMatcher, Size, SplitDividerUpdate, State, SwapTarget, WindowMeta, WindowRule, WindowType,
+    FloatingReorder, FocusDirection, LayoutSelection, MonitorTarget, NodeSelector, Rect,
+    RotationAngle, RuleAction, RuleMatcher, Size, SplitDividerUpdate, State, SwapTarget,
+    WindowMeta, WindowRule, WindowType,
 };
 use proptest::collection;
 use proptest::option;
@@ -196,6 +197,15 @@ enum Op {
         max_w: i32,
         max_h: i32,
     },
+    WindowAboveChanged {
+        idx: usize,
+        above: bool,
+    },
+    FloatingReorder {
+        idx: usize,
+        kind: u8,
+        sibling_idx: usize,
+    },
 }
 
 fn arb_direction() -> impl Strategy<Value = Direction> {
@@ -371,6 +381,12 @@ fn arb_op() -> impl Strategy<Value = Op> {
                 max_w,
                 max_h,
             }),
+        4 => (0usize..12, any::<bool>()).prop_map(|(idx, above)| Op::WindowAboveChanged { idx, above }),
+        4 => (0usize..12, 0u8..4, 0usize..12).prop_map(|(idx, kind, sibling_idx)| Op::FloatingReorder {
+            idx,
+            kind,
+            sibling_idx,
+        }),
     ]
 }
 
@@ -836,6 +852,35 @@ fn apply_op(state: &mut State, op: Op) {
                     window_id: wid,
                     min_size: Some(Size::new(min_w, min_h)),
                     max_size: Some(Size::new(max_w, max_h)),
+                });
+            }
+        }
+        Op::WindowAboveChanged { idx, above } => {
+            if !window_ids.is_empty() {
+                let wid = window_ids[idx % window_ids.len()];
+                state.apply_event(CoreEvent::WindowAboveChanged {
+                    window_id: wid,
+                    above,
+                });
+            }
+        }
+        Op::FloatingReorder {
+            idx,
+            kind,
+            sibling_idx,
+        } => {
+            if !window_ids.is_empty() {
+                let wid = window_ids[idx % window_ids.len()];
+                let sib = window_ids[sibling_idx % window_ids.len()];
+                let reorder = match kind {
+                    0 => FloatingReorder::Top,
+                    1 => FloatingReorder::Bottom,
+                    2 => FloatingReorder::Above(sib),
+                    _ => FloatingReorder::Below(sib),
+                };
+                state.apply_event(CoreEvent::FloatingReorder {
+                    window_id: wid,
+                    reorder,
                 });
             }
         }

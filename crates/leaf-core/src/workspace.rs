@@ -258,6 +258,7 @@ impl State {
                     ws.focused_target = Some(FocusTarget::Floating(win_id));
                 }
             }
+            self.partition_floating_by_above(dst_ws);
             if is_active {
                 self.push_focus_history(dst_ws, win_id);
             }

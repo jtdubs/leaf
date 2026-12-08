@@ -21,7 +21,10 @@ pub mod types;
 pub mod window;
 pub mod workspace;
 
-pub use action::{CoreAction, CoreError, CoreEvent, CoreMessage, NodeSelector, SplitDividerUpdate};
+pub use action::{
+    CoreAction, CoreError, CoreEvent, CoreMessage, FloatingReorder, NodeSelector,
+    SplitDividerUpdate,
+};
 pub use effect::{CoreIpcEvent, Effect};
 pub use geometry::{MAX_RATIO, MIN_RATIO, Point, Rect, Size, clamp_dim, clamp_ratio};
 pub use id::{MonitorId, NodeId, WindowId, WorkspaceId};

@@ -273,6 +273,7 @@ impl State {
                 explicit_workspace_rule,
                 urgent: false,
                 urgent_seq: None,
+                always_above: false,
                 floating_rect: Rect::new(0, 0, 1, 1),
                 last_floating_rect: None,
                 requested_size: resolved.size,
@@ -326,6 +327,7 @@ impl State {
             explicit_workspace_rule,
             urgent: false,
             urgent_seq: None,
+            always_above: false,
             floating_rect: Rect::new(0, 0, 1, 1),
             last_floating_rect: None,
             requested_size: resolved.size,
@@ -352,6 +354,7 @@ impl State {
                     ws.focused_target = Some(FocusTarget::Floating(win_id));
                 }
             }
+            self.partition_floating_by_above(target_ws);
         } else {
             let new_nid =
                 self.insert_window_into_tree(target_ws, win_id, resolved.target_receptacle);
@@ -547,6 +550,35 @@ impl State {
                         }));
                     }
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
+            CoreEvent::WindowAboveChanged { window_id, above } => {
+                if self.set_window_always_above(window_id, above) {
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    if let Some(win) = self.windows.get(window_id)
+                        && win.floating
+                        && let Some(ws_id) = win.workspace
+                    {
+                        self.bump_layout_generation();
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    }
+                }
+            }
+            CoreEvent::FloatingReorder { window_id, reorder } => {
+                if self.reorder_floating_window(window_id, reorder) {
+                    self.bump_layout_generation();
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    if let Some(ws_id) = self.windows.get(window_id).and_then(|w| w.workspace)
+                        && let Some(mid) = self.monitor_for_workspace(ws_id)
+                    {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
                     }
                 }
@@ -1445,6 +1477,7 @@ impl State {
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.floating.push(wid);
         }
+        self.partition_floating_by_above(ws_id);
         self.focus_window_in_workspace(ws_id, wid);
 
         self.emit_workspace_configures(ws_id, effects);

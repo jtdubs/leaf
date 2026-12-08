@@ -1,6 +1,7 @@
 //! XWayland server lifecycle, `xwayland-shell-v1`, `X11Wm` (`XwmHandler`),
 //! override-redirect popup tracking, and bidirectional X11 <-> Wayland selection sync.
 
+use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -9,7 +10,9 @@ use std::{io, iter, thread};
 
 use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::XWaylandScale;
-use leaf_core::{CoreAction, CoreEvent, NodeSelector, Rect, WindowId, WindowMeta, WindowType};
+use leaf_core::{
+    CoreAction, CoreEvent, FloatingReorder, NodeSelector, Rect, WindowId, WindowMeta, WindowType,
+};
 use smithay::input::pointer::CursorIcon;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
@@ -29,7 +32,7 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config_reload;
-use crate::handlers::pointer_constraints;
+use crate::handlers::{desktop_protocols, pointer_constraints};
 use crate::input::pointer::{self, PointerGrab};
 use crate::state::{KeyboardFocusTarget, LeafState, ManagedWindow};
 
@@ -734,7 +737,11 @@ impl XwmHandler for LeafState {
             "mapping managed X11 window"
         );
 
-        let (win_id, pending_effects) = self.core.on_window_pending(meta);
+        let startup_ws = window
+            .startup_id()
+            .as_deref()
+            .and_then(|raw| desktop_protocols::consume_startup_activation_token(self, raw));
+        let (win_id, pending_effects) = self.core.on_window_pending_in_workspace(meta, startup_ws);
         self.solid_elements.prune_stale_receptacles(&self.core);
         self.mapped_windows
             .insert(win_id, ManagedWindow::X11(Box::new(window.clone())));
@@ -745,11 +752,27 @@ impl XwmHandler for LeafState {
         self.sync_window_size_hints(win_id);
         self.execute_effects(pending_effects);
         self.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
-        if window.hints().is_some_and(|h| h.urgent) {
-            self.apply_core_event(CoreEvent::WindowUrgencyChanged {
+
+        // Honor initial `_NET_WM_STATE_ABOVE` if requested before map.
+        if window.is_above() {
+            self.apply_core_event(CoreEvent::WindowAboveChanged {
                 window_id: win_id,
-                urgent: true,
+                above: true,
             });
+        }
+
+        let initial_demands_attention = window.demands_attention();
+        if window.hints().is_some_and(|h| h.urgent) || initial_demands_attention {
+            if self.core.derived_focused_window() == Some(win_id) {
+                if initial_demands_attention {
+                    let _ = window.set_demands_attention(false);
+                }
+            } else {
+                self.apply_core_event(CoreEvent::WindowUrgencyChanged {
+                    window_id: win_id,
+                    urgent: true,
+                });
+            }
         }
 
         // Honor initial `_NET_WM_STATE_FULLSCREEN` if requested before map.
@@ -821,7 +844,7 @@ impl XwmHandler for LeafState {
         y: Option<i32>,
         w: Option<u32>,
         h: Option<u32>,
-        _reorder: Option<Reorder>,
+        reorder: Option<Reorder>,
     ) {
         let xid = window.window_id();
         if let Some(&win_id) = self.x11_window_to_window.get(&xid) {
@@ -832,48 +855,53 @@ impl XwmHandler for LeafState {
                 .is_some_and(|win| win.floating);
 
             if is_floating {
-                let current_local = self
-                    .core
-                    .windows
-                    .get(win_id)
-                    .map(|win| win.floating_rect)
-                    .unwrap_or_else(|| {
-                        let g = window.last_configure();
-                        Rect::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1))
+                if x.is_some() || y.is_some() || w.is_some() || h.is_some() {
+                    let current_local = self
+                        .core
+                        .windows
+                        .get(win_id)
+                        .map(|win| win.floating_rect)
+                        .unwrap_or_else(|| {
+                            let g = window.last_configure();
+                            Rect::new(g.loc.x, g.loc.y, g.size.w.max(1), g.size.h.max(1))
+                        });
+                    let workarea = self
+                        .core
+                        .windows
+                        .get(win_id)
+                        .and_then(|win| win.workspace)
+                        .and_then(|ws| self.core.monitor_for_workspace(ws))
+                        .and_then(|mid| self.core.monitors.get(mid))
+                        .map(|m| m.workarea);
+                    let border = self.core.effective_floating_border_width(win_id);
+                    let new_rect = match workarea {
+                        Some(workarea) => x11_configure_request_to_local_floating_rect(
+                            current_local,
+                            workarea,
+                            border,
+                            x,
+                            y,
+                            w,
+                            h,
+                        ),
+                        None => x11_configure_request_to_local_floating_rect(
+                            current_local,
+                            Rect::new(0, 0, 1, 1),
+                            border,
+                            None,
+                            None,
+                            w,
+                            h,
+                        ),
+                    };
+                    let _ = self.apply_core_action(CoreAction::SetFloatingRect {
+                        window_id: win_id,
+                        rect: new_rect,
                     });
-                let workarea = self
-                    .core
-                    .windows
-                    .get(win_id)
-                    .and_then(|win| win.workspace)
-                    .and_then(|ws| self.core.monitor_for_workspace(ws))
-                    .and_then(|mid| self.core.monitors.get(mid))
-                    .map(|m| m.workarea);
-                let border = self.core.effective_floating_border_width(win_id);
-                let new_rect = match workarea {
-                    Some(workarea) => x11_configure_request_to_local_floating_rect(
-                        current_local,
-                        workarea,
-                        border,
-                        x,
-                        y,
-                        w,
-                        h,
-                    ),
-                    None => x11_configure_request_to_local_floating_rect(
-                        current_local,
-                        Rect::new(0, 0, 1, 1),
-                        border,
-                        None,
-                        None,
-                        w,
-                        h,
-                    ),
-                };
-                let _ = self.apply_core_action(CoreAction::SetFloatingRect {
-                    window_id: win_id,
-                    rect: new_rect,
-                });
+                }
+                if let Some(reorder) = reorder {
+                    let _ = apply_x11_floating_reorder(self, xid, reorder);
+                }
             } else {
                 // Tiled/fullscreen windows stay locked to their compositor-assigned slot;
                 // send synthetic ConfigureNotify with the authoritative geometry.
@@ -960,11 +988,19 @@ impl XwmHandler for LeafState {
                         window_id: win_id,
                         meta,
                     });
-                    let urgent = window.hints().is_some_and(|h| h.urgent);
+                    let urgent =
+                        window.hints().is_some_and(|h| h.urgent) || window.demands_attention();
                     self.apply_core_event(CoreEvent::WindowUrgencyChanged {
                         window_id: win_id,
                         urgent,
                     });
+                }
+            }
+            WmWindowProperty::StartupId => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id())
+                    && let Some(raw_token) = window.startup_id()
+                {
+                    let _ = apply_x11_startup_id_to_mapped_window(self, win_id, &raw_token);
                 }
             }
             WmWindowProperty::NormalHints => {
@@ -1053,6 +1089,64 @@ impl XwmHandler for LeafState {
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_maximized(false);
+    }
+
+    fn above_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 above_request while session is locked");
+            return;
+        }
+        if let Err(err) = window.set_above(true) {
+            warn!(
+                "failed to set X11 above state for {}: {err}",
+                window.window_id()
+            );
+        }
+        let _ = apply_x11_above(self, window.window_id(), true);
+    }
+
+    fn unabove_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 unabove_request while session is locked");
+            return;
+        }
+        if let Err(err) = window.set_above(false) {
+            warn!(
+                "failed to clear X11 above state for {}: {err}",
+                window.window_id()
+            );
+        }
+        let _ = apply_x11_above(self, window.window_id(), false);
+    }
+
+    fn demands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 demands_attention_request while session is locked");
+            return;
+        }
+        let xid = window.window_id();
+        if let Some(&win_id) = self.x11_window_to_window.get(&xid)
+            && self.core.derived_focused_window() == Some(win_id)
+        {
+            let _ = window.set_demands_attention(false);
+            return;
+        }
+        if let Err(err) = window.set_demands_attention(true) {
+            warn!("failed to set X11 demands_attention state for {xid}: {err}");
+        }
+        let _ = apply_x11_demands_attention(self, xid, true);
+    }
+
+    fn undemands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.is_session_locked() {
+            debug!("ignoring X11 undemands_attention_request while session is locked");
+            return;
+        }
+        let xid = window.window_id();
+        if let Err(err) = window.set_demands_attention(false) {
+            warn!("failed to clear X11 demands_attention state for {xid}: {err}");
+        }
+        let _ = apply_x11_demands_attention(self, xid, false);
     }
 
     fn active_window_request(
@@ -1272,6 +1366,125 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
     } else {
         false
     }
+}
+
+/// Apply a late `_NET_STARTUP_ID` property update to an already-mapped X11 window.
+///
+/// Consumes a matching live startup token from both `startup_activation_tokens` and
+/// `xdg_activation_state`, moving the window to its originating workspace unless an explicit
+/// `window-rule` `workspace` or `scratchpad` directive takes precedence (or the session is locked).
+pub(crate) fn apply_x11_startup_id_to_mapped_window(
+    state: &mut LeafState,
+    win_id: WindowId,
+    raw_token: &str,
+) -> bool {
+    if state.is_session_locked() {
+        debug!("ignoring X11 _NET_STARTUP_ID update while session is locked");
+        return false;
+    }
+    let Some(target_ws) = desktop_protocols::consume_startup_activation_token(state, raw_token)
+    else {
+        return false;
+    };
+    let Some(win) = state.core.windows.get(win_id) else {
+        return false;
+    };
+    if !win.scratchpad_tagged
+        && !win.explicit_workspace_rule
+        && win.workspace != Some(target_ws)
+        && let Some(ws_name) = state.core.workspaces.get(target_ws).map(|w| w.name.clone())
+    {
+        let _ = state.apply_core_action(CoreAction::MoveToWorkspace {
+            name: ws_name,
+            target: Some(NodeSelector::Window(win_id)),
+        });
+    }
+    true
+}
+
+/// Apply an X11 `_NET_WM_STATE_DEMANDS_ATTENTION` transition to a managed window by XID.
+///
+/// Returns `false` while session-locked or when `xid` is not a managed window.
+pub(crate) fn apply_x11_demands_attention(state: &mut LeafState, xid: u32, urgent: bool) -> bool {
+    if state.is_session_locked() {
+        debug!("ignoring X11 _NET_WM_STATE_DEMANDS_ATTENTION while session is locked");
+        return false;
+    }
+    let Some(&win_id) = state.x11_window_to_window.get(&xid) else {
+        return false;
+    };
+    state.apply_core_event(CoreEvent::WindowUrgencyChanged {
+        window_id: win_id,
+        urgent,
+    });
+    true
+}
+
+/// Apply an X11 `_NET_WM_STATE_ABOVE` transition to a managed window by XID.
+///
+/// Returns `false` while session-locked or when `xid` is not a managed window.
+pub(crate) fn apply_x11_above(state: &mut LeafState, xid: u32, above: bool) -> bool {
+    if state.is_session_locked() {
+        debug!("ignoring X11 _NET_WM_STATE_ABOVE while session is locked");
+        return false;
+    }
+    let Some(&win_id) = state.x11_window_to_window.get(&xid) else {
+        return false;
+    };
+    state.apply_core_event(CoreEvent::WindowAboveChanged {
+        window_id: win_id,
+        above,
+    });
+    true
+}
+
+/// Map a Smithay X11 `ConfigureRequest` [`Reorder`] directive to `leaf-core`'s
+/// protocol-agnostic [`FloatingReorder`], resolving sibling X11 window IDs via `x11_to_window`.
+#[must_use]
+pub(crate) fn map_x11_reorder(
+    reorder: Reorder,
+    x11_to_window: &HashMap<u32, WindowId>,
+) -> Option<FloatingReorder> {
+    match reorder {
+        Reorder::Top => Some(FloatingReorder::Top),
+        Reorder::Bottom => Some(FloatingReorder::Bottom),
+        Reorder::Above(xid) => x11_to_window.get(&xid).copied().map(FloatingReorder::Above),
+        Reorder::Below(xid) => x11_to_window.get(&xid).copied().map(FloatingReorder::Below),
+    }
+}
+
+/// Apply an X11 `ConfigureRequest` stacking [`Reorder`] to a managed floating window by XID.
+///
+/// Returns `false` while session-locked, when `xid` is unmanaged/tiled, or when a sibling XID
+/// does not resolve to a managed window.
+pub(crate) fn apply_x11_floating_reorder(
+    state: &mut LeafState,
+    xid: u32,
+    reorder: Reorder,
+) -> bool {
+    if state.is_session_locked() {
+        debug!("ignoring X11 ConfigureRequest reorder while session is locked");
+        return false;
+    }
+    let Some(&win_id) = state.x11_window_to_window.get(&xid) else {
+        return false;
+    };
+    if !state
+        .core
+        .windows
+        .get(win_id)
+        .is_some_and(|win| win.floating)
+    {
+        return false;
+    }
+    let Some(core_reorder) = map_x11_reorder(reorder, &state.x11_window_to_window) else {
+        return false;
+    };
+    state.apply_core_event(CoreEvent::FloatingReorder {
+        window_id: win_id,
+        reorder: core_reorder,
+    });
+    true
 }
 
 /// Resolve the Linux evdev button code for an X11 `_NET_WM_MOVERESIZE` request, validating
@@ -1557,5 +1770,410 @@ mod tests {
             replaced,
             "Xcursor.size: 24\nXft.dpi:\t144\nXft.antialias: 1\n"
         );
+    }
+
+    #[test]
+    fn spawn_exports_desktop_startup_id_matching_xdg_activation_token_and_clears_when_locked() {
+        use std::time::Instant;
+        use std::{env, fs, process};
+
+        use crate::SessionLockState;
+        use crate::input;
+
+        let mut comp = HeadlessCompositor::new(Config::default());
+        comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+        // Even if user config tries to override DESKTOP_STARTUP_ID, compositor-minted token wins.
+        comp.state_mut().config.environment.insert(
+            "DESKTOP_STARTUP_ID".to_string(),
+            Some("stale-user-token".to_string()),
+        );
+
+        let out_unlocked = env::temp_dir().join(format!(
+            "leaf-startup-id-unlocked-{}-{:?}.txt",
+            process::id(),
+            thread::current().id()
+        ));
+        let _ = fs::remove_file(&out_unlocked);
+        let script = format!(
+            "printf '%s\\n%s\\n' \"$XDG_ACTIVATION_TOKEN\" \"$DESKTOP_STARTUP_ID\" > '{}'",
+            out_unlocked.display()
+        );
+        input::spawn_command_in_dir(
+            comp.state_mut(),
+            &["sh".to_string(), "-c".to_string(), script],
+            None,
+        )
+        .expect("spawn_command_in_dir should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut contents = String::new();
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&out_unlocked)
+                && text.lines().count() >= 2
+            {
+                contents = text;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&out_unlocked);
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "expected both startup env vars written");
+        assert!(!lines[0].is_empty(), "XDG_ACTIVATION_TOKEN must be minted");
+        assert_eq!(
+            lines[0], lines[1],
+            "DESKTOP_STARTUP_ID must match XDG_ACTIVATION_TOKEN"
+        );
+        assert_ne!(lines[1], "stale-user-token");
+
+        // While session-locked, no token is minted and stale DESKTOP_STARTUP_ID is stripped.
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        let out_locked = env::temp_dir().join(format!(
+            "leaf-startup-id-locked-{}-{:?}.txt",
+            process::id(),
+            thread::current().id()
+        ));
+        let _ = fs::remove_file(&out_locked);
+        let script_locked = format!(
+            "printf 'XDG=%s\\nDESK=%s\\n' \"${{XDG_ACTIVATION_TOKEN:-UNSET}}\" \"${{DESKTOP_STARTUP_ID:-UNSET}}\" > '{}'",
+            out_locked.display()
+        );
+        input::spawn_command_in_dir(
+            comp.state_mut(),
+            &["sh".to_string(), "-c".to_string(), script_locked],
+            None,
+        )
+        .expect("spawn_command_in_dir should succeed while locked");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut locked_contents = String::new();
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&out_locked)
+                && text.lines().count() >= 2
+            {
+                locked_contents = text;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&out_locked);
+        assert_eq!(locked_contents, "XDG=UNSET\nDESK=UNSET\n");
+    }
+
+    #[test]
+    fn x11_startup_id_binds_origin_workspace_consumes_both_tables_and_respects_rules() {
+        use std::time::Instant;
+
+        use leaf_core::{RuleAction, RuleMatcher, WindowRule};
+        use smithay::wayland::xdg_activation::XdgActivationTokenData;
+
+        use crate::SessionLockState;
+
+        let mut comp = HeadlessCompositor::new(Config::default());
+        comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+        let ws1 = comp.state().core.active_or_fallback_workspace();
+        let token = desktop_protocols::mint_startup_activation_token(comp.state_mut())
+            .expect("startup token should mint on workspace 1");
+
+        // User switches to workspace "2" before the X11 app maps.
+        comp.state_mut()
+            .apply_core_action(CoreAction::FocusWorkspace {
+                name: "2".to_string(),
+            })
+            .unwrap();
+        let ws2 = comp.state().core.active_or_fallback_workspace();
+        assert_ne!(ws1, ws2);
+
+        // Consuming via `_NET_STARTUP_ID` resolves ws1 and removes from BOTH maps so a hybrid
+        // client cannot consume the same token twice.
+        let resolved =
+            desktop_protocols::consume_startup_activation_token(comp.state_mut(), token.as_str());
+        assert_eq!(resolved, Some(ws1));
+        assert!(!comp.state().startup_activation_tokens.contains_key(&token));
+        assert!(
+            comp.state()
+                .xdg_activation_state
+                .data_for_token(&token)
+                .is_none(),
+            "consumed _NET_STARTUP_ID must also be removed from xdg_activation_state"
+        );
+        assert_eq!(
+            desktop_protocols::consume_startup_activation_token(comp.state_mut(), token.as_str()),
+            None,
+            "startup token must be single-use"
+        );
+
+        // Expired startup tokens (>60s) are pruned and return None.
+        let (real_expired_tok, _) =
+            comp.state_mut()
+                .xdg_activation_state
+                .create_external_token(XdgActivationTokenData {
+                    timestamp: Instant::now() - Duration::from_secs(61),
+                    ..Default::default()
+                });
+        let real_expired_tok = real_expired_tok.clone();
+        comp.state_mut()
+            .startup_activation_tokens
+            .insert(real_expired_tok.clone(), ws1);
+        assert_eq!(
+            desktop_protocols::consume_startup_activation_token(
+                comp.state_mut(),
+                real_expired_tok.as_str()
+            ),
+            None
+        );
+        assert!(
+            !comp
+                .state()
+                .startup_activation_tokens
+                .contains_key(&real_expired_tok)
+        );
+
+        // Late `_NET_STARTUP_ID` property update moves a mapped window to its originating workspace
+        // unless blocked by session lock or explicit `window-rule` `workspace`/`scratchpad`.
+        let tok_late = desktop_protocols::mint_startup_activation_token(comp.state_mut()).unwrap();
+        // tok_late is bound to ws2; switch back to ws1 and map a window there.
+        comp.state_mut()
+            .apply_core_action(CoreAction::FocusWorkspace {
+                name: "1".to_string(),
+            })
+            .unwrap();
+        let (w_late, effects) = comp
+            .state_mut()
+            .core
+            .on_window_pending(WindowMeta::default());
+        comp.state_mut().execute_effects(effects);
+        comp.state_mut()
+            .apply_core_event(CoreEvent::WindowActivated { window_id: w_late });
+        assert_eq!(comp.state().core.windows[w_late].workspace, Some(ws1));
+
+        // Blocked while session-locked (token remains unconsumed).
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        assert!(!apply_x11_startup_id_to_mapped_window(
+            comp.state_mut(),
+            w_late,
+            tok_late.as_str()
+        ));
+        assert_eq!(comp.state().core.windows[w_late].workspace, Some(ws1));
+
+        // Unlocked: moves w_late to ws2.
+        comp.state_mut().session_lock = SessionLockState::Unlocked;
+        assert!(apply_x11_startup_id_to_mapped_window(
+            comp.state_mut(),
+            w_late,
+            tok_late.as_str()
+        ));
+        assert_eq!(comp.state().core.windows[w_late].workspace, Some(ws2));
+
+        // Explicit `window-rule` `workspace` takes precedence over `_NET_STARTUP_ID`.
+        let tok_ruled = desktop_protocols::mint_startup_activation_token(comp.state_mut()).unwrap();
+        comp.state_mut()
+            .apply_core_action(CoreAction::AddOneShotRule {
+                rule: WindowRule {
+                    matcher: RuleMatcher {
+                        app_id: Some("^PinnedX11$".to_string()),
+                        ..RuleMatcher::default()
+                    },
+                    action: RuleAction {
+                        workspace: Some("3".to_string()),
+                        ..RuleAction::default()
+                    },
+                    one_shot: true,
+                },
+            })
+            .unwrap();
+        let meta_ruled = build_x11_window_meta(&X11MetaInput {
+            class: Some("PinnedX11"),
+            ..X11MetaInput::default()
+        });
+        let (w_ruled, effects) = comp
+            .state_mut()
+            .core
+            .on_window_pending_in_workspace(meta_ruled, Some(ws2));
+        comp.state_mut().execute_effects(effects);
+        comp.state_mut()
+            .apply_core_event(CoreEvent::WindowActivated { window_id: w_ruled });
+        let ws_ruled = comp.state().core.windows[w_ruled].workspace.unwrap();
+        assert_eq!(comp.state().core.workspaces[ws_ruled].name, "3");
+        // Even a late `_NET_STARTUP_ID` update must not override `explicit_workspace_rule`.
+        assert!(apply_x11_startup_id_to_mapped_window(
+            comp.state_mut(),
+            w_ruled,
+            tok_ruled.as_str()
+        ));
+        assert_eq!(comp.state().core.windows[w_ruled].workspace, Some(ws_ruled));
+    }
+
+    #[test]
+    fn x11_demands_attention_and_above_transitions_respect_lock_and_focus() {
+        use leaf_core::compute_layout;
+
+        use crate::SessionLockState;
+
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+        let spawn_x11_floating = |comp: &mut HeadlessCompositor, xid: u32| -> WindowId {
+            let meta = build_x11_window_meta(&X11MetaInput {
+                class: Some("FloatApp"),
+                wm_window_type: Some(WmWindowType::Dialog),
+                ..X11MetaInput::default()
+            });
+            let (wid, effects) = comp.state_mut().core.on_window_pending(meta);
+            comp.state_mut().execute_effects(effects);
+            comp.state_mut()
+                .apply_core_event(CoreEvent::WindowActivated { window_id: wid });
+            comp.state_mut().x11_window_to_window.insert(xid, wid);
+            wid
+        };
+
+        let f1 = spawn_x11_floating(&mut comp, 0x1001);
+        let f2 = spawn_x11_floating(&mut comp, 0x1002);
+        // f2 is focused, f1 is unfocused.
+        assert_eq!(comp.state().core.derived_focused_window(), Some(f2));
+
+        // Demands attention on unfocused f1 sets urgent; on focused f2 does not set urgent.
+        assert!(apply_x11_demands_attention(comp.state_mut(), 0x1001, true));
+        assert!(comp.state().core.windows[f1].urgent);
+        assert!(apply_x11_demands_attention(comp.state_mut(), 0x1002, true));
+        assert!(!comp.state().core.windows[f2].urgent);
+
+        // Blocked while session-locked.
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        assert!(!apply_x11_demands_attention(
+            comp.state_mut(),
+            0x1001,
+            false
+        ));
+        assert!(comp.state().core.windows[f1].urgent);
+        assert!(!apply_x11_above(comp.state_mut(), 0x1001, true));
+        assert!(!comp.state().core.windows[f1].always_above);
+
+        // Unlocked: clear demands attention and toggle always_above.
+        comp.state_mut().session_lock = SessionLockState::Unlocked;
+        assert!(apply_x11_demands_attention(comp.state_mut(), 0x1001, false));
+        assert!(!comp.state().core.windows[f1].urgent);
+
+        assert!(apply_x11_above(comp.state_mut(), 0x1001, true));
+        assert!(comp.state().core.windows[f1].always_above);
+        let floating_order: Vec<WindowId> = compute_layout(&comp.state().core, mid)
+            .unwrap()
+            .floating
+            .into_iter()
+            .map(|fl| fl.window_id)
+            .collect();
+        assert_eq!(floating_order, vec![f2, f1]);
+
+        assert!(apply_x11_above(comp.state_mut(), 0x1001, false));
+        assert!(!comp.state().core.windows[f1].always_above);
+    }
+
+    #[test]
+    fn x11_reorder_maps_and_reorders_floating_only() {
+        use leaf_core::compute_layout;
+
+        use crate::SessionLockState;
+
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+        let (tiled, effects) = comp
+            .state_mut()
+            .core
+            .on_window_pending(WindowMeta::default());
+        comp.state_mut().execute_effects(effects);
+        comp.state_mut()
+            .apply_core_event(CoreEvent::WindowActivated { window_id: tiled });
+        comp.state_mut().x11_window_to_window.insert(0x2000, tiled);
+
+        let spawn_x11_floating = |comp: &mut HeadlessCompositor, xid: u32| -> WindowId {
+            let meta = build_x11_window_meta(&X11MetaInput {
+                class: Some("FloatApp"),
+                wm_window_type: Some(WmWindowType::Dialog),
+                ..X11MetaInput::default()
+            });
+            let (wid, effects) = comp.state_mut().core.on_window_pending(meta);
+            comp.state_mut().execute_effects(effects);
+            comp.state_mut()
+                .apply_core_event(CoreEvent::WindowActivated { window_id: wid });
+            comp.state_mut().x11_window_to_window.insert(xid, wid);
+            wid
+        };
+
+        let f1 = spawn_x11_floating(&mut comp, 0x2001);
+        let f2 = spawn_x11_floating(&mut comp, 0x2002);
+        let f3 = spawn_x11_floating(&mut comp, 0x2003);
+
+        // Verify map_x11_reorder for all variants + unknown sibling.
+        let map = &comp.state().x11_window_to_window;
+        assert_eq!(
+            map_x11_reorder(Reorder::Top, map),
+            Some(FloatingReorder::Top)
+        );
+        assert_eq!(
+            map_x11_reorder(Reorder::Bottom, map),
+            Some(FloatingReorder::Bottom)
+        );
+        assert_eq!(
+            map_x11_reorder(Reorder::Above(0x2002), map),
+            Some(FloatingReorder::Above(f2))
+        );
+        assert_eq!(
+            map_x11_reorder(Reorder::Below(0x2003), map),
+            Some(FloatingReorder::Below(f3))
+        );
+        assert_eq!(map_x11_reorder(Reorder::Above(0xDEAD), map), None);
+
+        let order = |c: &HeadlessCompositor| -> Vec<WindowId> {
+            compute_layout(&c.state().core, mid)
+                .unwrap()
+                .floating
+                .into_iter()
+                .map(|fl| fl.window_id)
+                .collect()
+        };
+        assert_eq!(order(&comp), vec![f1, f2, f3]);
+
+        // Reorder floating windows via X11 XIDs.
+        assert!(apply_x11_floating_reorder(
+            comp.state_mut(),
+            0x2001,
+            Reorder::Top
+        ));
+        assert_eq!(order(&comp), vec![f2, f3, f1]);
+
+        assert!(apply_x11_floating_reorder(
+            comp.state_mut(),
+            0x2001,
+            Reorder::Below(0x2003)
+        ));
+        assert_eq!(order(&comp), vec![f2, f1, f3]);
+
+        // Tiled window, unknown XID, unknown sibling, and session-locked are rejected.
+        assert!(!apply_x11_floating_reorder(
+            comp.state_mut(),
+            0x2000,
+            Reorder::Top
+        ));
+        assert!(!apply_x11_floating_reorder(
+            comp.state_mut(),
+            0xDEAD,
+            Reorder::Top
+        ));
+        assert!(!apply_x11_floating_reorder(
+            comp.state_mut(),
+            0x2001,
+            Reorder::Above(0xDEAD)
+        ));
+
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        assert!(!apply_x11_floating_reorder(
+            comp.state_mut(),
+            0x2001,
+            Reorder::Bottom
+        ));
+        assert_eq!(order(&comp), vec![f2, f1, f3]);
     }
 }

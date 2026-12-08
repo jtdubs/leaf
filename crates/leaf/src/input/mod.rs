@@ -374,8 +374,10 @@ pub fn spawn_command_in_dir(
     let startup_token = desktop_protocols::mint_startup_activation_token(state);
     if let Some(ref token) = startup_token {
         cmd.env("XDG_ACTIVATION_TOKEN", token.as_str());
+        cmd.env("DESKTOP_STARTUP_ID", token.as_str());
     } else {
         cmd.env_remove("XDG_ACTIVATION_TOKEN");
+        cmd.env_remove("DESKTOP_STARTUP_ID");
     }
 
     match cmd.spawn() {

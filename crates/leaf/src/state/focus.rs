@@ -223,6 +223,11 @@ impl LeafState {
             if !self.keybinds.is_in_repeat_dispatch() {
                 self.cancel_keybind_repeat();
             }
+            if let Some(KeyboardFocusTarget::X11(ref x11)) = target
+                && x11.demands_attention()
+            {
+                let _ = x11.set_demands_attention(false);
+            }
             debug!(
                 "keyboard focus changed to {:?}",
                 target

@@ -207,7 +207,20 @@ impl State {
             return false;
         };
         let target_changed = ws.focused_target != Some(new_target);
-        let z_order_changed = is_floating && ws.floating.last().copied() != Some(wid);
+        let z_order_changed = is_floating && {
+            let is_above = self.windows.get(wid).is_some_and(|w| w.always_above);
+            let top_of_partition = ws
+                .floating
+                .iter()
+                .rev()
+                .find(|&&id| {
+                    self.windows
+                        .get(id)
+                        .is_some_and(|w| w.always_above == is_above)
+                })
+                .copied();
+            top_of_partition != Some(wid)
+        };
         let history_changed = is_active && ws.focus_history.last().copied() != Some(wid);
         let modal_changed =
             ws.navigation_depth.is_some() || ws.visual_anchor.is_some() || ws.resize_edge.is_some();
@@ -216,6 +229,9 @@ impl State {
         if z_order_changed && let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.floating.retain(|&id| id != wid);
             ws.floating.push(wid);
+        }
+        if z_order_changed {
+            self.partition_floating_by_above(ws_id);
         }
 
         if is_active {

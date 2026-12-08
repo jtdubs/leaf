@@ -1,5 +1,6 @@
 //! Floating layer management and per-workspace fullscreen toggling.
 
+use crate::action::FloatingReorder;
 use crate::geometry::{self, Rect};
 use crate::id::{WindowId, WorkspaceId};
 use crate::state::State;
@@ -65,6 +66,7 @@ impl State {
                 ws.visual_anchor = None;
                 ws.resize_edge = None;
             }
+            self.partition_floating_by_above(ws_id);
         }
         true
     }
@@ -108,6 +110,104 @@ impl State {
         }
         win.floating_rect = rect.clamp_min_one();
         true
+    }
+
+    /// Stable-partition `ws.floating` so all non-`always_above` windows precede all
+    /// `always_above` windows, preserving relative order within each partition.
+    pub(crate) fn partition_floating_by_above(&mut self, ws_id: WorkspaceId) {
+        let Some(ws) = self.workspaces.get_mut(ws_id) else {
+            return;
+        };
+        let mut regular = Vec::with_capacity(ws.floating.len());
+        let mut above = Vec::new();
+        for &wid in &ws.floating {
+            if self.windows.get(wid).is_some_and(|w| w.always_above) {
+                above.push(wid);
+            } else {
+                regular.push(wid);
+            }
+        }
+        regular.extend(above);
+        ws.floating = regular;
+    }
+
+    /// Update a window's `always_above` flag and re-partition its workspace's floating stack
+    /// if the window is currently floating. Returns `true` if `always_above` changed.
+    pub(crate) fn set_window_always_above(&mut self, wid: WindowId, above: bool) -> bool {
+        let Some((ws_opt, is_floating, prev_above)) = self
+            .windows
+            .get(wid)
+            .map(|w| (w.workspace, w.floating, w.always_above))
+        else {
+            return false;
+        };
+        if prev_above == above {
+            return false;
+        }
+        if let Some(win) = self.windows.get_mut(wid) {
+            win.always_above = above;
+        }
+        if is_floating && let Some(ws_id) = ws_opt {
+            self.partition_floating_by_above(ws_id);
+        }
+        true
+    }
+
+    /// Reorder a floating window within its workspace's floating stack while preserving
+    /// uniqueness, membership, and `always_above` partitioning.
+    ///
+    /// No-op (`false`) for unknown, tiled, fullscreen, or scratchpad windows, self-targets,
+    /// cross-workspace/non-floating siblings, or when the effective stacking order is unchanged.
+    pub(crate) fn reorder_floating_window(
+        &mut self,
+        wid: WindowId,
+        reorder: FloatingReorder,
+    ) -> bool {
+        let Some((Some(ws_id), true)) = self.windows.get(wid).map(|w| (w.workspace, w.floating))
+        else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get(ws_id) else {
+            return false;
+        };
+        if ws.fullscreen == Some(wid) || !ws.floating.contains(&wid) {
+            return false;
+        }
+        match reorder {
+            FloatingReorder::Above(sibling) | FloatingReorder::Below(sibling) => {
+                if sibling == wid || !ws.floating.contains(&sibling) {
+                    return false;
+                }
+            }
+            FloatingReorder::Top | FloatingReorder::Bottom => {}
+        }
+
+        let old_order = ws.floating.clone();
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.floating.retain(|&id| id != wid);
+            match reorder {
+                FloatingReorder::Top => ws.floating.push(wid),
+                FloatingReorder::Bottom => ws.floating.insert(0, wid),
+                FloatingReorder::Above(sibling) => {
+                    if let Some(pos) = ws.floating.iter().position(|&id| id == sibling) {
+                        ws.floating.insert(pos + 1, wid);
+                    } else {
+                        ws.floating.push(wid);
+                    }
+                }
+                FloatingReorder::Below(sibling) => {
+                    if let Some(pos) = ws.floating.iter().position(|&id| id == sibling) {
+                        ws.floating.insert(pos, wid);
+                    } else {
+                        ws.floating.insert(0, wid);
+                    }
+                }
+            }
+        }
+        self.partition_floating_by_above(ws_id);
+        self.workspaces
+            .get(ws_id)
+            .is_some_and(|ws| ws.floating != old_order)
     }
 
     /// Resize a floating window's edge (`dir`) by `delta_px` logical pixels, clamping against

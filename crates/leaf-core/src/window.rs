@@ -35,6 +35,9 @@ pub struct Window {
     /// Monotonic sequence assigned when `urgent` transitions to `true` (cleared when urgency clears).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub urgent_seq: Option<u64>,
+    /// True when the window requests staying above regular floating windows (`_NET_WM_STATE_ABOVE`).
+    #[serde(default)]
+    pub always_above: bool,
     /// Workspace-local floating rect relative to the hosting monitor's `workarea` origin.
     pub floating_rect: Rect,
     /// Saved floating rect when toggled to tiled and back.

@@ -298,7 +298,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
 fn is_compositor_managed_env(key: &str) -> bool {
     matches!(
         key,
-        "WAYLAND_DISPLAY" | "LEAF_SOCKET" | "XDG_ACTIVATION_TOKEN"
+        "WAYLAND_DISPLAY" | "LEAF_SOCKET" | "XDG_ACTIVATION_TOKEN" | "DESKTOP_STARTUP_ID"
     )
 }
 

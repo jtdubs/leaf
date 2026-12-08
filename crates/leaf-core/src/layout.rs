@@ -220,30 +220,36 @@ pub fn compute_workspace_layout(
     }
 
     // Floating windows (workspace-local coords translated to workarea and clamped).
+    // Regular floating windows precede `always_above` floating windows, preserving relative
+    // stacking order within each partition.
     layout.floating.reserve(ws.floating.len());
     let default_float_border = state.config.border_width.max(0);
-    for &wid in &ws.floating {
-        if let Some(win) = state.windows.get(wid) {
-            let float_border = win.border.map_or(default_float_border, WindowBorder::width);
-            let local = clamp_floating_to_workarea(win.floating_rect, workarea);
-            let frame_rect = Rect::new(
-                workarea.x + local.x,
-                workarea.y + local.y,
-                local.width,
-                local.height,
-            )
-            .clamp_min_one();
-            let content_rect = frame_rect.inset_clamped(float_border);
-            let above_fullscreen = ws
-                .fullscreen
-                .is_some_and(|fs_wid| win.meta.transient_for == Some(fs_wid));
-            layout.floating.push(FloatingLayout {
-                window_id: wid,
-                frame_rect,
-                content_rect,
-                border_width: float_border,
-                above_fullscreen,
-            });
+    for want_above in [false, true] {
+        for &wid in &ws.floating {
+            if let Some(win) = state.windows.get(wid)
+                && win.always_above == want_above
+            {
+                let float_border = win.border.map_or(default_float_border, WindowBorder::width);
+                let local = clamp_floating_to_workarea(win.floating_rect, workarea);
+                let frame_rect = Rect::new(
+                    workarea.x + local.x,
+                    workarea.y + local.y,
+                    local.width,
+                    local.height,
+                )
+                .clamp_min_one();
+                let content_rect = frame_rect.inset_clamped(float_border);
+                let above_fullscreen = ws
+                    .fullscreen
+                    .is_some_and(|fs_wid| win.meta.transient_for == Some(fs_wid));
+                layout.floating.push(FloatingLayout {
+                    window_id: wid,
+                    frame_rect,
+                    content_rect,
+                    border_width: float_border,
+                    above_fullscreen,
+                });
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use leaf_core::{CoreAction, CoreEvent, NodeSelector, WindowId};
+use leaf_core::{CoreAction, CoreEvent, NodeSelector, WindowId, WorkspaceId};
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use smithay::reexports::wayland_server::Resource;
@@ -88,6 +88,25 @@ pub(crate) fn mint_startup_activation_token(state: &mut LeafState) -> Option<Xdg
 pub(crate) fn revoke_startup_activation_token(state: &mut LeafState, token: &XdgActivationToken) {
     state.xdg_activation_state.remove_token(token);
     state.startup_activation_tokens.remove(token);
+}
+
+/// Resolve and consume a compositor-minted startup notification token (e.g. from X11
+/// `_NET_STARTUP_ID`) after pruning expired tokens. Removes the matched token from both
+/// `startup_activation_tokens` and `xdg_activation_state` so hybrid Wayland/X11 clients
+/// cannot consume the same token twice.
+pub(crate) fn consume_startup_activation_token(
+    state: &mut LeafState,
+    raw_token: &str,
+) -> Option<WorkspaceId> {
+    prune_expired_activation_tokens(state);
+    if raw_token.is_empty() {
+        return None;
+    }
+    let token = XdgActivationToken::from(raw_token.to_string());
+    let ws_id = state.startup_activation_tokens.remove(&token)?;
+    state.verified_activation_tokens.remove(&token);
+    state.xdg_activation_state.remove_token(&token);
+    Some(ws_id)
 }
 
 /// Switch workspace (or pop from scratchpad) and focus an already-mapped window for a verified
