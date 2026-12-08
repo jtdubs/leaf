@@ -4921,6 +4921,60 @@ fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
 }
 
 #[test]
+fn cursor_inactivity_timer_reschedules_in_place_without_token_churn() {
+    let mut cfg = Config::default();
+    cfg.cursor.hide_after_inactive_ms = Some(80);
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
+
+    let initial_token = comp
+        .state()
+        .cursor_inactivity_timer
+        .expect("cursor inactivity timer must be armed at startup");
+
+    // Repeated pointer motion events (spanning past the initial 80ms deadline) must keep the
+    // exact same calloop `RegistrationToken` (no source removal/re-insertion churn) and
+    // reschedule in-place via `TimeoutAction::ToDuration`.
+    for step in 1..=5 {
+        std::thread::sleep(Duration::from_millis(25));
+        handle_pointer_motion_at(
+            comp.state_mut(),
+            Point::from((100.0 + f64::from(step) * 10.0, 200.0)),
+            ts(step * 25),
+        );
+        comp.dispatch();
+        assert_eq!(
+            comp.state().cursor_inactivity_timer,
+            Some(initial_token),
+            "pointer motion step {step} must preserve the exact same RegistrationToken"
+        );
+        assert!(
+            !comp.state().cursor_auto_hidden,
+            "cursor must remain visible during continuous pointer activity (step {step})"
+        );
+    }
+
+    // Once pointer activity stops, the in-place rescheduled timer fires and hides the cursor.
+    let hidden = poll_until(Duration::from_millis(500), Duration::from_millis(5), || {
+        comp.dispatch();
+        comp.state().cursor_auto_hidden
+    });
+    assert!(
+        hidden,
+        "in-place rescheduled timer must still hide cursor after inactivity elapses"
+    );
+    assert!(
+        comp.state().cursor_inactivity_timer.is_none(),
+        "timer token must clear once inactivity timer fires and drops"
+    );
+
+    // Subsequent pointer motion unhides and arms a fresh timer.
+    handle_pointer_motion_at(comp.state_mut(), Point::from((250.0, 250.0)), ts(500));
+    assert!(!comp.state().cursor_auto_hidden);
+    assert!(comp.state().cursor_inactivity_timer.is_some());
+}
+
+#[test]
 fn focus_follows_mouse_focuses_empty_monitor_debounced() {
     let mut cfg = Config::default();
     cfg.general.focus_follows_mouse = true;

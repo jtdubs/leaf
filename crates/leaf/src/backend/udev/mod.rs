@@ -212,19 +212,14 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut fallback_topology_dirty = true;
 
     while state.running {
-        let mut dispatch_timeout = if session_active
-            && (!state.redraw_requested.is_empty() || !drm_manager.mirror_redraw_pending.is_empty())
-        {
-            Some(Duration::from_millis(16))
-        } else {
-            None
-        };
-        if session_active && let Some(timer_wait) = render::commit_timer_timeout(&state) {
-            dispatch_timeout = Some(match dispatch_timeout {
-                Some(cur) => cur.min(timer_wait),
-                None => timer_wait,
-            });
-        }
+        let has_pending_redraws =
+            !state.redraw_requested.is_empty() || !drm_manager.mirror_redraw_pending.is_empty();
+        let dispatch_timeout = compute_udev_dispatch_timeout(
+            session_active,
+            has_pending_redraws,
+            drm_manager.context_lost_retry_timeout(Instant::now()),
+            render::commit_timer_timeout(&state),
+        );
         event_loop.dispatch(dispatch_timeout, &mut state)?;
         display.dispatch_clients(&mut state)?;
         if session_active && render::commit_timer_timeout(&state) == Some(Duration::ZERO) {
@@ -542,4 +537,106 @@ fn resolve_primary_gpu(
         .first()
         .map(|(node, _)| *node)
         .ok_or_else(|| "no DRM GPU devices found on seat".into())
+}
+
+/// Compute the `calloop` dispatch timeout for `run_udev`.
+///
+/// - When `session_active` is `false` (VT switched away), waits indefinitely (`None`).
+/// - When redraws are pending and a `ContextLost` recovery backoff is active, sleeps cleanly
+///   until `retry_at` (`Some(retry_wait)`) instead of busy-spinning at 16 ms — and returns
+///   `Some(Duration::ZERO)` once `retry_at` has elapsed so the retry executes immediately.
+/// - Otherwise uses the 16 ms fallback timeout when redraws are pending, clamped by any active
+///   `wp_commit_timing_v1` timer.
+#[must_use]
+fn compute_udev_dispatch_timeout(
+    session_active: bool,
+    has_pending_redraws: bool,
+    context_lost_retry_wait: Option<Duration>,
+    commit_timer_wait: Option<Duration>,
+) -> Option<Duration> {
+    if !session_active {
+        return None;
+    }
+
+    let mut dispatch_timeout = if has_pending_redraws {
+        match context_lost_retry_wait {
+            Some(retry_wait) => Some(retry_wait),
+            None => Some(Duration::from_millis(16)),
+        }
+    } else {
+        None
+    };
+
+    if let Some(timer_wait) = commit_timer_wait {
+        dispatch_timeout = Some(match dispatch_timeout {
+            Some(cur) => cur.min(timer_wait),
+            None => timer_wait,
+        });
+    }
+
+    dispatch_timeout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_udev_dispatch_timeout_clamps_context_lost_backoff_without_busy_spin() {
+        // Inactive session always blocks indefinitely regardless of pending redraws or timers.
+        assert_eq!(
+            compute_udev_dispatch_timeout(
+                false,
+                true,
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_millis(5)),
+            ),
+            None
+        );
+
+        // Normal pending redraws without backoff use the 16ms fallback timeout.
+        assert_eq!(
+            compute_udev_dispatch_timeout(true, true, None, None),
+            Some(Duration::from_millis(16))
+        );
+
+        // Future ContextLost backoff sleeps directly until retry_at (no 16ms busy-spin).
+        assert_eq!(
+            compute_udev_dispatch_timeout(true, true, Some(Duration::from_millis(2500)), None),
+            Some(Duration::from_millis(2500))
+        );
+
+        // Already-elapsed ContextLost backoff wakes immediately (Duration::ZERO).
+        assert_eq!(
+            compute_udev_dispatch_timeout(true, true, Some(Duration::ZERO), None),
+            Some(Duration::ZERO)
+        );
+
+        // An earlier commit timer still clamps the backoff wakeup, while a later commit timer
+        // does not delay an earlier backoff wakeup.
+        assert_eq!(
+            compute_udev_dispatch_timeout(
+                true,
+                true,
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_millis(8)),
+            ),
+            Some(Duration::from_millis(8))
+        );
+        assert_eq!(
+            compute_udev_dispatch_timeout(
+                true,
+                true,
+                Some(Duration::from_millis(50)),
+                Some(Duration::from_secs(1)),
+            ),
+            Some(Duration::from_millis(50))
+        );
+
+        // No pending redraws and no commit timer -> block indefinitely even if backoff is set.
+        assert_eq!(
+            compute_udev_dispatch_timeout(true, false, Some(Duration::from_secs(2)), None),
+            None
+        );
+    }
 }

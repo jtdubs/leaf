@@ -92,9 +92,13 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::Zwp
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
     self, ZwpConfinedPointerV1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
+    self, ZwpLockedPointerV1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     Lifetime as ConstraintLifetime, ZwpPointerConstraintsV1,
 };
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::presentation_time::client::wp_presentation::{self, WpPresentation};
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
     self, WpPresentationFeedback,
@@ -284,6 +288,7 @@ struct ClientData {
     wlr_foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    pointer_warp: Option<WpPointerWarpV1>,
     presentation: Option<WpPresentation>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     input_method_manager: Option<ZwpInputMethodManagerV2>,
@@ -339,6 +344,7 @@ struct ClientData {
     last_pointer_button_serial: Option<u32>,
     pointer_motion_coords: Vec<(f64, f64)>,
     pointer_confined_count: usize,
+    pointer_locked_count: usize,
     pointer_axis_values: Vec<(wl_pointer::Axis, f64)>,
     pointer_axis_stops: Vec<wl_pointer::Axis>,
     surface_outputs: HashMap<u32, HashSet<u32>>,
@@ -478,6 +484,9 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "zwp_pointer_constraints_v1" => {
                     state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_pointer_warp_v1" => {
+                    state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_presentation" => {
                     state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
@@ -3172,18 +3181,18 @@ fn session_lock_client_crash_enters_locked_client_died_and_output_hotplug() {
     // Abruptly crash/drop the lock client WITHOUT calling `unlock_and_destroy`.
     drop(lock);
     drop(lock_client);
-    comp.dispatch();
-    comp.dispatch();
-    app_client.roundtrip(&mut comp);
-
     assert!(
-        matches!(
-            comp.state().session_lock,
-            SessionLockState::LockedClientDied
-        ),
+        poll_until(Duration::from_secs(2), Duration::from_millis(5), || {
+            comp.dispatch();
+            matches!(
+                comp.state().session_lock,
+                SessionLockState::LockedClientDied
+            )
+        }),
         "crashing lock client must transition to LockedClientDied, got {:?}",
         comp.state().session_lock
     );
+    app_client.roundtrip(&mut comp);
     assert!(
         comp.state().is_session_locked(),
         "LockedClientDied must keep session locked (never fall back to Unlocked)"
@@ -3638,6 +3647,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for ClientData {
 }
 
 delegate_noop!(ClientData: ignore ZwpPointerConstraintsV1);
+delegate_noop!(ClientData: ignore WpPointerWarpV1);
 
 impl Dispatch<ZwpConfinedPointerV1, ()> for ClientData {
     fn event(
@@ -3650,6 +3660,21 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for ClientData {
     ) {
         if matches!(event, zwp_confined_pointer_v1::Event::Confined) {
             state.pointer_confined_count += 1;
+        }
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, zwp_locked_pointer_v1::Event::Locked) {
+            state.pointer_locked_count += 1;
         }
     }
 }
@@ -11551,5 +11576,312 @@ fn untracked_surface_commit_does_not_mark_unaffected_monitors_dirty() {
     assert!(
         !comp.state().redraw_requested.contains(&dp2),
         "window commit on DP-1 must not mark DP-2 dirty"
+    );
+}
+
+#[test]
+fn wp_pointer_warp_v1_rejected_under_active_pointer_lock() {
+    use leaf::input::pointer;
+    use smithay::backend::input::InputTime;
+    use smithay::utils::Point;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (surf, _xdg, _tl, _dec, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "org.example.LockWarp", "LockWarp");
+
+    // Move pointer into the window so it has both keyboard and pointer focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((300.0, 200.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter");
+    let pc = client
+        .data
+        .pointer_constraints
+        .as_ref()
+        .expect("zwp_pointer_constraints_v1 must be bound")
+        .clone();
+    let ptr = client
+        .data
+        .pointer
+        .as_ref()
+        .expect("wl_pointer must be bound")
+        .clone();
+    let warp = client
+        .data
+        .pointer_warp
+        .as_ref()
+        .expect("wp_pointer_warp_v1 must be bound")
+        .clone();
+
+    // Activate a pointer lock on `surf`.
+    let qh = client.qh();
+    let locked = pc.lock_pointer(&surf, &ptr, None, ConstraintLifetime::Persistent, &qh, ());
+    surf.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_locked_count, 1,
+        "zwp_locked_pointer_v1 must activate"
+    );
+
+    // Attempt to warp while locked -> must be rejected with zero pointer motion.
+    let loc_before = comp.state().pointer.location;
+    client.data.pointer_motion_coords.clear();
+    warp.warp_pointer(&surf, &ptr, 600.0, 400.0, enter_serial);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().pointer.location,
+        loc_before,
+        "wp_pointer_warp_v1 must be rejected while zwp_locked_pointer_v1 is active"
+    );
+    assert!(
+        client.data.pointer_motion_coords.is_empty(),
+        "rejected warp under pointer lock must not emit wl_pointer.motion"
+    );
+
+    // Destroy lock -> warp must now succeed.
+    locked.destroy();
+    client.roundtrip(&mut comp);
+    warp.warp_pointer(&surf, &ptr, 600.0, 400.0, enter_serial);
+    client.roundtrip(&mut comp);
+    assert!(
+        (comp.state().pointer.location.x - 600.0).abs() < 20.0
+            && (comp.state().pointer.location.y - 400.0).abs() < 20.0,
+        "warp must succeed after pointer lock is destroyed, got {:?}",
+        comp.state().pointer.location
+    );
+}
+
+#[test]
+fn wp_pointer_warp_v1_respects_confined_pointer_surface_and_region() {
+    use leaf::input::pointer;
+    use smithay::backend::input::InputTime;
+    use smithay::utils::Point;
+
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    // Same client owns two tiled windows side-by-side: left [0..640) and right [640..1280).
+    let mut client = TestClient::connect(&mut comp);
+    let (surf_left, _xdg1, _tl1, _dec1, _fs1, _pool1, _buf1) =
+        client.create_mapped_toplevel(&mut comp, "org.example.ConfineWarp", "Left");
+    let (surf_right, _xdg2, _tl2, _dec2, _fs2, _pool2, _buf2) =
+        client.create_mapped_toplevel(&mut comp, "org.example.ConfineWarp", "Right");
+
+    // Focus keyboard on left window and move pointer into the confinement sub-region [100..300, 100..250).
+    comp.state_mut()
+        .apply_core_action(CoreAction::Focus {
+            direction: leaf_core::FocusDirection::West,
+        })
+        .expect("focusing left tiled window must succeed");
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((150.0, 150.0)),
+        InputTime::from_millis(10),
+    );
+    client.roundtrip(&mut comp);
+
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter");
+    let pc = client
+        .data
+        .pointer_constraints
+        .as_ref()
+        .expect("zwp_pointer_constraints_v1 must be bound")
+        .clone();
+    let ptr = client
+        .data
+        .pointer
+        .as_ref()
+        .expect("wl_pointer must be bound")
+        .clone();
+    let warp = client
+        .data
+        .pointer_warp
+        .as_ref()
+        .expect("wp_pointer_warp_v1 must be bound")
+        .clone();
+    let compositor = client.data.compositor.as_ref().unwrap().clone();
+    let qh = client.qh();
+
+    // Confine pointer to sub-region [100..300) x [100..250) on `surf_left`.
+    let region = compositor.create_region(&qh, ());
+    region.add(100, 100, 200, 150);
+    let _confined = pc.confine_pointer(
+        &surf_left,
+        &ptr,
+        Some(&region),
+        ConstraintLifetime::Persistent,
+        &qh,
+        (),
+    );
+    surf_left.commit();
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        client.data.pointer_confined_count, 1,
+        "zwp_confined_pointer_v1 must activate on surf_left"
+    );
+
+    // 1. Warp targeting the other surface of the SAME client (`surf_right`) must be rejected.
+    let loc_before = comp.state().pointer.location;
+    warp.warp_pointer(&surf_right, &ptr, 100.0, 100.0, enter_serial);
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().pointer.location,
+        loc_before,
+        "warp to a different surface of the same client must be rejected under Confined"
+    );
+
+    // 2. Warp targeting `surf_left` inside surface bounds but OUTSIDE the confinement region
+    //    (e.g. 500, 400) must be clamped inside [100..300) x [100..250) and never escape.
+    warp.warp_pointer(&surf_left, &ptr, 500.0, 400.0, enter_serial);
+    client.roundtrip(&mut comp);
+    let clamped = comp.state().pointer.location;
+    assert!(
+        clamped.x >= 100.0 && clamped.x < 300.0 && clamped.y >= 100.0 && clamped.y < 250.0,
+        "confined warp outside confinement region must clamp inside [100..300)x[100..250), got {clamped:?}"
+    );
+
+    // 3. Warp targeting `surf_left` INSIDE the confinement region lands at the requested coordinate.
+    warp.warp_pointer(&surf_left, &ptr, 220.0, 180.0, enter_serial);
+    client.roundtrip(&mut comp);
+    let inside = comp.state().pointer.location;
+    assert!(
+        (inside.x - 220.0).abs() < 0.01 && (inside.y - 180.0).abs() < 0.01,
+        "confined warp inside confinement region must land at (220, 180), got {inside:?}"
+    );
+}
+
+#[test]
+fn wp_pointer_warp_v1_resolves_nested_popup_and_csd_geometry_offsets() {
+    use leaf::input::pointer;
+    use smithay::backend::input::InputTime;
+    use smithay::utils::Point;
+    use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_top_surf, top_xdg, _top_tl, _dec, _fs, _pool, _buf) =
+        client.create_mapped_toplevel(&mut comp, "org.example.NestedPopupWarp", "Parent");
+
+    let compositor = client.data.compositor.as_ref().unwrap().clone();
+    let wm_base = client.data.wm_base.as_ref().unwrap().clone();
+    let shm = client.data.shm.as_ref().unwrap().clone();
+    let qh = client.qh();
+
+    // Parent window occupies (0, 0, 1280, 720).
+    // Popup 1 positioned at (100, 80) relative to parent, size 240x160.
+    let pop1_surf = compositor.create_surface(&qh, ());
+    let pop1_xdg = wm_base.get_xdg_surface(&pop1_surf, &qh, true);
+    let pos1 = wm_base.create_positioner(&qh, ());
+    pos1.set_size(240, 160);
+    pos1.set_anchor_rect(100, 80, 1, 1);
+    pos1.set_anchor(Anchor::TopLeft);
+    pos1.set_gravity(Gravity::BottomRight);
+    let _pop1 = pop1_xdg.get_popup(Some(&top_xdg), &pos1, &qh, ());
+    pop1_surf.commit();
+    client.roundtrip(&mut comp);
+    let (_p1_pool, p1_buf) = create_shm_buffer(&shm, &qh, 240, 160);
+    pop1_surf.attach(Some(&p1_buf), 0, 0);
+    pop1_surf.commit();
+    client.roundtrip(&mut comp);
+
+    // Popup 2 nested inside Popup 1 at (40, 30) relative to Popup 1, with non-zero CSD
+    // window_geometry loc = (10, 12) and size = 180x120 (buffer 200x144).
+    // Expected global origin of Popup 2's window geometry: (100 + 40, 80 + 30) = (140, 110).
+    // Expected global origin of Popup 2's wl_surface: (140 - 10, 110 - 12) = (130, 98).
+    let pop2_surf = compositor.create_surface(&qh, ());
+    let pop2_xdg = wm_base.get_xdg_surface(&pop2_surf, &qh, true);
+    let pos2 = wm_base.create_positioner(&qh, ());
+    pos2.set_size(180, 120);
+    pos2.set_anchor_rect(40, 30, 1, 1);
+    pos2.set_anchor(Anchor::TopLeft);
+    pos2.set_gravity(Gravity::BottomRight);
+    let _pop2 = pop2_xdg.get_popup(Some(&pop1_xdg), &pos2, &qh, ());
+    pop2_xdg.set_window_geometry(10, 12, 180, 120);
+    pop2_surf.commit();
+    client.roundtrip(&mut comp);
+    let (_p2_pool, p2_buf) = create_shm_buffer(&shm, &qh, 200, 144);
+    pop2_surf.attach(Some(&p2_buf), 0, 0);
+    pop2_xdg.set_window_geometry(10, 12, 180, 120);
+    pop2_surf.commit();
+    client.roundtrip(&mut comp);
+
+    // Move pointer into Popup 2 so client has pointer focus and a valid enter serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((160.0, 130.0)),
+        InputTime::from_millis(20),
+    );
+    client.roundtrip(&mut comp);
+
+    let enter_serial = client
+        .data
+        .pointer_enter_serial
+        .expect("client must receive wl_pointer.enter on nested popup");
+    let ptr = client.data.pointer.as_ref().unwrap().clone();
+    let warp = client.data.pointer_warp.as_ref().unwrap().clone();
+
+    // Warp to surface-local (60, 52) on Popup 2 (which is (50, 40) inside its CSD geometry):
+    // global = surface_origin (130, 98) + (60, 52) = (190, 150).
+    warp.warp_pointer(&pop2_surf, &ptr, 60.0, 52.0, enter_serial);
+    client.roundtrip(&mut comp);
+    let warped = comp.state().pointer.location;
+    assert!(
+        (warped.x - 190.0).abs() < 0.01 && (warped.y - 150.0).abs() < 0.01,
+        "warp to nested popup with CSD loc=(10,12) must land at exact cumulative global (190, 150), got {warped:?}"
+    );
+}
+
+#[test]
+fn xwayland_enabled_reload_true_false_true_preserves_startup_flag() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    // Simulate XWayland having been enabled at session startup.
+    comp.state_mut().xwayland_enabled = true;
+    assert!(comp.state().config.xwayland.enabled);
+
+    // Reload with xwayland.enabled = false -> must NOT latch state.xwayland_enabled to false.
+    let mut disabled_cfg = comp.state().config.clone();
+    disabled_cfg.xwayland.enabled = false;
+    leaf::config_reload::apply_config(comp.state_mut(), disabled_cfg)
+        .expect("reload disabling xwayland.enabled must succeed");
+    assert!(!comp.state().config.xwayland.enabled);
+    assert!(
+        comp.state().xwayland_enabled,
+        "reloading xwayland.enabled to false must preserve startup state.xwayland_enabled == true"
+    );
+
+    // Reload back to xwayland.enabled = true -> state.xwayland_enabled must still be true.
+    let mut reenabled_cfg = comp.state().config.clone();
+    reenabled_cfg.xwayland.enabled = true;
+    leaf::config_reload::apply_config(comp.state_mut(), reenabled_cfg)
+        .expect("reload re-enabling xwayland.enabled must succeed");
+    assert!(comp.state().config.xwayland.enabled);
+    assert!(
+        comp.state().xwayland_enabled,
+        "reloading xwayland.enabled back to true must keep state.xwayland_enabled == true"
     );
 }

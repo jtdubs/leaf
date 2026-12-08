@@ -17,7 +17,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::ping::{self, Ping};
 use calloop::signals::{Signal, Signals};
@@ -525,6 +525,9 @@ pub struct LeafState {
     pub cursor_auto_hidden: bool,
     /// Active `calloop` inactivity timer token for `cursor.hide_after_inactive_ms`.
     pub cursor_inactivity_timer: Option<RegistrationToken>,
+    /// Timestamp of the most recent pointer motion, button, or scroll event, used to reschedule
+    /// `cursor_inactivity_timer` in-place via `TimeoutAction::ToDuration` without per-event churn.
+    pub last_pointer_activity: Instant,
     pub dnd_icon: Option<DndIcon>,
     /// `true` while a pointer `DnDGrab` is actively installed on the seat (distinguishing DnD
     /// from a client's implicit `ClickGrab` for `wp_pointer_warp_v1` and `xdg_toplevel_drag_v1`).
@@ -854,6 +857,7 @@ impl LeafState {
             client_cursor_status: CursorImageStatus::default_named(),
             cursor_auto_hidden: false,
             cursor_inactivity_timer: None,
+            last_pointer_activity: Instant::now(),
             dnd_icon: None,
             dnd_grab_active: false,
             solid_elements: SolidElementCache::default(),
@@ -1317,16 +1321,32 @@ impl LeafState {
     /// Arm (or re-arm) the `cursor.hide_after_inactive_ms` `calloop` timer if configured.
     pub fn arm_cursor_inactivity_timer(&mut self) {
         self.cancel_cursor_inactivity_timer();
-        let Some(ms) = self.config.cursor.hide_after_inactive_ms else {
+        let Some(ms) = self
+            .config
+            .cursor
+            .hide_after_inactive_ms
+            .filter(|&ms| ms > 0)
+        else {
             return;
         };
-        if ms == 0 {
-            return;
-        }
         let timer = Timer::from_duration(Duration::from_millis(ms));
         match self.loop_handle.insert_source(timer, |_, _, state| {
+            let Some(ms) = state
+                .config
+                .cursor
+                .hide_after_inactive_ms
+                .filter(|&ms| ms > 0)
+            else {
+                state.cursor_inactivity_timer = None;
+                return TimeoutAction::Drop;
+            };
+            let threshold = Duration::from_millis(ms);
+            let elapsed = state.last_pointer_activity.elapsed();
+            if elapsed < threshold {
+                return TimeoutAction::ToDuration(threshold - elapsed);
+            }
             state.cursor_inactivity_timer = None;
-            if state.config.cursor.hide_after_inactive_ms.is_some() && !state.is_session_locked() {
+            if !state.is_session_locked() {
                 state.set_cursor_auto_hidden(true);
             }
             TimeoutAction::Drop
@@ -1341,10 +1361,14 @@ impl LeafState {
     }
 
     /// Record pointer motion, button, or scroll activity: unhide any auto-hidden cursor
-    /// (preserving client-requested `CursorImageStatus::Hidden`) and re-arm the inactivity timer.
+    /// (preserving client-requested `CursorImageStatus::Hidden`) and ensure the inactivity timer
+    /// is armed without churning the `calloop` event source on every event.
     pub fn on_pointer_activity(&mut self) {
+        self.last_pointer_activity = Instant::now();
         self.set_cursor_auto_hidden(false);
-        self.arm_cursor_inactivity_timer();
+        if self.cursor_inactivity_timer.is_none() {
+            self.arm_cursor_inactivity_timer();
+        }
     }
 
     /// Reconcile cursor auto-hide state and inactivity timer after atomic config reload.
@@ -1366,6 +1390,7 @@ impl LeafState {
             self.set_cursor_auto_hidden(false);
         }
         if !self.cursor_auto_hidden && new_inactive_ms.is_some() {
+            self.last_pointer_activity = Instant::now();
             self.arm_cursor_inactivity_timer();
         }
     }

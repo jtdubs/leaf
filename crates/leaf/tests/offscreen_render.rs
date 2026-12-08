@@ -4782,3 +4782,55 @@ fn cursor_auto_hidden_renders_zero_cursor_pixels_and_unhides_cleanly() {
         "unhidden cursor tip outline must render black again at (40, 30)",
     );
 }
+
+#[test]
+fn window_surface_elements_carry_scanout_candidate_kind() {
+    use leaf::render::LeafRenderElement;
+    use smithay::backend::renderer::element::{Element, Kind};
+
+    let mut renderer = create_offscreen_renderer();
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 4;
+    cfg.general.smart_borders = false;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (400, 300), 1.0, (0, 0));
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.map_solid_window(&mut comp, [40, 120, 220, 255]);
+
+    let layout = comp.state().cached_layout(mid);
+    let elements =
+        render::assemble_output_elements(&mut renderer, comp.state_mut(), mid, layout.as_deref());
+
+    let mut surface_count = 0usize;
+    let mut solid_count = 0usize;
+    for elem in &elements {
+        match elem {
+            LeafRenderElement::CroppedSurface(_) => {
+                surface_count += 1;
+                assert_eq!(
+                    elem.kind(),
+                    Kind::ScanoutCandidate,
+                    "window surface elements must carry Kind::ScanoutCandidate for DRM overlay scanout"
+                );
+            }
+            LeafRenderElement::Solid(_) => {
+                solid_count += 1;
+                assert_eq!(
+                    elem.kind(),
+                    Kind::Unspecified,
+                    "solid border/decoration elements must remain Kind::Unspecified"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        surface_count > 0,
+        "expected at least one window surface element"
+    );
+    assert!(
+        solid_count > 0,
+        "expected at least one solid border element"
+    );
+}

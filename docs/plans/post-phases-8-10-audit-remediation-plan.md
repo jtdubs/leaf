@@ -6,7 +6,7 @@ All architectural invariants from [AGENTS.md](../../AGENTS.md) apply: `leaf-core
 
 ---
 
-- [ ] **Batch 1: Phase 9–10 Audit Bugfixes (A1–A6)**
+- [x] **Batch 1: Phase 9–10 Audit Bugfixes (A1–A6)**
   - **Verification Tier**: Tier 3 (Bare-Metal TTY Hardware Gate — A1 and A3 touch the DRM/udev backend; includes a desktop NVIDIA / laptop TTY smoke-test checklist)
   - **Suggested Worktree Name**: `.worktrees/audit-remediation-bugs`
   - **Scope & Primary Files**:

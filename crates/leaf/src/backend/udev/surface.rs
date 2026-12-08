@@ -1,5 +1,6 @@
 //! Per-CRTC `DrmCompositor` output surface and independent per-output vblank scheduling.
 
+use std::fmt::Display;
 use std::time::{Duration, Instant};
 
 use leaf_config::VrrMode;
@@ -528,6 +529,113 @@ pub fn compute_frame_flags(
     flags
 }
 
+/// Execute the progressive `DrmCompositor::render_frame` fallback ladder:
+///   1. Requested flags (overlay + primary + HW cursor)
+///   2. Drop overlay scanout (if enabled) — the **only** step that credits
+///      [`OverlayScanoutPolicy::on_overlay_fallback_succeeded`] on success.
+///   3. Drop primary direct scanout (if enabled)
+///   4. Drop HW cursor plane scanout (`FrameFlags::empty()`)
+///
+/// Only the final `FrameFlags::empty()` error should be classified as `ContextLost` because
+/// Smithay's `From<FrameError>` maps plane-format/claim rejections to
+/// `SwapBuffersError::ContextLost`, which should transparently fall back to GL compositing
+/// rather than triggering GPU reset.
+fn run_frame_fallback_ladder<T, E: Display>(
+    connector_name: &str,
+    overlay_scanout: &mut OverlayScanoutPolicy,
+    hw_cursor: &mut HwCursorPolicy,
+    use_hw_cursor: bool,
+    allow_primary_scanout: bool,
+    allow_overlay_scanout: bool,
+    mut render_with_flags: impl FnMut(FrameFlags) -> Result<T, E>,
+) -> Result<T, E> {
+    let frame_flags =
+        compute_frame_flags(use_hw_cursor, allow_primary_scanout, allow_overlay_scanout);
+    let mut attempt = render_with_flags(frame_flags);
+
+    if attempt.is_ok() {
+        if allow_overlay_scanout {
+            overlay_scanout.on_overlay_success();
+        }
+        if use_hw_cursor {
+            hw_cursor.on_hw_success();
+        }
+        return attempt;
+    }
+
+    // Attempt 2: drop only overlay scanout. Only a recovery here proves the overlay plane was
+    // responsible for the failure.
+    if allow_overlay_scanout && let Err(ref err) = attempt {
+        let overlay_failed_err = err.to_string();
+        let no_overlay_flags = compute_frame_flags(use_hw_cursor, allow_primary_scanout, false);
+        attempt = render_with_flags(no_overlay_flags);
+        if attempt.is_ok() {
+            if overlay_scanout.on_overlay_fallback_succeeded() {
+                warn!(
+                    output = %connector_name,
+                    "DrmCompositor::render_frame with hardware overlay plane scanout failed repeatedly ({overlay_failed_err}); \
+                     latching overlay scanout off until mode/VT/config change"
+                );
+            } else {
+                debug!(
+                    output = %connector_name,
+                    "transient hardware overlay plane scanout failure ({overlay_failed_err}); \
+                     fell back to non-overlay compositing"
+                );
+            }
+            if use_hw_cursor {
+                hw_cursor.on_hw_success();
+            }
+            return attempt;
+        }
+    }
+
+    // Attempt 3: drop primary-plane direct scanout. Do NOT credit `overlay_scanout` here because
+    // Attempt 2 already failed without overlay scanout, so primary-plane rejection caused the
+    // failure rather than overlay scanout.
+    if attempt.is_err() && allow_primary_scanout {
+        if let Err(ref err) = attempt {
+            debug!(
+                output = %connector_name,
+                "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
+                 falling back to GL compositing"
+            );
+        }
+        let gl_flags = compute_frame_flags(use_hw_cursor, false, false);
+        attempt = render_with_flags(gl_flags);
+        if attempt.is_ok() {
+            if use_hw_cursor {
+                hw_cursor.on_hw_success();
+            }
+            return attempt;
+        }
+    }
+
+    // Attempt 4: drop hardware cursor plane scanout (`FrameFlags::empty()`).
+    if attempt.is_err() && use_hw_cursor {
+        let hw_cursor_failed_err = attempt.as_ref().err().map(ToString::to_string);
+        attempt = render_with_flags(FrameFlags::empty());
+        if attempt.is_ok() {
+            if hw_cursor.on_hw_fallback_succeeded() {
+                warn!(
+                    output = %connector_name,
+                    "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({}); \
+                     falling back to software cursor compositing until cursor/mode/VT change",
+                    hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
+                );
+            } else {
+                debug!(
+                    output = %connector_name,
+                    "transient hardware cursor plane failure ({}); used software fallback for this frame",
+                    hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
+                );
+            }
+        }
+    }
+
+    attempt
+}
+
 /// Convert a mode refresh rate in millihertz and VRR state into a `wp_presentation` [`Refresh`].
 #[must_use]
 fn presentation_refresh_for_mode(refresh_mhz: i32, vrr_enabled: bool) -> Refresh {
@@ -874,120 +982,19 @@ impl DrmOutputSurface {
         let clear_color = render::output_clear_color(&state.config.general, fullscreen_black);
         let allow_primary_scanout = scanout_state.is_unoccluded_fullscreen();
         let allow_overlay_scanout = !state.is_session_locked() && self.overlay_scanout.is_enabled();
-        let frame_flags =
-            compute_frame_flags(use_hw_cursor, allow_primary_scanout, allow_overlay_scanout);
 
-        // Progressive fallback ladder:
-        //   1. Requested flags (overlay + primary + HW cursor)
-        //   2. Drop overlay scanout (if enabled)
-        //   3. Drop primary direct scanout (if enabled)
-        //   4. Drop HW cursor plane scanout (`FrameFlags::empty()`)
-        // Only classify the final `FrameFlags::empty()` error as `ContextLost` because Smithay's
-        // `From<FrameError>` maps plane-format/claim rejections to `SwapBuffersError::ContextLost`,
-        // which should transparently fall back to GL compositing rather than triggering GPU reset.
-        let mut attempt =
-            self.compositor
-                .render_frame(renderer, &elements, clear_color, frame_flags);
-        let mut overlay_failed_err: Option<String> = None;
-        let mut hw_cursor_failed_err: Option<String> = None;
-
-        if attempt.is_ok() {
-            if allow_overlay_scanout {
-                self.overlay_scanout.on_overlay_success();
-            }
-            if use_hw_cursor {
-                self.hw_cursor.on_hw_success();
-            }
-        } else {
-            if allow_overlay_scanout && let Err(ref err) = attempt {
-                overlay_failed_err = Some(err.to_string());
-                let no_overlay_flags =
-                    compute_frame_flags(use_hw_cursor, allow_primary_scanout, false);
-                attempt = self.compositor.render_frame(
-                    renderer,
-                    &elements,
-                    clear_color,
-                    no_overlay_flags,
-                );
-                if attempt.is_ok() {
-                    if self.overlay_scanout.on_overlay_fallback_succeeded() {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::render_frame with hardware overlay plane scanout failed repeatedly ({}); \
-                             latching overlay scanout off until mode/VT/config change",
-                            overlay_failed_err.as_deref().unwrap_or("unknown error")
-                        );
-                    } else {
-                        debug!(
-                            output = %self.connector_name,
-                            "transient hardware overlay plane scanout failure ({}); fell back to non-overlay compositing",
-                            overlay_failed_err.as_deref().unwrap_or("unknown error")
-                        );
-                    }
-                    if use_hw_cursor {
-                        self.hw_cursor.on_hw_success();
-                    }
-                }
-            }
-
-            if attempt.is_err() && allow_primary_scanout {
-                if let Err(ref err) = attempt {
-                    debug!(
-                        output = %self.connector_name,
-                        "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
-                         falling back to GL compositing"
-                    );
-                }
-                let gl_flags = compute_frame_flags(use_hw_cursor, false, false);
-                attempt = self
-                    .compositor
-                    .render_frame(renderer, &elements, clear_color, gl_flags);
-                if attempt.is_ok() {
-                    if allow_overlay_scanout
-                        && overlay_failed_err.is_some()
-                        && self.overlay_scanout.on_overlay_fallback_succeeded()
-                    {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::render_frame with hardware overlay plane scanout failed repeatedly ({}); \
-                             latching overlay scanout off until mode/VT/config change",
-                            overlay_failed_err.as_deref().unwrap_or("unknown error")
-                        );
-                    }
-                    if use_hw_cursor {
-                        self.hw_cursor.on_hw_success();
-                    }
-                }
-            }
-
-            if attempt.is_err() && use_hw_cursor {
-                if let Err(ref err) = attempt {
-                    hw_cursor_failed_err = Some(err.to_string());
-                }
-                attempt = self.compositor.render_frame(
-                    renderer,
-                    &elements,
-                    clear_color,
-                    FrameFlags::empty(),
-                );
-                if attempt.is_ok() {
-                    if self.hw_cursor.on_hw_fallback_succeeded() {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({}); \
-                             falling back to software cursor compositing until cursor/mode/VT change",
-                            hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
-                        );
-                    } else {
-                        debug!(
-                            output = %self.connector_name,
-                            "transient hardware cursor plane failure ({}); used software fallback for this frame",
-                            hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
-                        );
-                    }
-                }
-            }
-        }
+        let attempt = run_frame_fallback_ladder(
+            &self.connector_name,
+            &mut self.overlay_scanout,
+            &mut self.hw_cursor,
+            use_hw_cursor,
+            allow_primary_scanout,
+            allow_overlay_scanout,
+            |flags| {
+                self.compositor
+                    .render_frame(renderer, &elements, clear_color, flags)
+            },
+        );
 
         let render_result = match attempt {
             Ok(res) => res,
@@ -1804,5 +1811,70 @@ mod tests {
                 ..fullscreen
             }
         ));
+    }
+
+    #[test]
+    fn fallback_ladder_only_credits_overlay_on_attempt_two_recovery() {
+        let mut overlay = OverlayScanoutPolicy::new(false, true);
+        let mut hw_cursor = HwCursorPolicy::new(false);
+
+        // Scenario A: Primary-plane scanout fails (Attempts 1 and 2 fail, Attempt 3 succeeds).
+        // Even across 5 consecutive frames, overlay scanout MUST NOT be latched off because
+        // Attempt 2 (dropping only overlay) failed too — primary-plane rejection caused it.
+        for _ in 0..5 {
+            let mut seen_flags = Vec::new();
+            let res = run_frame_fallback_ladder(
+                "DP-1",
+                &mut overlay,
+                &mut hw_cursor,
+                true,
+                true,
+                true,
+                |flags| {
+                    seen_flags.push(flags);
+                    if flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT) {
+                        Err("primary plane rejected")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(res.is_ok());
+            assert_eq!(seen_flags.len(), 3);
+            assert!(
+                overlay.is_enabled(),
+                "Attempt 3 recovery must not latch overlay off"
+            );
+            assert!(hw_cursor.is_enabled());
+        }
+
+        // Scenario B: Overlay-plane scanout fails while primary plane works (Attempt 1 fails,
+        // Attempt 2 succeeds). After 3 consecutive Attempt 2 recoveries, overlay latches off.
+        for frame in 0..3 {
+            let res = run_frame_fallback_ladder(
+                "DP-1",
+                &mut overlay,
+                &mut hw_cursor,
+                true,
+                true,
+                true,
+                |flags| {
+                    if flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT) {
+                        Err("overlay plane rejected")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(res.is_ok());
+            if frame < 2 {
+                assert!(overlay.is_enabled());
+            } else {
+                assert!(
+                    !overlay.is_enabled(),
+                    "3rd consecutive Attempt 2 recovery must latch overlay off"
+                );
+            }
+        }
     }
 }

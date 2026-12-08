@@ -1580,7 +1580,7 @@ fn push_window_elements<R>(
         render_loc,
         Scale::from(scale),
         1.0,
-        Kind::Unspecified,
+        Kind::ScanoutCandidate,
     );
 
     for elem in surface_elements {
@@ -1627,7 +1627,7 @@ fn push_override_redirect_elements<R>(
                 render_loc,
                 Scale::from(scale),
                 1.0,
-                Kind::Unspecified,
+                Kind::ScanoutCandidate,
             );
         for elem in surface_elements {
             out.push(LeafRenderElement::Surface(elem));
@@ -1678,7 +1678,7 @@ fn push_layer_elements<R>(
                 render_loc,
                 Scale::from(scale),
                 1.0,
-                Kind::Unspecified,
+                Kind::ScanoutCandidate,
             );
         for elem in surface_elements {
             out.push(LeafRenderElement::Surface(elem));
@@ -1734,6 +1734,8 @@ fn push_surface_popups<R>(
             parent_content_origin.y + rel_y,
         ));
 
+        // Keep transient popups composited (`Kind::Unspecified`) rather than promoting them
+        // onto hardware overlay planes.
         let popup_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
             renderer,
             popup_surface,

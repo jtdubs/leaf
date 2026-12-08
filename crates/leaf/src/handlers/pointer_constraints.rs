@@ -119,6 +119,98 @@ pub fn has_active_constraint(state: &LeafState) -> bool {
     })
 }
 
+/// Outcome of validating a `wp_pointer_warp_v1` request against any active
+/// `zwp_pointer_constraints_v1` constraint on the currently pointer-focused surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WarpConstraintOutcome {
+    /// No active constraint; warp proceeds with normal surface bounds validation.
+    Unconstrained,
+    /// An active constraint forbids the warp (`Locked` pointer, `Confined` pointer targeting a
+    /// different surface, or an empty/invalid confinement region).
+    Reject,
+    /// An active `Confined` constraint on the target surface permits the warp at the returned
+    /// surface-local position clamped inside the confinement region.
+    Confined(Point<f64, Logical>),
+}
+
+/// Validate (and, for `Confined`, region-clamp) a `wp_pointer_warp_v1` request against any
+/// active pointer constraint on the currently pointer-focused surface.
+///
+/// Never nests `compositor::with_states` inside `with_pointer_constraint`.
+#[must_use]
+pub(crate) fn validate_warp_under_active_constraint(
+    state: &LeafState,
+    target_surface: &WlSurface,
+    pos: Point<f64, Logical>,
+) -> WarpConstraintOutcome {
+    enum Probe {
+        Unconstrained,
+        Reject,
+        NeedsConfinedClamp,
+    }
+
+    let Some(pointer) = state.seat.get_pointer() else {
+        return WarpConstraintOutcome::Unconstrained;
+    };
+    let Some(focused_surface) = pointer.current_focus().and_then(|f| f.wl_surface()) else {
+        return WarpConstraintOutcome::Unconstrained;
+    };
+
+    let probe = with_pointer_constraint(&focused_surface, &pointer, |constraint| {
+        let Some(constraint) = constraint else {
+            return Probe::Unconstrained;
+        };
+        if !constraint.is_active() {
+            return Probe::Unconstrained;
+        }
+        match &*constraint {
+            PointerConstraint::Locked(_) => Probe::Reject,
+            PointerConstraint::Confined(_) => {
+                if *target_surface == focused_surface {
+                    Probe::NeedsConfinedClamp
+                } else {
+                    Probe::Reject
+                }
+            }
+        }
+    });
+
+    match probe {
+        Probe::Unconstrained => WarpConstraintOutcome::Unconstrained,
+        Probe::Reject => WarpConstraintOutcome::Reject,
+        Probe::NeedsConfinedClamp => {
+            // Compute geometry outside `with_pointer_constraint` so `with_states` is never nested.
+            let Some((origin, bounds)) = surface_geometry_in_global(state, &focused_surface) else {
+                return WarpConstraintOutcome::Reject;
+            };
+            let prev_local = Point::from((
+                state.pointer.location.x - origin.x,
+                state.pointer.location.y - origin.y,
+            ));
+            with_pointer_constraint(&focused_surface, &pointer, |constraint| {
+                let Some(constraint) = constraint else {
+                    return WarpConstraintOutcome::Unconstrained;
+                };
+                if !constraint.is_active() {
+                    return WarpConstraintOutcome::Unconstrained;
+                }
+                match &*constraint {
+                    PointerConstraint::Locked(_) => WarpConstraintOutcome::Reject,
+                    PointerConstraint::Confined(confined) => {
+                        let clamped =
+                            clamp_confined_position(pos, prev_local, bounds, confined.region());
+                        if point_in_constraint_region(clamped, bounds, confined.region()) {
+                            WarpConstraintOutcome::Confined(clamped)
+                        } else {
+                            WarpConstraintOutcome::Reject
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
 /// Inspect the currently pointer-focused surface and return its active constraint if still valid.
 ///
 /// For `zwp_confined_pointer_v1`, `candidate_location` (global logical coordinates) is clamped

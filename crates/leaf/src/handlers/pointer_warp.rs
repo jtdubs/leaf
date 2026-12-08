@@ -1,7 +1,7 @@
 //! `wp_pointer_warp_v1` Wayland protocol handler.
 
 use leaf_core::Rect;
-use smithay::desktop;
+use smithay::desktop::{self, PopupManager, WindowSurfaceType};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -10,7 +10,7 @@ use smithay::wayland::pointer_warp::PointerWarpHandler;
 use smithay::wayland::seat::WaylandFocus;
 use tracing::debug;
 
-use crate::handlers::pointer_constraints;
+use crate::handlers::pointer_constraints::{self, WarpConstraintOutcome};
 use crate::input::pointer;
 use crate::state::LeafState;
 
@@ -75,18 +75,44 @@ impl PointerWarpHandler for LeafState {
             return;
         }
 
+        let constrained_pos =
+            match pointer_constraints::validate_warp_under_active_constraint(self, &surface, pos) {
+                WarpConstraintOutcome::Unconstrained => None,
+                WarpConstraintOutcome::Reject => {
+                    debug!("rejecting wp_pointer_warp_v1 request due to active pointer constraint");
+                    return;
+                }
+                WarpConstraintOutcome::Confined(clamped) => Some(clamped),
+            };
+
         let Some((origin, bounds)) = resolve_warp_surface_bounds(self, &surface) else {
             debug!("rejecting wp_pointer_warp_v1 request for unmapped/invisible surface");
             return;
         };
 
-        let Some(global_target) = validate_and_map_warp_target(pos, origin, bounds) else {
+        // Always verify the client's requested `pos` falls within the target surface's bounds.
+        let Some(unconstrained_target) = validate_and_map_warp_target(pos, origin, bounds) else {
             debug!(
                 ?pos,
                 ?bounds,
                 "rejecting wp_pointer_warp_v1 request outside target surface bounds"
             );
             return;
+        };
+
+        let global_target = match constrained_pos {
+            Some(clamped) => {
+                let Some(target) = validate_and_map_warp_target(clamped, origin, bounds) else {
+                    debug!(
+                        ?clamped,
+                        ?bounds,
+                        "rejecting wp_pointer_warp_v1 request after confinement clamping"
+                    );
+                    return;
+                };
+                target
+            }
+            None => unconstrained_target,
         };
 
         pointer::warp_pointer_to(self, global_target);
@@ -142,7 +168,7 @@ fn resolve_warp_surface_bounds(
         && let Some(monitor) = state.core.monitors.get(meta.monitor_id)
     {
         let map = desktop::layer_map_for_output(output);
-        if let Some(layer) = map.layer_for_surface(&root, desktop::WindowSurfaceType::TOPLEVEL)
+        if let Some(layer) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
             && let Some(geo) = map.layer_geometry(layer)
         {
             let origin = Point::from((
@@ -159,20 +185,23 @@ fn resolve_warp_surface_bounds(
         }
     }
 
-    // Check tracked `xdg_popup` surfaces.
+    // Check tracked `xdg_popup` surfaces using cumulative parent popup offsets and CSD
+    // geometry `loc` matching `input::pointer::hit_test::hit_test_single_popup`.
     if let Some(popup_kind) = state.popups.find_popup(&root)
         && let Ok(popup_root) = desktop::find_popup_root_surface(&popup_kind)
         && let Some((_mon_geom, parent_rect)) =
             state.monitor_and_window_rect_for_surface(&popup_root)
+        && let Some((popup, popup_rel_loc)) =
+            PopupManager::popups_for_surface(&popup_root).find(|(p, _)| p.wl_surface() == &root)
     {
-        let popup_geo = popup_kind.geometry();
+        let popup_geo = popup.geometry();
         let origin = Point::from((
-            f64::from(parent_rect.x + popup_geo.loc.x + sub_offset.x),
-            f64::from(parent_rect.y + popup_geo.loc.y + sub_offset.y),
+            f64::from(parent_rect.x + popup_rel_loc.x - popup_geo.loc.x + sub_offset.x),
+            f64::from(parent_rect.y + popup_rel_loc.y - popup_geo.loc.y + sub_offset.y),
         ));
         let bounds = Rect::new(
-            -sub_offset.x,
-            -sub_offset.y,
+            popup_geo.loc.x - sub_offset.x,
+            popup_geo.loc.y - sub_offset.y,
             popup_geo.size.w.max(1),
             popup_geo.size.h.max(1),
         );

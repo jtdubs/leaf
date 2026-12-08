@@ -255,7 +255,6 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     state.config = new_config;
     state.keybinds.set_keymap(compiled_keymap);
     if old_xwayland_enabled != state.config.xwayland.enabled {
-        state.xwayland_enabled = state.xwayland_enabled && state.config.xwayland.enabled;
         info!(
             "xwayland.enabled changed on reload ({} -> {}); full XWayland startup/teardown takes effect on next session restart",
             old_xwayland_enabled, state.config.xwayland.enabled

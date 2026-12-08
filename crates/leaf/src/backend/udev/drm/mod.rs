@@ -9,6 +9,7 @@ mod output_mgmt;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::hash::Hash;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -134,6 +135,17 @@ pub enum GpuRecoveryDecision {
     Backoff { retry_at: Instant },
 }
 
+/// Outcome of attempting a `ContextLost` GPU/EGL recovery pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLostRecovery {
+    /// Full GPU/EGL and CRTC surface rebuild completed.
+    Recovered,
+    /// Recovery was rate-limited by exponential backoff until the given instant.
+    Backoff(Instant),
+    /// Recovery failed before surfaces could be rebuilt.
+    Failed,
+}
+
 /// Bounded backoff / rate-limiting state machine for full GPU reset (`ContextLost`) recovery.
 ///
 /// Prevents a permanently hung or wedged GPU from spin-looping EGL/`DrmCompositor` rebuilds,
@@ -144,14 +156,23 @@ pub struct GpuResetRecoveryPolicy {
     attempts_in_window: u32,
     window_start: Option<Instant>,
     next_allowed_at: Option<Instant>,
+    backoff_until: Option<Instant>,
 }
 
 impl GpuResetRecoveryPolicy {
+    /// Returns the active backoff deadline if a recovery attempt was rate-limited (or failed)
+    /// and redraws should wait before retrying.
+    #[must_use]
+    pub const fn retry_at(&self) -> Option<Instant> {
+        self.backoff_until
+    }
+
     /// Request permission to execute a full GPU/EGL `ContextLost` recovery at `now`.
     pub fn request_recovery(&mut self, now: Instant) -> GpuRecoveryDecision {
         if let Some(until) = self.next_allowed_at
             && now < until
         {
+            self.backoff_until = Some(until);
             return GpuRecoveryDecision::Backoff { retry_at: until };
         }
 
@@ -165,6 +186,7 @@ impl GpuResetRecoveryPolicy {
         if self.attempts_in_window >= GPU_RECOVERY_MAX_ATTEMPTS {
             let until = now + GPU_RECOVERY_CAP_COOLDOWN;
             self.next_allowed_at = Some(until);
+            self.backoff_until = Some(until);
             self.attempts_in_window = 0;
             self.window_start = None;
             return GpuRecoveryDecision::Backoff { retry_at: until };
@@ -179,9 +201,17 @@ impl GpuResetRecoveryPolicy {
             .unwrap_or(u32::MAX);
         let delay = GPU_RECOVERY_BASE_BACKOFF.saturating_mul(backoff_mult);
         self.next_allowed_at = Some(now + delay);
+        self.backoff_until = None;
         GpuRecoveryDecision::Proceed {
             attempt: self.attempts_in_window,
         }
+    }
+
+    /// Activate backoff until the next allowed recovery instant when a `Proceed` attempt itself
+    /// fails before rebuilding surfaces (e.g. `GpuManager::new` error).
+    pub fn enter_backoff_after_failure(&mut self) -> Option<Instant> {
+        self.backoff_until = self.next_allowed_at;
+        self.backoff_until
     }
 
     /// Record that a frame queued successfully to DRM, clearing any prior recovery streak.
@@ -194,6 +224,7 @@ impl GpuResetRecoveryPolicy {
         self.attempts_in_window = 0;
         self.window_start = None;
         self.next_allowed_at = None;
+        self.backoff_until = None;
     }
 }
 
@@ -1538,6 +1569,16 @@ impl DrmManager {
         }
     }
 
+    /// Remaining wait duration until an active `ContextLost` backoff deadline expires, or `None`
+    /// if no recovery backoff is currently active. Returns `Some(Duration::ZERO)` once the
+    /// deadline has elapsed so the caller wakes immediately to retry.
+    #[must_use]
+    pub fn context_lost_retry_timeout(&self, now: Instant) -> Option<Duration> {
+        self.gpu_recovery
+            .retry_at()
+            .map(|retry_at| retry_at.saturating_duration_since(now))
+    }
+
     /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
     /// CRTCs `RedrawPending` so their independent vblank triggers the follow-up frame).
     /// Mirror CRTCs are only enqueued when their source monitor actually rendered non-empty
@@ -1555,7 +1596,18 @@ impl DrmManager {
             }
         }
 
-        let mut recovered = false;
+        // While a `ContextLost` backoff window is active, leave `redraw_requested` and
+        // `mirror_redraw_pending` untouched so unrelated event-loop wakeups do not spam
+        // `render_frame` / `ContextLost` logs before `retry_at`.
+        if self
+            .gpu_recovery
+            .retry_at()
+            .is_some_and(|retry_at| retry_at > Instant::now())
+        {
+            return;
+        }
+
+        let mut interrupted_by_context_lost = false;
         if !state.redraw_requested.is_empty() {
             self.redraw_scratch.clear();
             self.redraw_scratch.extend(state.redraw_requested.drain());
@@ -1572,15 +1624,22 @@ impl DrmManager {
                         surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if should_render && self.render_crtc(node, crtc, state, elapsed) {
-                    recovered = true;
+                if should_render
+                    && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
+                {
+                    interrupted_by_context_lost = true;
+                    requeue_remaining_on_backoff(
+                        recovery,
+                        &self.redraw_scratch[idx..],
+                        &mut state.redraw_requested,
+                    );
                     break;
                 }
             }
             self.redraw_scratch.clear();
         }
 
-        if !recovered && !self.mirror_redraw_pending.is_empty() {
+        if !interrupted_by_context_lost && !self.mirror_redraw_pending.is_empty() {
             self.mirror_redraw_scratch.clear();
             self.mirror_redraw_scratch
                 .extend(self.mirror_redraw_pending.drain());
@@ -1594,7 +1653,14 @@ impl DrmManager {
                         surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if should_render && self.render_crtc(node, crtc, state, elapsed) {
+                if should_render
+                    && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
+                {
+                    requeue_remaining_on_backoff(
+                        recovery,
+                        &self.mirror_redraw_scratch[idx..],
+                        &mut self.mirror_redraw_pending,
+                    );
                     break;
                 }
             }
@@ -1602,20 +1668,21 @@ impl DrmManager {
         }
     }
 
-    /// Render a single CRTC; returns `true` if `ContextLost` recovery was executed (so the caller
-    /// stops iterating stale redraw scratch entries for this tick).
+    /// Render a single CRTC; returns `Some(recovery)` if `ContextLost` occurred and recovery was
+    /// attempted (so the caller stops iterating stale redraw scratch entries and re-queues them
+    /// on backoff/failure).
     fn render_crtc(
         &mut self,
         node: DrmNode,
         crtc: crtc::Handle,
         state: &mut LeafState,
         elapsed: Duration,
-    ) -> bool {
+    ) -> Option<ContextLostRecovery> {
         let device_render_node = self.devices.get(&node).and_then(|gpu| gpu.render_node);
         let Some(route) = select_gpu_render_route(self.primary_render_node, device_render_node)
         else {
             warn!("no render-capable GPU available to render CRTC {crtc:?} on {node}");
-            return false;
+            return None;
         };
 
         let primary_rn = match route {
@@ -1648,7 +1715,7 @@ impl DrmManager {
                         Ok(r) => r,
                         Err(err) => {
                             warn!("failed to acquire single renderer for {render_node}: {err}");
-                            return false;
+                            return None;
                         }
                     }
                 }
@@ -1665,7 +1732,7 @@ impl DrmManager {
                         warn!(
                             "failed to acquire multi-GPU renderer ({primary_render_node} -> {target_render_node}): {err}"
                         );
-                        return false;
+                        return None;
                     }
                 },
                 GpuRenderRoute::SecondaryRenderlessPrime {
@@ -1676,7 +1743,7 @@ impl DrmManager {
                         warn!(
                             "failed to acquire primary renderer for render-less device {node} ({primary_render_node}): {err}"
                         );
-                        return false;
+                        return None;
                     }
                 },
             };
@@ -1716,8 +1783,7 @@ impl DrmManager {
         }
 
         if context_lost {
-            let _ = self.recover_from_context_lost(state);
-            return true;
+            return Some(self.recover_from_context_lost(state));
         }
 
         if let Some(mid) = rendered_source_monitor {
@@ -1733,7 +1799,45 @@ impl DrmManager {
                 }
             }
         }
-        false
+        None
+    }
+
+    /// Remove a stale `DrmOutputSurface` (bound to a torn-down `GpuManager`), drop its
+    /// `LeafDrmCompositor`, and clean up monitor/mirror tracking in `self` and `state`.
+    fn remove_stale_crtc_surface(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        state: &mut LeafState,
+    ) {
+        if let Some(old_surface) = self
+            .devices
+            .get_mut(&node)
+            .and_then(|gpu| gpu.surfaces.remove(&crtc))
+        {
+            let role = old_surface.role.clone();
+            drop(old_surface);
+            self.cleanup_removed_crtc_role(node, crtc, role, state);
+        }
+    }
+
+    /// Clean up compositor and mirror state for a removed CRTC surface role.
+    fn cleanup_removed_crtc_role(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        role: OutputSurfaceRole,
+        state: &mut LeafState,
+    ) {
+        match role {
+            OutputSurfaceRole::Independent { monitor_id } => {
+                self.monitor_to_crtc.remove(&monitor_id);
+                state.remove_output(monitor_id);
+            }
+            OutputSurfaceRole::Mirror { .. } => {
+                self.mirror_redraw_pending.remove(&(node, crtc));
+            }
+        }
     }
 
     /// Tear down and rebuild `GpuManager`, EGL displays, `wl_display` EGL binding, cursor cache,
@@ -1745,7 +1849,7 @@ impl DrmManager {
     /// and `calloop` notifier registrations intact.
     ///
     /// Rate-limited by [`GpuResetRecoveryPolicy`] so a permanently hung GPU cannot spin-loop.
-    pub fn recover_from_context_lost(&mut self, state: &mut LeafState) -> bool {
+    pub fn recover_from_context_lost(&mut self, state: &mut LeafState) -> ContextLostRecovery {
         let now = Instant::now();
         let attempt = match self.gpu_recovery.request_recovery(now) {
             GpuRecoveryDecision::Proceed { attempt } => attempt,
@@ -1755,7 +1859,7 @@ impl DrmManager {
                     remaining_ms,
                     "GPU ContextLost recovery rate-limited by backoff; skipping rebuild"
                 );
-                return false;
+                return ContextLostRecovery::Backoff(retry_at);
             }
         };
 
@@ -1778,7 +1882,10 @@ impl DrmManager {
             }
             Err(err) => {
                 error!("failed to recreate GpuManager during ContextLost recovery: {err}");
-                return false;
+                return self
+                    .gpu_recovery
+                    .enter_backoff_after_failure()
+                    .map_or(ContextLostRecovery::Failed, ContextLostRecovery::Backoff);
             }
         }
 
@@ -1833,8 +1940,9 @@ impl DrmManager {
             let Some(route) = select_gpu_render_route(self.primary_render_node, device_render_node)
             else {
                 warn!(
-                    "no render-capable GPU available to rebuild CRTC {crtc:?} on {node} after ContextLost"
+                    "no render-capable GPU available to rebuild CRTC {crtc:?} on {node} after ContextLost; removing stale surface"
                 );
+                self.remove_stale_crtc_surface(node, crtc, state);
                 continue;
             };
 
@@ -1864,8 +1972,9 @@ impl DrmManager {
                             self.allocator_for_render_node(primary_render_node)
                         else {
                             warn!(
-                                "primary GPU GBM allocator unavailable while rebuilding render-less CRTC {crtc:?} on {node}"
+                                "primary GPU GBM allocator unavailable while rebuilding render-less CRTC {crtc:?} on {node}; removing stale surface"
                             );
+                            self.remove_stale_crtc_surface(node, crtc, state);
                             continue;
                         };
                         let prime_exporter = GbmFramebufferExporter::new(
@@ -1880,8 +1989,9 @@ impl DrmManager {
             let render_formats = {
                 let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
                     warn!(
-                        "unable to acquire renderer {render_node} while rebuilding CRTC {crtc:?} on {node}"
+                        "unable to acquire renderer {render_node} while rebuilding CRTC {crtc:?} on {node}; removing stale surface"
                     );
+                    self.remove_stale_crtc_surface(node, crtc, state);
                     continue;
                 };
                 renderer
@@ -1945,15 +2055,7 @@ impl DrmManager {
                     error!(
                         "DrmDevice::create_surface failed for '{connector_name}' during ContextLost recovery: {err}"
                     );
-                    match role {
-                        OutputSurfaceRole::Independent { monitor_id } => {
-                            self.monitor_to_crtc.remove(&monitor_id);
-                            state.remove_output(monitor_id);
-                        }
-                        OutputSurfaceRole::Mirror { .. } => {
-                            self.mirror_redraw_pending.remove(&(node, crtc));
-                        }
-                    }
+                    self.cleanup_removed_crtc_role(node, crtc, role, state);
                     continue;
                 }
             };
@@ -1983,15 +2085,7 @@ impl DrmManager {
                             error!(
                                 "DrmDevice::create_surface retry failed for '{connector_name}' during recovery: {err}"
                             );
-                            match role {
-                                OutputSurfaceRole::Independent { monitor_id } => {
-                                    self.monitor_to_crtc.remove(&monitor_id);
-                                    state.remove_output(monitor_id);
-                                }
-                                OutputSurfaceRole::Mirror { .. } => {
-                                    self.mirror_redraw_pending.remove(&(node, crtc));
-                                }
-                            }
+                            self.cleanup_removed_crtc_role(node, crtc, role, state);
                             continue;
                         }
                     };
@@ -2011,15 +2105,7 @@ impl DrmManager {
                             error!(
                                 "DrmCompositor::new linear fallback failed for '{connector_name}' during recovery: {retry_err}"
                             );
-                            match role {
-                                OutputSurfaceRole::Independent { monitor_id } => {
-                                    self.monitor_to_crtc.remove(&monitor_id);
-                                    state.remove_output(monitor_id);
-                                }
-                                OutputSurfaceRole::Mirror { .. } => {
-                                    self.mirror_redraw_pending.remove(&(node, crtc));
-                                }
-                            }
+                            self.cleanup_removed_crtc_role(node, crtc, role, state);
                             continue;
                         }
                     }
@@ -2028,15 +2114,7 @@ impl DrmManager {
                     error!(
                         "DrmCompositor::new failed for '{connector_name}' during ContextLost recovery: {err}"
                     );
-                    match role {
-                        OutputSurfaceRole::Independent { monitor_id } => {
-                            self.monitor_to_crtc.remove(&monitor_id);
-                            state.remove_output(monitor_id);
-                        }
-                        OutputSurfaceRole::Mirror { .. } => {
-                            self.mirror_redraw_pending.remove(&(node, crtc));
-                        }
-                    }
+                    self.cleanup_removed_crtc_role(node, crtc, role, state);
                     continue;
                 }
             };
@@ -2097,7 +2175,7 @@ impl DrmManager {
             );
         }
 
-        true
+        ContextLostRecovery::Recovered
     }
 
     /// Service any queued `zwlr_screencopy_frame_v1`, `ext_image_copy_capture_frame_v1`, and
@@ -2294,6 +2372,23 @@ fn query_vrr_capable(
     }
 }
 
+/// Re-insert the failed and all remaining unvisited redraw targets back into `pending` when
+/// `ContextLost` recovery was rate-limited by backoff or failed before rebuilding surfaces.
+/// When full recovery succeeded (`ContextLostRecovery::Recovered`), rebuilt active CRTCs were
+/// already re-queued by `recover_from_context_lost` so stale scratch entries are not re-added.
+fn requeue_remaining_on_backoff<T: Copy + Eq + Hash>(
+    recovery: ContextLostRecovery,
+    remaining: &[T],
+    pending: &mut HashSet<T>,
+) {
+    match recovery {
+        ContextLostRecovery::Recovered => {}
+        ContextLostRecovery::Backoff(_) | ContextLostRecovery::Failed => {
+            pending.extend(remaining.iter().copied());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2302,38 +2397,46 @@ mod tests {
     fn gpu_reset_recovery_policy_enforces_exponential_backoff_and_cap() {
         let mut policy = GpuResetRecoveryPolicy::default();
         let t0 = Instant::now();
+        assert_eq!(policy.retry_at(), None);
 
-        // Attempt 1 proceeds immediately and sets 1s backoff.
+        // Attempt 1 proceeds immediately (no active backoff) and sets 1s next-allowed window.
         assert_eq!(
             policy.request_recovery(t0),
             GpuRecoveryDecision::Proceed { attempt: 1 }
         );
+        assert_eq!(policy.retry_at(), None);
+
+        // A second ContextLost within 1s enters active backoff until `t0 + 1s`.
         assert_eq!(
             policy.request_recovery(t0 + Duration::from_millis(500)),
             GpuRecoveryDecision::Backoff {
                 retry_at: t0 + Duration::from_secs(1)
             }
         );
+        assert_eq!(policy.retry_at(), Some(t0 + Duration::from_secs(1)));
 
-        // Attempt 2 proceeds after 1s and sets 2s backoff.
+        // Attempt 2 proceeds after 1s (clearing active backoff) and sets 2s next-allowed window.
         let t1 = t0 + Duration::from_secs(1);
         assert_eq!(
             policy.request_recovery(t1),
             GpuRecoveryDecision::Proceed { attempt: 2 }
         );
+        assert_eq!(policy.retry_at(), None);
         assert_eq!(
             policy.request_recovery(t1 + Duration::from_secs(1)),
             GpuRecoveryDecision::Backoff {
                 retry_at: t1 + Duration::from_secs(2)
             }
         );
+        assert_eq!(policy.retry_at(), Some(t1 + Duration::from_secs(2)));
 
-        // Attempt 3 proceeds after 2s and sets 4s backoff.
+        // Attempt 3 proceeds after 2s and sets 4s next-allowed window.
         let t2 = t1 + Duration::from_secs(2);
         assert_eq!(
             policy.request_recovery(t2),
             GpuRecoveryDecision::Proceed { attempt: 3 }
         );
+        assert_eq!(policy.retry_at(), None);
 
         // Attempt 4 within the 30s window hits the cap and enters 30s cooldown.
         let t3 = t2 + Duration::from_secs(4);
@@ -2343,6 +2446,7 @@ mod tests {
                 retry_at: t3 + GPU_RECOVERY_CAP_COOLDOWN
             }
         );
+        assert_eq!(policy.retry_at(), Some(t3 + GPU_RECOVERY_CAP_COOLDOWN));
 
         // Still backed off during cooldown.
         assert_eq!(
@@ -2358,6 +2462,7 @@ mod tests {
             policy.request_recovery(t4),
             GpuRecoveryDecision::Proceed { attempt: 1 }
         );
+        assert_eq!(policy.retry_at(), None);
     }
 
     #[test]
@@ -2369,8 +2474,16 @@ mod tests {
             policy.request_recovery(t0),
             GpuRecoveryDecision::Proceed { attempt: 1 }
         );
-        // Successful frame queues clear both backoff and attempt count immediately.
+        // Simulate GpuManager::new failure after Proceed -> enters backoff until next_allowed_at.
+        assert_eq!(
+            policy.enter_backoff_after_failure(),
+            Some(t0 + Duration::from_secs(1))
+        );
+        assert_eq!(policy.retry_at(), Some(t0 + Duration::from_secs(1)));
+
+        // Successful frame queues (or VT activate reset) clear both backoff and attempt count.
         policy.on_frame_queued();
+        assert_eq!(policy.retry_at(), None);
         assert_eq!(
             policy.request_recovery(t0 + Duration::from_millis(10)),
             GpuRecoveryDecision::Proceed { attempt: 1 }
@@ -2382,5 +2495,30 @@ mod tests {
             policy.request_recovery(t_later),
             GpuRecoveryDecision::Proceed { attempt: 1 }
         );
+    }
+
+    #[test]
+    fn requeue_remaining_on_backoff_preserves_failed_and_unvisited_targets() {
+        let scratch = [1u32, 2, 3, 4];
+        let mut pending = HashSet::new();
+
+        // Backoff at index 1 re-queues the failed target (2) and all unvisited targets (3, 4).
+        requeue_remaining_on_backoff(
+            ContextLostRecovery::Backoff(Instant::now() + Duration::from_secs(1)),
+            &scratch[1..],
+            &mut pending,
+        );
+        assert_eq!(pending, HashSet::from([2, 3, 4]));
+
+        // Failed recovery also preserves failed + unvisited targets.
+        pending.clear();
+        requeue_remaining_on_backoff(ContextLostRecovery::Failed, &scratch[2..], &mut pending);
+        assert_eq!(pending, HashSet::from([3, 4]));
+
+        // Successful recovery does NOT re-insert stale scratch targets (recover_from_context_lost
+        // already re-queued every surviving active CRTC).
+        pending.clear();
+        requeue_remaining_on_backoff(ContextLostRecovery::Recovered, &scratch[1..], &mut pending);
+        assert!(pending.is_empty());
     }
 }
