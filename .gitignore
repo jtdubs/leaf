@@ -8,5 +8,5 @@
 __pycache__/
 *.py[cod]
 book/book/
-book/src/assets/demos/*.mp4
-book/src/assets/demos/*.png
+book/src/assets/demos/*
+!book/src/assets/demos/.gitkeep

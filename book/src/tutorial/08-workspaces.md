@@ -1,15 +1,10 @@
-# 7. Workspaces, Monitors & Scratchpad
+# 8. Workspaces, Monitors & Scratchpad
 
 ## Monitors as Viewports
 
 In `leaf`, workspaces live in a **global pool** rather than being permanently owned by a monitor. Each physical monitor is simply a **viewport** displaying one workspace from the pool.
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/08-workspaces.mp4" type="video/mp4">
-  </video>
-  <figcaption>Switching workspaces (<kbd>1</kbd>/<kbd>2</kbd>), sending windows across workspaces (<kbd>Shift</kbd>+<kbd>2</kbd>), toggling floating (<kbd>T</kbd>), and Monocle mode (<kbd>f</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/08-workspaces/steps.json" data-caption="Switching workspaces, sending windows across workspaces, toggling floating, and Monocle mode."></div>
 
 What this means in practice:
 

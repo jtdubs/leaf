@@ -1,15 +1,10 @@
 # Welcome to `leaf`
 
-**`leaf`** is a selection-first, modal Wayland tiling compositor written in Rust on [Smithay](https://github.com/Smithay/smithay).
+**`leaf` is a Wayland tiling compositor inspired by `bspwm` and Vim.**
 
-It combines the spatial clarity of `bspwm`, the **noun → verb** editing ergonomics of modal editors like Vim and Kakoune, and declarative [KDL](https://kdl.dev/) configuration—built around a **canonical alternating N-ary tiling tree**, a **global workspace pool**, and a **`Mod4` quasi-mode** that scales smoothly from single-keystroke chords to modifier-free layout surgery.
+Hold <kbd>Mod4</kbd> for quick everyday chords, or latch into a modifier-free Layout mode to select windows and groups, open slots, and rearrange your workspace with a handful of single-key commands—configured declaratively in [KDL](https://kdl.dev/).
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls poster="assets/demos/hero-preview.png">
-    <source src="assets/demos/05-mark-move.mp4" type="video/mp4">
-  </video>
-  <figcaption>Marking window <code>[A]</code>, visually selecting siblings <code>[B, C]</code>, opening a north receptacle, and moving <code>[A]</code> above them in six modifier-free keystrokes.</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="assets/demos/05-mark-move/steps.json" data-caption="Marking window [A], visually selecting siblings [B, C], opening a north receptacle, and moving [A] above them."></div>
 
 ## Where to Start
 

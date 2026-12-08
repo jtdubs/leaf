@@ -6,9 +6,9 @@
 [![Release](https://img.shields.io/github/v/release/jtdubs/leaf?include_prereleases)](https://github.com/jtdubs/leaf/releases)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
 
-**A selection-first, modal Wayland tiling compositor written in Rust on [Smithay](https://github.com/Smithay/smithay).**
+**A Wayland tiling compositor inspired by `bspwm` and Vim.**
 
-`leaf` combines the spatial clarity of `bspwm`, the **noun → verb** tree-editing ergonomics of modal editors like Vim and Kakoune, and declarative [KDL](https://kdl.dev/) configuration—built around a **canonical alternating N-ary tiling tree**, a **global workspace pool**, and a **`Mod4` quasi-mode** that scales smoothly from single-keystroke chords to modifier-free layout surgery.
+Hold `Mod4` for quick everyday chords, or latch into a modifier-free Layout mode to select windows and groups, open slots, and rearrange your workspace with a handful of single-key commands—configured declaratively in [KDL](https://kdl.dev/).
 
 **[Read the Documentation & Step-by-Step Tutorial →](https://jtdubs.github.io/leaf/)**
 
@@ -25,7 +25,7 @@ embed the README highlight clip / preview image here.
 
 - **Canonical Alternating N-ary Tree** — Same-axis splits automatically normalize into even N-ary strips (`[33%, 33%, 33%]`, never lopsided nested binary splits), while letting you target any internal split *or* contiguous sibling slice (`[B, C]` out of `[A, B, C, D]`) as a single unit.
 - **Quasi-Mode + Latched Layout Mode** — Hold `Mod4` for instant single-keystroke chords (`Mod4+l`, `Mod4+1`, `Mod4+x`) or multi-step chains; tap `Mod4+Esc` to **latch** Layout mode and reorganize completely modifier-free.
-- **Selection-First, Noun → Verb Grammar** — Select a leaf, subtree (`u`/`d`), or sibling slice (`v`), drop a persistent **Mark** (`Space`), open **Receptacles** (`i`/`a`/`O`/`o`), and apply orthogonal verbs (`s` swap, `m` move, `/` rotate, `=` equalize). The mouse speaks the exact same grammar.
+- **Noun → Verb Layout Grammar** — Select a leaf, subtree (`u`/`d`), or sibling slice (`v`), drop a persistent **Mark** (`Space`), open **Receptacles** (`i`/`a`/`O`/`o`), and apply orthogonal verbs (`s` swap, `m` move, `/` rotate, `=` equalize). The mouse speaks the exact same grammar.
 - **Monitors as Viewports** — Workspaces live in a global pool. Summoning a workspace shown on another monitor cleanly swaps viewports; unplugging a display or closing a laptop lid never loses windows.
 - **Pure Core, Tiny CLI, Modern Wayland + XWayland** — All tiling and workspace logic lives in 100% pure, property-tested Rust (`leaf-core`). `leafctl` is a zero-Smithay CLI for queries, scripting, layout save/restore, and offline config validation. Includes NVIDIA explicit sync, multi-GPU rendering, zero-seam fractional scaling, native `ext-workspace-v1` (Waybar), and HiDPI XWayland.
 

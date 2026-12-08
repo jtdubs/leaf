@@ -13,8 +13,9 @@
 - [3. Latched Layout Mode](tutorial/03-latched-mode.md)
 - [4. Tree Depth & Visual Slices](tutorial/04-tree-and-visual.md)
 - [5. Mark, Move & Swap](tutorial/05-mark-move-swap.md)
-- [6. Resize Mode & Mouse Gestures](tutorial/06-resize-and-mouse.md)
-- [7. Workspaces, Monitors & Scratchpad](tutorial/07-workspaces.md)
+- [6. Resize Mode](tutorial/06-resize-mode.md)
+- [7. Mouse Gestures](tutorial/07-mouse-gestures.md)
+- [8. Workspaces, Monitors & Scratchpad](tutorial/08-workspaces.md)
 
 # Guides & Ecosystem
 - [NVIDIA, HiDPI & Multi-GPU](guides/hardware.md)

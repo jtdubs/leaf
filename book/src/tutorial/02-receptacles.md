@@ -2,12 +2,7 @@
 
 When you just hit <kbd>Mod4</kbd>+<kbd>Return</kbd>, `leaf` splits along the longest side automatically. That’s great for quick terminals—but when you want a specific layout, `leaf` gives you **Receptacles**: empty, focused structural slots that show you *exactly* where the next window will go.
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/02-receptacles.mp4" type="video/mp4">
-  </video>
-  <figcaption>Opening receptacles with <kbd>a</kbd> and <kbd>o</kbd>, launching terminals into them, and watching a 3-column N-ary strip normalize automatically to 33% / 33% / 33%.</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/02-receptacles/steps.json" data-caption="Opening receptacles with a and o, launching terminals into them, and canonical N-ary strip normalization."></div>
 
 ---
 

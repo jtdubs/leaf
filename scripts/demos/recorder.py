@@ -353,9 +353,13 @@ class ClipRecorder:
         return dst
 
     def save(self) -> Path:
-        out_mp4 = self.session.encode_clip(self.name, self.steps)
-        print(f"  -> {out_mp4} ({out_mp4.stat().st_size // 1024} KiB)")
-        return out_mp4
+        slides_dir = self.session.encode_slides(self.name, self.steps)
+        total_kib = sum(p.stat().st_size for p in slides_dir.iterdir() if p.is_file()) // 1024
+        print(f"  -> {slides_dir}/ ({len(self.steps)} steps, {total_kib} KiB)")
+        if self.session.emit_mp4:
+            out_mp4 = self.session.encode_clip(self.name, self.steps)
+            print(f"  -> {out_mp4} ({out_mp4.stat().st_size // 1024} KiB)")
+        return slides_dir
 
 
 class DemoSession:
@@ -371,12 +375,14 @@ class DemoSession:
         use_waybar: bool = True,
         size: str = "1280x720",
         config_kdl: str = DEFAULT_DEMO_CONFIG_KDL,
+        emit_mp4: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.leaf_bin = leaf_bin
         self.leafctl_bin = leafctl_bin
         self.out_dir = out_dir
         self.size = size
+        self.emit_mp4 = emit_mp4
         self.use_waybar = (
             use_waybar
             and shutil.which("waybar") is not None
@@ -652,6 +658,55 @@ class DemoSession:
             check=True,
         )
         return out_png
+
+    def encode_slides(self, name: str, steps: list[FrameStep]) -> Path:
+        """Export crisp lossless WebP frames and a `steps.json` manifest for the mdBook stepper."""
+        slides_dir = self.out_dir / name
+        if slides_dir.exists():
+            shutil.rmtree(slides_dir)
+        slides_dir.mkdir(parents=True, exist_ok=True)
+
+        manifest_steps: list[dict[str, str]] = []
+        for idx, step in enumerate(steps, start=1):
+            filename = f"step-{idx:02d}.webp"
+            out_path = slides_dir / filename
+            res = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(step.image_path),
+                    "-c:v",
+                    "libwebp",
+                    "-lossless",
+                    "1",
+                    "-compression_level",
+                    "6",
+                    str(out_path),
+                ],
+                check=False,
+            )
+            if res.returncode != 0 or not out_path.is_file():
+                filename = f"step-{idx:02d}.png"
+                out_path = slides_dir / filename
+                shutil.copyfile(step.image_path, out_path)
+
+            manifest_steps.append(
+                {
+                    "image": filename,
+                    "keys": step.keys,
+                    "caption": step.caption,
+                }
+            )
+
+        manifest = {"name": name, "steps": manifest_steps}
+        (slides_dir / "steps.json").write_text(
+            json.dumps(manifest, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return slides_dir
 
     def encode_clip(self, name: str, steps: list[FrameStep]) -> Path:
         self.out_dir.mkdir(parents=True, exist_ok=True)

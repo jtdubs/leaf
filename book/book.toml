@@ -1,6 +1,6 @@
 [book]
 title = "leaf"
-description = "A selection-first, modal Wayland tiling compositor written in Rust on Smithay."
+description = "A Wayland tiling compositor inspired by bspwm and Vim."
 authors = ["jtdubs"]
 language = "en"
 src = "src"
@@ -15,6 +15,7 @@ preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/jtdubs/leaf"
 edit-url-template = "https://github.com/jtdubs/leaf/edit/main/book/{path}"
 additional-css = ["theme/custom.css"]
+additional-js = ["theme/stepper.js"]
 site-url = "/leaf/"
 
 [output.html.fold]

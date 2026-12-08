@@ -4,12 +4,7 @@ Holding <kbd>Mod4</kbd> is effortless for 1–3 keystrokes, but when you want to
 
 `leaf` gives you a one-key escape hatch: **while holding <kbd>Mod4</kbd>, tap <kbd>Esc</kbd> to latch Layout mode.**
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/03-latched-mode.mp4" type="video/mp4">
-  </video>
-  <figcaption>Latching Layout mode (<kbd>Mod4</kbd>+<kbd>Esc</kbd>), navigating and opening/closing slots modifier-free, and stepping back to Passthrough (<kbd>Esc</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/03-latched-mode/steps.json" data-caption="Latching Layout mode (Mod4+Esc), navigating and opening/closing slots modifier-free, and stepping back to Passthrough."></div>
 
 ---
 

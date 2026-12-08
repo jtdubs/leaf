@@ -31,12 +31,11 @@ jobs:
           mkdir -p book/src/assets/demos
           if gh release view docs-media >/dev/null 2>&1; then
             gh release download docs-media \
-              --dir book/src/assets/demos \
-              --pattern '*.mp4' \
-              --pattern '*.png' \
-              --clobber || true
+              --dir /tmp \
+              --pattern 'demos-media.tar.gz' \
+              --clobber && tar -xzf /tmp/demos-media.tar.gz -C book/src/assets/demos || true
           else
-            echo "No 'docs-media' release found yet; building docs without demo clips."
+            echo "No 'docs-media' release found yet; building docs without demo slide decks."
           fi
 
       - name: Install mdBook

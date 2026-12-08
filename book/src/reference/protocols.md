@@ -1,11 +1,101 @@
 # Supported Wayland Protocols & Hardware Matrix
 
-This page summarizes what `leaf` supports today versus what is planned for future phases.
+This page breaks down what `leaf` supports today across backends, Wayland protocols, input, XWayland, and packaging—followed by what is still planned for future milestones.
 
-| Area | Supported Today | Planned / Missing |
-| :--- | :--- | :--- |
-| **Backends & Hardware** | Native TTY (`drm`/`gbm`/`udev`/`libseat`/`libinput`), **multi-GPU / hybrid rendering** (`MultiRenderer` cross-GPU dmabuf import/copy, render-less secondary DRM/USB-C docks via `GbmFramebufferExporter`, per-surface `render_node.dev_id()` dmabuf feedback tranches, GPU hotplug & primary re-election), NVIDIA explicit sync (`wp_linux_drm_syncobj_manager_v1`), HiDPI fractional scaling (`1.5x`/`2x`, edge-rounded, zero seams), per-output page-flip scheduling, VRR, hardware cursor w/ software fallback, output mirroring/cloning, nested `winit`, headless test backend | HDR / 10-bit+ scanout (`wp_color_management_v1`), VR DRM leasing (`wp_drm_lease_v1`) |
-| **Core & Desktop Protocols** | `xdg-shell`, `xdg-decoration`, `xdg_foreign_v2`, `xdg_dialog_v1`, `zwp_linux_dmabuf_v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `wp_single_pixel_buffer_v1`, `wp_alpha_modifier_v1`, `wp_security_context_v1` (Flatpak sandbox isolation), `wp_cursor_shape_manager_v1`, `zwlr_layer_shell_v1`, `ext_session_lock_manager_v1`, `ext_workspace_manager_v1` (including `Urgent` state), `zxdg_output_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`, `zwlr_screencopy_manager_v1`, zero-copy GPU capture (`ext_image_copy_capture_v1`, `ext_output_image_capture_source_manager_v1`, `ext_foreign_toplevel_image_capture_source_manager_v1`, `zwlr_export_dmabuf_manager_v1`), gaming & frame pacing (`wp_fifo_v1`, `wp_commit_timing_v1`, `wp_tearing_control_v1` opt-in protocol & fullscreen gating; DRM `PAGE_FLIP_ASYNC` pending upstream Smithay), `zwlr_data_control_manager_v1`, `ext_data_control_v1`, `zwp_primary_selection_v1`, `xdg_activation_v1` (verified focus + unverified urgency), `zwp_idle_inhibit_v1`, `ext_idle_notifier_v1`, `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_keyboard_shortcuts_inhibit_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_foreign_toplevel_management_v1`, `ext_foreign_toplevel_list_v1`, DnD drag-icon rendering | HDR / `wp_color_management_v1`, `wp_drm_lease_v1`, Wayland accessibility |
-| **Input & XKB** | Per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, `tablet`, `device` name/type rules, `scroll-factor`, `click-method`, `tap-button-map`, `drag`/`drag-lock`, `dwt`, `disable-while-trackpointing`), multi-layout XKB switching, lid switch bindings, IME (`zwp_text_input_v3` + `zwp_input_method_v2` with popup placement & lock-screen isolation), touchscreen (`wl_touch`), touchpad gestures (`zwp_pointer_gestures_v1` + configurable `gestures { swipe ... }`), graphics tablets (`zwp_tablet_v2` / `zwp_tablet_tool_v2`), virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1` for `wayvnc`/`wtype`/`espanso`/`deskflow`) | Tablet pad rings/strips/express-keys (`zwp_tablet_pad_v2`, pending upstream Smithay) |
-| **XWayland** | Integrated `xwayland_shell_v1` + `X11Wm`, crisp HiDPI XWayland scaling (`auto` / `integer` / `none` / custom factor, `XSettings` `Xft/DPI` & `Gdk/WindowScalingFactor`, off-thread `RESOURCE_MANAGER` sync, RandR primary output), override-redirect popups, X11 window rules (`class`, `instance`, `role`, `window-type`, `is-xwayland`), `WM_HINTS` urgency, bidirectional clipboard/primary selection sync, Wayland ↔ XWayland DnD, automatic crash respawn | — |
-| **Config, IPC & Packaging** | Declarative KDL config with `include` directives, atomic reload with `miette` diagnostics, built-in safe fallback config, scratchpad drawer & urgency hints, `leafctl` CLI/IPC, man pages (`leaf(1)`, `leafctl(1)`, `leaf-config(5)`), Debian/Ubuntu `.deb`, Arch AUR `PKGBUILD`, Nix `flake.nix`, Fedora Copr `leaf.spec`, `leaf-portals.conf`, `leaf-session.target` | — |
+---
+
+## Backends & Hardware
+
+- **Native TTY backend:** `drm`, `gbm`, `udev`, `libseat`, and `libinput` with per-output page-flip scheduling.
+- **Multi-GPU & hybrid rendering:**
+  - `MultiRenderer` cross-GPU dmabuf import/copy
+  - Render-less secondary DRM & USB-C dock outputs (`GbmFramebufferExporter`)
+  - Per-surface `render_node.dev_id()` dmabuf feedback tranches
+  - GPU hotplug & primary re-election
+- **NVIDIA explicit sync:** `wp_linux_drm_syncobj_manager_v1` (driver 555+).
+- **HiDPI & display features:**
+  - Edge-rounded fractional scaling (`1.5x`, `2x`, etc.) with zero 1px seams
+  - Variable Refresh Rate (VRR: `off`, `on`, `on-demand`)
+  - Output mirroring / cloning (`output { mirror }`, `leafctl output mirror`)
+  - Hardware cursor planes with automatic software fallback
+- **Development & testing backends:** Nested `winit` window (`--nested-mod`) and headless test backend with offscreen `GlesRenderer`.
+
+---
+
+## Core & Desktop Wayland Protocols
+
+### Windowing, Buffers & Surfaces
+- `xdg-shell` & `xdg-decoration` (server-side borders + CSD `window_geometry` offsets)
+- `xdg_foreign_v2` & `xdg_dialog_v1`
+- `zwp_linux_dmabuf_v1`
+- `wp_fractional_scale_v1` & `wp_viewporter`
+- `wp_single_pixel_buffer_v1` & `wp_alpha_modifier_v1`
+- `wp_cursor_shape_manager_v1`
+
+### Desktop Shell, Workspaces & Lock Screen
+- `zwlr_layer_shell_v1` (panels, wallpapers, launchers, overlays)
+- `ext_session_lock_manager_v1` (crash-safe screen lock with black fallback)
+- `ext_workspace_manager_v1` (native Waybar `ext/workspaces`, including `Urgent` state)
+- `zwlr_foreign_toplevel_management_v1` & `ext_foreign_toplevel_list_v1` (taskbars & window switchers)
+- `zxdg_output_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`
+- `zwlr_gamma_control_manager_v1` (night-light tools like `wlsunset` / `gammastep`)
+
+### Screen Capture & Zero-Copy Sharing
+- `zwlr_screencopy_manager_v1` (`grim`, `xdg-desktop-portal-wlr`)
+- `ext_image_copy_capture_v1`
+- `ext_output_image_capture_source_manager_v1`
+- `ext_foreign_toplevel_image_capture_source_manager_v1`
+- `zwlr_export_dmabuf_manager_v1`
+
+### Gaming & Frame Pacing
+- `wp_fifo_v1` & `wp_commit_timing_v1`
+- `wp_tearing_control_v1` (opt-in per-output `allow-tearing` & unoccluded fullscreen gating; DRM `PAGE_FLIP_ASYNC` submission pending upstream Smithay support)
+- `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1`
+- `zwp_keyboard_shortcuts_inhibit_v1` (VMs, remote desktop, nested compositors)
+
+### Clipboard, Activation, Idle & Security
+- `zwlr_data_control_manager_v1` & `ext_data_control_v1` (`wl-clipboard`, `cliphist`)
+- `zwp_primary_selection_v1` & DnD drag-icon rendering
+- `xdg_activation_v1` (verified focus + unverified urgency hints)
+- `zwp_idle_inhibit_v1` & `ext_idle_notifier_v1`
+- `wp_security_context_v1` (Flatpak sandbox global isolation)
+
+---
+
+## Input & XKB
+
+- **Per-device `libinput` config:** Separate blocks for `touchpad`, `pointer`, `trackpoint`, `tablet`, plus regex-matched `device` overrides (`scroll-factor`, `click-method`, `tap-button-map`, `drag`, `drag-lock`, `dwt`, `disable-while-trackpointing`).
+- **Keyboards & IME:** Multi-layout XKB switching (`switch-xkb-layout`, `leafctl input switch-layout`), lid-switch bindings, and IME (`zwp_text_input_v3` + `zwp_input_method_v2` with popup placement & lock-screen isolation).
+- **Touch, gestures & tablets:**
+  - Touchscreen (`wl_touch`)
+  - Touchpad gestures (`zwp_pointer_gestures_v1` + configurable `gestures { swipe ... }`)
+  - Graphics tablets (`zwp_tablet_v2`, `zwp_tablet_tool_v2`)
+- **Virtual input:** `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` (`wayvnc`, `wtype`, `espanso`, `deskflow`) with sandbox isolation & IME grab bypass.
+
+---
+
+## XWayland
+
+- Integrated `xwayland_shell_v1` + `X11Wm` with automatic crash respawn.
+- **Crisp HiDPI scaling:** `xwayland { scale "auto" | "integer" | "none" | <factor> }`, `client_scale`, `XSettings` (`Xft/DPI`, `Gdk/WindowScalingFactor`), off-thread `RESOURCE_MANAGER` sync, and RandR primary output.
+- Full override-redirect popup tracking, X11 window rules (`class`, `instance`, `role`, `window-type`, `is-xwayland`), `WM_HINTS` urgency, bidirectional clipboard/primary selection sync, and Wayland ↔ XWayland drag-and-drop.
+
+---
+
+## Config, IPC & Packaging
+
+- Declarative KDL config (`~/.config/leaf/config.kdl`) with `include` directives, atomic reload with `miette` diagnostics, and safe built-in fallback config.
+- Scratchpad drawer & urgency hints (`urgent-border`).
+- Zero-Smithay `leafctl` CLI/IPC (`query`, `node`, `workspace`, `scratchpad`, `monitor`, `output mirror`, `input`, `rule`, `layout save/restore`, `subscribe`, `validate`, `completions`, `man`).
+- Man pages (`leaf(1)`, `leafctl(1)`, `leaf-config(5)`), `leaf-portals.conf`, and `leaf-session.target`.
+- Packaging for Debian/Ubuntu (`.deb`), Arch Linux (AUR `PKGBUILD`), Nix (`flake.nix`), and Fedora (Copr `leaf.spec`).
+
+---
+
+## Planned / Not Yet Implemented
+
+- **HDR / 10-bit+ color management:** `wp_color_management_v1` (Phase 8)
+- **VR DRM leasing:** `wp_drm_lease_v1` (Phase 8)
+- **Wayland accessibility** (Phase 8)
+- **Tablet pad rings/strips/express-keys:** `zwp_tablet_pad_v2` (deferred pending upstream Smithay support)
+- **DRM async page-flip submission:** `PAGE_FLIP_ASYNC` (pending upstream Smithay support)

@@ -6,12 +6,7 @@ Most modal tools ask you to pay a mode-switch tax on every single action. `leaf`
 <strong>Following along nested?</strong> If you launched <code>leaf</code> with <code>just run-nested</code> (<code>--nested-mod alt</code>), use <kbd>Alt</kbd> everywhere this tutorial says <kbd>Mod4</kbd>.
 </div>
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/01-quasi-mode.mp4" type="video/mp4">
-  </video>
-  <figcaption>Everyday chords in Quasi-Layout: spawning windows, moving focus (<kbd>h</kbd>/<kbd>l</kbd>), swapping (<kbd>L</kbd>), and toggling Monocle (<kbd>f</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/01-quasi-mode/steps.json" data-caption="Everyday chords in Quasi-Layout: spawning windows, moving focus, swapping, and toggling Monocle."></div>
 
 ---
 

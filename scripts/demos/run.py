@@ -84,6 +84,7 @@ def main() -> int:
     parser.add_argument("--leafctl-bin", type=Path, default=None, help="Explicit path to leafctl binary")
     parser.add_argument("--size", default="1280x720", help="Nested window size when floating (default: 1280x720)")
     parser.add_argument("--no-waybar", action="store_true", help="Do not launch minimal waybar inside demo")
+    parser.add_argument("--mp4", action="store_true", help="Also encode .mp4 video clips alongside WebP slide decks")
     args = parser.parse_args()
 
     all_paths = discover_scenarios()
@@ -109,6 +110,7 @@ def main() -> int:
         out_dir=out_dir,
         use_waybar=not args.no_waybar,
         size=args.size,
+        emit_mp4=args.mp4,
     )
 
     try:

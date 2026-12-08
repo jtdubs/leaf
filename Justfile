@@ -31,49 +31,43 @@ record-demos *args:
     fi
     python3 scripts/demos/run.py {{args}}
 
-# Copy any locally recorded demo clips into `book/src/assets/demos/` and build the mdBook site.
+# Copy any locally recorded demo slide decks into `book/src/assets/demos/` and build the mdBook site.
 docs-build:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p book/src/assets/demos
-    if compgen -G "target/demos/*.mp4" >/dev/null; then
-        cp target/demos/*.mp4 book/src/assets/demos/
-    fi
-    if compgen -G "target/demos/*.png" >/dev/null; then
-        cp target/demos/*.png book/src/assets/demos/
+    if [[ -d target/demos ]]; then
+        cp -a target/demos/. book/src/assets/demos/
     fi
     mdbook build book
 
-# Serve the mdBook documentation locally with live reload (populating any local demo clips).
+# Serve the mdBook documentation locally with live reload (populating any local demo slide decks).
 docs-serve:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p book/src/assets/demos
-    if compgen -G "target/demos/*.mp4" >/dev/null; then
-        cp target/demos/*.mp4 book/src/assets/demos/
-    fi
-    if compgen -G "target/demos/*.png" >/dev/null; then
-        cp target/demos/*.png book/src/assets/demos/
+    if [[ -d target/demos ]]; then
+        cp -a target/demos/. book/src/assets/demos/
     fi
     mdbook serve book --open
 
-# Upload recorded demo clips from `target/demos/` to the rolling `docs-media` GitHub Release.
+# Pack recorded demo slide decks from `target/demos/` and upload to the rolling `docs-media` GitHub Release.
 publish-demos:
     #!/usr/bin/env bash
     set -euo pipefail
-    shopt -s nullglob
-    FILES=(target/demos/*.mp4 target/demos/*.png)
-    if [[ ${#FILES[@]} -eq 0 ]]; then
-        echo "error: no demo clips found in target/demos/ (run 'just record-demos' first)" >&2
+    if [[ ! -d target/demos ]] || [[ -z "$(ls -A target/demos)" ]]; then
+        echo "error: no demo slide decks found in target/demos/ (run 'just record-demos' first)" >&2
         exit 1
     fi
+    ARCHIVE="target/demos-media.tar.gz"
+    tar -czf "$ARCHIVE" -C target/demos .
     if ! gh release view docs-media >/dev/null 2>&1; then
-        gh release create docs-media "${FILES[@]}" \
+        gh release create docs-media "$ARCHIVE" \
             --title "Documentation Media Assets" \
-            --notes "Rolling asset bundle for the leaf mdBook documentation site." \
+            --notes "Rolling interactive slide-deck asset bundle for the leaf mdBook documentation site." \
             --prerelease
     else
-        gh release upload docs-media "${FILES[@]}" --clobber
+        gh release upload docs-media "$ARCHIVE" --clobber
     fi
 
 run:

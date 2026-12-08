@@ -29,12 +29,7 @@ In Layout mode, starting on `A`:
 
 Result: `H[ V[ A, H[B, C] ], D ]`. `A`’s old column collapses cleanly, and the Mark clears automatically.
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/05-mark-move.mp4" type="video/mp4">
-  </video>
-  <figcaption>Full workflow: Mark <code>[A]</code> → Visual select <code>[B, C]</code> → open North receptacle (<kbd>O</kbd>) → Move (<kbd>m</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/05-mark-move/steps.json" data-caption="Full workflow: Mark [A], Visual select [B, C], open North receptacle (O), and Move (m)."></div>
 
 ---
 
@@ -50,12 +45,7 @@ Binary verbs work identically on whole subtrees. Suppose you have `H[ V[A, B], C
 6. Tap <kbd>/</kbd> to **rotate 90°** — because `V[A, B]` turns horizontal inside a horizontal parent, `leaf` automatically normalizes it into a flat strip `H[ C, A, B ]`!
 7. Tap <kbd>=</kbd> to **equalize** weights back to `33% / 33% / 33%`.
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/06-subtree-swap.mp4" type="video/mp4">
-  </video>
-  <figcaption>Selecting parent <code>V[A, B]</code> (<kbd>u</kbd>), marking it (<kbd>Space</kbd>), swapping with <code>[C]</code> (<kbd>s</kbd>), rotating 90° (<kbd>/</kbd>), and equalizing (<kbd>=</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/06-subtree-swap/steps.json" data-caption="Selecting parent V[A, B], marking it, swapping with [C], rotating 90 degrees, and equalizing."></div>
 
 ---
 
@@ -66,4 +56,4 @@ Because the Mark persists across workspace switches, you can:
 2. Switch to Workspace `2` (<kbd>Mod4</kbd>+<kbd>2</kbd>).
 3. Either swap it with a window there (<kbd>Mod4</kbd>+<kbd>s</kbd>) or open a receptacle (<kbd>a</kbd>/<kbd>o</kbd>) and pull it straight in (<kbd>m</kbd>)!
 
-Next, let’s look at **Resize Mode** and how the **mouse** speaks the exact same grammar.
+Next, let’s look at edge-based **Resize Mode**.

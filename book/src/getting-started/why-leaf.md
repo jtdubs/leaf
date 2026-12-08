@@ -23,7 +23,7 @@ Holding <kbd>Mod4</kbd> temporarily enters **Layout mode** (a *quasi-mode*).
 - **For 90% of daily actions:** Hold <kbd>Mod4</kbd>, tap one key (<kbd>l</kbd>, <kbd>1</kbd>, <kbd>x</kbd>), and release—it feels just like a normal chord.
 - **For multi-step layout surgery:** Keep <kbd>Mod4</kbd> held across a sequence, or tap <kbd>Esc</kbd> while holding <kbd>Mod4</kbd> to **latch** Layout mode and work completely modifier-free.
 
-## 3. Selection-First, Noun → Verb Grammar
+## 3. Noun → Verb Layout Grammar
 
 Instead of memorizing dozens of single-purpose commands, you learn a tiny, orthogonal vocabulary:
 

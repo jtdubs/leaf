@@ -2,12 +2,7 @@
 
 Everything so far targeted a single window (a *leaf*). The real power of `leaf` begins when your cursor targets a **container** (a parent split) or a **contiguous slice of siblings**—and every verb (`i`/`a`/`O`/`o`, `/`, `=`, `s`, `m`) works on that group as a single unit.
 
-<figure class="demo-clip">
-  <video autoplay loop muted playsinline controls>
-    <source src="../assets/demos/04-tree-and-visual.mp4" type="video/mp4">
-  </video>
-  <figcaption>Sticky-depth navigation (<kbd>u</kbd>/<kbd>d</kbd> + <kbd>h</kbd>/<kbd>l</kbd>) followed by Visual slice selection (<kbd>v</kbd>, <kbd>l</kbd>) and 90° rotation (<kbd>/</kbd>).</figcaption>
-</figure>
+<div class="leaf-stepper" data-src="../assets/demos/04-tree-and-visual/steps.json" data-caption="Visual slice selection, 90-degree rotation, and symmetric sticky-depth navigation."></div>
 
 ---
 
