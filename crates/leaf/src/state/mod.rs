@@ -547,6 +547,10 @@ pub struct LeafState {
     pub output_power_dirty: bool,
     /// Set whenever input config changes on reload and needs backend device reconciliation.
     pub input_config_dirty: bool,
+    /// Cached per-device `map-to-output` mapping for `libinput` touch devices, keyed by
+    /// `device.sysname()` (matching Smithay's `Device::id()`). Populated by
+    /// `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live config reload.
+    pub touch_output_map: HashMap<String, String>,
     /// Set whenever `cursor` config changes on reload and requires rebuilding `CursorThemeCache`.
     pub cursor_config_dirty: bool,
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
@@ -862,6 +866,7 @@ impl LeafState {
             output_config_dirty: false,
             output_power_dirty: false,
             input_config_dirty: false,
+            touch_output_map: HashMap::new(),
             cursor_config_dirty: false,
             udev_backend_active: false,
             pending_children: Vec::new(),

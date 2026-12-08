@@ -25,12 +25,13 @@ use leaf::input::tablet::{
 };
 use leaf::input::touch::{
     handle_touch_cancel, handle_touch_down_raw, handle_touch_frame, handle_touch_motion_raw,
-    handle_touch_up_raw,
+    handle_touch_up_raw, map_touch_normalized, resolve_touch_monitor,
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf::ipc;
 use leaf_config::{
-    Config, KeyChord, Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection, WarpCursorMode,
+    Config, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule, InputDeviceType, KeyChord,
+    Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection, WarpCursorMode,
 };
 use leaf_core::{
     CoreAction, Direction, FocusDirection, FocusTarget, LeafContent, MonitorTarget, NodeKind, Rect,
@@ -5697,5 +5698,201 @@ fn keybind_repeat_fires_and_cancels_on_release_modifier_mode_lock_and_reload() {
         Keycode::new(KEY_LEFTMETA),
         KeyState::Released,
         ts(86),
+    );
+}
+
+#[test]
+fn wl_touch_multi_monitor_routing_per_device_override_fallback_and_reload() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    cfg.input.touch.output = Some("eDP-1".to_string());
+    cfg.input.devices.push(DeviceInputRule {
+        matcher: DeviceInputMatcher {
+            name: Some("ELAN.*Touchscreen".to_string()),
+            device_type: Some(InputDeviceType::Touch),
+        },
+        overrides: DeviceInputOverrides {
+            map_to_output: Some("HDMI-A-1".to_string()),
+            ..DeviceInputOverrides::default()
+        },
+    });
+
+    let mut comp = HeadlessCompositor::new(cfg.clone());
+    // Three monitors side by side: DP-1 (focused), eDP-1 (global touch target), HDMI-A-1 (per-device target).
+    let m_dp1 = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    let m_edp1 = comp.add_output("eDP-1", (1200, 800), 1.0, (1000, 0));
+    let m_hdmi = comp.add_output("HDMI-A-1", (800, 600), 1.0, (2200, 0));
+
+    // Spawn a client window on each monitor.
+    let mut c_dp1 = TestClient::connect(&mut comp);
+    let mut c_edp1 = TestClient::connect(&mut comp);
+    let mut c_hdmi = TestClient::connect(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    let _w_dp1 = c_dp1.spawn_mapped_window(&mut comp, None);
+    c_dp1.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("eDP-1".to_string()),
+        })
+        .unwrap();
+    let _w_edp1 = c_edp1.spawn_mapped_window(&mut comp, None);
+    c_edp1.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("HDMI-A-1".to_string()),
+        })
+        .unwrap();
+    let _w_hdmi = c_hdmi.spawn_mapped_window(&mut comp, None);
+    c_hdmi.roundtrip(&mut comp);
+
+    // Focus DP-1 so neither eDP-1 nor HDMI-A-1 is currently focused.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    assert_eq!(comp.state().core.focused_monitor, Some(m_dp1));
+
+    // 1. Global `input.touch.output` routes a generic touch device onto non-focused `eDP-1`.
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event1"),
+            Some("Generic HID Touch"),
+            Some(m_dp1),
+        ),
+        Some(m_edp1)
+    );
+    let edp_pt = map_touch_normalized(
+        comp.state(),
+        0.25,
+        0.5,
+        Some("event1"),
+        Some("Generic HID Touch"),
+        Some(m_dp1),
+    )
+    .expect("mapped onto eDP-1");
+    assert!((edp_pt.x - 1300.0).abs() < 1e-3);
+    assert!((edp_pt.y - 400.0).abs() < 1e-3);
+
+    let slot0 = TouchSlot::from(Some(0));
+    handle_touch_down_raw(comp.state_mut(), slot0, edp_pt, ts(10));
+    handle_touch_frame(comp.state_mut());
+    handle_touch_up_raw(comp.state_mut(), slot0, ts(20));
+    handle_touch_frame(comp.state_mut());
+    c_dp1.roundtrip(&mut comp);
+    c_edp1.roundtrip(&mut comp);
+    c_hdmi.roundtrip(&mut comp);
+    assert_eq!(c_edp1.data.touch_downs.len(), 1);
+    assert!((c_edp1.data.touch_downs[0].1 - 300.0).abs() < 1e-3);
+    assert!((c_edp1.data.touch_downs[0].2 - 400.0).abs() < 1e-3);
+    assert!(c_dp1.data.touch_downs.is_empty());
+    assert!(c_hdmi.data.touch_downs.is_empty());
+
+    // 2a. Per-device `map-to-output` via `resolve_device` name fallback (when uncached in
+    //     `touch_output_map`) overrides `input.touch.output` and targets `HDMI-A-1`.
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event7"),
+            Some("ELAN9008:00 Touchscreen"),
+            Some(m_dp1),
+        ),
+        Some(m_hdmi)
+    );
+    let hdmi_pt = map_touch_normalized(
+        comp.state(),
+        0.5,
+        0.25,
+        Some("event7"),
+        Some("ELAN9008:00 Touchscreen"),
+        Some(m_dp1),
+    )
+    .expect("mapped onto HDMI-A-1");
+    assert!((hdmi_pt.x - 2600.0).abs() < 1e-3);
+    assert!((hdmi_pt.y - 150.0).abs() < 1e-3);
+
+    handle_touch_down_raw(comp.state_mut(), slot0, hdmi_pt, ts(30));
+    handle_touch_frame(comp.state_mut());
+    handle_touch_up_raw(comp.state_mut(), slot0, ts(40));
+    handle_touch_frame(comp.state_mut());
+    c_hdmi.roundtrip(&mut comp);
+    assert_eq!(c_hdmi.data.touch_downs.len(), 1);
+    assert!((c_hdmi.data.touch_downs[0].1 - 400.0).abs() < 1e-3);
+    assert!((c_hdmi.data.touch_downs[0].2 - 150.0).abs() < 1e-3);
+
+    // 2b. Cached sysname entry in `state.touch_output_map` takes precedence even without a name.
+    comp.state_mut()
+        .touch_output_map
+        .insert("event9".to_string(), "HDMI-A-1".to_string());
+    assert_eq!(
+        resolve_touch_monitor(comp.state(), Some("event9"), None, Some(m_dp1)),
+        Some(m_hdmi)
+    );
+
+    // 3. Disconnecting the per-device target (`HDMI-A-1`) falls back cleanly to `input.touch.output`
+    //    (`eDP-1`), and disconnecting `eDP-1` falls back to `output_monitor` / `focused_monitor` (`DP-1`).
+    comp.remove_output(m_hdmi);
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event7"),
+            Some("ELAN9008:00 Touchscreen"),
+            Some(m_dp1),
+        ),
+        Some(m_edp1),
+        "disconnected per-device output must fall back to global input.touch.output"
+    );
+
+    comp.remove_output(m_edp1);
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event7"),
+            Some("ELAN9008:00 Touchscreen"),
+            None,
+        ),
+        Some(m_dp1),
+        "disconnected global and per-device outputs must fall back to focused/first monitor"
+    );
+
+    // Hotplugging `HDMI-A-1` back automatically resumes targeting it.
+    let m_hdmi_reconnected = comp.add_output("HDMI-A-1", (800, 600), 1.0, (1000, 0));
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event7"),
+            Some("ELAN9008:00 Touchscreen"),
+            None,
+        ),
+        Some(m_hdmi_reconnected)
+    );
+
+    // 4. Live config reload clears stale `touch_output_map` entries and applies updated routing.
+    let mut reloaded_cfg = cfg;
+    reloaded_cfg.input.touch.output = Some("DP-1".to_string());
+    reloaded_cfg.input.devices.clear();
+    config_reload::apply_config(comp.state_mut(), reloaded_cfg)
+        .expect("reloaded config should apply cleanly");
+    assert!(
+        comp.state().touch_output_map.is_empty(),
+        "apply_config must clear cached touch_output_map"
+    );
+    assert_eq!(
+        resolve_touch_monitor(
+            comp.state(),
+            Some("event9"),
+            Some("ELAN9008:00 Touchscreen"),
+            Some(m_hdmi_reconnected),
+        ),
+        Some(m_dp1),
+        "reloaded input.touch.output must take effect immediately"
     );
 }

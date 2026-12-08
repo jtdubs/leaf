@@ -80,7 +80,7 @@ Operational batch plan for **Phase 10** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p10-xwayland-ewmh`
 
-- [ ] **Batch 4: Input Hardware Polish (`input.touch.output`, Per-Device `map-to-output` & `scroll-button-lock`)**
+- [x] **Batch 4: Input Hardware Polish (`input.touch.output`, Per-Device `map-to-output` & `scroll-button-lock`)**
   - **Scope & Primary Files:**
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`:
       - Add `TouchConfig { pub output: Option<String> }` (`input { touch { output "eDP-1" } }`, mirroring `TabletConfig`) to `InputConfig` (`schema.rs`).

@@ -2313,3 +2313,186 @@ fn rejects_invalid_environment_spawn_on_reload_and_keybind_properties() {
         "expected NUL value error, got {standalone_errs:?}"
     );
 }
+
+#[test]
+fn parse_touch_output_map_to_output_and_scroll_button_lock() {
+    let kdl = r#"
+        input {
+            touchpad {
+                scroll-method "on-button-down"
+                scroll-button 274
+                scroll-button-lock #true
+            }
+            pointer {
+                scroll-method "on-button-down"
+                scroll-button-lock #false
+            }
+            trackpoint {
+                scroll-method "on-button-down"
+                scroll-button 274
+                scroll-button-lock #true
+            }
+            touch {
+                output "eDP-1"
+            }
+            device {
+                match name="Logitech.*MX.*" type="pointer"
+                scroll-button-lock #true
+            }
+            device {
+                match name="ELAN.*Touchscreen" type="touch"
+                map-to-output "DP-2"
+            }
+        }
+    "#;
+
+    let cfg = parse_and_validate("touch-and-scroll-lock.kdl", kdl).expect("valid config");
+    assert_eq!(cfg.input.touch.output.as_deref(), Some("eDP-1"));
+    assert_eq!(cfg.input.touchpad.scroll_button_lock, Some(true));
+    assert_eq!(cfg.input.pointer.scroll_button_lock, Some(false));
+    assert_eq!(cfg.input.trackpoint.scroll_button_lock, Some(true));
+
+    // Type-level resolution + per-device override precedence.
+    let tp = cfg
+        .input
+        .resolve_device("SYNA32B7 Touchpad", InputDeviceType::Touchpad);
+    assert_eq!(tp.scroll_button_lock, Some(true));
+
+    let generic_ptr = cfg
+        .input
+        .resolve_device("Generic USB Mouse", InputDeviceType::Pointer);
+    assert_eq!(generic_ptr.scroll_button_lock, Some(false));
+
+    let mx_ptr = cfg
+        .input
+        .resolve_device("Logitech MX Master 3S", InputDeviceType::Pointer);
+    assert_eq!(mx_ptr.scroll_button_lock, Some(true));
+
+    let trk = cfg
+        .input
+        .resolve_device("TPPS/2 Elan TrackPoint", InputDeviceType::Trackpoint);
+    assert_eq!(trk.scroll_button_lock, Some(true));
+
+    // Touch device inherits `input.touch.output`, overridden by matching `type="touch"` device rule.
+    let generic_touch = cfg
+        .input
+        .resolve_device("Wacom HID Touch", InputDeviceType::Touch);
+    assert_eq!(generic_touch.map_to_output.as_deref(), Some("eDP-1"));
+
+    let elan_touch = cfg
+        .input
+        .resolve_device("ELAN9008:00 Touchscreen", InputDeviceType::Touch);
+    assert_eq!(elan_touch.map_to_output.as_deref(), Some("DP-2"));
+
+    // A pointer with "ELAN" in its name must not match the `type="touch"` rule.
+    let elan_ptr = cfg
+        .input
+        .resolve_device("ELAN9008:00 Touchscreen", InputDeviceType::Pointer);
+    assert_eq!(elan_ptr.map_to_output, None);
+}
+
+#[test]
+fn include_merges_touch_output_and_scroll_button_lock() {
+    let dir =
+        std::env::temp_dir().join(format!("leaf-config-touch-include-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let base_path = dir.join("base.kdl");
+    let override_path = dir.join("override.kdl");
+
+    std::fs::write(
+        &override_path,
+        r#"
+        input {
+            touch {
+                output "HDMI-A-1"
+            }
+            trackpoint {
+                scroll-button-lock #true
+            }
+            device {
+                match name="ELAN.*" type="touch"
+                map-to-output "DP-1"
+            }
+        }
+        "#,
+    )
+    .expect("write override.kdl");
+
+    std::fs::write(
+        &base_path,
+        r#"
+        input {
+            touch {
+                output "eDP-1"
+            }
+            trackpoint {
+                scroll-button-lock #false
+            }
+        }
+        include "override.kdl"
+        "#,
+    )
+    .expect("write base.kdl");
+
+    let cfg = load_from_path(&base_path).expect("merged config should validate");
+    assert_eq!(cfg.input.touch.output.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(cfg.input.trackpoint.scroll_button_lock, Some(true));
+    assert_eq!(
+        cfg.input
+            .resolve_device("ELAN Touchscreen", InputDeviceType::Touch)
+            .map_to_output
+            .as_deref(),
+        Some("DP-1")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_invalid_touch_output_map_to_output_and_scroll_button_lock() {
+    let errs = expect_validation_errors(
+        r#"
+        input {
+            touch {
+                output "   "
+                unknown-opt #true
+            }
+            touchpad {
+                scroll-button-lock "yes"
+            }
+            pointer {
+                scroll-button-lock 1
+            }
+            device {
+                match name="ELAN.*" type="touch"
+                map-to-output ""
+                scroll-button-lock "nope"
+            }
+        }
+        "#,
+    );
+    assert!(
+        errs.iter()
+            .any(|m| m.contains("input.touch output name cannot be empty")),
+        "expected empty input.touch.output error, got {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|m| m.contains("unknown option 'unknown-opt' in `input.touch`")),
+        "expected unknown option error in input.touch, got {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|m| m.contains("input.device map-to-output name cannot be empty")),
+        "expected empty map-to-output error, got {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .filter(|m| m.contains("expected boolean"))
+            .count()
+            >= 3,
+        "expected boolean errors for scroll-button-lock, got {errs:?}"
+    );
+}

@@ -1,9 +1,10 @@
 //! Touchscreen (`wl_touch`) coordinate mapping, hit-testing, tap-to-focus,
 //! session-lock isolation, and `TouchHandle` event delivery.
 
+use leaf_config::InputDeviceType;
 use leaf_core::{CoreAction, CoreEvent, MonitorId, MonitorTarget};
 use smithay::backend::input::{
-    AbsolutePositionEvent, Event, InputBackend, InputTime, TouchEvent, TouchSlot,
+    AbsolutePositionEvent, Device, Event, InputBackend, InputTime, TouchEvent, TouchSlot,
 };
 use smithay::input::touch::{DownEvent, MotionEvent, UpEvent};
 use smithay::reexports::wayland_server::Resource;
@@ -14,16 +15,94 @@ use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 use crate::input::pointer;
 use crate::state::LeafState;
 
+/// Resolve the target monitor for touchscreen coordinate mapping:
+/// 1. Matching per-device `map-to-output` from `state.touch_output_map` (keyed by `device_id` /
+///    sysname) — falling back to
+///    `state.config.input.resolve_device(device_name, InputDeviceType::Touch).map_to_output`
+///    when uncached — when that output is currently connected,
+/// 2. Global `input.touch.output` (when set and currently connected),
+/// 3. Backend-supplied `output_monitor`,
+/// 4. Currently focused monitor,
+/// 5. First connected monitor.
+#[must_use]
+pub fn resolve_touch_monitor(
+    state: &LeafState,
+    device_id: Option<&str>,
+    device_name: Option<&str>,
+    output_monitor: Option<MonitorId>,
+) -> Option<MonitorId> {
+    let find_connected = |output_name: &str| {
+        state
+            .core
+            .monitors
+            .iter()
+            .find(|(_, m)| m.output_name == output_name)
+            .map(|(mid, _)| mid)
+    };
+
+    // 1. Per-device `map-to-output` (cached by sysname, or resolved by device name).
+    let per_device_output = device_id
+        .and_then(|id| state.touch_output_map.get(id).cloned())
+        .or_else(|| {
+            device_name.and_then(|name| {
+                state
+                    .config
+                    .input
+                    .resolve_device(name, InputDeviceType::Touch)
+                    .map_to_output
+            })
+        });
+    if let Some(ref output_name) = per_device_output
+        && let Some(mid) = find_connected(output_name)
+    {
+        return Some(mid);
+    }
+
+    // 2. Global `input.touch.output`.
+    if let Some(ref output_name) = state.config.input.touch.output
+        && let Some(mid) = find_connected(output_name)
+    {
+        return Some(mid);
+    }
+
+    // 3-5. Backend output -> focused monitor -> first connected monitor.
+    output_monitor
+        .or(state.core.focused_monitor)
+        .or_else(|| state.core.monitors.keys().next())
+}
+
+/// Map normalized `[0.0, 1.0]` touchscreen coordinates onto global logical space using
+/// [`resolve_touch_monitor`].
+#[must_use]
+pub fn map_touch_normalized(
+    state: &LeafState,
+    norm_x: f64,
+    norm_y: f64,
+    device_id: Option<&str>,
+    device_name: Option<&str>,
+    output_monitor: Option<MonitorId>,
+) -> Option<Point<f64, Logical>> {
+    if !norm_x.is_finite() || !norm_y.is_finite() {
+        return None;
+    }
+    let mid = resolve_touch_monitor(state, device_id, device_name, output_monitor)?;
+    let g = state.core.monitors.get(mid)?.geometry;
+    let x = f64::from(g.x) + norm_x.clamp(0.0, 1.0) * f64::from(g.width);
+    let y = f64::from(g.y) + norm_y.clamp(0.0, 1.0) * f64::from(g.height);
+    (x.is_finite() && y.is_finite()).then_some(Point::from((x, y)))
+}
+
 /// Map an absolute normalized touch position onto global logical coordinates using
-/// `output_monitor` (falling back to the focused or first connected monitor).
+/// [`resolve_touch_monitor`].
 fn map_touch_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
     state: &LeafState,
     event: &E,
     output_monitor: Option<MonitorId>,
 ) -> Option<Point<f64, Logical>> {
-    let monitor_id = output_monitor
-        .or(state.core.focused_monitor)
-        .or_else(|| state.core.monitors.keys().next())?;
+    let device = event.device();
+    let dev_id = device.id();
+    let dev_name = device.name();
+    let monitor_id = resolve_touch_monitor(state, Some(&dev_id), Some(&dev_name), output_monitor)?;
     let monitor = state.core.monitors.get(monitor_id)?;
     let g = monitor.geometry;
     let pos = event.position_transformed((g.width, g.height).into());

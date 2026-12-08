@@ -83,6 +83,7 @@ input {
         left-handed #false
         middle-emulation #false
         scroll-method "two-finger"       // "two-finger", "edge", "on-button-down", or "no-scroll"
+        scroll-button-lock #false        // Lock scroll-on-button-down on click instead of hold
         scroll-factor 1.0                // > 0.0
     }
     pointer {
@@ -91,6 +92,7 @@ input {
         natural-scroll #false
         left-handed #false
         middle-emulation #false
+        scroll-button-lock #false
         scroll-factor 1.0
     }
     trackpoint {
@@ -98,15 +100,24 @@ input {
         accel-speed 0.3
         scroll-method "on-button-down"
         scroll-button 274                // Linux evdev button code (274 = BTN_MIDDLE)
+        scroll-button-lock #false
     }
     tablet {
         output "DP-1"                    // Optional output connector to map stylus coordinates onto
     }
-    // Per-device rules override type-level settings (matched by regex `name` and/or `type`)
+    touch {
+        output "eDP-1"                   // Optional output connector to map touchscreen coordinates onto
+    }
+    // Per-device rules override type-level settings (matched by regex `name` and/or `type`:
+    // "touchpad", "pointer", "trackpoint", or "touch")
     device {
         match name="Logitech.*MX.*" type="pointer"
         accel-profile "flat"
         scroll-factor 1.5
+    }
+    device {
+        match name="ELAN.*Touchscreen" type="touch"
+        map-to-output "eDP-1"
     }
 }
 

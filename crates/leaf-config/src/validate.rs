@@ -181,6 +181,7 @@ pub struct SpanTable {
     pub trackpoint_accel_speed: Option<LocatedSpan>,
     pub trackpoint_scroll_factor: Option<LocatedSpan>,
     pub tablet_output: Option<LocatedSpan>,
+    pub touch_output: Option<LocatedSpan>,
     pub input_devices: Vec<DeviceInputSpans>,
     pub gesture_swipe_threshold: Option<LocatedSpan>,
     pub gesture_swipes: Vec<GestureSwipeSpans>,
@@ -210,6 +211,7 @@ pub struct DeviceInputSpans {
     pub name: Option<LocatedSpan>,
     pub accel_speed: Option<LocatedSpan>,
     pub scroll_factor: Option<LocatedSpan>,
+    pub map_to_output: Option<LocatedSpan>,
 }
 
 impl DeviceInputSpans {
@@ -220,6 +222,7 @@ impl DeviceInputSpans {
             name: None,
             accel_speed: None,
             scroll_factor: None,
+            map_to_output: None,
         }
     }
 }
@@ -421,6 +424,16 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             Some("specify an output connector name such as \"DP-1\" or omit `output`".to_string()),
         ));
     }
+    if let Some(ref output) = config.input.touch.output
+        && output.trim().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            "input.touch output name cannot be empty",
+            "empty output name",
+            spans.touch_output.unwrap_or(fallback_span),
+            Some("specify an output connector name such as \"eDP-1\" or omit `output`".to_string()),
+        ));
+    }
 
     for (idx, rule) in config.input.devices.iter().enumerate() {
         let dev_spans = spans.input_devices.get(idx);
@@ -447,6 +460,19 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             dev_spans.and_then(|s| s.scroll_factor).unwrap_or(node_span),
             &mut issues,
         );
+        if let Some(ref output) = rule.overrides.map_to_output
+            && output.trim().is_empty()
+        {
+            issues.push(ValidationIssue::new(
+                "input.device map-to-output name cannot be empty",
+                "empty output name",
+                dev_spans.and_then(|s| s.map_to_output).unwrap_or(node_span),
+                Some(
+                    "specify an output connector name such as \"eDP-1\" or omit `map-to-output`"
+                        .to_string(),
+                ),
+            ));
+        }
     }
 
     // Outputs: unique names, valid scales, valid modes.

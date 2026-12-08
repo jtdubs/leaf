@@ -268,6 +268,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     state.output_mirror_overrides.clear();
     state.output_config_dirty = true;
     state.pointer.device_scroll_factors.clear();
+    state.touch_output_map.clear();
     state.input_config_dirty = true;
     if cursor_theme_changed {
         state.cursor_config_dirty = true;

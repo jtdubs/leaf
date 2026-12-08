@@ -19,8 +19,9 @@ pub use schema::{
     EffectiveDeviceConfig, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, KeyChord,
     KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
     OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
-    SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchpadConfig, VrrMode,
-    WarpCursorMode, WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax,
+    SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchConfig,
+    TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig, XWaylandConfig, XWaylandScale,
+    is_valid_keysym_syntax,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,

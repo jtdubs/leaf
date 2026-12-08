@@ -369,6 +369,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                         device,
                         &state.config.input,
                         &mut state.pointer.device_scroll_factors,
+                        &mut state.touch_output_map,
                     );
                 }
                 UdevLoopEvent::InputDeviceRemoved(device) => {
@@ -385,8 +386,11 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                             tablet_seat.clear_tools();
                         }
                     }
-                    device_tracker
-                        .on_device_removed(&device, &mut state.pointer.device_scroll_factors);
+                    device_tracker.on_device_removed(
+                        &device,
+                        &mut state.pointer.device_scroll_factors,
+                        &mut state.touch_output_map,
+                    );
                 }
                 UdevLoopEvent::FallbackFrameTick => {
                     if session_active {
@@ -418,6 +422,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             device_tracker.apply_input_config(
                 &state.config.input,
                 &mut state.pointer.device_scroll_factors,
+                &mut state.touch_output_map,
             );
         }
 

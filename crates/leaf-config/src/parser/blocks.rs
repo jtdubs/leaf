@@ -14,8 +14,8 @@ use crate::schema::{
     DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
     KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
     ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap,
-    ThemeConfig, TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig, XWaylandConfig,
-    XWaylandScale,
+    ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig,
+    XWaylandConfig, XWaylandScale,
 };
 use crate::validate::{
     DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
@@ -270,6 +270,7 @@ pub(super) fn parse_input(node: &KdlNode, input: &mut InputConfig, ctx: &mut Par
             "pointer" => parse_pointer(child, "pointer", &mut input.pointer, false, ctx),
             "trackpoint" => parse_pointer(child, "trackpoint", &mut input.trackpoint, true, ctx),
             "tablet" => parse_tablet(child, &mut input.tablet, ctx),
+            "touch" => parse_touch(child, &mut input.touch, ctx),
             "device" => {
                 let (rule, spans) = parse_device_input(child, ctx);
                 input.devices.push(rule);
@@ -303,6 +304,30 @@ fn parse_tablet(node: &KdlNode, tablet: &mut TabletConfig, ctx: &mut ParseCtx) {
                 ctx.error(
                     format!("unknown option '{other}' in `input.tablet` block"),
                     "unknown tablet option",
+                    child.span(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_touch(node: &KdlNode, touch: &mut TouchConfig, ctx: &mut ParseCtx) {
+    expect_no_args(node, ctx);
+    let Some(children) = expect_children(node, "touch", ctx) else {
+        return;
+    };
+    for child in children.nodes() {
+        match child.name().value() {
+            "output" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    touch.output = Some(s.to_string());
+                    ctx.spans.touch_output = Some(ctx.loc(span));
+                }
+            }
+            other => {
+                ctx.error(
+                    format!("unknown option '{other}' in `input.touch` block"),
+                    "unknown touch option",
                     child.span(),
                 );
             }
@@ -523,6 +548,11 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
                     tp.scroll_button = Some(btn);
                 }
             }
+            "scroll-button-lock" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.scroll_button_lock = Some(v);
+                }
+            }
             "scroll-factor" => {
                 if let Some((v, span)) = expect_single_f64(child, ctx) {
                     tp.scroll_factor = Some(v);
@@ -594,6 +624,11 @@ fn parse_pointer(
                     ptr.scroll_button = Some(btn);
                 }
             }
+            "scroll-button-lock" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    ptr.scroll_button_lock = Some(v);
+                }
+            }
             "scroll-factor" => {
                 if let Some((v, span)) = expect_single_f64(child, ctx) {
                     ptr.scroll_factor = Some(v);
@@ -642,7 +677,7 @@ fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, D
                                             format!("unknown input device type '{s}'"),
                                             "invalid device type",
                                             entry.span(),
-                                            "expected \"touchpad\", \"pointer\", or \"trackpoint\"",
+                                            "expected \"touchpad\", \"pointer\", \"trackpoint\", or \"touch\"",
                                         ),
                                     }
                                 }
@@ -731,10 +766,21 @@ fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, D
                         overrides.scroll_button = Some(btn);
                     }
                 }
+                "scroll-button-lock" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.scroll_button_lock = Some(v);
+                    }
+                }
                 "scroll-factor" => {
                     if let Some((v, span)) = expect_single_f64(child, ctx) {
                         overrides.scroll_factor = Some(v);
                         spans.scroll_factor = Some(ctx.loc(span));
+                    }
+                }
+                "map-to-output" => {
+                    if let Some((s, span)) = expect_single_str(child, ctx) {
+                        overrides.map_to_output = Some(s.to_string());
+                        spans.map_to_output = Some(ctx.loc(span));
                     }
                 }
                 other => {

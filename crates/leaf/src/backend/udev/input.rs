@@ -20,12 +20,14 @@ pub struct LibinputDeviceTracker {
 
 impl LibinputDeviceTracker {
     /// Register a newly attached `libinput` device, apply its resolved configuration, and
-    /// record its effective `scroll_factor` for pointer axis scaling.
+    /// record its effective `scroll_factor` (for pointer devices) and `map_to_output`
+    /// (for touch devices).
     pub fn on_device_added(
         &mut self,
         mut device: libinput::Device,
         input_cfg: &InputConfig,
         scroll_factors: &mut HashMap<String, f64>,
+        touch_output_map: &mut HashMap<String, String>,
     ) {
         if device.has_capability(libinput::DeviceCapability::Pointer) {
             let dev_type = classify_device(&device);
@@ -40,27 +42,44 @@ impl LibinputDeviceTracker {
             apply_device_settings(&mut device, &effective);
             scroll_factors.insert(device.sysname().to_string(), effective.scroll_factor);
         }
+        if device.has_capability(libinput::DeviceCapability::Touch) {
+            let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
+            if let Some(output) = effective.map_to_output {
+                debug!(
+                    "mapping touch device '{}' (sysname={}) to output '{}'",
+                    device.name(),
+                    device.sysname(),
+                    output
+                );
+                touch_output_map.insert(device.sysname().to_string(), output);
+            }
+        }
         self.devices.push(device);
     }
 
-    /// Remove a detached `libinput` device from tracking and clear its cached `scroll_factor`.
+    /// Remove a detached `libinput` device from tracking and clear its cached `scroll_factor`
+    /// and `touch_output_map` entries.
     pub fn on_device_removed(
         &mut self,
         device: &libinput::Device,
         scroll_factors: &mut HashMap<String, f64>,
+        touch_output_map: &mut HashMap<String, String>,
     ) {
         scroll_factors.remove(device.sysname());
+        touch_output_map.remove(device.sysname());
         self.devices.retain(|d| d != device);
     }
 
-    /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint devices
-    /// (called on live `leafctl reload`).
+    /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint and
+    /// touch devices (called on live `leafctl reload`).
     pub fn apply_input_config(
         &mut self,
         input_cfg: &InputConfig,
         scroll_factors: &mut HashMap<String, f64>,
+        touch_output_map: &mut HashMap<String, String>,
     ) {
         scroll_factors.clear();
+        touch_output_map.clear();
         for device in &mut self.devices {
             if device.has_capability(libinput::DeviceCapability::Pointer) {
                 let dev_type = classify_device(device);
@@ -74,6 +93,18 @@ impl LibinputDeviceTracker {
                 );
                 apply_device_settings(device, &effective);
                 scroll_factors.insert(device.sysname().to_string(), effective.scroll_factor);
+            }
+            if device.has_capability(libinput::DeviceCapability::Touch) {
+                let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
+                if let Some(output) = effective.map_to_output {
+                    debug!(
+                        "re-applying touch output mapping for '{}' (sysname={}) -> '{}'",
+                        device.name(),
+                        device.sysname(),
+                        output
+                    );
+                    touch_output_map.insert(device.sysname().to_string(), output);
+                }
             }
         }
     }
@@ -273,6 +304,18 @@ pub fn apply_device_settings(device: &mut libinput::Device, cfg: &EffectiveDevic
         if let Err(err) = device.config_scroll_set_button(button) {
             warn!(
                 "failed to set scroll_button={button} on '{}': {err:?}",
+                device.name()
+            );
+        }
+
+        let button_lock = match cfg.scroll_button_lock {
+            Some(true) => libinput::ScrollButtonLockState::Enabled,
+            Some(false) => libinput::ScrollButtonLockState::Disabled,
+            None => device.config_scroll_default_button_lock(),
+        };
+        if let Err(err) = device.config_scroll_set_button_lock(button_lock) {
+            warn!(
+                "failed to set scroll_button_lock={button_lock:?} on '{}': {err:?}",
                 device.name()
             );
         }

@@ -415,13 +415,14 @@ impl ScrollMethod {
     }
 }
 
-/// Classification of a `libinput` pointing device.
+/// Classification of a `libinput` input device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputDeviceType {
     Touchpad,
     Pointer,
     Trackpoint,
+    Touch,
 }
 
 impl InputDeviceType {
@@ -431,6 +432,7 @@ impl InputDeviceType {
             "touchpad" => Some(Self::Touchpad),
             "pointer" => Some(Self::Pointer),
             "trackpoint" => Some(Self::Trackpoint),
+            "touch" => Some(Self::Touch),
             _ => None,
         }
     }
@@ -453,6 +455,7 @@ pub struct TouchpadConfig {
     pub middle_emulation: bool,
     pub scroll_method: Option<ScrollMethod>,
     pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
     pub scroll_factor: Option<f64>,
 }
 
@@ -473,6 +476,7 @@ impl Default for TouchpadConfig {
             middle_emulation: false,
             scroll_method: None,
             scroll_button: None,
+            scroll_button_lock: None,
             scroll_factor: None,
         }
     }
@@ -488,6 +492,7 @@ pub struct PointerConfig {
     pub middle_emulation: bool,
     pub scroll_method: Option<ScrollMethod>,
     pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
     pub scroll_factor: Option<f64>,
 }
 
@@ -496,7 +501,7 @@ pub struct PointerConfig {
 pub struct DeviceInputMatcher {
     /// Regular expression matched against the `libinput` device name.
     pub name: Option<String>,
-    /// Optional device classification filter (`touchpad`, `pointer`, or `trackpoint`).
+    /// Optional device classification filter (`touchpad`, `pointer`, `trackpoint`, or `touch`).
     pub device_type: Option<InputDeviceType>,
 }
 
@@ -517,7 +522,9 @@ pub struct DeviceInputOverrides {
     pub middle_emulation: Option<bool>,
     pub scroll_method: Option<ScrollMethod>,
     pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
     pub scroll_factor: Option<f64>,
+    pub map_to_output: Option<String>,
 }
 
 /// Per-device `libinput` override rule (`input { device { match ...; ... } }`).
@@ -551,7 +558,7 @@ impl DeviceInputRule {
 }
 
 /// Fully resolved effective `libinput` configuration for a single device after applying
-/// precedence: `device` rule overrides > type-level (`touchpad`/`trackpoint`/`pointer`) > defaults.
+/// precedence: `device` rule overrides > type-level (`touchpad`/`trackpoint`/`pointer`/`touch`) > defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveDeviceConfig {
     pub tap: Option<bool>,
@@ -568,7 +575,9 @@ pub struct EffectiveDeviceConfig {
     pub middle_emulation: Option<bool>,
     pub scroll_method: Option<ScrollMethod>,
     pub scroll_button: Option<u32>,
+    pub scroll_button_lock: Option<bool>,
     pub scroll_factor: f64,
+    pub map_to_output: Option<String>,
 }
 
 impl Default for EffectiveDeviceConfig {
@@ -588,7 +597,9 @@ impl Default for EffectiveDeviceConfig {
             middle_emulation: None,
             scroll_method: None,
             scroll_button: None,
+            scroll_button_lock: None,
             scroll_factor: 1.0,
+            map_to_output: None,
         }
     }
 }
@@ -602,6 +613,15 @@ pub struct TabletConfig {
     pub output: Option<String>,
 }
 
+/// Touchscreen input settings (`input { touch { ... } }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchConfig {
+    /// Optional output connector name (e.g. `"eDP-1"`) to map absolute touch coordinates onto.
+    /// When `None` (or if the named output is not currently connected), falls back to the
+    /// backend-supplied output, focused monitor, or first connected monitor.
+    pub output: Option<String>,
+}
+
 /// Input device configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputConfig {
@@ -610,13 +630,14 @@ pub struct InputConfig {
     pub pointer: PointerConfig,
     pub trackpoint: PointerConfig,
     pub tablet: TabletConfig,
+    pub touch: TouchConfig,
     pub devices: Vec<DeviceInputRule>,
 }
 
 impl InputConfig {
     /// Resolve the effective `libinput` settings for a device identified by `name` and
     /// `device_type`, applying matching `device` rules in declaration order on top of the
-    /// type-level (`touchpad` / `trackpoint` / `pointer`) configuration.
+    /// type-level (`touchpad` / `trackpoint` / `pointer` / `touch`) configuration.
     #[must_use]
     pub fn resolve_device(
         &self,
@@ -639,10 +660,16 @@ impl InputConfig {
                 middle_emulation: Some(self.touchpad.middle_emulation),
                 scroll_method: self.touchpad.scroll_method,
                 scroll_button: self.touchpad.scroll_button,
+                scroll_button_lock: self.touchpad.scroll_button_lock,
                 scroll_factor: self.touchpad.scroll_factor.unwrap_or(1.0),
+                map_to_output: None,
             },
             InputDeviceType::Pointer => effective_from_pointer(&self.pointer),
             InputDeviceType::Trackpoint => effective_from_pointer(&self.trackpoint),
+            InputDeviceType::Touch => EffectiveDeviceConfig {
+                map_to_output: self.touch.output.clone(),
+                ..EffectiveDeviceConfig::default()
+            },
         };
 
         for rule in &self.devices {
@@ -692,8 +719,14 @@ impl InputConfig {
             if let Some(v) = o.scroll_button {
                 effective.scroll_button = Some(v);
             }
+            if let Some(v) = o.scroll_button_lock {
+                effective.scroll_button_lock = Some(v);
+            }
             if let Some(v) = o.scroll_factor {
                 effective.scroll_factor = v;
+            }
+            if let Some(ref v) = o.map_to_output {
+                effective.map_to_output = Some(v.clone());
             }
         }
 
@@ -710,6 +743,7 @@ fn effective_from_pointer(ptr: &PointerConfig) -> EffectiveDeviceConfig {
         middle_emulation: Some(ptr.middle_emulation),
         scroll_method: ptr.scroll_method,
         scroll_button: ptr.scroll_button,
+        scroll_button_lock: ptr.scroll_button_lock,
         scroll_factor: ptr.scroll_factor.unwrap_or(1.0),
         ..EffectiveDeviceConfig::default()
     }
