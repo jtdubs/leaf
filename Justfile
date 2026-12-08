@@ -31,6 +31,51 @@ record-demos *args:
     fi
     python3 scripts/demos/run.py {{args}}
 
+# Copy any locally recorded demo clips into `book/src/assets/demos/` and build the mdBook site.
+docs-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p book/src/assets/demos
+    if compgen -G "target/demos/*.mp4" >/dev/null; then
+        cp target/demos/*.mp4 book/src/assets/demos/
+    fi
+    if compgen -G "target/demos/*.png" >/dev/null; then
+        cp target/demos/*.png book/src/assets/demos/
+    fi
+    mdbook build book
+
+# Serve the mdBook documentation locally with live reload (populating any local demo clips).
+docs-serve:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p book/src/assets/demos
+    if compgen -G "target/demos/*.mp4" >/dev/null; then
+        cp target/demos/*.mp4 book/src/assets/demos/
+    fi
+    if compgen -G "target/demos/*.png" >/dev/null; then
+        cp target/demos/*.png book/src/assets/demos/
+    fi
+    mdbook serve book --open
+
+# Upload recorded demo clips from `target/demos/` to the rolling `docs-media` GitHub Release.
+publish-demos:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    FILES=(target/demos/*.mp4 target/demos/*.png)
+    if [[ ${#FILES[@]} -eq 0 ]]; then
+        echo "error: no demo clips found in target/demos/ (run 'just record-demos' first)" >&2
+        exit 1
+    fi
+    if ! gh release view docs-media >/dev/null 2>&1; then
+        gh release create docs-media "${FILES[@]}" \
+            --title "Documentation Media Assets" \
+            --notes "Rolling asset bundle for the leaf mdBook documentation site." \
+            --prerelease
+    else
+        gh release upload docs-media "${FILES[@]}" --clobber
+    fi
+
 run:
     RUST_LOG=info cargo run --bin leaf -- --backend drm 2>&1 | tee leaf.log
 

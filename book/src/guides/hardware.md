@@ -1,0 +1,110 @@
+# NVIDIA, HiDPI & Multi-GPU
+
+`leaf` is tested as a daily driver on both **NVIDIA RTX 4070 Ti 4K desktops** and **HiDPI fractional-scale laptops**, including hybrid / multi-GPU docks.
+
+---
+
+## NVIDIA Explicit Sync Setup
+
+`leaf` supports NVIDIA GPUs via DRM/GBM and `wp_linux_drm_syncobj_manager_v1` (Wayland explicit sync).
+
+### Kernel & Driver Requirements
+
+1. **Driver:** NVIDIA **555+** open or proprietary kernel modules (required for Wayland explicit sync).
+2. **Kernel parameters:** Ensure DRM KMS modesetting is enabled:
+   ```text
+   nvidia-drm.modeset=1 nvidia-drm.fbdev=1
+   ```
+   Verify after reboot:
+   ```bash
+   cat /sys/module/nvidia_drm/parameters/modeset   # should print Y
+   ```
+3. **Explicit sync:** Enabled automatically when the driver exposes DRM syncobj support.
+4. **Hardware cursor fallback:** If a cursor buffer format/modifier is rejected by the NVIDIA DRM cursor plane, `leaf` automatically falls back to software cursor rendering.
+
+### Common NVIDIA Notes
+
+- **Black screen on TTY launch:** Check `/sys/module/nvidia_drm/parameters/modeset` and inspect `$XDG_RUNTIME_DIR/leaf.log` for DRM permission/device errors. Ensure your user has an active `logind`/`seatd` session.
+- **Flickering or out-of-order frames in Chromium/Electron/Alacritty:** Verify you are on NVIDIA driver 555+ and that `wp_linux_drm_syncobj_manager_v1` is active in `$XDG_RUNTIME_DIR/leaf.log`.
+- **Electron/Chromium apps launching under XWayland:** Pass `--ozone-platform=wayland` (or set `ELECTRON_OZONE_PLATFORM_HINT=auto`) for native Wayland + crisp fractional scaling.
+
+---
+
+## HiDPI, Fractional Scaling & XWayland
+
+Configure per-output resolution, position, scale, VRR, and tearing in `config.kdl`:
+
+```kdl
+output "DP-1" {
+    mode "3840x2160@60"
+    position x=0 y=0
+    scale 2.0
+    vrr "on-demand"         // "off", "on", or "on-demand"
+    allow-tearing #false    // Opt-in tearing for unoccluded fullscreen async clients
+}
+
+output "eDP-1" {
+    mode "2256x1504@59.999"
+    position x=1920 y=0
+    scale 1.5
+}
+```
+
+- **Zero 1px seams:** `leaf` computes edge-rounded physical coordinates for fractional scales (`1.5x`, `1.25x`, etc.) so adjacent tiled windows and borders meet cleanly with zero subpixel gaps.
+- **Crisp HiDPI XWayland:** Integrated `xwayland_shell_v1` supports configurable scaling (`"auto"`, `"integer"`, `"none"`, or a custom factor) along with `XSettings` (`Xft/DPI`, `Gdk/WindowScalingFactor`) and `RESOURCE_MANAGER` sync:
+  ```kdl
+  xwayland {
+      scale "auto"
+  }
+  ```
+
+---
+
+## Multi-GPU, USB-C Docks & Output Mirroring
+
+- **Hybrid / Multi-GPU:** `leaf` uses Smithay’s `MultiRenderer` for cross-GPU dmabuf import/copy, per-surface `render_node.dev_id()` dmabuf feedback tranches, render-less secondary DRM / USB-C dock outputs (`GbmFramebufferExporter`), and GPU hotplug with primary re-election.
+- **Output Mirroring / Cloning:** Mirror a presentation display or projector in `config.kdl` or live via `leafctl`:
+  ```kdl
+  output "HDMI-A-1" {
+      mode "1920x1080@60"
+      mirror "eDP-1"
+  }
+  ```
+  ```bash
+  leafctl output mirror HDMI-A-1 eDP-1
+  leafctl output mirror HDMI-A-1 off
+  ```
+
+---
+
+## Laptop Lid Switch & Multi-Layout Keyboards
+
+Bind hardware switches directly in `config.kdl`:
+
+```kdl
+switches {
+    lid-close { output-disable "eDP-1" }
+    lid-open  { output-enable  "eDP-1" }
+}
+```
+
+Configure multiple XKB layouts and switch on the fly:
+
+```kdl
+input {
+    keyboard {
+        xkb-layout "us,de"
+        xkb-options "caps:escape"
+    }
+}
+
+binds {
+    Mod4+Alt+Space { switch-xkb-layout "next" }
+}
+```
+
+```bash
+leafctl query inputs --json
+leafctl input switch-layout next
+leafctl input switch-layout 0
+```

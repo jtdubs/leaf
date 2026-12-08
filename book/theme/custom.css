@@ -1,0 +1,78 @@
+/* Custom styling for leaf documentation (keycaps, demo videos, mode pills) */
+
+kbd {
+    display: inline-block;
+    padding: 0.12em 0.48em;
+    font-size: 0.85em;
+    font-family: var(--mono-font);
+    line-height: 1.35;
+    color: var(--fg);
+    background-color: var(--quote-bg);
+    border: 1px solid var(--table-border-color);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    box-shadow: inset 0 -1px 0 var(--table-border-color);
+    vertical-align: baseline;
+}
+
+figure.demo-clip {
+    margin: 1.5rem 0;
+    padding: 0.75rem;
+    background-color: var(--quote-bg);
+    border: 1px solid var(--table-border-color);
+    border-radius: 8px;
+}
+
+figure.demo-clip video,
+figure.demo-clip img {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    border-radius: 5px;
+    background-color: #161920;
+}
+
+figure.demo-clip figcaption {
+    margin-top: 0.65rem;
+    font-size: 0.9em;
+    color: var(--fg);
+    opacity: 0.85;
+    text-align: center;
+}
+
+.mode-badge {
+    display: inline-block;
+    padding: 0.1em 0.55em;
+    border-radius: 4px;
+    font-family: var(--mono-font);
+    font-size: 0.85em;
+    font-weight: 600;
+    color: #161920;
+}
+
+.mode-layout { background-color: #81A1C1; }
+.mode-visual { background-color: #B48EAD; }
+.mode-resize { background-color: #D08770; }
+.mode-mark   { background-color: #EBCB8B; }
+.mode-edge   { background-color: #88C0D0; }
+
+.callout {
+    margin: 1.25rem 0;
+    padding: 0.9rem 1.1rem;
+    border-left: 4px solid #81A1C1;
+    background-color: var(--quote-bg);
+    border-radius: 0 6px 6px 0;
+}
+
+.callout-tip {
+    border-left-color: #A3BE8C;
+}
+
+.callout-warn {
+    border-left-color: #EBCB8B;
+}
+
+.callout p:last-child {
+    margin-bottom: 0;
+}
