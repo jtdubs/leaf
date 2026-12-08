@@ -7,3 +7,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
 | [phase8-plan.md](phase8-plan.md) | Phase 8: Pre-Public Polish & Session Correctness | In Progress (0/4 batches) |
+| [phase9-plan.md](phase9-plan.md) | Phase 9: Daily-Driver Ergonomics (WM, Config, Input & `leafctl`) | Planned (0/4 batches) |
