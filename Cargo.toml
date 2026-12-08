@@ -21,7 +21,7 @@ homepage = "https://github.com/jtdubs/leaf"
 calloop = { version = "0.14", features = ["signals"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 input = { version = "0.10", default-features = false, features = ["libinput_1_21"] }
 kdl = "6"
 leaf-core = { path = "crates/leaf-core" }
