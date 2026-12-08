@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use leaf_config::VrrMode;
 use smithay::output::{PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_configuration_head_v1::{
     self, ZwlrOutputConfigurationHeadV1,
@@ -19,10 +20,10 @@ use smithay::reexports::wayland_server::{
 use smithay::utils::Transform;
 use tracing::{debug, info};
 
-use crate::backend::output_config::{ConnectorMode, RuntimeOutputOverride};
+use crate::backend::output_config::{self, ConnectorMode, RuntimeOutputOverride};
 use crate::state::LeafState;
 
-use super::heads::sync_heads;
+use super::heads::{sync_heads, vrr_mode_to_adaptive_sync};
 use super::{OutputHeadData, OutputModeData};
 
 /// Minimum and maximum logical scale accepted by `zwlr_output_manager_v1`.
@@ -42,6 +43,7 @@ pub struct RequestedHeadConfig {
     pub scale: Option<f64>,
     pub transform: Option<Transform>,
     pub position: Option<(i32, i32)>,
+    pub adaptive_sync: Option<bool>,
 }
 
 /// Queued `zwlr_output_configuration_v1` `test` or `apply` request awaiting backend execution
@@ -126,6 +128,7 @@ fn validate_configuration(
                 scale: None,
                 transform: None,
                 position: None,
+                adaptive_sync: None,
             });
             continue;
         }
@@ -172,7 +175,7 @@ fn validate_configuration(
             mode
         };
 
-        if changes.adaptive_sync == Some(true) {
+        if changes.adaptive_sync == Some(true) && !head.vrr_capable {
             return Err(ConfigValidationError::Failed);
         }
 
@@ -191,6 +194,7 @@ fn validate_configuration(
             scale: Some(scale),
             transform: Some(transform),
             position: Some(position),
+            adaptive_sync: changes.adaptive_sync,
         });
     }
 
@@ -199,8 +203,14 @@ fn validate_configuration(
 
 fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHeadConfig]) {
     let mut new_heads = state.output_management_state.heads.clone();
+    let prev_wlr_overrides = state.wlr_output_overrides.clone();
 
     for req in requests {
+        let vrr = match req.adaptive_sync {
+            Some(true) => Some(VrrMode::On),
+            Some(false) => Some(VrrMode::Off),
+            None => prev_wlr_overrides.get(&req.name).and_then(|o| o.vrr),
+        };
         state.output_enabled_overrides.remove(&req.name);
         state.wlr_output_overrides.insert(
             req.name.clone(),
@@ -210,6 +220,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
                 scale: req.scale,
                 transform: req.transform,
                 position: req.position,
+                vrr,
             },
         );
 
@@ -227,6 +238,12 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
             if let Some(head) = new_heads.get_mut(&req.name) {
                 head.enabled = false;
                 head.current_mode = None;
+                let effective_vrr = output_config::resolve_output_vrr(
+                    &req.name,
+                    &state.config.outputs,
+                    &state.wlr_output_overrides,
+                );
+                head.adaptive_sync = vrr_mode_to_adaptive_sync(head.vrr_capable, effective_vrr);
             }
             continue;
         }
@@ -275,6 +292,12 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
             head.scale = scale;
             head.transform = transform;
             head.position = position;
+            let effective_vrr = output_config::resolve_output_vrr(
+                &req.name,
+                &state.config.outputs,
+                &state.wlr_output_overrides,
+            );
+            head.adaptive_sync = vrr_mode_to_adaptive_sync(head.vrr_capable, effective_vrr);
         }
     }
 

@@ -2,6 +2,7 @@
 //! `zwp_linux_dmabuf_v1` feedback tranches, and live multi-output reconciliation.
 
 mod connector;
+mod edid;
 pub mod multigpu;
 mod output_mgmt;
 
@@ -14,7 +15,7 @@ use std::time::Duration;
 use std::{env, mem};
 
 use calloop::{LoopHandle, RegistrationToken};
-use leaf_config::{CursorConfig, VrrMode};
+use leaf_config::CursorConfig;
 use leaf_core::MonitorId;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
@@ -687,7 +688,11 @@ impl DrmManager {
                     .outputs
                     .iter()
                     .find(|o| o.name == surface.connector_name);
-                let new_vrr = output_cfg.map_or(VrrMode::Off, |o| o.vrr);
+                let new_vrr = output_config::resolve_output_vrr(
+                    &surface.connector_name,
+                    &state.config.outputs,
+                    &state.wlr_output_overrides,
+                );
                 let new_allow_tearing = output_cfg.is_some_and(|o| o.allow_tearing);
                 let mut changed = false;
                 if surface.vrr.mode != new_vrr {
@@ -1078,7 +1083,11 @@ impl DrmManager {
             .outputs
             .iter()
             .find(|o| o.name == resolved.name);
-        let vrr_mode = output_cfg.map_or(VrrMode::Off, |o| o.vrr);
+        let vrr_mode = output_config::resolve_output_vrr(
+            &resolved.name,
+            &state.config.outputs,
+            &state.wlr_output_overrides,
+        );
         let allow_tearing = output_cfg.is_some_and(|o| o.allow_tearing);
         let async_page_flip_capable = gpu.async_page_flip_capable;
 

@@ -169,7 +169,7 @@ use wayland_protocols_wlr::output_management::v1::client::zwlr_output_configurat
     self, ZwlrOutputConfigurationV1,
 };
 use wayland_protocols_wlr::output_management::v1::client::zwlr_output_head_v1::{
-    self, ZwlrOutputHeadV1,
+    self, AdaptiveSyncState as ClientAdaptiveSyncState, ZwlrOutputHeadV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
     self, ZwlrScreencopyFrameV1,
@@ -3792,6 +3792,8 @@ struct TrackedWlrHead {
     position: Option<(i32, i32)>,
     scale: Option<f64>,
     transform: Option<wayland_client::protocol::wl_output::Transform>,
+    adaptive_sync: Option<ClientAdaptiveSyncState>,
+    adaptive_sync_events: Vec<ClientAdaptiveSyncState>,
     modes: Vec<(ZwlrOutputModeV1, TrackedWlrMode)>,
     finished: bool,
 }
@@ -3812,6 +3814,7 @@ struct TrackedXdgOutput {
 
 #[derive(Default)]
 struct OutputMgmtClientData {
+    wlr_manager_max_version: Option<u32>,
     wlr_output_manager: Option<ZwlrOutputManagerV1>,
     wlr_power_manager: Option<ZwlrOutputPowerManagerV1>,
     xdg_output_manager: Option<ZxdgOutputManagerV1>,
@@ -3843,7 +3846,9 @@ impl Dispatch<WlRegistry, ()> for OutputMgmtClientData {
         {
             match interface.as_str() {
                 "zwlr_output_manager_v1" => {
-                    state.wlr_output_manager = Some(registry.bind(name, version.min(4), qh, ()));
+                    let max_ver = state.wlr_manager_max_version.unwrap_or(4);
+                    state.wlr_output_manager =
+                        Some(registry.bind(name, version.min(max_ver), qh, ()));
                 }
                 "zwlr_output_power_manager_v1" => {
                     state.wlr_power_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -3942,6 +3947,12 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for OutputMgmtClientData {
                 transform: WEnum::Value(t),
             } => {
                 head.transform = Some(t);
+            }
+            zwlr_output_head_v1::Event::AdaptiveSync {
+                state: WEnum::Value(sync_state),
+            } => {
+                head.adaptive_sync = Some(sync_state);
+                head.adaptive_sync_events.push(sync_state);
             }
             zwlr_output_head_v1::Event::Mode { mode } => {
                 let mode_id = mode.id();
@@ -4254,6 +4265,213 @@ fn wlr_output_manager_advertises_heads_rejects_invalid_and_applies_live_config()
         Some((1540, 0))
     );
     drop(xdg_handles);
+}
+
+#[test]
+fn wlr_output_manager_adaptive_sync_vrr_lifecycle_and_version_gating() {
+    use leaf::handlers::output_management;
+    use leaf_config::{OutputConfig, VrrMode};
+
+    let mut cfg = Config::default();
+    let mut dp1_cfg = OutputConfig::new("DP-1".into());
+    dp1_cfg.vrr = VrrMode::OnDemand;
+    cfg.outputs.push(dp1_cfg);
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let _dp1 = comp.add_output("DP-1", (2560, 1440), 1.0, (0, 0));
+    let _edp1 = comp.add_output("eDP-1", (1920, 1080), 1.0, (2560, 0));
+
+    // DP-1 is VRR-capable (with config.kdl `vrr "on-demand"` -> advertises Enabled);
+    // eDP-1 remains `!vrr_capable` (-> advertises Disabled).
+    output_management::set_head_vrr_capable(comp.state_mut(), "DP-1", true);
+
+    // Connect a v4 client.
+    let stream_v4 = comp.connect_client().unwrap();
+    let conn_v4 = Connection::from_socket(stream_v4).unwrap();
+    let mut queue_v4 = conn_v4.new_event_queue::<OutputMgmtClientData>();
+    let qh_v4 = queue_v4.handle();
+    let mut data_v4 = OutputMgmtClientData::default();
+    let _reg_v4 = conn_v4.display().get_registry(&qh_v4, ());
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+
+    // Connect a v3 client to verify protocol version gating (v3 must never receive adaptive_sync).
+    let stream_v3 = comp.connect_client().unwrap();
+    let conn_v3 = Connection::from_socket(stream_v3).unwrap();
+    let mut queue_v3 = conn_v3.new_event_queue::<OutputMgmtClientData>();
+    let qh_v3 = queue_v3.handle();
+    let mut data_v3 = OutputMgmtClientData {
+        wlr_manager_max_version: Some(3),
+        ..OutputMgmtClientData::default()
+    };
+    let _reg_v3 = conn_v3.display().get_registry(&qh_v3, ());
+    pump_output_mgmt(&mut comp, &conn_v3, &mut queue_v3, &mut data_v3);
+
+    let manager_v4 = data_v4
+        .wlr_output_manager
+        .clone()
+        .expect("zwlr_output_manager_v1 v4 must be advertised");
+    let serial1 = data_v4.last_serial.expect("v4 done serial must arrive");
+
+    let (dp1_proxy, dp1_head) = data_v4
+        .heads
+        .values()
+        .find(|(_, h)| h.name == "DP-1")
+        .cloned()
+        .expect("DP-1 head must be advertised");
+    let (edp1_proxy, edp1_head) = data_v4
+        .heads
+        .values()
+        .find(|(_, h)| h.name == "eDP-1")
+        .cloned()
+        .expect("eDP-1 head must be advertised");
+
+    // 1. Initial v4 advertisement reflects `VrrMode::OnDemand` + `vrr_capable` -> Enabled on DP-1,
+    //    Disabled on `!vrr_capable` eDP-1.
+    assert_eq!(
+        dp1_head.adaptive_sync,
+        Some(ClientAdaptiveSyncState::Enabled)
+    );
+    assert_eq!(
+        dp1_head.adaptive_sync_events,
+        vec![ClientAdaptiveSyncState::Enabled]
+    );
+    assert_eq!(
+        edp1_head.adaptive_sync,
+        Some(ClientAdaptiveSyncState::Disabled)
+    );
+
+    // v3 client must not receive any `adaptive_sync` events.
+    for (_, h) in data_v3.heads.values() {
+        assert_eq!(h.adaptive_sync, None);
+        assert!(h.adaptive_sync_events.is_empty());
+    }
+
+    // 2. Omitting `set_adaptive_sync` preserves `config.kdl`'s `vrr "on-demand"` (does not clobber).
+    let keep_cfg = manager_v4.create_configuration(serial1, &qh_v4, ());
+    let cfg_dp1 = keep_cfg.enable_head(&dp1_proxy, &qh_v4, ());
+    cfg_dp1.set_position(10, 20);
+    let _ = keep_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    keep_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    assert_eq!(
+        data_v4.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded)
+    );
+    assert_eq!(
+        comp.state().wlr_output_overrides["DP-1"].vrr,
+        None,
+        "omitting adaptive_sync must preserve config.kdl VrrMode instead of overwriting"
+    );
+    assert_eq!(
+        data_v4.heads[&dp1_proxy.id()].1.adaptive_sync,
+        Some(ClientAdaptiveSyncState::Enabled)
+    );
+    let serial2 = data_v4.last_serial.unwrap();
+
+    // 3. Requesting `adaptive_sync = Enabled` on `!vrr_capable` head (`eDP-1`) must fail.
+    let bad_vrr_cfg = manager_v4.create_configuration(serial2, &qh_v4, ());
+    let _ = bad_vrr_cfg.enable_head(&dp1_proxy, &qh_v4, ());
+    let bad_edp1 = bad_vrr_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    bad_edp1.set_adaptive_sync(ClientAdaptiveSyncState::Enabled);
+    bad_vrr_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    assert_eq!(data_v4.config_outcomes.last(), Some(&ConfigOutcome::Failed));
+
+    // 4. Toggling `adaptive_sync = Disabled` on already-enabled `DP-1` emits live diff event.
+    let disable_vrr_cfg = manager_v4.create_configuration(serial2, &qh_v4, ());
+    let cfg_dp1 = disable_vrr_cfg.enable_head(&dp1_proxy, &qh_v4, ());
+    cfg_dp1.set_adaptive_sync(ClientAdaptiveSyncState::Disabled);
+    let _ = disable_vrr_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    disable_vrr_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    pump_output_mgmt(&mut comp, &conn_v3, &mut queue_v3, &mut data_v3);
+    assert_eq!(
+        data_v4.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded)
+    );
+    assert_eq!(
+        comp.state().wlr_output_overrides["DP-1"].vrr,
+        Some(VrrMode::Off)
+    );
+    assert_eq!(
+        data_v4.heads[&dp1_proxy.id()].1.adaptive_sync,
+        Some(ClientAdaptiveSyncState::Disabled)
+    );
+    assert_eq!(
+        data_v4.heads[&dp1_proxy.id()].1.adaptive_sync_events,
+        vec![
+            ClientAdaptiveSyncState::Enabled,
+            ClientAdaptiveSyncState::Disabled
+        ]
+    );
+    let serial3 = data_v4.last_serial.unwrap();
+    assert!(serial3 > serial2);
+
+    // 5. Omitting `set_adaptive_sync` after an explicit runtime override preserves `Some(VrrMode::Off)`.
+    let preserve_override_cfg = manager_v4.create_configuration(serial3, &qh_v4, ());
+    let cfg_dp1 = preserve_override_cfg.enable_head(&dp1_proxy, &qh_v4, ());
+    cfg_dp1.set_position(0, 0);
+    let _ = preserve_override_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    preserve_override_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    assert_eq!(
+        data_v4.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded)
+    );
+    assert_eq!(
+        comp.state().wlr_output_overrides["DP-1"].vrr,
+        Some(VrrMode::Off),
+        "omitting adaptive_sync must carry forward prior runtime VRR override"
+    );
+    let serial4 = data_v4.last_serial.unwrap();
+
+    // 6. Disable DP-1, then re-enable it from disabled state with `adaptive_sync = Enabled`.
+    let disable_head_cfg = manager_v4.create_configuration(serial4, &qh_v4, ());
+    disable_head_cfg.disable_head(&dp1_proxy);
+    let _ = disable_head_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    disable_head_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    assert_eq!(
+        data_v4.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded)
+    );
+    assert!(!data_v4.heads[&dp1_proxy.id()].1.enabled);
+    let serial5 = data_v4.last_serial.unwrap();
+
+    let reenable_vrr_cfg = manager_v4.create_configuration(serial5, &qh_v4, ());
+    let cfg_dp1 = reenable_vrr_cfg.enable_head(&dp1_proxy, &qh_v4, ());
+    cfg_dp1.set_adaptive_sync(ClientAdaptiveSyncState::Enabled);
+    let _ = reenable_vrr_cfg.enable_head(&edp1_proxy, &qh_v4, ());
+    reenable_vrr_cfg.apply();
+    pump_output_mgmt(&mut comp, &conn_v4, &mut queue_v4, &mut data_v4);
+    pump_output_mgmt(&mut comp, &conn_v3, &mut queue_v3, &mut data_v3);
+    assert_eq!(
+        data_v4.config_outcomes.last(),
+        Some(&ConfigOutcome::Succeeded)
+    );
+    assert!(data_v4.heads[&dp1_proxy.id()].1.enabled);
+    assert_eq!(
+        comp.state().wlr_output_overrides["DP-1"].vrr,
+        Some(VrrMode::On)
+    );
+    assert_eq!(
+        data_v4.heads[&dp1_proxy.id()].1.adaptive_sync,
+        Some(ClientAdaptiveSyncState::Enabled)
+    );
+    assert_eq!(
+        data_v4.heads[&dp1_proxy.id()].1.adaptive_sync_events,
+        vec![
+            ClientAdaptiveSyncState::Enabled,
+            ClientAdaptiveSyncState::Disabled,
+            ClientAdaptiveSyncState::Enabled,
+        ]
+    );
+
+    // v3 client still must never have received any `adaptive_sync` events across all transitions.
+    for (_, h) in data_v3.heads.values() {
+        assert_eq!(h.adaptive_sync, None);
+        assert!(h.adaptive_sync_events.is_empty());
+    }
 }
 
 #[test]

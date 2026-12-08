@@ -3,12 +3,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
 
+use leaf_config::VrrMode;
 use smithay::backend::drm::DrmNode;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::Transform;
 use tracing::{info, warn};
 
-use crate::backend::output_config::{ActiveOutputSnapshot, ConnectorMode, RuntimeOutputOverride};
+use crate::backend::output_config::{
+    self, ActiveOutputSnapshot, ConnectorMode, RuntimeOutputOverride,
+};
 use crate::handlers::output_management::{self, OutputHeadState, PendingOutputConfig};
 use crate::state::LeafState;
 
@@ -19,10 +22,18 @@ impl DrmManager {
     /// Build the complete `zwlr_output_manager_v1` head table from all connected DRM connectors
     /// (both enabled and disabled) and broadcast incremental updates + `done` to clients.
     pub fn sync_output_management_heads(&self, state: &mut LeafState) {
-        let mut active_by_name: HashMap<&str, ActiveOutputSnapshot> = HashMap::new();
+        let mut active_by_name: HashMap<&str, (ActiveOutputSnapshot, bool, VrrMode)> =
+            HashMap::new();
         for gpu in self.devices.values() {
             for surface in gpu.surfaces.values() {
-                active_by_name.insert(surface.connector_name.as_str(), surface.snapshot.clone());
+                active_by_name.insert(
+                    surface.connector_name.as_str(),
+                    (
+                        surface.snapshot.clone(),
+                        surface.vrr.capable,
+                        surface.vrr.mode,
+                    ),
+                );
             }
         }
 
@@ -33,17 +44,35 @@ impl DrmManager {
                     continue;
                 }
                 let modes: Vec<ConnectorMode> = conn.modes.iter().map(|(cm, _)| *cm).collect();
-                let (enabled, current_mode, position, transform, scale) =
-                    if let Some(snap) = active_by_name.get(name.as_str()) {
+                let (enabled, current_mode, position, transform, scale, vrr_capable, adaptive_sync) =
+                    if let Some((snap, vrr_capable, vrr_mode)) = active_by_name.get(name.as_str()) {
                         (
                             true,
                             Some(snap.mode),
                             snap.position,
                             snap.transform,
                             snap.scale,
+                            *vrr_capable,
+                            output_management::vrr_mode_to_adaptive_sync(*vrr_capable, *vrr_mode),
                         )
                     } else {
-                        (false, None, (0, 0), Transform::Normal, 1.0)
+                        let effective_vrr = output_config::resolve_output_vrr(
+                            name,
+                            &state.config.outputs,
+                            &state.wlr_output_overrides,
+                        );
+                        (
+                            false,
+                            None,
+                            (0, 0),
+                            Transform::Normal,
+                            1.0,
+                            conn.vrr_capable,
+                            output_management::vrr_mode_to_adaptive_sync(
+                                conn.vrr_capable,
+                                effective_vrr,
+                            ),
+                        )
                     };
                 heads.insert(
                     name.clone(),
@@ -56,6 +85,8 @@ impl DrmManager {
                         position,
                         transform,
                         scale,
+                        vrr_capable,
+                        adaptive_sync,
                     ),
                 );
             }
@@ -85,7 +116,8 @@ impl DrmManager {
             return;
         }
 
-        // Validate every enabled head has a matching DRM mode and a feasible CRTC assignment.
+        // Validate every enabled head has a matching DRM mode, VRR capability (if requested),
+        // and a feasible CRTC assignment.
         let mut requested_per_gpu: HashMap<DrmNode, Vec<&ScannedConnector>> = HashMap::new();
         for head in &req.heads {
             if !head.enabled {
@@ -108,6 +140,22 @@ impl DrmManager {
                 req.config.failed();
                 return;
             }
+            if head.adaptive_sync == Some(true) {
+                let live_vrr_capable = self
+                    .devices
+                    .get(&node)
+                    .and_then(|gpu| {
+                        gpu.surfaces
+                            .values()
+                            .find(|s| s.connector_name == head.name)
+                            .map(|s| s.vrr.capable)
+                    })
+                    .unwrap_or(conn.vrr_capable);
+                if !live_vrr_capable {
+                    req.config.failed();
+                    return;
+                }
+            }
             requested_per_gpu.entry(node).or_default().push(conn);
         }
 
@@ -129,6 +177,11 @@ impl DrmManager {
         let prev_enabled_overrides = state.output_enabled_overrides.clone();
 
         for head in &req.heads {
+            let vrr = match head.adaptive_sync {
+                Some(true) => Some(VrrMode::On),
+                Some(false) => Some(VrrMode::Off),
+                None => prev_wlr_overrides.get(&head.name).and_then(|o| o.vrr),
+            };
             state.output_enabled_overrides.remove(&head.name);
             state.wlr_output_overrides.insert(
                 head.name.clone(),
@@ -138,13 +191,15 @@ impl DrmManager {
                     scale: head.scale,
                     transform: head.transform,
                     position: head.position,
+                    vrr,
                 },
             );
         }
 
         self.reconcile_outputs_inner(state);
 
-        // Verify all requested enabled heads are actually active on a CRTC with the requested mode.
+        // Verify all requested enabled heads are actually active on a CRTC with the requested mode
+        // and VRR capability (if adaptive_sync was explicitly requested).
         let all_enabled_applied = req.heads.iter().filter(|h| h.enabled).all(|h| {
             self.devices.values().any(|gpu| {
                 gpu.surfaces.values().any(|s| {
@@ -154,6 +209,7 @@ impl DrmManager {
                                 && s.snapshot.mode.height == m.height
                                 && s.snapshot.mode.refresh_mhz == m.refresh_mhz
                         })
+                        && (h.adaptive_sync != Some(true) || s.vrr.capable)
                 })
             })
         });

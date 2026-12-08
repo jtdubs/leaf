@@ -25,7 +25,7 @@ Operational batch plan for **Phase 8** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p8-lifecycle-power`
 
-- [ ] **Batch 2: DRM EDID Parsing & `zwlr_output_manager_v1` `adaptive_sync` (VRR)**
+- [x] **Batch 2: DRM EDID Parsing & `zwlr_output_manager_v1` `adaptive_sync` (VRR)**
   - **Scope & Primary Files:**
     - `crates/leaf/src/backend/udev/drm/connector.rs` (optionally extracting a focused `crates/leaf/src/backend/udev/drm/edid.rs` helper): Implement a zero-dependency EDID 1.3/1.4 base-block (128-byte) parser validating the 8-byte header and checksum, decoding the 3-letter PNP manufacturer ID (`make`), descriptor tag `0xFC` product name (`model`, falling back to hex product code or connector name), and descriptor tag `0xFF` serial string (`serial_number`, falling back to non-zero 32-bit numeric serial or `"Unknown"`). Add `pub vrr_capable: bool` to `ScannedConnector` and query both the DRM connector `"EDID"` property blob and the `"vrr_capable"` property in `scan_connectors()` so disabled connectors know their VRR capability before CRTC creation. Update `disambiguate_connectors()` to preserve EDID `model` on multi-GPU connector-name collisions instead of unconditionally overwriting it with the disambiguated connector name.
     - `crates/leaf/src/backend/output_config.rs`: Add `pub vrr: Option<VrrMode>` to `RuntimeOutputOverride` (preserving `config.kdl`'s `vrr` mode when `None`) and thread it through output reconciliation.

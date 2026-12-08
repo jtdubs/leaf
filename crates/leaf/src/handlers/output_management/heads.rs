@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use leaf_config::VrrMode;
 use smithay::output::PhysicalProperties;
 use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_head_v1::{
     AdaptiveSyncState, ZwlrOutputHeadV1,
@@ -13,10 +14,23 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::Transform;
 use tracing::warn;
 
-use crate::backend::output_config::ConnectorMode;
+use crate::backend::output_config::{self, ConnectorMode};
 use crate::state::LeafState;
 
 use super::{ClientHeadHandle, OutputHeadData, OutputModeData};
+
+/// Map leaf's 3-state [`VrrMode`] and hardware `vrr_capable` flag to the binary
+/// `zwlr_output_head_v1::AdaptiveSyncState` advertised to clients.
+#[must_use]
+pub const fn vrr_mode_to_adaptive_sync(vrr_capable: bool, mode: VrrMode) -> AdaptiveSyncState {
+    if !vrr_capable {
+        return AdaptiveSyncState::Disabled;
+    }
+    match mode {
+        VrrMode::Off => AdaptiveSyncState::Disabled,
+        VrrMode::On | VrrMode::OnDemand => AdaptiveSyncState::Enabled,
+    }
+}
 
 /// Complete state of a connected output head advertised via `zwlr_output_manager_v1`.
 ///
@@ -37,6 +51,8 @@ pub struct OutputHeadState {
     pub position: (i32, i32),
     pub transform: Transform,
     pub scale: f64,
+    pub vrr_capable: bool,
+    pub adaptive_sync: AdaptiveSyncState,
 }
 
 impl PartialEq for OutputHeadState {
@@ -53,6 +69,8 @@ impl PartialEq for OutputHeadState {
             && self.position == other.position
             && self.transform == other.transform
             && (self.scale - other.scale).abs() <= 1e-6
+            && self.vrr_capable == other.vrr_capable
+            && self.adaptive_sync == other.adaptive_sync
     }
 }
 
@@ -69,6 +87,8 @@ impl OutputHeadState {
         position: (i32, i32),
         transform: Transform,
         scale: f64,
+        vrr_capable: bool,
+        adaptive_sync: AdaptiveSyncState,
     ) -> Self {
         let make = non_empty_metadata(&physical_properties.make);
         let model = non_empty_metadata(&physical_properties.model);
@@ -96,6 +116,8 @@ impl OutputHeadState {
             position,
             transform,
             scale,
+            vrr_capable,
+            adaptive_sync,
         }
     }
 }
@@ -190,6 +212,15 @@ pub fn on_non_udev_output_added(
     };
 
     let mut heads = state.output_management_state.heads.clone();
+    let vrr_capable = heads
+        .get(&name)
+        .is_some_and(|existing| existing.vrr_capable);
+    let effective_vrr = output_config::resolve_output_vrr(
+        &name,
+        &state.config.outputs,
+        &state.wlr_output_overrides,
+    );
+    let adaptive_sync = vrr_mode_to_adaptive_sync(vrr_capable, effective_vrr);
     let modes = heads
         .get(&name)
         .map(|existing| {
@@ -214,6 +245,8 @@ pub fn on_non_udev_output_added(
         position,
         transform,
         scale,
+        vrr_capable,
+        adaptive_sync,
     );
     heads.insert(name, head);
     sync_heads(state, heads);
@@ -287,6 +320,21 @@ pub fn set_head_modes(state: &mut LeafState, name: &str, modes: Vec<ConnectorMod
     sync_heads(state, heads);
 }
 
+/// Mark a named output head as VRR-capable (or not) and refresh its advertised
+/// `adaptive_sync` state from active overrides / `config.kdl` (primarily used by headless
+/// integration tests).
+pub fn set_head_vrr_capable(state: &mut LeafState, name: &str, vrr_capable: bool) {
+    let mut heads = state.output_management_state.heads.clone();
+    let Some(head) = heads.get_mut(name) else {
+        return;
+    };
+    head.vrr_capable = vrr_capable;
+    let effective_vrr =
+        output_config::resolve_output_vrr(name, &state.config.outputs, &state.wlr_output_overrides);
+    head.adaptive_sync = vrr_mode_to_adaptive_sync(vrr_capable, effective_vrr);
+    sync_heads(state, heads);
+}
+
 pub(super) fn introduce_head(
     display: &DisplayHandle,
     client: &Client,
@@ -347,7 +395,7 @@ pub(super) fn introduce_head(
         head_res.transform(smithay_transform_to_wl(head_state.transform));
         head_res.scale(head_state.scale);
         if version >= 4 {
-            head_res.adaptive_sync(AdaptiveSyncState::Disabled);
+            head_res.adaptive_sync(head_state.adaptive_sync);
         }
     }
 
@@ -449,8 +497,10 @@ fn send_head_diff(
         if just_enabled || (handle.last_sent.scale - new_state.scale).abs() > 1e-6 {
             handle.resource.scale(new_state.scale);
         }
-        if just_enabled && handle.resource.version() >= 4 {
-            handle.resource.adaptive_sync(AdaptiveSyncState::Disabled);
+        if handle.resource.version() >= 4
+            && (just_enabled || handle.last_sent.adaptive_sync != new_state.adaptive_sync)
+        {
+            handle.resource.adaptive_sync(new_state.adaptive_sync);
         }
     }
 

@@ -12,6 +12,8 @@ use tracing::{info, warn};
 
 use crate::backend::output_config::ConnectorMode;
 
+use super::edid::{self, EdidInfo};
+
 /// Metadata for a physically connected DRM connector discovered during a scan.
 #[derive(Debug, Clone)]
 pub struct ScannedConnector {
@@ -21,6 +23,9 @@ pub struct ScannedConnector {
     pub physical_properties: PhysicalProperties,
     pub current_crtc: Option<crtc::Handle>,
     pub possible_crtcs: Vec<crtc::Handle>,
+    /// Whether the DRM connector advertises `"vrr_capable"` (`1`) at scan time, allowing
+    /// disabled connectors to report VRR capability before CRTC/surface creation.
+    pub vrr_capable: bool,
 }
 
 /// Compute a valid distinct CRTC assignment for every connector in `conns` via backtracking.
@@ -90,6 +95,9 @@ pub(super) fn assign_crtcs_with_reserved(
 
 /// Disambiguate connector names that collide with connectors already exposed by another GPU,
 /// appending `-card{node_minor}` cleanly instead of silently overwriting.
+///
+/// Preserves any EDID-derived `physical_properties.model` while still disambiguating fallback
+/// models that matched the raw connector name.
 pub(super) fn disambiguate_connectors(
     node_minor: u32,
     scanned: HashMap<String, ScannedConnector>,
@@ -102,8 +110,10 @@ pub(super) fn disambiguate_connectors(
             info!(
                 "disambiguating duplicate DRM connector '{raw_name}' on card{node_minor} -> '{disambiguated}'"
             );
+            if conn.physical_properties.model == raw_name {
+                conn.physical_properties.model = disambiguated.clone();
+            }
             conn.name = disambiguated.clone();
-            conn.physical_properties.model = disambiguated.clone();
             disambiguated
         } else {
             raw_name
@@ -111,6 +121,40 @@ pub(super) fn disambiguate_connectors(
         out.insert(final_name, conn);
     }
     out
+}
+
+/// Read the DRM connector's `"EDID"` property blob and `"vrr_capable"` property.
+fn read_connector_properties(
+    drm: &DrmDevice,
+    conn_handle: connector::Handle,
+) -> (Option<EdidInfo>, bool) {
+    let Ok(props) = drm.get_properties(conn_handle) else {
+        return (None, false);
+    };
+    let mut edid_info = None;
+    let mut vrr_capable = false;
+    for (&prop_handle, &raw_value) in props
+        .as_props_and_values()
+        .0
+        .iter()
+        .zip(props.as_props_and_values().1.iter())
+    {
+        let Ok(prop_info) = drm.get_property(prop_handle) else {
+            continue;
+        };
+        match prop_info.name().to_str() {
+            Ok("EDID") if raw_value != 0 => {
+                if let Ok(blob) = drm.get_property_blob(raw_value) {
+                    edid_info = edid::parse_edid(&blob);
+                }
+            }
+            Ok("vrr_capable") => {
+                vrr_capable = raw_value != 0;
+            }
+            _ => {}
+        }
+    }
+    (edid_info, vrr_capable)
 }
 
 /// Scan all connectors on `drm` and return metadata for every physically connected output.
@@ -153,13 +197,23 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
             }
         }
 
+        let (edid_info, vrr_capable) = read_connector_properties(drm, conn_handle);
+        let (make, model, serial_number) = match edid_info {
+            Some(edid) => (
+                edid.make.unwrap_or_else(|| "Unknown".into()),
+                edid.model.unwrap_or_else(|| name.clone()),
+                edid.serial_number.unwrap_or_else(|| "Unknown".into()),
+            ),
+            None => ("Unknown".into(), name.clone(), "Unknown".into()),
+        };
+
         let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
         let physical_properties = PhysicalProperties {
             size: (phys_w as i32, phys_h as i32).into(),
             subpixel: map_drm_subpixel(info.subpixel()),
-            make: "Unknown".into(),
-            model: name.clone(),
-            serial_number: "Unknown".into(),
+            make,
+            model,
+            serial_number,
         };
 
         result.insert(
@@ -171,6 +225,7 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
                 physical_properties,
                 current_crtc,
                 possible_crtcs,
+                vrr_capable,
             },
         );
     }
@@ -310,6 +365,7 @@ mod tests {
             },
             current_crtc: current_crtc.map(crtc_handle),
             possible_crtcs: possible_crtcs.iter().copied().map(crtc_handle).collect(),
+            vrr_capable: false,
         }
     }
 
@@ -481,5 +537,42 @@ mod tests {
         assert!(result.contains_key("HDMI-A-1"));
         assert_eq!(result["HDMI-A-1"].name, "HDMI-A-1");
         assert!(!result.contains_key("DP-1"));
+    }
+
+    #[test]
+    fn disambiguate_connectors_preserves_edid_model_and_updates_fallback_model() {
+        let mut with_edid = make_scanned_connector(1, "DP-1", None, &[1]);
+        with_edid.physical_properties.make = "DEL".into();
+        with_edid.physical_properties.model = "DELL U2723QE".into();
+        with_edid.physical_properties.serial_number = "CN0ABC12345".into();
+
+        // Fallback model equals raw connector name ("DP-2").
+        let without_edid = make_scanned_connector(2, "DP-2", None, &[2]);
+
+        let mut scanned = HashMap::new();
+        scanned.insert("DP-1".to_string(), with_edid);
+        scanned.insert("DP-2".to_string(), without_edid);
+
+        let other_names: HashSet<String> = ["DP-1".to_string(), "DP-2".to_string()]
+            .into_iter()
+            .collect();
+
+        let result = disambiguate_connectors(1, scanned, &other_names);
+        assert_eq!(result["DP-1-card1"].name, "DP-1-card1");
+        assert_eq!(
+            result["DP-1-card1"].physical_properties.model, "DELL U2723QE",
+            "EDID-derived model must be preserved on multi-GPU disambiguation"
+        );
+        assert_eq!(result["DP-1-card1"].physical_properties.make, "DEL");
+        assert_eq!(
+            result["DP-1-card1"].physical_properties.serial_number,
+            "CN0ABC12345"
+        );
+
+        assert_eq!(result["DP-2-card1"].name, "DP-2-card1");
+        assert_eq!(
+            result["DP-2-card1"].physical_properties.model, "DP-2-card1",
+            "fallback connector-name model must be disambiguated alongside connector name"
+        );
     }
 }

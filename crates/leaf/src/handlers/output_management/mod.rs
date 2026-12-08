@@ -28,7 +28,8 @@ pub use self::config::{
 };
 pub use self::heads::{
     OutputHeadState, on_non_udev_output_added, on_non_udev_output_removed,
-    on_non_udev_output_updated, set_head_modes, sync_heads,
+    on_non_udev_output_updated, set_head_modes, set_head_vrr_capable, sync_heads,
+    vrr_mode_to_adaptive_sync,
 };
 
 use self::config::OutputConfigInner;

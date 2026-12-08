@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use leaf_config::{OutputConfig, OutputMode, OutputTransform};
+use leaf_config::{OutputConfig, OutputMode, OutputTransform, VrrMode};
 use smithay::output::Mode;
 use smithay::utils::Transform;
 
@@ -73,6 +73,28 @@ pub struct RuntimeOutputOverride {
     pub scale: Option<f64>,
     pub transform: Option<Transform>,
     pub position: Option<(i32, i32)>,
+    /// Optional runtime VRR override; `None` preserves `config.kdl`'s `vrr` setting.
+    pub vrr: Option<VrrMode>,
+}
+
+/// Resolve the effective [`VrrMode`] for `name` with precedence:
+/// `wlr_overrides.vrr` > `config.kdl` `output.vrr` > [`VrrMode::Off`].
+#[must_use]
+pub fn resolve_output_vrr(
+    name: &str,
+    config_outputs: &[OutputConfig],
+    wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
+) -> VrrMode {
+    wlr_overrides
+        .get(name)
+        .and_then(|o| o.vrr)
+        .or_else(|| {
+            config_outputs
+                .iter()
+                .find(|o| o.name == name)
+                .map(|o| o.vrr)
+        })
+        .unwrap_or(VrrMode::Off)
 }
 
 /// Concrete change required to reconcile live outputs against the target configuration.
@@ -634,9 +656,11 @@ mod tests {
         let mut dp1_cfg = OutputConfig::new("DP-1".into());
         dp1_cfg.scale = Some(2.0);
         dp1_cfg.position = Some(Point::new(0, 0));
+        dp1_cfg.vrr = VrrMode::OnDemand;
 
         let mut edp1_cfg = OutputConfig::new("eDP-1".into());
         edp1_cfg.scale = Some(1.5);
+        edp1_cfg.vrr = VrrMode::OnDemand;
 
         let mut wlr = HashMap::new();
         wlr.insert(
@@ -647,12 +671,25 @@ mod tests {
                 scale: Some(1.25),
                 transform: Some(Transform::_90),
                 position: Some((100, 200)),
+                vrr: Some(VrrMode::On),
+            },
+        );
+        wlr.insert(
+            "eDP-1".to_string(),
+            RuntimeOutputOverride {
+                enabled: true,
+                mode: None,
+                scale: None,
+                transform: None,
+                position: None,
+                vrr: None,
             },
         );
 
+        let configs = [dp1_cfg, edp1_cfg];
         let resolved = reconcile_outputs(
             &discovered,
-            &[dp1_cfg, edp1_cfg],
+            &configs,
             &HashMap::new(),
             &wlr,
             &HashMap::new(),
@@ -663,10 +700,17 @@ mod tests {
         assert!((resolved[0].scale - 1.25).abs() < 1e-6);
         assert_eq!(resolved[0].transform, Transform::_90);
         assert_eq!(resolved[0].position, (100, 200));
+        assert_eq!(resolve_output_vrr("DP-1", &configs, &wlr), VrrMode::On);
 
-        // eDP-1 has no wlr override -> falls back cleanly to config.kdl
+        // eDP-1 has vrr: None in wlr override -> preserves config.kdl's VrrMode::OnDemand
         assert!(resolved[1].enabled);
         assert!((resolved[1].scale - 1.5).abs() < 1e-6);
+        assert_eq!(
+            resolve_output_vrr("eDP-1", &configs, &wlr),
+            VrrMode::OnDemand
+        );
+        // Unconfigured output defaults to VrrMode::Off
+        assert_eq!(resolve_output_vrr("HDMI-A-1", &configs, &wlr), VrrMode::Off);
     }
 
     #[test]
