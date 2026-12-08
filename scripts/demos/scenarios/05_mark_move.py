@@ -1,4 +1,4 @@
-"""README flagship workflow: Mark A -> Visual select [B, C] -> North receptacle -> Move A."""
+"""Lesson 5a / Hero: Mark [A] -> Visual select [B, C] -> North receptacle -> Move [A]."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from recorder import DemoSession
 
 def record(session: DemoSession) -> None:
     ipc = session.ipc
-    clip = session.clip("02-visual-mark-move")
+    clip = session.clip("05-mark-move")
 
     # Build a clean 4-column N-ary strip H[A, B, C, D] and focus A.
     session.spawn_pane("A")
@@ -36,7 +36,7 @@ def record(session: DemoSession) -> None:
 
     ipc.core("visual-move", direction="east")
     clip.capture(1.4, "l", "Extend Visual slice to contiguous siblings [B, C]")
-    clip.save_snapshot("preview-visual-mark.png")
+    clip.save_snapshot("hero-preview.png")
 
     ipc.core("visual-exit")
     ipc.enter_mode("layout")

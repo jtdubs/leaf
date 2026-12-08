@@ -1,4 +1,4 @@
-"""Resize mode: edge selection + directional push with active-edge highlight."""
+"""Lesson 6: Edge-based Resize mode (z) with active-edge cyan highlight."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from recorder import DemoSession
 
 def record(session: DemoSession) -> None:
     ipc = session.ipc
-    clip = session.clip("03-resize-mode")
+    clip = session.clip("07-resize-mode")
 
     # Build H[A, V[B, C]] and focus A.
     session.spawn_pane("A")

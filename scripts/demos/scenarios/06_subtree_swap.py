@@ -1,4 +1,4 @@
-"""Sticky-depth parent selection, subtree Mark, Swap, Rotate, and Equalize."""
+"""Lesson 5b: Subtree selection (u), Mark, Swap (s), Rotate (/), and Equalize (=)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from recorder import DemoSession
 
 def record(session: DemoSession) -> None:
     ipc = session.ipc
-    clip = session.clip("04-subtree-mark-swap")
+    clip = session.clip("06-subtree-swap")
 
     # Build H[V[A, B], C] and focus A.
     session.spawn_pane("A")
