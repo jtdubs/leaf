@@ -15,9 +15,10 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 - **Spatial & BSP Model**: [docs/bsp-model.md](docs/bsp-model.md) — Global workspace pool, monitors-as-viewports, canonical alternating N-ary tree, preselection, receptacles, monocle, floating, and core invariants.
 - **Interaction Model**: [docs/interaction-model.md](docs/interaction-model.md) — Quasi-mode, latched Layout/Visual/Resize modes, persistent Mark, receptacles, sticky-depth navigation, and unified mouse gestures.
 - **Config & IPC**: [docs/config-and-ipc.md](docs/config-and-ipc.md) — KDL config schema, mode-capable keybinding engine, `leafctl` CLI, and JSON IPC protocol.
+- **Maintenance Policy**: [docs/maintenance.md](docs/maintenance.md) — Public-repo scope/non-goals, trust classes, label state machine, and agent escalation rules.
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md) — Phased implementation plan toward daily-driver parity.
 - **Active Work Plans**: [docs/plans/README.md](docs/plans/README.md) — Ephemeral batch execution plans.
-- **Agent Skills**: `.agents/skills/` — `/audit`, `/plan-work`, `/implement`, `/review`, `/land`, `/orchestrate`, and `/release`.
+- **Agent Skills**: `.agents/skills/` — `/audit`, `/plan-work`, `/implement`, `/review`, `/land`, `/orchestrate`, `/release`, `/manage-issue`, and `/manage-pr`.
 
 ## Architectural Rules (Non-Negotiable)
 

@@ -13,6 +13,7 @@ Living reference documents describing the system architecture, invariants, and i
 | [config-and-ipc.md](config-and-ipc.md) | Declarative KDL config schema, `include` & fallback config, atomic reload, mode-capable keybindings, `leafctl` CLI & NDJSON IPC |
 | [interaction-model.md](interaction-model.md) | Quasi-mode + latched Layout mode, selection/mark lexicon, sticky-depth tree nav, Visual/Resize modes, unified mouse |
 | [releasing.md](releasing.md) | Local Debian/Ubuntu `.deb` packaging (`cargo-deb`) and tag-driven GitHub Releases |
+| [maintenance.md](maintenance.md) | Public-repo governance, non-goals, trust classes, label state machine, and agent escalation policy |
 | [roadmap.md](roadmap.md) | Phased implementation milestones from pure `leaf-core` to daily-driver `sway` parity, XWayland, and public release |
 
 ## 2. Operational Work Plans (`docs/plans/` — Ephemeral)
