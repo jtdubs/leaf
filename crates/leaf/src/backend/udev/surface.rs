@@ -6,10 +6,16 @@ use leaf_config::VrrMode;
 use leaf_core::{LeafContent, MonitorId, Rect, WorkspaceLayout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
-use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
+use smithay::backend::drm::compositor::{
+    DrmCompositor, FrameFlags, PrimaryPlaneElement, RenderFrameError,
+};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
 use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::damage::Error as OutputDamageTrackerError;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::multigpu::Error as MultiError;
+use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::desktop::{self, PopupManager};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -34,6 +40,11 @@ use crate::state::{LeafState, ManagedWindow};
 
 /// Consecutive hardware cursor plane failures tolerated before disabling HW cursor scanout.
 const HW_CURSOR_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Consecutive hardware overlay plane scanout failures tolerated before latching overlay scanout off.
+const OVERLAY_SCANOUT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Consecutive `queue_frame` `ContextLost` errors before escalating from lightweight `reset_state()`
+/// to full EGL/`GpuManager` + CRTC compositor teardown-and-rebuild recovery.
+const CONSECUTIVE_CONTEXT_LOST_ESCALATION: u32 = 2;
 /// Consecutive `use_vrr` failures tolerated before entering retry backoff.
 const VRR_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 /// Backoff duration after [`VRR_MAX_CONSECUTIVE_FAILURES`] consecutive `use_vrr` failures.
@@ -126,6 +137,76 @@ impl HwCursorPolicy {
 
     /// Clear transient failure state (e.g. on VT activate or DRM mode switch) without
     /// overriding `env_disabled`.
+    pub fn reset(&mut self) {
+        self.disabled = false;
+        self.consecutive_failures = 0;
+    }
+}
+
+/// Resilience policy for DRM hardware overlay plane scanout (`FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT`).
+///
+/// Opt-in per output (`output { allow-overlay-scanout #true }`), immediately disabled when
+/// `LEAF_NO_OVERLAY_SCANOUT` is set in the environment. Tolerates up to
+/// [`OVERLAY_SCANOUT_MAX_CONSECUTIVE_FAILURES`] transient failures before latching off, and
+/// resets on config change, DRM mode switch, VT activate, or GPU reset recovery.
+#[derive(Debug, Clone)]
+pub struct OverlayScanoutPolicy {
+    env_disabled: bool,
+    configured: bool,
+    disabled: bool,
+    consecutive_failures: u32,
+}
+
+impl OverlayScanoutPolicy {
+    #[must_use]
+    pub const fn new(env_disabled: bool, configured: bool) -> Self {
+        Self {
+            env_disabled,
+            configured,
+            disabled: false,
+            consecutive_failures: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !self.env_disabled && self.configured && !self.disabled
+    }
+
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Update the configured opt-in flag (e.g. on live config reload), clearing any latched
+    /// failure state when the setting changes.
+    pub fn set_configured(&mut self, configured: bool) {
+        if self.configured != configured {
+            self.configured = configured;
+            self.reset();
+        }
+    }
+
+    /// Record a successful `render_frame` with `ALLOW_OVERLAY_PLANE_SCANOUT` enabled.
+    pub fn on_overlay_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// Record that `render_frame` with `ALLOW_OVERLAY_PLANE_SCANOUT` failed while the
+    /// non-overlay fallback succeeded.
+    ///
+    /// Returns `true` on the transition that latches hardware overlay plane scanout off.
+    pub fn on_overlay_fallback_succeeded(&mut self) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= OVERLAY_SCANOUT_MAX_CONSECUTIVE_FAILURES && !self.disabled {
+            self.disabled = true;
+            return true;
+        }
+        false
+    }
+
+    /// Clear transient failure state (e.g. on VT activate, DRM mode switch, config reload, or
+    /// GPU reset recovery) without overriding `env_disabled` or `configured`.
     pub fn reset(&mut self) {
         self.disabled = false;
         self.consecutive_failures = 0;
@@ -423,12 +504,16 @@ pub const fn desired_vrr_enabled(
     }
 }
 
-/// Build [`FrameFlags`] for `DrmCompositor::render_frame`, enabling
-/// `ALLOW_PRIMARY_PLANE_SCANOUT | ALLOW_PRIMARY_PLANE_SCANOUT_ANY` only when
-/// `allow_primary_scanout` is `true` and `ALLOW_CURSOR_PLANE_SCANOUT` only when
-/// `use_hardware_cursor` is `true`.
+/// Build [`FrameFlags`] for `DrmCompositor::render_frame`:
+/// - `ALLOW_CURSOR_PLANE_SCANOUT` when `use_hardware_cursor` is `true`
+/// - `ALLOW_PRIMARY_PLANE_SCANOUT | ALLOW_PRIMARY_PLANE_SCANOUT_ANY` when `allow_primary_scanout` is `true`
+/// - `ALLOW_OVERLAY_PLANE_SCANOUT` when `allow_overlay_scanout` is `true`
 #[must_use]
-pub fn compute_frame_flags(use_hardware_cursor: bool, allow_primary_scanout: bool) -> FrameFlags {
+pub fn compute_frame_flags(
+    use_hardware_cursor: bool,
+    allow_primary_scanout: bool,
+    allow_overlay_scanout: bool,
+) -> FrameFlags {
     let mut flags = FrameFlags::empty();
     if use_hardware_cursor {
         flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
@@ -436,6 +521,9 @@ pub fn compute_frame_flags(use_hardware_cursor: bool, allow_primary_scanout: boo
     if allow_primary_scanout {
         flags |=
             FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+    }
+    if allow_overlay_scanout {
+        flags |= FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
     }
     flags
 }
@@ -524,19 +612,59 @@ pub enum RenderQueueOutcome {
     Queued,
     /// No frame was queued (empty damage, non-retryable render error, or `AlreadySwapped`).
     Skipped,
-    /// `queue_frame` failed with a retryable error (`TemporaryFailure` or `ContextLost`);
+    /// `render_frame` or `queue_frame` failed with a transient retryable error (`TemporaryFailure`);
     /// the caller should re-enqueue this CRTC for a retry on the next redraw pass.
     RetryNeeded,
+    /// `render_frame` or `queue_frame` encountered an unrecoverable `SwapBuffersError::ContextLost`
+    /// (e.g. GPU reset / hang); the caller should run bounded EGL/`GpuManager` + CRTC recovery.
+    ContextLost,
 }
 
-/// Classify a `DrmCompositor::queue_frame` [`SwapBuffersError`] into a [`RenderQueueOutcome`]
-/// and whether the caller must reset DRM/EGL compositor state (`ContextLost`).
+/// Classify a [`SwapBuffersError`] from `DrmCompositor::queue_frame` (or converted from
+/// `render_frame`) into a [`RenderQueueOutcome`].
 #[must_use]
-pub fn classify_queue_frame_error(err: &SwapBuffersError) -> (RenderQueueOutcome, bool) {
+pub fn classify_queue_frame_error(err: &SwapBuffersError) -> RenderQueueOutcome {
     match err {
-        SwapBuffersError::TemporaryFailure(_) => (RenderQueueOutcome::RetryNeeded, false),
-        SwapBuffersError::ContextLost(_) => (RenderQueueOutcome::RetryNeeded, true),
-        SwapBuffersError::AlreadySwapped => (RenderQueueOutcome::Skipped, false),
+        SwapBuffersError::TemporaryFailure(_) => RenderQueueOutcome::RetryNeeded,
+        SwapBuffersError::ContextLost(_) => RenderQueueOutcome::ContextLost,
+        SwapBuffersError::AlreadySwapped => RenderQueueOutcome::Skipped,
+    }
+}
+
+type LeafMultiError = MultiError<
+    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
+    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
+>;
+
+/// Classify a final `DrmCompositor::render_frame` error (after plane/cursor scanout fallbacks)
+/// into a [`RenderQueueOutcome`], detecting `SwapBuffersError::ContextLost` from both
+/// `PrepareFrame` (`FrameError`) and `RenderFrame` (`GlesError` / `MultiError::DeviceMissing`).
+fn classify_render_frame_error<A, B, F>(
+    err: RenderFrameError<A, B, F, LeafMultiError>,
+) -> RenderQueueOutcome
+where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    match err {
+        RenderFrameError::PrepareFrame(frame_err) => {
+            let swap_err = SwapBuffersError::from(frame_err);
+            classify_queue_frame_error(&swap_err)
+        }
+        RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(multi_err)) => {
+            match multi_err {
+                MultiError::Render(gles_err) | MultiError::Target(gles_err) => {
+                    let swap_err = SwapBuffersError::from(gles_err);
+                    classify_queue_frame_error(&swap_err)
+                }
+                MultiError::DeviceMissing => RenderQueueOutcome::ContextLost,
+                _ => RenderQueueOutcome::Skipped,
+            }
+        }
+        RenderFrameError::RenderFrame(OutputDamageTrackerError::OutputNoMode(_)) => {
+            RenderQueueOutcome::Skipped
+        }
     }
 }
 
@@ -557,6 +685,8 @@ pub struct DrmOutputSurface {
     pub mirror_cache: Option<MirrorRenderCache>,
     /// Hardware cursor plane scanout resilience policy.
     pub hw_cursor: HwCursorPolicy,
+    /// Hardware overlay plane scanout resilience policy.
+    pub overlay_scanout: OverlayScanoutPolicy,
     /// DRM Variable Refresh Rate capability, configured mode, and retry backoff policy.
     pub vrr: VrrPolicy,
     /// Opt-in `output { allow-tearing #true }` setting for this connector.
@@ -575,6 +705,9 @@ pub struct DrmOutputSurface {
     pub last_content_type: Option<u64>,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
     pub dpms_on: bool,
+    /// Consecutive `ContextLost` errors encountered on `queue_frame` before escalating to full
+    /// `DrmManager::recover_from_context_lost()`.
+    pub consecutive_context_lost: u32,
 }
 
 impl DrmOutputSurface {
@@ -740,114 +873,148 @@ impl DrmOutputSurface {
             !state.is_session_locked() && layout.as_deref().is_some_and(|l| l.fullscreen.is_some());
         let clear_color = render::output_clear_color(&state.config.general, fullscreen_black);
         let allow_primary_scanout = scanout_state.is_unoccluded_fullscreen();
-        let frame_flags = compute_frame_flags(use_hw_cursor, allow_primary_scanout);
+        let allow_overlay_scanout = !state.is_session_locked() && self.overlay_scanout.is_enabled();
+        let frame_flags =
+            compute_frame_flags(use_hw_cursor, allow_primary_scanout, allow_overlay_scanout);
 
-        let render_result = match self.compositor.render_frame(
-            renderer,
-            &elements,
-            clear_color,
-            frame_flags,
-        ) {
-            Ok(res) => {
-                if use_hw_cursor {
-                    self.hw_cursor.on_hw_success();
-                }
-                res
+        // Progressive fallback ladder:
+        //   1. Requested flags (overlay + primary + HW cursor)
+        //   2. Drop overlay scanout (if enabled)
+        //   3. Drop primary direct scanout (if enabled)
+        //   4. Drop HW cursor plane scanout (`FrameFlags::empty()`)
+        // Only classify the final `FrameFlags::empty()` error as `ContextLost` because Smithay's
+        // `From<FrameError>` maps plane-format/claim rejections to `SwapBuffersError::ContextLost`,
+        // which should transparently fall back to GL compositing rather than triggering GPU reset.
+        let mut attempt =
+            self.compositor
+                .render_frame(renderer, &elements, clear_color, frame_flags);
+        let mut overlay_failed_err: Option<String> = None;
+        let mut hw_cursor_failed_err: Option<String> = None;
+
+        if attempt.is_ok() {
+            if allow_overlay_scanout {
+                self.overlay_scanout.on_overlay_success();
             }
-            Err(err) if allow_primary_scanout => {
-                debug!(
-                    output = %self.connector_name,
-                    "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
-                     falling back to GL compositing"
+            if use_hw_cursor {
+                self.hw_cursor.on_hw_success();
+            }
+        } else {
+            if allow_overlay_scanout && let Err(ref err) = attempt {
+                overlay_failed_err = Some(err.to_string());
+                let no_overlay_flags =
+                    compute_frame_flags(use_hw_cursor, allow_primary_scanout, false);
+                attempt = self.compositor.render_frame(
+                    renderer,
+                    &elements,
+                    clear_color,
+                    no_overlay_flags,
                 );
-                let gl_flags = compute_frame_flags(use_hw_cursor, false);
-                match self
-                    .compositor
-                    .render_frame(renderer, &elements, clear_color, gl_flags)
-                {
-                    Ok(res) => {
-                        if use_hw_cursor {
-                            self.hw_cursor.on_hw_success();
-                        }
-                        res
-                    }
-                    Err(gl_err) if use_hw_cursor => {
-                        match self.compositor.render_frame(
-                            renderer,
-                            &elements,
-                            clear_color,
-                            FrameFlags::empty(),
-                        ) {
-                            Ok(res) => {
-                                if self.hw_cursor.on_hw_fallback_succeeded() {
-                                    warn!(
-                                        output = %self.connector_name,
-                                        "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({gl_err}); \
-                                         falling back to software cursor compositing until cursor/mode/VT change"
-                                    );
-                                } else {
-                                    debug!(
-                                        output = %self.connector_name,
-                                        "transient hardware cursor plane failure ({gl_err}); used software fallback for this frame"
-                                    );
-                                }
-                                res
-                            }
-                            Err(sw_err) => {
-                                warn!(
-                                    output = %self.connector_name,
-                                    "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
-                                );
-                                return RenderQueueOutcome::Skipped;
-                            }
-                        }
-                    }
-                    Err(gl_err) => {
+                if attempt.is_ok() {
+                    if self.overlay_scanout.on_overlay_fallback_succeeded() {
                         warn!(
                             output = %self.connector_name,
-                            "DrmCompositor::render_frame failed after GL compositing fallback: {gl_err}"
+                            "DrmCompositor::render_frame with hardware overlay plane scanout failed repeatedly ({}); \
+                             latching overlay scanout off until mode/VT/config change",
+                            overlay_failed_err.as_deref().unwrap_or("unknown error")
                         );
-                        return RenderQueueOutcome::Skipped;
+                    } else {
+                        debug!(
+                            output = %self.connector_name,
+                            "transient hardware overlay plane scanout failure ({}); fell back to non-overlay compositing",
+                            overlay_failed_err.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                    if use_hw_cursor {
+                        self.hw_cursor.on_hw_success();
                     }
                 }
             }
-            Err(err) if use_hw_cursor => {
-                match self.compositor.render_frame(
+
+            if attempt.is_err() && allow_primary_scanout {
+                if let Err(ref err) = attempt {
+                    debug!(
+                        output = %self.connector_name,
+                        "DrmCompositor::render_frame with primary-plane direct scanout failed ({err}); \
+                         falling back to GL compositing"
+                    );
+                }
+                let gl_flags = compute_frame_flags(use_hw_cursor, false, false);
+                attempt = self
+                    .compositor
+                    .render_frame(renderer, &elements, clear_color, gl_flags);
+                if attempt.is_ok() {
+                    if allow_overlay_scanout
+                        && overlay_failed_err.is_some()
+                        && self.overlay_scanout.on_overlay_fallback_succeeded()
+                    {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame with hardware overlay plane scanout failed repeatedly ({}); \
+                             latching overlay scanout off until mode/VT/config change",
+                            overlay_failed_err.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                    if use_hw_cursor {
+                        self.hw_cursor.on_hw_success();
+                    }
+                }
+            }
+
+            if attempt.is_err() && use_hw_cursor {
+                if let Err(ref err) = attempt {
+                    hw_cursor_failed_err = Some(err.to_string());
+                }
+                attempt = self.compositor.render_frame(
                     renderer,
                     &elements,
                     clear_color,
                     FrameFlags::empty(),
-                ) {
-                    Ok(res) => {
-                        if self.hw_cursor.on_hw_fallback_succeeded() {
-                            warn!(
-                                output = %self.connector_name,
-                                "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({err}); \
-                                 falling back to software cursor compositing until cursor/mode/VT change"
-                            );
-                        } else {
-                            debug!(
-                                output = %self.connector_name,
-                                "transient hardware cursor plane failure ({err}); used software fallback for this frame"
-                            );
-                        }
-                        res
-                    }
-                    Err(sw_err) => {
+                );
+                if attempt.is_ok() {
+                    if self.hw_cursor.on_hw_fallback_succeeded() {
                         warn!(
                             output = %self.connector_name,
-                            "DrmCompositor::render_frame failed after software cursor fallback: {sw_err}"
+                            "DrmCompositor::render_frame with hardware cursor plane failed repeatedly ({}); \
+                             falling back to software cursor compositing until cursor/mode/VT change",
+                            hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
                         );
-                        return RenderQueueOutcome::Skipped;
+                    } else {
+                        debug!(
+                            output = %self.connector_name,
+                            "transient hardware cursor plane failure ({}); used software fallback for this frame",
+                            hw_cursor_failed_err.as_deref().unwrap_or("unknown error")
+                        );
                     }
                 }
             }
+        }
+
+        let render_result = match attempt {
+            Ok(res) => res,
             Err(err) => {
-                warn!(
-                    output = %self.connector_name,
-                    "DrmCompositor::render_frame failed: {err}"
-                );
-                return RenderQueueOutcome::Skipped;
+                let err_msg = err.to_string();
+                let outcome = classify_render_frame_error(err);
+                match outcome {
+                    RenderQueueOutcome::ContextLost => {
+                        error!(
+                            output = %self.connector_name,
+                            "DRM/EGL context lost during render_frame: {err_msg}"
+                        );
+                    }
+                    RenderQueueOutcome::RetryNeeded => {
+                        debug!(
+                            output = %self.connector_name,
+                            "transient render_frame failure: {err_msg}"
+                        );
+                    }
+                    RenderQueueOutcome::Skipped | RenderQueueOutcome::Queued => {
+                        warn!(
+                            output = %self.connector_name,
+                            "DrmCompositor::render_frame failed: {err_msg}"
+                        );
+                    }
+                }
+                return outcome;
             }
         };
 
@@ -895,40 +1062,52 @@ impl DrmOutputSurface {
 
         match self.compositor.queue_frame(feedback) {
             Ok(()) => {
+                self.consecutive_context_lost = 0;
                 self.vblank_state.on_frame_queued();
                 RenderQueueOutcome::Queued
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);
-                let (outcome, needs_reset) = classify_queue_frame_error(&swap_err);
+                let outcome = classify_queue_frame_error(&swap_err);
                 match &swap_err {
                     SwapBuffersError::TemporaryFailure(inner) => {
                         debug!(
                             output = %self.connector_name,
                             "temporary queue_frame failure (e.g. VT switch / EBUSY): {inner}"
                         );
+                        outcome
                     }
                     SwapBuffersError::ContextLost(inner) => {
                         error!(
                             output = %self.connector_name,
                             "DRM/EGL context lost during queue_frame: {inner}"
                         );
+                        self.consecutive_context_lost =
+                            self.consecutive_context_lost.saturating_add(1);
+                        let reset_failed = if let Err(reset_err) = self.compositor.reset_state() {
+                            warn!(
+                                output = %self.connector_name,
+                                "DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                            );
+                            true
+                        } else {
+                            false
+                        };
+                        self.compositor.reset_buffers();
+                        self.vblank_state.reset();
+                        if reset_failed
+                            || self.consecutive_context_lost >= CONSECUTIVE_CONTEXT_LOST_ESCALATION
+                        {
+                            RenderQueueOutcome::ContextLost
+                        } else {
+                            RenderQueueOutcome::RetryNeeded
+                        }
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "frame already swapped");
+                        outcome
                     }
                 }
-                if needs_reset {
-                    if let Err(reset_err) = self.compositor.reset_state() {
-                        warn!(
-                            output = %self.connector_name,
-                            "DrmCompositor::reset_state after ContextLost failed: {reset_err}"
-                        );
-                    }
-                    self.compositor.reset_buffers();
-                    self.vblank_state.reset();
-                }
-                outcome
             }
         }
     }
@@ -978,12 +1157,32 @@ impl DrmOutputSurface {
         ) {
             Ok(res) => res,
             Err(err) => {
-                warn!(
-                    output = %self.connector_name,
-                    source = %source_name,
-                    "mirror DrmCompositor::render_frame failed: {err}"
-                );
-                return RenderQueueOutcome::Skipped;
+                let err_msg = err.to_string();
+                let outcome = classify_render_frame_error(err);
+                match outcome {
+                    RenderQueueOutcome::ContextLost => {
+                        error!(
+                            output = %self.connector_name,
+                            source = %source_name,
+                            "DRM/EGL context lost during mirror render_frame: {err_msg}"
+                        );
+                    }
+                    RenderQueueOutcome::RetryNeeded => {
+                        debug!(
+                            output = %self.connector_name,
+                            source = %source_name,
+                            "transient mirror render_frame failure: {err_msg}"
+                        );
+                    }
+                    RenderQueueOutcome::Skipped | RenderQueueOutcome::Queued => {
+                        warn!(
+                            output = %self.connector_name,
+                            source = %source_name,
+                            "mirror DrmCompositor::render_frame failed: {err_msg}"
+                        );
+                    }
+                }
+                return outcome;
             }
         };
 
@@ -1003,41 +1202,53 @@ impl DrmOutputSurface {
 
         match self.compositor.queue_frame(None) {
             Ok(()) => {
+                self.consecutive_context_lost = 0;
                 self.vblank_state.on_frame_queued();
                 RenderQueueOutcome::Queued
             }
             Err(err) => {
                 let swap_err = SwapBuffersError::from(err);
-                let (outcome, needs_reset) = classify_queue_frame_error(&swap_err);
+                let outcome = classify_queue_frame_error(&swap_err);
                 match &swap_err {
                     SwapBuffersError::TemporaryFailure(inner) => {
                         debug!(
                             output = %self.connector_name,
                             "temporary mirror queue_frame failure: {inner}"
                         );
+                        outcome
                     }
                     SwapBuffersError::ContextLost(inner) => {
                         error!(
                             output = %self.connector_name,
                             "DRM/EGL context lost during mirror queue_frame: {inner}"
                         );
+                        self.consecutive_context_lost =
+                            self.consecutive_context_lost.saturating_add(1);
+                        let reset_failed = if let Err(reset_err) = self.compositor.reset_state() {
+                            warn!(
+                                output = %self.connector_name,
+                                "mirror DrmCompositor::reset_state after ContextLost failed: {reset_err}"
+                            );
+                            true
+                        } else {
+                            false
+                        };
+                        self.compositor.reset_buffers();
+                        self.vblank_state.reset();
+                        self.mirror_cache = None;
+                        if reset_failed
+                            || self.consecutive_context_lost >= CONSECUTIVE_CONTEXT_LOST_ESCALATION
+                        {
+                            RenderQueueOutcome::ContextLost
+                        } else {
+                            RenderQueueOutcome::RetryNeeded
+                        }
                     }
                     SwapBuffersError::AlreadySwapped => {
                         debug!(output = %self.connector_name, "mirror frame already swapped");
+                        outcome
                     }
                 }
-                if needs_reset {
-                    if let Err(reset_err) = self.compositor.reset_state() {
-                        warn!(
-                            output = %self.connector_name,
-                            "mirror DrmCompositor::reset_state after ContextLost failed: {reset_err}"
-                        );
-                    }
-                    self.compositor.reset_buffers();
-                    self.vblank_state.reset();
-                    self.mirror_cache = None;
-                }
-                outcome
             }
         }
     }
@@ -1207,19 +1418,33 @@ mod tests {
             unoccluded_fs
         ));
 
-        // FrameFlags gating (including ALLOW_PRIMARY_PLANE_SCANOUT_ANY).
-        let fs_hw = compute_frame_flags(true, true);
-        assert!(fs_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(fs_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
-        assert!(fs_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
-
-        let desktop_hw = compute_frame_flags(true, false);
-        assert!(!desktop_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(!desktop_hw.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
-        assert!(desktop_hw.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
-
-        let sw_only = compute_frame_flags(false, false);
-        assert!(sw_only.is_empty());
+        // FrameFlags gating across all 8 combinations of (hw_cursor, primary_scanout, overlay_scanout).
+        for use_hw in [false, true] {
+            for allow_primary in [false, true] {
+                for allow_overlay in [false, true] {
+                    let flags = compute_frame_flags(use_hw, allow_primary, allow_overlay);
+                    assert_eq!(
+                        flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT),
+                        use_hw
+                    );
+                    assert_eq!(
+                        flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT),
+                        allow_primary
+                    );
+                    assert_eq!(
+                        flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY),
+                        allow_primary
+                    );
+                    assert_eq!(
+                        flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT),
+                        allow_overlay
+                    );
+                    if !use_hw && !allow_primary && !allow_overlay {
+                        assert!(flags.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1416,7 +1641,7 @@ mod tests {
         )));
         assert_eq!(
             classify_queue_frame_error(&temp_err),
-            (RenderQueueOutcome::RetryNeeded, false)
+            RenderQueueOutcome::RetryNeeded
         );
 
         let lost_err = SwapBuffersError::ContextLost(Box::new(io::Error::new(
@@ -1425,12 +1650,12 @@ mod tests {
         )));
         assert_eq!(
             classify_queue_frame_error(&lost_err),
-            (RenderQueueOutcome::RetryNeeded, true)
+            RenderQueueOutcome::ContextLost
         );
 
         assert_eq!(
             classify_queue_frame_error(&SwapBuffersError::AlreadySwapped),
-            (RenderQueueOutcome::Skipped, false)
+            RenderQueueOutcome::Skipped
         );
 
         // Verify OutputSurfaceRole keeps clean value-type derives and mirror retry routing.
@@ -1439,13 +1664,61 @@ mod tests {
         };
         assert_eq!(mirror_role.clone(), mirror_role);
         let mut mirror_redraw_pending: HashSet<&str> = HashSet::new();
-        for err in [&temp_err, &lost_err] {
-            let (outcome, _) = classify_queue_frame_error(err);
-            if outcome == RenderQueueOutcome::RetryNeeded {
-                mirror_redraw_pending.insert("HDMI-A-1");
-            }
+        if classify_queue_frame_error(&temp_err) == RenderQueueOutcome::RetryNeeded {
+            mirror_redraw_pending.insert("HDMI-A-1");
         }
         assert!(mirror_redraw_pending.contains("HDMI-A-1"));
+    }
+
+    #[test]
+    fn overlay_scanout_policy_fallback_latch_and_reset() {
+        // Opt-in disabled by default when not configured.
+        let default_off = OverlayScanoutPolicy::new(false, false);
+        assert!(!default_off.is_enabled());
+        assert!(!default_off.is_configured());
+
+        // Env kill-switch (`LEAF_NO_OVERLAY_SCANOUT`) overrides configured opt-in.
+        let mut env_off = OverlayScanoutPolicy::new(true, true);
+        assert!(!env_off.is_enabled());
+        env_off.reset();
+        assert!(!env_off.is_enabled());
+
+        // Configured opt-in tolerates transient failures, resets streak on success,
+        // and latches off on the 3rd consecutive failure.
+        let mut policy = OverlayScanoutPolicy::new(false, true);
+        assert!(policy.is_enabled());
+        assert!(!policy.on_overlay_fallback_succeeded());
+        assert!(policy.is_enabled());
+        assert!(!policy.on_overlay_fallback_succeeded());
+        assert!(policy.is_enabled());
+
+        policy.on_overlay_success();
+        assert!(!policy.on_overlay_fallback_succeeded());
+        assert!(!policy.on_overlay_fallback_succeeded());
+        assert!(policy.is_enabled());
+
+        // Third consecutive failure latches off.
+        assert!(policy.on_overlay_fallback_succeeded());
+        assert!(!policy.is_enabled());
+        // Already latched off -> subsequent call returns false.
+        assert!(!policy.on_overlay_fallback_succeeded());
+        assert!(!policy.is_enabled());
+
+        // Mode switch / VT activate / GPU reset recovery clears latch.
+        policy.reset();
+        assert!(policy.is_enabled());
+
+        // Latch again, then toggle configured off and back on via live reload.
+        for _ in 0..3 {
+            let _ = policy.on_overlay_fallback_succeeded();
+        }
+        assert!(!policy.is_enabled());
+        policy.set_configured(false);
+        assert!(!policy.is_enabled());
+        assert!(!policy.is_configured());
+        policy.set_configured(true);
+        assert!(policy.is_enabled());
+        assert!(policy.is_configured());
     }
 
     #[test]

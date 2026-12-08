@@ -109,7 +109,7 @@ Operational batch plan for **Phase 10** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p10-input-polish`
 
-- [ ] **Batch 5: DRM Hardware Overlay Plane Scanout, GPU Reset (`ContextLost`) Recovery, Scoped OR Damage & Phase 10 Closure**
+- [x] **Batch 5: DRM Hardware Overlay Plane Scanout, GPU Reset (`ContextLost`) Recovery, Scoped OR Damage & Phase 10 Closure**
   - **Scope & Primary Files:**
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs`:
       - Add `pub allow_overlay_scanout: Option<bool>` (default `false` / opt-in per output or global `output { allow-overlay-scanout #true }`, plus `LEAF_NO_OVERLAY_SCANOUT` kill-switch env var matching `LEAF_NO_HW_CURSOR`) to `OutputConfig` and propagate through `ResolvedOutput` / `ActiveOutputSnapshot` (`crates/leaf/src/backend/output_config.rs`).

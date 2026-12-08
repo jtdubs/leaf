@@ -456,6 +456,9 @@ pub struct LeafState {
     pub xwayland_primary_output: Option<String>,
     pub xwayland_xrdb_tx: Option<Sender<(u32, u32)>>,
     pub override_redirect_windows: Vec<X11Surface>,
+    /// Last-known global logical bounding rect per X11 override-redirect window ID (`xid`),
+    /// used to scope move/resize/unmap redraws to affected monitors (including vacated ones).
+    pub override_redirect_rects: HashMap<u32, Rect>,
 
     // Idle inhibition & queued capture frames
     pub idle_inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
@@ -814,6 +817,7 @@ impl LeafState {
             xwayland_primary_output: None,
             xwayland_xrdb_tx: None,
             override_redirect_windows: Vec::new(),
+            override_redirect_rects: HashMap::new(),
             idle_inhibiting_surfaces: HashMap::new(),
             pending_screencopies: Vec::new(),
             pending_export_dmabufs: Vec::new(),
@@ -1398,6 +1402,53 @@ impl LeafState {
                 self.redraw_requested.insert(mid);
             }
         }
+    }
+
+    /// Schedule redraws on all connected outputs whose logical geometry intersects `rect`.
+    ///
+    /// Falls back to redrawing all connected outputs only when `rect` is empty (`width <= 0` or
+    /// `height <= 0`), so non-empty rects outside all monitors produce zero spurious redraws.
+    pub fn request_redraw_for_rect(&mut self, rect: Rect) {
+        if rect.width <= 0 || rect.height <= 0 {
+            for &mid in self.outputs.keys() {
+                self.redraw_requested.insert(mid);
+            }
+            return;
+        }
+        for &mid in self.outputs.keys() {
+            if let Some(monitor) = self.core.monitors.get(mid)
+                && geometry::rects_intersect(rect, monitor.geometry)
+            {
+                self.redraw_requested.insert(mid);
+            }
+        }
+    }
+
+    /// Look up the global logical bounding [`Rect`] of an X11 override-redirect window matching
+    /// `surface` or its root surface `root`.
+    #[must_use]
+    pub fn override_redirect_rect_for_surface(
+        &self,
+        surface: &WlSurface,
+        root: &WlSurface,
+    ) -> Option<Rect> {
+        self.override_redirect_windows.iter().find_map(|x11| {
+            let x11_surface = x11.wl_surface()?;
+            if &x11_surface == surface || &x11_surface == root {
+                let geo = x11.last_configure();
+                let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+                if rect.width > 0 && rect.height > 0 {
+                    Some(rect)
+                } else {
+                    self.override_redirect_rects
+                        .get(&x11.window_id())
+                        .copied()
+                        .or(Some(rect))
+                }
+            } else {
+                None
+            }
+        })
     }
 
     /// Compute the logical output size for a physical mode and fractional scale:

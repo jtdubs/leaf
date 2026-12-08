@@ -51,6 +51,8 @@ pub struct ResolvedOutput {
     /// When `Some(source_name)`, this output mirrors/clones `source_name` instead of creating
     /// an independent `leaf-core` `Monitor` / viewport or consuming logical layout space.
     pub mirror_of: Option<String>,
+    /// Opt-in hardware overlay plane scanout flag resolved from `output { allow-overlay-scanout }`.
+    pub allow_overlay_scanout: bool,
 }
 
 /// Snapshot of a currently active output's live state, used to diff against a reloaded config.
@@ -61,6 +63,7 @@ pub struct ActiveOutputSnapshot {
     pub transform: Transform,
     pub position: (i32, i32),
     pub mirror_of: Option<String>,
+    pub allow_overlay_scanout: bool,
 }
 
 /// Runtime output override applied dynamically via `zwlr_output_manager_v1` (e.g. `kanshi` /
@@ -236,6 +239,7 @@ pub fn reconcile_outputs(
         logical_size: (i32, i32),
         raw_mirror: Option<String>,
         mirror_of: Option<String>,
+        allow_overlay_scanout: bool,
     }
 
     let mut pending = Vec::with_capacity(discovered.len());
@@ -290,6 +294,7 @@ pub fn reconcile_outputs(
             Some(overridden) => overridden.clone(),
             None => cfg.and_then(|c| c.mirror.clone()),
         };
+        let allow_overlay_scanout = cfg.and_then(|c| c.allow_overlay_scanout).unwrap_or(false);
 
         pending.push(PendingResolved {
             name: output.name.clone(),
@@ -301,6 +306,7 @@ pub fn reconcile_outputs(
             logical_size,
             raw_mirror,
             mirror_of: None,
+            allow_overlay_scanout,
         });
     }
 
@@ -370,6 +376,7 @@ pub fn reconcile_outputs(
             position,
             logical_size: item.logical_size,
             mirror_of: item.mirror_of,
+            allow_overlay_scanout: item.allow_overlay_scanout,
         });
     }
 
@@ -380,8 +387,8 @@ pub fn reconcile_outputs(
 ///
 /// When an `output` block is removed from `Config.outputs`, `reconcile_outputs` automatically
 /// reverts that connector to its preferred mode, `scale = 1.0`, `Transform::Normal`, auto-position,
-/// `mirror_of = None`, and `enabled = true` (unless overridden), and this function emits the
-/// corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
+/// `mirror_of = None`, `allow_overlay_scanout = false`, and `enabled = true` (unless overridden),
+/// and this function emits the corresponding [`OutputChange::Update`] or [`OutputChange::Enable`].
 #[must_use]
 pub fn diff_outputs(
     discovered: &[DiscoveredOutput],
@@ -429,12 +436,14 @@ pub fn diff_outputs(
                 let transform_changed = live.transform != resolved.transform;
                 let position_changed = live.position != resolved.position;
                 let mirror_changed = live.mirror_of != resolved.mirror_of;
+                let overlay_changed = live.allow_overlay_scanout != resolved.allow_overlay_scanout;
 
                 if mode_changed
                     || scale_changed
                     || transform_changed
                     || position_changed
                     || mirror_changed
+                    || overlay_changed
                 {
                     changes.push(OutputChange::Update(resolved));
                 }
@@ -733,6 +742,7 @@ mod tests {
                 transform: Transform::_90,
                 position: (100, 50),
                 mirror_of: None,
+                allow_overlay_scanout: true,
             },
         );
 
@@ -756,6 +766,7 @@ mod tests {
                 assert_eq!(resolved.position, (0, 0));
                 assert_eq!(resolved.logical_size, (3840, 2160));
                 assert_eq!(resolved.mirror_of, None);
+                assert!(!resolved.allow_overlay_scanout);
             }
             other => panic!("expected OutputChange::Update, got {other:?}"),
         }
@@ -769,6 +780,7 @@ mod tests {
                 transform: Transform::Normal,
                 position: (0, 0),
                 mirror_of: None,
+                allow_overlay_scanout: false,
             },
         );
         assert!(
@@ -782,6 +794,23 @@ mod tests {
             )
             .is_empty()
         );
+
+        // Toggling `allow-overlay-scanout` alone emits OutputChange::Update.
+        let mut overlay_cfg = OutputConfig::new("DP-1".into());
+        overlay_cfg.allow_overlay_scanout = Some(true);
+        let overlay_changes = diff_outputs(
+            &discovered,
+            &active,
+            &[overlay_cfg],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(overlay_changes.len(), 1);
+        match &overlay_changes[0] {
+            OutputChange::Update(resolved) => assert!(resolved.allow_overlay_scanout),
+            other => panic!("expected OutputChange::Update for overlay toggle, got {other:?}"),
+        }
 
         // Disabling via runtime override emits OutputChange::Disable.
         let mut overrides = HashMap::new();
@@ -867,6 +896,7 @@ mod tests {
                 transform: Transform::Normal,
                 position: (0, 0),
                 mirror_of: None,
+                allow_overlay_scanout: false,
             },
         );
         active.insert(
@@ -877,6 +907,7 @@ mod tests {
                 transform: Transform::Normal,
                 position: (0, 0),
                 mirror_of: Some("eDP-1".into()),
+                allow_overlay_scanout: false,
             },
         );
         let changes_disconnect = diff_outputs(
@@ -909,6 +940,7 @@ mod tests {
                 transform: Transform::Normal,
                 position: (0, 0),
                 mirror_of: None,
+                allow_overlay_scanout: false,
             },
         );
         let changes_reconnect = diff_outputs(

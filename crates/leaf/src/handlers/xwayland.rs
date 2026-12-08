@@ -587,6 +587,7 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
     state.xwayland_status = XWaylandStatus::Stopped;
     state.xwayland_primary_output = None;
     state.override_redirect_windows.clear();
+    state.override_redirect_rects.clear();
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
     for (_xid, win_id) in x11_windows {
@@ -664,12 +665,21 @@ impl XWaylandShellHandler for LeafState {
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
         if surface.is_override_redirect() {
             let geo = surface.last_configure();
+            let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
             let mon = pointer::monitor_at(
                 self,
                 Point::from((f64::from(geo.loc.x), f64::from(geo.loc.y))),
             );
             self.sync_surface_output(&wl_surface, mon);
-            request_redraw_all(self);
+            let prev = self
+                .override_redirect_rects
+                .insert(surface.window_id(), rect);
+            if let Some(prev_rect) = prev
+                && prev_rect != rect
+            {
+                self.request_redraw_for_rect(prev_rect);
+            }
+            self.request_redraw_for_rect(rect);
             return;
         }
 
@@ -801,23 +811,38 @@ impl XwmHandler for LeafState {
         {
             self.override_redirect_windows.push(window.clone());
         }
+        let geo = window.last_configure();
+        let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
         if let Some(wl_surface) = window.wl_surface() {
-            let geo = window.last_configure();
             let mon = pointer::monitor_at(
                 self,
                 Point::from((f64::from(geo.loc.x), f64::from(geo.loc.y))),
             );
             self.sync_surface_output(&wl_surface, mon);
         }
-        request_redraw_all(self);
+        let prev = self.override_redirect_rects.insert(xid, rect);
+        if let Some(prev_rect) = prev
+            && prev_rect != rect
+        {
+            self.request_redraw_for_rect(prev_rect);
+        }
+        self.request_redraw_for_rect(rect);
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let xid = window.window_id();
         if window.is_override_redirect() {
+            let prev_rect = self.override_redirect_rects.remove(&xid);
             self.override_redirect_windows
                 .retain(|w| w.window_id() != xid);
-            request_redraw_all(self);
+            let geo = window.last_configure();
+            let cur_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if let Some(prev) = prev_rect {
+                self.request_redraw_for_rect(prev);
+            }
+            if prev_rect != Some(cur_rect) {
+                self.request_redraw_for_rect(cur_rect);
+            }
             return;
         }
 
@@ -827,11 +852,19 @@ impl XwmHandler for LeafState {
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let xid = window.window_id();
+        let prev_rect = self.override_redirect_rects.remove(&xid);
         let before_or = self.override_redirect_windows.len();
         self.override_redirect_windows
             .retain(|w| w.window_id() != xid);
-        if self.override_redirect_windows.len() != before_or {
-            request_redraw_all(self);
+        if self.override_redirect_windows.len() != before_or || prev_rect.is_some() {
+            let geo = window.last_configure();
+            let cur_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            if let Some(prev) = prev_rect {
+                self.request_redraw_for_rect(prev);
+            }
+            if prev_rect != Some(cur_rect) {
+                self.request_redraw_for_rect(cur_rect);
+            }
         }
         unmap_managed_x11_window(self, xid);
     }
@@ -972,7 +1005,19 @@ impl XwmHandler for LeafState {
                 );
                 self.sync_surface_output(&wl_surface, mon);
             }
-            request_redraw_all(self);
+            let new_rect = Rect::new(
+                geometry.loc.x,
+                geometry.loc.y,
+                geometry.size.w,
+                geometry.size.h,
+            );
+            let prev_rect = self.override_redirect_rects.insert(xid, new_rect);
+            if let Some(prev) = prev_rect {
+                self.request_redraw_for_rect(prev);
+            }
+            if prev_rect != Some(new_rect) {
+                self.request_redraw_for_rect(new_rect);
+            }
         }
     }
 

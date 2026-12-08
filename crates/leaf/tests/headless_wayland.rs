@@ -11448,3 +11448,108 @@ fn window_rule_inhibit_idle_toggles_ext_idle_notifier_and_respects_dpms_and_unma
         "exiting fullscreen must release fullscreen inhibit-idle rule"
     );
 }
+
+#[test]
+fn request_redraw_for_rect_scopes_multi_monitor_damage_and_move_unmap() {
+    use leaf_core::Rect;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    // 1. Rect wholly inside DP-1 marks only DP-1.
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut()
+        .request_redraw_for_rect(Rect::new(100, 100, 300, 200));
+    assert!(comp.state().redraw_requested.contains(&dp1));
+    assert!(
+        !comp.state().redraw_requested.contains(&dp2),
+        "DP-2 must not be marked dirty for a rect wholly inside DP-1"
+    );
+
+    // 2. Rect wholly inside DP-2 marks only DP-2.
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut()
+        .request_redraw_for_rect(Rect::new(2000, 50, 400, 300));
+    assert!(!comp.state().redraw_requested.contains(&dp1));
+    assert!(comp.state().redraw_requested.contains(&dp2));
+
+    // 3. Rect straddling the DP-1 / DP-2 seam marks both monitors.
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut()
+        .request_redraw_for_rect(Rect::new(1800, 100, 300, 200));
+    assert!(comp.state().redraw_requested.contains(&dp1));
+    assert!(comp.state().redraw_requested.contains(&dp2));
+
+    // 4. Non-empty offscreen rect marks zero monitors.
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut()
+        .request_redraw_for_rect(Rect::new(5000, 5000, 100, 100));
+    assert!(comp.state().redraw_requested.is_empty());
+
+    // 5. Empty rect falls back to marking all connected monitors.
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut()
+        .request_redraw_for_rect(Rect::new(0, 0, 0, 0));
+    assert!(comp.state().redraw_requested.contains(&dp1));
+    assert!(comp.state().redraw_requested.contains(&dp2));
+
+    // 6. Simulated OR move from DP-1 -> DP-2 damages both vacated and target monitors,
+    //    and subsequent unmap on DP-2 damages only DP-2.
+    let prev_rect = Rect::new(50, 50, 200, 150);
+    let moved_rect = Rect::new(2100, 50, 200, 150);
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut().request_redraw_for_rect(prev_rect);
+    comp.state_mut().request_redraw_for_rect(moved_rect);
+    assert!(comp.state().redraw_requested.contains(&dp1));
+    assert!(comp.state().redraw_requested.contains(&dp2));
+
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut().request_redraw_for_rect(moved_rect);
+    assert!(!comp.state().redraw_requested.contains(&dp1));
+    assert!(comp.state().redraw_requested.contains(&dp2));
+}
+
+#[test]
+fn untracked_surface_commit_does_not_mark_unaffected_monitors_dirty() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let compositor = client.data.compositor.clone().unwrap();
+    let shm = client.data.shm.clone().unwrap();
+
+    // Create a bare untracked wl_surface (no role), attach a buffer, damage, and commit.
+    let untracked = compositor.create_surface(&client.qh(), ());
+    let (_pool, buf) = create_shm_buffer(&shm, &client.qh(), 120, 80);
+    comp.state_mut().redraw_requested.clear();
+    untracked.attach(Some(&buf), 0, 0);
+    untracked.damage_buffer(0, 0, 120, 80);
+    untracked.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(
+        !comp.state().redraw_requested.contains(&dp2),
+        "untracked surface commit must not mark Monitor 2 dirty"
+    );
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "unmapped untracked surface commit must not spuriously mark Monitor 1 dirty"
+    );
+
+    // Confirm a mapped window on DP-1 still marks DP-1 dirty without touching DP-2.
+    let (wl_surf, _xdg, _tl, _dec, _fs, _wpool, wbuf) =
+        client.create_mapped_toplevel(&mut comp, "org.example.Scoped", "Scoped");
+    comp.state_mut().redraw_requested.clear();
+    wl_surf.attach(Some(&wbuf), 0, 0);
+    wl_surf.damage_buffer(0, 0, 100, 100);
+    wl_surf.commit();
+    client.roundtrip(&mut comp);
+
+    assert!(comp.state().redraw_requested.contains(&dp1));
+    assert!(
+        !comp.state().redraw_requested.contains(&dp2),
+        "window commit on DP-1 must not mark DP-2 dirty"
+    );
+}

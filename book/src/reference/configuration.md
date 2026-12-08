@@ -141,6 +141,7 @@ output "DP-1" {
     scale 2.0
     vrr "on-demand"         // "off", "on", or "on-demand"
     allow-tearing #false    // Opt-in tearing for unoccluded fullscreen async clients
+    allow-overlay-scanout #false // Opt-in DRM hardware overlay plane scanout (disable globally with LEAF_NO_OVERLAY_SCANOUT=1)
 }
 
 output "HDMI-A-1" {

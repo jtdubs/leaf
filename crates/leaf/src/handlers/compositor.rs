@@ -284,11 +284,15 @@ impl CompositorHandler for LeafState {
                 );
                 if is_cursor_surface || is_dnd_icon {
                     self.request_cursor_redraw();
-                } else {
-                    // X11 override-redirect or untracked surface: request redraw on all connected outputs.
-                    for mid in self.outputs.keys().copied() {
-                        self.redraw_requested.insert(mid);
-                    }
+                } else if let Some(or_rect) =
+                    self.override_redirect_rect_for_surface(surface, &root)
+                {
+                    self.request_redraw_for_rect(or_rect);
+                } else if let Some(mid) = self
+                    .monitor_for_surface(surface)
+                    .or_else(|| self.monitor_for_surface(&root))
+                {
+                    self.redraw_requested.insert(mid);
                 }
             }
         }

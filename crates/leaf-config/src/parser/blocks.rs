@@ -890,6 +890,11 @@ pub(super) fn parse_output(
                         cfg.allow_tearing = v;
                     }
                 }
+                "allow-overlay-scanout" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        cfg.allow_overlay_scanout = Some(v);
+                    }
+                }
                 "mirror" => {
                     if let Some((s, span)) = expect_single_str(child, ctx) {
                         cfg.mirror = Some(s.to_string());

@@ -1642,6 +1642,36 @@ fn rejects_non_boolean_output_allow_tearing() {
 }
 
 #[test]
+fn parses_output_allow_overlay_scanout_opt_in() {
+    let kdl = r#"
+        output "DP-1" {
+            allow-overlay-scanout #true
+        }
+        output "DP-2" {
+            allow-overlay-scanout #false
+        }
+        output "eDP-1" {
+            scale 1.5
+        }
+    "#;
+    let cfg = parse_and_validate("overlay.kdl", kdl).unwrap();
+    assert_eq!(cfg.outputs.len(), 3);
+    assert_eq!(cfg.outputs[0].allow_overlay_scanout, Some(true));
+    assert_eq!(cfg.outputs[1].allow_overlay_scanout, Some(false));
+    // Default is `None` (resolved to `false`).
+    assert_eq!(cfg.outputs[2].allow_overlay_scanout, None);
+}
+
+#[test]
+fn rejects_non_boolean_output_allow_overlay_scanout() {
+    let errs = expect_validation_errors(r#"output "DP-1" { allow-overlay-scanout "yes" }"#);
+    assert!(
+        errs.iter().any(|m| m.contains("boolean")),
+        "expected boolean type error, got {errs:?}"
+    );
+}
+
+#[test]
 fn keysym_syntax_validation_and_case_insensitive_duplicate_detection() {
     // Valid XKB-style keysyms (ASCII [A-Za-z0-9_]) parse cleanly.
     for valid in [

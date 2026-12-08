@@ -870,6 +870,9 @@ pub struct OutputConfig {
     /// Opt-in flag permitting tearing (asynchronous page flips) for unoccluded fullscreen
     /// windows that request `wp_tearing_control_v1::PresentationHint::Async`. Defaults to `false`.
     pub allow_tearing: bool,
+    /// Opt-in flag permitting DRM hardware overlay plane scanout (`FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT`)
+    /// for eligible surfaces on this output. `None` defaults to `false`.
+    pub allow_overlay_scanout: Option<bool>,
     /// Optional source output connector name to mirror/clone instead of acting as an independent
     /// monitor viewport.
     pub mirror: Option<String>,
@@ -887,6 +890,7 @@ impl OutputConfig {
             transform: OutputTransform::Normal,
             vrr: VrrMode::Off,
             allow_tearing: false,
+            allow_overlay_scanout: None,
             mirror: None,
         }
     }

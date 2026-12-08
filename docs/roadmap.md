@@ -188,21 +188,21 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 10: Wayland Ecosystem, Capture & Backend Hardening — **Planned (P2)**
+## Phase 10: Wayland Ecosystem, Capture & Backend Hardening — **Complete**
 **Goal:** Close remaining client-visible protocol, capture-efficiency, XWayland EWMH, input-device, and DRM/GPU resilience gaps using capabilities already available in pinned Smithay (`73a71f65`) or self-contained dispatch in `leaf` (no Smithay fork changes required).
 
 ### Modern Wayland Protocols
-- [ ] **Tab tear-off (`xdg_toplevel_drag_v1`):** Implement `xdg_toplevel_drag_v1` via self-contained Wayland dispatch in `leaf` (protocol present in `wayland-protocols 0.32`) to enable browser/IDE tab tear-off into new windows (Chrome, Firefox, VS Code).
-- [ ] **Pinned-Smithay client protocols:** Wire `wp_pointer_warp_v1` (`PointerWarpManager`, for games/Blender/CAD) and `wp_content_type_v1` (`ContentTypeState`, game/video/photo surface hints for displays and VRR `on-demand` heuristics), both already available in pinned Smithay `73a71f65`.
+- [x] **Tab tear-off (`xdg_toplevel_drag_v1`):** Implement `xdg_toplevel_drag_v1` via self-contained Wayland dispatch in `leaf` (protocol present in `wayland-protocols 0.32`) to enable browser/IDE tab tear-off into new windows (Chrome, Firefox, VS Code).
+- [x] **Pinned-Smithay client protocols:** Wire `wp_pointer_warp_v1` (`PointerWarpManager`, for games/Blender/CAD) and `wp_content_type_v1` (`ContentTypeState`, game/video/photo surface hints for displays and VRR `on-demand` heuristics), both already available in pinned Smithay `73a71f65`.
 
 ### Capture, XWayland EWMH & Input Hardware Polish
-- [ ] **`ext_image_copy_capture_manager_v1` efficiency & cursor:** Replace `full_damage` (`crates/leaf/src/handlers/image_capture.rs`) with cross-frame damage tracking to avoid re-encoding static 4K frames, and support `draw_cursor` for `Toplevel` capture sources.
-- [ ] **XWayland EWMH/ICCCM parity:** Wire properties/requests already parsed by pinned Smithay `X11Surface`/`XwmHandler` in `crates/leaf/src/handlers/xwayland.rs`: `_NET_STARTUP_ID` (startup workspace binding), `_NET_WM_STATE_DEMANDS_ATTENTION` (urgency), `_NET_WM_STATE_ABOVE`, and `configure_request` stacking `_reorder`.
-- [ ] **Input hardware polish:** Add touchscreen `input.touch.output` / per-device `map-to-output` (`crates/leaf/src/input/touch.rs`) for multi-monitor setups and `scroll-button-lock` (`config_scroll_set_button_lock` in `crates/leaf/src/backend/udev/input.rs`).
+- [x] **`ext_image_copy_capture_manager_v1` efficiency & cursor:** Replace `full_damage` (`crates/leaf/src/handlers/image_capture.rs`) with cross-frame damage tracking to avoid re-encoding static 4K frames, and support `draw_cursor` for `Toplevel` capture sources.
+- [x] **XWayland EWMH/ICCCM parity:** Wire properties/requests already parsed by pinned Smithay `X11Surface`/`XwmHandler` in `crates/leaf/src/handlers/xwayland.rs`: `_NET_STARTUP_ID` (startup workspace binding), `_NET_WM_STATE_DEMANDS_ATTENTION` (urgency), `_NET_WM_STATE_ABOVE`, and `configure_request` stacking `_reorder`.
+- [x] **Input hardware polish:** Add touchscreen `input.touch.output` / per-device `map-to-output` (`crates/leaf/src/input/touch.rs`) for multi-monitor setups and `scroll-button-lock` (`config_scroll_set_button_lock` in `crates/leaf/src/backend/udev/input.rs`).
 
 ### DRM / GPU Backend Resilience (Tier 3)
-- [ ] **Hardware overlay plane scanout:** Enable `FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT` in `compute_frame_flags()` (`crates/leaf/src/backend/udev/surface.rs`, guarded by config/fallback; `DrmCompositor::new(..., planes: None)` already registers all planes) for laptop windowed-video power savings.
-- [ ] **GPU reset recovery & damage refinement:** Add full EGL display / `GpuManager` teardown-and-rebuild recovery when `SwapBuffersError::ContextLost` permanently invalidates a context without a udev remove/add, and scope untracked/X11 override-redirect damage (`handlers/compositor.rs`, `handlers/xwayland.rs`) to affected outputs rather than redrawing all outputs.
+- [x] **Hardware overlay plane scanout:** Enable `FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT` in `compute_frame_flags()` (`crates/leaf/src/backend/udev/surface.rs`, guarded by config/fallback; `DrmCompositor::new(..., planes: None)` already registers all planes) for laptop windowed-video power savings.
+- [x] **GPU reset recovery & damage refinement:** Add full EGL display / `GpuManager` teardown-and-rebuild recovery when `SwapBuffersError::ContextLost` permanently invalidates a context without a udev remove/add, and scope untracked/X11 override-redirect damage (`handlers/compositor.rs`, `handlers/xwayland.rs`) to affected outputs rather than redrawing all outputs.
 
 **Exit criteria:** Browser tab tear-off, pointer warping, damage-tracked 4K capture with toplevel cursors, XWayland EWMH hints, and multi-monitor touch mapping work cleanly; overlay plane scanout and GPU reset recovery are validated at Tier 3.
 

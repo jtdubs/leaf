@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, mem};
 
 use calloop::{LoopHandle, RegistrationToken};
@@ -48,8 +48,8 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
-    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, RenderQueueOutcome,
-    VBlankState, VrrPolicy,
+    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
+    RenderQueueOutcome, VBlankState, VrrPolicy,
 };
 use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
@@ -115,6 +115,88 @@ pub struct DrmGpu {
     pub async_page_flip_capable: bool,
 }
 
+/// Maximum full GPU/EGL recovery attempts allowed within [`GPU_RECOVERY_WINDOW`] before
+/// entering cooldown/cap.
+const GPU_RECOVERY_MAX_ATTEMPTS: u32 = 3;
+/// Sliding window for counting consecutive GPU recovery attempts.
+const GPU_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+/// Base backoff duration between GPU recovery attempts (doubles per attempt within window).
+const GPU_RECOVERY_BASE_BACKOFF: Duration = Duration::from_secs(1);
+/// Cooldown duration once [`GPU_RECOVERY_MAX_ATTEMPTS`] are exhausted within [`GPU_RECOVERY_WINDOW`].
+const GPU_RECOVERY_CAP_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Decision returned by [`GpuResetRecoveryPolicy::request_recovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuRecoveryDecision {
+    /// Proceed with full EGL/`GpuManager` + CRTC compositor teardown-and-rebuild now.
+    Proceed { attempt: u32 },
+    /// Recovery is currently rate-limited (backoff or attempt cap active); defer until `retry_at`.
+    Backoff { retry_at: Instant },
+}
+
+/// Bounded backoff / rate-limiting state machine for full GPU reset (`ContextLost`) recovery.
+///
+/// Prevents a permanently hung or wedged GPU from spin-looping EGL/`DrmCompositor` rebuilds,
+/// while automatically resetting its attempt counter once frames queue successfully or the
+/// compositor runs cleanly past [`GPU_RECOVERY_WINDOW`].
+#[derive(Debug, Clone, Default)]
+pub struct GpuResetRecoveryPolicy {
+    attempts_in_window: u32,
+    window_start: Option<Instant>,
+    next_allowed_at: Option<Instant>,
+}
+
+impl GpuResetRecoveryPolicy {
+    /// Request permission to execute a full GPU/EGL `ContextLost` recovery at `now`.
+    pub fn request_recovery(&mut self, now: Instant) -> GpuRecoveryDecision {
+        if let Some(until) = self.next_allowed_at
+            && now < until
+        {
+            return GpuRecoveryDecision::Backoff { retry_at: until };
+        }
+
+        if let Some(start) = self.window_start
+            && now.saturating_duration_since(start) >= GPU_RECOVERY_WINDOW
+        {
+            self.attempts_in_window = 0;
+            self.window_start = None;
+        }
+
+        if self.attempts_in_window >= GPU_RECOVERY_MAX_ATTEMPTS {
+            let until = now + GPU_RECOVERY_CAP_COOLDOWN;
+            self.next_allowed_at = Some(until);
+            self.attempts_in_window = 0;
+            self.window_start = None;
+            return GpuRecoveryDecision::Backoff { retry_at: until };
+        }
+
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.attempts_in_window = self.attempts_in_window.saturating_add(1);
+        let backoff_mult = 1u32
+            .checked_shl(self.attempts_in_window.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        let delay = GPU_RECOVERY_BASE_BACKOFF.saturating_mul(backoff_mult);
+        self.next_allowed_at = Some(now + delay);
+        GpuRecoveryDecision::Proceed {
+            attempt: self.attempts_in_window,
+        }
+    }
+
+    /// Record that a frame queued successfully to DRM, clearing any prior recovery streak.
+    pub fn on_frame_queued(&mut self) {
+        self.reset();
+    }
+
+    /// Clear all recovery attempt counters and backoff timers (e.g. on VT activate).
+    pub fn reset(&mut self) {
+        self.attempts_in_window = 0;
+        self.window_start = None;
+        self.next_allowed_at = None;
+    }
+}
+
 /// Manages all DRM GPUs, EGL/GBM multi-GPU renderer state, and active CRTC surfaces.
 pub struct DrmManager {
     pub primary_gpu: DrmNode,
@@ -126,6 +208,7 @@ pub struct DrmManager {
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
     pub mirror_redraw_pending: HashSet<(DrmNode, crtc::Handle)>,
+    gpu_recovery: GpuResetRecoveryPolicy,
     last_session_lock: SessionLockTag,
     redraw_scratch: Vec<MonitorId>,
     mirror_redraw_scratch: Vec<(DrmNode, crtc::Handle)>,
@@ -145,6 +228,7 @@ impl DrmManager {
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
             mirror_redraw_pending: HashSet::new(),
+            gpu_recovery: GpuResetRecoveryPolicy::default(),
             last_session_lock: SessionLockTag::Unlocked,
             redraw_scratch: Vec::new(),
             mirror_redraw_scratch: Vec::new(),
@@ -805,6 +889,7 @@ impl DrmManager {
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
                     surface.hw_cursor.reset();
+                    surface.overlay_scanout.reset();
                     surface.vrr.capable =
                         query_vrr_capable(&surface.compositor, surface.connector, &resolved.name);
                     surface.vrr.reset_backoff();
@@ -814,12 +899,17 @@ impl DrmManager {
             }
         }
 
+        surface
+            .overlay_scanout
+            .set_configured(resolved.allow_overlay_scanout);
+
         surface.snapshot = ActiveOutputSnapshot {
             mode: applied_mode,
             scale: resolved.scale,
             transform: resolved.transform,
             position: resolved.position,
             mirror_of: resolved.mirror_of.clone(),
+            allow_overlay_scanout: resolved.allow_overlay_scanout,
         };
 
         match &mut surface.role {
@@ -1135,10 +1225,15 @@ impl DrmManager {
                 transform: resolved.transform,
                 position: resolved.position,
                 mirror_of: resolved.mirror_of.clone(),
+                allow_overlay_scanout: resolved.allow_overlay_scanout,
             },
             drm_mode,
             mirror_cache: None,
             hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
+            overlay_scanout: OverlayScanoutPolicy::new(
+                env::var_os("LEAF_NO_OVERLAY_SCANOUT").is_some(),
+                resolved.allow_overlay_scanout,
+            ),
             vrr: VrrPolicy::new(vrr_capable, vrr_mode),
             allow_tearing,
             async_page_flip_capable,
@@ -1147,6 +1242,7 @@ impl DrmManager {
             content_type_prop: conn.content_type_prop,
             last_content_type: None,
             dpms_on: true,
+            consecutive_context_lost: 0,
         };
 
         gpu.surfaces.insert(crtc, surface);
@@ -1258,6 +1354,7 @@ impl DrmManager {
     /// reset compositor state/buffers, re-scan connectors, mark active gamma LUTs dirty for
     /// post-redraw upload, and schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
+        self.gpu_recovery.reset();
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
         for (&node, gpu) in &mut self.devices {
             if let Err(err) = gpu.drm.activate(false) {
@@ -1275,7 +1372,9 @@ impl DrmManager {
                 surface.vblank_state.reset();
                 surface.mirror_cache = None;
                 surface.hw_cursor.reset();
+                surface.overlay_scanout.reset();
                 surface.vrr.reset_backoff();
+                surface.consecutive_context_lost = 0;
                 if surface.dpms_on {
                     match surface.role {
                         OutputSurfaceRole::Independent { monitor_id } => {
@@ -1456,6 +1555,7 @@ impl DrmManager {
             }
         }
 
+        let mut recovered = false;
         if !state.redraw_requested.is_empty() {
             self.redraw_scratch.clear();
             self.redraw_scratch.extend(state.redraw_requested.drain());
@@ -1472,14 +1572,15 @@ impl DrmManager {
                         surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if should_render {
-                    self.render_crtc(node, crtc, state, elapsed);
+                if should_render && self.render_crtc(node, crtc, state, elapsed) {
+                    recovered = true;
+                    break;
                 }
             }
             self.redraw_scratch.clear();
         }
 
-        if !self.mirror_redraw_pending.is_empty() {
+        if !recovered && !self.mirror_redraw_pending.is_empty() {
             self.mirror_redraw_scratch.clear();
             self.mirror_redraw_scratch
                 .extend(self.mirror_redraw_pending.drain());
@@ -1493,26 +1594,28 @@ impl DrmManager {
                         surface.dpms_on && surface.vblank_state.request_redraw()
                     });
 
-                if should_render {
-                    self.render_crtc(node, crtc, state, elapsed);
+                if should_render && self.render_crtc(node, crtc, state, elapsed) {
+                    break;
                 }
             }
             self.mirror_redraw_scratch.clear();
         }
     }
 
+    /// Render a single CRTC; returns `true` if `ContextLost` recovery was executed (so the caller
+    /// stops iterating stale redraw scratch entries for this tick).
     fn render_crtc(
         &mut self,
         node: DrmNode,
         crtc: crtc::Handle,
         state: &mut LeafState,
         elapsed: Duration,
-    ) {
+    ) -> bool {
         let device_render_node = self.devices.get(&node).and_then(|gpu| gpu.render_node);
         let Some(route) = select_gpu_render_route(self.primary_render_node, device_render_node)
         else {
             warn!("no render-capable GPU available to render CRTC {crtc:?} on {node}");
-            return;
+            return false;
         };
 
         let primary_rn = match route {
@@ -1534,75 +1637,87 @@ impl DrmManager {
             .then(|| self.allocator_for_render_node(primary_rn))
             .flatten();
 
-        let mut renderer = match route {
-            GpuRenderRoute::PrimarySingle { render_node } => {
-                match self.gpus.single_renderer(&render_node) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        warn!("failed to acquire single renderer for {render_node}: {err}");
-                        return;
-                    }
-                }
-            }
-            GpuRenderRoute::SecondaryMultiGpu {
-                primary_render_node,
-                target_render_node,
-            } => match self.gpus.renderer(
-                &primary_render_node,
-                &target_render_node,
-                Fourcc::Abgr8888,
-            ) {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!(
-                        "failed to acquire multi-GPU renderer ({primary_render_node} -> {target_render_node}): {err}"
-                    );
-                    return;
-                }
-            },
-            GpuRenderRoute::SecondaryRenderlessPrime {
-                primary_render_node,
-            } => match self.gpus.single_renderer(&primary_render_node) {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!(
-                        "failed to acquire primary renderer for render-less device {node} ({primary_render_node}): {err}"
-                    );
-                    return;
-                }
-            },
-        };
-
         let mut rendered_source_monitor = None;
         let mut retry_target = None;
+        let mut context_lost = false;
 
-        if let Some(gpu) = self.devices.get_mut(&node) {
-            let drm = &gpu.drm;
-            let surface_feedback = gpu.surface_dmabuf_feedback.as_ref();
-            if let Some(surface) = gpu.surfaces.get_mut(&crtc) {
-                let outcome = surface.render_and_queue(
-                    drm,
-                    &mut renderer,
-                    primary_allocator.as_mut(),
-                    primary_rn,
-                    surface_feedback,
-                    state,
-                    &mut self.cursor_cache,
-                    elapsed,
-                );
-                match outcome {
-                    RenderQueueOutcome::Queued => {
-                        if let Some(monitor_id) = surface.monitor_id() {
-                            self.damaged_monitors.insert(monitor_id);
-                            rendered_source_monitor = Some(monitor_id);
+        {
+            let mut renderer = match route {
+                GpuRenderRoute::PrimarySingle { render_node } => {
+                    match self.gpus.single_renderer(&render_node) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!("failed to acquire single renderer for {render_node}: {err}");
+                            return false;
                         }
                     }
-                    RenderQueueOutcome::RetryNeeded => {
-                        retry_target = Some(surface.monitor_id());
+                }
+                GpuRenderRoute::SecondaryMultiGpu {
+                    primary_render_node,
+                    target_render_node,
+                } => match self.gpus.renderer(
+                    &primary_render_node,
+                    &target_render_node,
+                    Fourcc::Abgr8888,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(
+                            "failed to acquire multi-GPU renderer ({primary_render_node} -> {target_render_node}): {err}"
+                        );
+                        return false;
                     }
-                    RenderQueueOutcome::Skipped => {}
+                },
+                GpuRenderRoute::SecondaryRenderlessPrime {
+                    primary_render_node,
+                } => match self.gpus.single_renderer(&primary_render_node) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(
+                            "failed to acquire primary renderer for render-less device {node} ({primary_render_node}): {err}"
+                        );
+                        return false;
+                    }
+                },
+            };
+
+            if let Some(gpu) = self.devices.get_mut(&node) {
+                let drm = &gpu.drm;
+                let surface_feedback = gpu.surface_dmabuf_feedback.as_ref();
+                if let Some(surface) = gpu.surfaces.get_mut(&crtc) {
+                    let outcome = surface.render_and_queue(
+                        drm,
+                        &mut renderer,
+                        primary_allocator.as_mut(),
+                        primary_rn,
+                        surface_feedback,
+                        state,
+                        &mut self.cursor_cache,
+                        elapsed,
+                    );
+                    match outcome {
+                        RenderQueueOutcome::Queued => {
+                            self.gpu_recovery.on_frame_queued();
+                            if let Some(monitor_id) = surface.monitor_id() {
+                                self.damaged_monitors.insert(monitor_id);
+                                rendered_source_monitor = Some(monitor_id);
+                            }
+                        }
+                        RenderQueueOutcome::RetryNeeded => {
+                            retry_target = Some(surface.monitor_id());
+                        }
+                        RenderQueueOutcome::ContextLost => {
+                            context_lost = true;
+                        }
+                        RenderQueueOutcome::Skipped => {}
+                    }
                 }
             }
+        }
+
+        if context_lost {
+            let _ = self.recover_from_context_lost(state);
+            return true;
         }
 
         if let Some(mid) = rendered_source_monitor {
@@ -1618,6 +1733,371 @@ impl DrmManager {
                 }
             }
         }
+        false
+    }
+
+    /// Tear down and rebuild `GpuManager`, EGL displays, `wl_display` EGL binding, cursor cache,
+    /// `zwp_linux_dmabuf_v1` / `ext_image_copy_capture_v1` constraints, and every active CRTC's
+    /// `LeafDrmCompositor` **in-place** after an unrecoverable GPU reset (`ContextLost`).
+    ///
+    /// Preserves `MonitorId`, `wl_output`, `role`, `snapshot`, `drm_mode`, and `dpms_on` so
+    /// windows, workspaces, and layouts are never disrupted, and keeps existing `DrmDevice` fds
+    /// and `calloop` notifier registrations intact.
+    ///
+    /// Rate-limited by [`GpuResetRecoveryPolicy`] so a permanently hung GPU cannot spin-loop.
+    pub fn recover_from_context_lost(&mut self, state: &mut LeafState) -> bool {
+        let now = Instant::now();
+        let attempt = match self.gpu_recovery.request_recovery(now) {
+            GpuRecoveryDecision::Proceed { attempt } => attempt,
+            GpuRecoveryDecision::Backoff { retry_at } => {
+                let remaining_ms = retry_at.saturating_duration_since(now).as_millis();
+                warn!(
+                    remaining_ms,
+                    "GPU ContextLost recovery rate-limited by backoff; skipping rebuild"
+                );
+                return false;
+            }
+        };
+
+        error!(
+            attempt,
+            max_attempts = GPU_RECOVERY_MAX_ATTEMPTS,
+            "starting full GPU/EGL ContextLost recovery"
+        );
+
+        // Drop all GPU-bound mirror textures before replacing `GpuManager`.
+        for gpu in self.devices.values_mut() {
+            for surface in gpu.surfaces.values_mut() {
+                surface.mirror_cache = None;
+            }
+        }
+
+        match GpuManager::new(GbmGlesBackend::default()) {
+            Ok(fresh_gpus) => {
+                self.gpus = fresh_gpus;
+            }
+            Err(err) => {
+                error!("failed to recreate GpuManager during ContextLost recovery: {err}");
+                return false;
+            }
+        }
+
+        // Re-initialize EGL render nodes on all live DRM GPUs (preserving `DrmDevice` fds and
+        // `calloop` notifier tokens).
+        for (&node, gpu) in &mut self.devices {
+            let render_node = match init_egl_render_node(&mut self.gpus, &gpu.gbm, node) {
+                Ok(rn) => Some(rn),
+                Err(err) => {
+                    warn!("EGL re-initialization failed for {node} during recovery: {err}");
+                    None
+                }
+            };
+            gpu.render_node = render_node;
+            gpu.exporter = GbmFramebufferExporter::new(gpu.gbm.clone(), render_node.into());
+        }
+
+        self.reelect_primary_gpu("ContextLost recovery");
+
+        // Re-bind `wl_display` on the newly built primary EGL renderer so hardware-accelerated
+        // clients can continue importing buffers cleanly.
+        if let Some(primary_rn) = self.primary_render_node {
+            match self.gpus.single_renderer(&primary_rn) {
+                Ok(mut renderer) => match renderer.bind_wl_display(&state.display_handle) {
+                    Ok(()) => info!("re-bound EGL wl_display after ContextLost recovery"),
+                    Err(err) => warn!(
+                        "EGL wl_display re-bind after ContextLost recovery failed (non-fatal): {err}"
+                    ),
+                },
+                Err(err) => {
+                    warn!(
+                        "failed to acquire rebuilt primary renderer {primary_rn} to re-bind wl_display: {err}"
+                    );
+                }
+            }
+        }
+
+        // Rebuild cursor theme textures and refresh dmabuf / image-capture constraints.
+        self.cursor_cache = CursorThemeCache::from_config(&state.config.cursor);
+        self.refresh_dmabuf_feedback(state);
+
+        // Recreate each active CRTC's `LeafDrmCompositor` in-place while preserving MonitorId,
+        // wl_output, role, snapshot, drm_mode, and dpms_on.
+        let targets: Vec<(DrmNode, crtc::Handle)> = self
+            .devices
+            .iter()
+            .flat_map(|(&node, gpu)| gpu.surfaces.keys().map(move |&crtc| (node, crtc)))
+            .collect();
+
+        for (node, crtc) in targets {
+            let device_render_node = self.devices.get(&node).and_then(|gpu| gpu.render_node);
+            let Some(route) = select_gpu_render_route(self.primary_render_node, device_render_node)
+            else {
+                warn!(
+                    "no render-capable GPU available to rebuild CRTC {crtc:?} on {node} after ContextLost"
+                );
+                continue;
+            };
+
+            let (render_node, compositor_allocator, compositor_exporter, is_renderless_prime) = {
+                let Some(gpu) = self.devices.get(&node) else {
+                    continue;
+                };
+                match route {
+                    GpuRenderRoute::PrimarySingle { render_node } => (
+                        render_node,
+                        gpu.allocator.clone(),
+                        gpu.exporter.clone(),
+                        false,
+                    ),
+                    GpuRenderRoute::SecondaryMultiGpu {
+                        target_render_node, ..
+                    } => (
+                        target_render_node,
+                        gpu.allocator.clone(),
+                        gpu.exporter.clone(),
+                        false,
+                    ),
+                    GpuRenderRoute::SecondaryRenderlessPrime {
+                        primary_render_node,
+                    } => {
+                        let Some(primary_allocator) =
+                            self.allocator_for_render_node(primary_render_node)
+                        else {
+                            warn!(
+                                "primary GPU GBM allocator unavailable while rebuilding render-less CRTC {crtc:?} on {node}"
+                            );
+                            continue;
+                        };
+                        let prime_exporter = GbmFramebufferExporter::new(
+                            gpu.gbm.clone(),
+                            Some(primary_render_node).into(),
+                        );
+                        (primary_render_node, primary_allocator, prime_exporter, true)
+                    }
+                }
+            };
+
+            let render_formats = {
+                let Ok(mut renderer) = self.gpus.single_renderer(&render_node) else {
+                    warn!(
+                        "unable to acquire renderer {render_node} while rebuilding CRTC {crtc:?} on {node}"
+                    );
+                    continue;
+                };
+                renderer
+                    .as_mut()
+                    .egl_context()
+                    .dmabuf_render_formats()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+
+            let Some(gpu) = self.devices.get_mut(&node) else {
+                continue;
+            };
+            let Some(old_surface) = gpu.surfaces.remove(&crtc) else {
+                continue;
+            };
+
+            // Destructure and explicitly drop the old `LeafDrmCompositor` before calling
+            // `DrmDevice::create_surface` so the CRTC handle is released cleanly.
+            let DrmOutputSurface {
+                connector,
+                connector_name,
+                crtc,
+                role,
+                device_node,
+                compositor: old_compositor,
+                snapshot,
+                drm_mode,
+                overlay_scanout: old_overlay_policy,
+                vrr: old_vrr,
+                allow_tearing,
+                async_page_flip_capable,
+                content_type_prop,
+                dpms_on,
+                ..
+            } = old_surface;
+            drop(old_compositor);
+
+            let mode_source = match &role {
+                OutputSurfaceRole::Independent { monitor_id } => {
+                    let Some(output) = state.outputs.get(monitor_id) else {
+                        warn!(
+                            "wl_output missing for monitor {monitor_id:?} ('{connector_name}') during recovery; dropping CRTC"
+                        );
+                        self.monitor_to_crtc.remove(monitor_id);
+                        continue;
+                    };
+                    OutputModeSource::from(output)
+                }
+                OutputSurfaceRole::Mirror { .. } => OutputModeSource::Static {
+                    size: (snapshot.mode.width.max(1), snapshot.mode.height.max(1)).into(),
+                    scale: Scale::from(1.0),
+                    transform: snapshot.transform,
+                },
+            };
+
+            let drm_surface = match gpu.drm.create_surface(crtc, drm_mode, &[connector]) {
+                Ok(s) => s,
+                Err(err) => {
+                    error!(
+                        "DrmDevice::create_surface failed for '{connector_name}' during ContextLost recovery: {err}"
+                    );
+                    match role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            self.monitor_to_crtc.remove(&monitor_id);
+                            state.remove_output(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.remove(&(node, crtc));
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            let mut compositor = match DrmCompositor::new(
+                mode_source.clone(),
+                drm_surface,
+                None,
+                compositor_allocator.clone(),
+                compositor_exporter.clone(),
+                SUPPORTED_COLOR_FORMATS.iter().copied(),
+                render_formats.clone(),
+                gpu.drm.cursor_size(),
+                Some(gpu.gbm.clone()),
+            ) {
+                Ok(c) => c,
+                Err(first_err) if is_renderless_prime => {
+                    let linear_formats =
+                        prime_linear_fallback_formats(SUPPORTED_COLOR_FORMATS, &render_formats);
+                    warn!(
+                        "DrmCompositor::new failed for render-less PRIME '{connector_name}' during recovery ({first_err}); \
+                         retrying with linear modifier fallback"
+                    );
+                    let retry_surface = match gpu.drm.create_surface(crtc, drm_mode, &[connector]) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            error!(
+                                "DrmDevice::create_surface retry failed for '{connector_name}' during recovery: {err}"
+                            );
+                            match role {
+                                OutputSurfaceRole::Independent { monitor_id } => {
+                                    self.monitor_to_crtc.remove(&monitor_id);
+                                    state.remove_output(monitor_id);
+                                }
+                                OutputSurfaceRole::Mirror { .. } => {
+                                    self.mirror_redraw_pending.remove(&(node, crtc));
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    match DrmCompositor::new(
+                        mode_source,
+                        retry_surface,
+                        None,
+                        compositor_allocator,
+                        compositor_exporter,
+                        SUPPORTED_COLOR_FORMATS.iter().copied(),
+                        linear_formats,
+                        gpu.drm.cursor_size(),
+                        Some(gpu.gbm.clone()),
+                    ) {
+                        Ok(c) => c,
+                        Err(retry_err) => {
+                            error!(
+                                "DrmCompositor::new linear fallback failed for '{connector_name}' during recovery: {retry_err}"
+                            );
+                            match role {
+                                OutputSurfaceRole::Independent { monitor_id } => {
+                                    self.monitor_to_crtc.remove(&monitor_id);
+                                    state.remove_output(monitor_id);
+                                }
+                                OutputSurfaceRole::Mirror { .. } => {
+                                    self.mirror_redraw_pending.remove(&(node, crtc));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(err) => {
+                    error!(
+                        "DrmCompositor::new failed for '{connector_name}' during ContextLost recovery: {err}"
+                    );
+                    match role {
+                        OutputSurfaceRole::Independent { monitor_id } => {
+                            self.monitor_to_crtc.remove(&monitor_id);
+                            state.remove_output(monitor_id);
+                        }
+                        OutputSurfaceRole::Mirror { .. } => {
+                            self.mirror_redraw_pending.remove(&(node, crtc));
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            let vrr_capable = query_vrr_capable(&compositor, connector, &connector_name);
+            if !dpms_on && let Err(err) = compositor.clear() {
+                debug!(
+                    "re-applying DPMS Off on '{connector_name}' after ContextLost recovery returned: {err}"
+                );
+            }
+
+            let rebuilt = DrmOutputSurface {
+                connector,
+                connector_name: connector_name.clone(),
+                crtc,
+                role: role.clone(),
+                device_node,
+                render_node,
+                compositor,
+                vblank_state: VBlankState::Idle,
+                snapshot,
+                drm_mode,
+                mirror_cache: None,
+                hw_cursor: HwCursorPolicy::new(env::var_os("LEAF_NO_HW_CURSOR").is_some()),
+                overlay_scanout: OverlayScanoutPolicy::new(
+                    env::var_os("LEAF_NO_OVERLAY_SCANOUT").is_some(),
+                    old_overlay_policy.is_configured(),
+                ),
+                vrr: VrrPolicy::new(vrr_capable, old_vrr.mode),
+                allow_tearing,
+                async_page_flip_capable,
+                tearing_eligible: false,
+                direct_scanout_active: false,
+                content_type_prop,
+                last_content_type: None,
+                dpms_on,
+                consecutive_context_lost: 0,
+            };
+            gpu.surfaces.insert(crtc, rebuilt);
+
+            if dpms_on {
+                match role {
+                    OutputSurfaceRole::Independent { monitor_id } => {
+                        state.mark_gamma_dirty(monitor_id);
+                        state.redraw_requested.insert(monitor_id);
+                    }
+                    OutputSurfaceRole::Mirror { .. } => {
+                        self.mirror_redraw_pending.insert((node, crtc));
+                    }
+                }
+            }
+
+            info!(
+                output = %connector_name,
+                ?crtc,
+                dpms_on,
+                "rebuilt LeafDrmCompositor in-place after ContextLost"
+            );
+        }
+
+        true
     }
 
     /// Service any queued `zwlr_screencopy_frame_v1`, `ext_image_copy_capture_frame_v1`, and
@@ -1811,5 +2291,96 @@ fn query_vrr_capable(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_reset_recovery_policy_enforces_exponential_backoff_and_cap() {
+        let mut policy = GpuResetRecoveryPolicy::default();
+        let t0 = Instant::now();
+
+        // Attempt 1 proceeds immediately and sets 1s backoff.
+        assert_eq!(
+            policy.request_recovery(t0),
+            GpuRecoveryDecision::Proceed { attempt: 1 }
+        );
+        assert_eq!(
+            policy.request_recovery(t0 + Duration::from_millis(500)),
+            GpuRecoveryDecision::Backoff {
+                retry_at: t0 + Duration::from_secs(1)
+            }
+        );
+
+        // Attempt 2 proceeds after 1s and sets 2s backoff.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            policy.request_recovery(t1),
+            GpuRecoveryDecision::Proceed { attempt: 2 }
+        );
+        assert_eq!(
+            policy.request_recovery(t1 + Duration::from_secs(1)),
+            GpuRecoveryDecision::Backoff {
+                retry_at: t1 + Duration::from_secs(2)
+            }
+        );
+
+        // Attempt 3 proceeds after 2s and sets 4s backoff.
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(
+            policy.request_recovery(t2),
+            GpuRecoveryDecision::Proceed { attempt: 3 }
+        );
+
+        // Attempt 4 within the 30s window hits the cap and enters 30s cooldown.
+        let t3 = t2 + Duration::from_secs(4);
+        assert_eq!(
+            policy.request_recovery(t3),
+            GpuRecoveryDecision::Backoff {
+                retry_at: t3 + GPU_RECOVERY_CAP_COOLDOWN
+            }
+        );
+
+        // Still backed off during cooldown.
+        assert_eq!(
+            policy.request_recovery(t3 + Duration::from_secs(15)),
+            GpuRecoveryDecision::Backoff {
+                retry_at: t3 + GPU_RECOVERY_CAP_COOLDOWN
+            }
+        );
+
+        // After cooldown elapses, recovery is permitted again starting at attempt 1.
+        let t4 = t3 + GPU_RECOVERY_CAP_COOLDOWN;
+        assert_eq!(
+            policy.request_recovery(t4),
+            GpuRecoveryDecision::Proceed { attempt: 1 }
+        );
+    }
+
+    #[test]
+    fn gpu_reset_recovery_policy_resets_on_frame_queued_and_window_expiry() {
+        let mut policy = GpuResetRecoveryPolicy::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            policy.request_recovery(t0),
+            GpuRecoveryDecision::Proceed { attempt: 1 }
+        );
+        // Successful frame queues clear both backoff and attempt count immediately.
+        policy.on_frame_queued();
+        assert_eq!(
+            policy.request_recovery(t0 + Duration::from_millis(10)),
+            GpuRecoveryDecision::Proceed { attempt: 1 }
+        );
+
+        // Advancing past GPU_RECOVERY_WINDOW resets the attempt count naturally.
+        let t_later = t0 + GPU_RECOVERY_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            policy.request_recovery(t_later),
+            GpuRecoveryDecision::Proceed { attempt: 1 }
+        );
     }
 }
