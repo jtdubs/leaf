@@ -6,3 +6,5 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
+| [post-phases-8-10-audit-remediation-plan.md](post-phases-8-10-audit-remediation-plan.md) | Post-Phases 8–10 Audit Remediation (Batches 1–2) | In Progress |
+
