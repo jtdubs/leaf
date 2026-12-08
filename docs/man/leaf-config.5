@@ -53,14 +53,20 @@ action),
 .BR output ,
 .BR xwayland ,
 .BR switches ,
+.BR environment ,
 and
 .BR binds / mode
 settings take effect immediately (with active keybinding mode reset to
-.IR default ).
+.IR default ),
+and
+.B spawn\-on\-reload
+commands are executed after every successful reload.
 .B workspace
 blocks update affinity hints only,
 .B window\-rule
-blocks apply to newly mapped windows, and
+blocks apply to newly mapped windows,
+.B xwayland.enabled
+takes effect at startup only, and
 .B spawn\-at\-startup
 commands are never re\-executed on reload.
 .SH TOP\-LEVEL BLOCKS
@@ -84,8 +90,12 @@ silently skips missing files.
 General tiling and compositor behavior:
 .TP
 .B focus\-follows\-mouse \fI#true|#false\fR
-Focus windows as the pointer enters them (default:
+Focus windows (and empty monitors) as the pointer enters them (default:
 .BR #false ).
+.TP
+.B warp\-cursor \fI"none"|"monitor"|"window"\fR
+Optionally warp the pointer to the newly focused monitor or window on keyboard/IPC focus switches (default:
+.BR "none" ).
 .TP
 .B floating\-modifier \fI"Mod4"|"Alt"|"Ctrl"|"Shift"\fR
 Modifier used for mouse drag/resize of floating windows (default:
@@ -175,10 +185,11 @@ Visible border color for unfocused windows and receptacles while in any interact
 .B urgent\-border \fI<color>\fR
 Border color for unfocused windows with an active urgency hint.
 .SS cursor
-Cursor theme and base logical size (exported via
+Cursor theme, base logical size (exported via
 .B XCURSOR_THEME
 and
-.BR XCURSOR_SIZE ):
+.BR XCURSOR_SIZE ),
+and auto\-hide behavior:
 .TP
 .B theme \fI"<name>"\fR
 XCursor theme name (e.g.,
@@ -187,8 +198,17 @@ XCursor theme name (e.g.,
 .B size \fI<px>\fR
 Positive logical cursor size in pixels (e.g.,
 .BR 24 ).
+.TP
+.B hide\-when\-typing \fI#true|#false\fR
+Hide the cursor on non\-modifier key presses until the next pointer event (default:
+.BR #false ).
+.TP
+.B hide\-after\-inactive\-ms \fI<ms>\fR
+Hide the cursor after the given number of milliseconds of pointer inactivity; set to
+.B 0
+or omit to disable (default: disabled).
 .SS input
-Configure keyboard, touchpad, pointer, trackpoint, graphics tablet, and per\-device overrides:
+Configure keyboard, touchpad, pointer, trackpoint, graphics tablet, touchscreen, and per\-device overrides:
 .TP
 .B keyboard { ... }
 Supports
@@ -237,7 +257,9 @@ Supports
 |
 .BR "no\-scroll" ),
 .B scroll\-button
-(evdev button code), and
+(evdev button code),
+.B scroll\-button\-lock
+(bool), and
 .B scroll\-factor
 .RB ( > 0.0 ).
 .TP
@@ -250,6 +272,7 @@ Supports
 .BR middle\-emulation ,
 .BR scroll\-method ,
 .BR scroll\-button ,
+.BR scroll\-button\-lock ,
 and
 .BR scroll\-factor .
 .TP
@@ -258,13 +281,20 @@ Maps
 .B zwp_tablet_v2
 stylus coordinates onto the specified output connector.
 .TP
+.B touch { output \fI"<connector>"\fB }
+Maps
+.B wl_touch
+touchscreen coordinates onto the specified output connector (falls back to the focused output if disconnected).
+.TP
 .B device { match name=\fI"<regex>"\fB type=\fI"<type>"\fB; ... }
 Per\-device override block matching libinput device name (regex) and/or type
 .RB ( "pointer" ,
 .BR "touchpad" ,
 .BR "trackpoint" ,
-.BR "tablet" )
-and applying any pointer/touchpad settings above.
+.BR "tablet" ,
+.BR "touch" )
+and applying any pointer/touchpad settings above plus
+.B map\-to\-output \fI"<connector>"\fR.
 .SS gestures
 Configure multi\-finger touchpad swipe bindings
 .RB ( zwp_pointer_gestures_v1 ):
@@ -316,6 +346,12 @@ Opt\-in flag permitting tearing (asynchronous page flips) for unoccluded fullscr
 async presentation (default:
 .BR #false ).
 .TP
+.B allow\-overlay\-scanout \fI#true|#false\fR
+Opt\-in flag permitting DRM hardware overlay plane scanout with automatic GL fallback on rejection (default:
+.BR #false ;
+can also be disabled globally with
+.BR LEAF_NO_OVERLAY_SCANOUT=1 ).
+.TP
 .B mirror \fI"<source\-connector>"\fR
 Mirror/clone another output onto this output with aspect\-ratio\-preserving letterboxing/pillarboxing.
 If the source disconnects or is disabled, the output falls back to an independent monitor.
@@ -323,7 +359,13 @@ If the source disconnects or is disabled, the output falls back to an independen
 Declares an optional preferred output affinity hint for a workspace in the global workspace pool.
 Workspaces remain freely movable between monitors.
 .SS xwayland
-Configure integrated XWayland HiDPI scaling:
+Configure integrated XWayland availability and HiDPI scaling:
+.TP
+.B enabled \fI#true|#false\fR
+Enable or disable launching XWayland at startup (default:
+.BR #true ;
+changes require restarting
+.BR leaf ).
 .TP
 .B scale \fI"auto"|"integer"|"none"|<factor>\fR
 Controls the XWayland client scale factor and synchronized X11 DPI hints
@@ -346,8 +388,33 @@ a positive finite number (e.g.,
 .BR 1.5 ,
 .BR 2.0 )
 sets an explicit fixed scale.
+.SS environment
+Declarative session environment variables exported to D\-Bus/systemd and inherited by all spawned processes:
+.PP
+.EX
+environment {
+    QT_QPA_PLATFORM "wayland;xcb"
+    MOZ_ENABLE_WAYLAND "1"
+    OLD_VAR #null
+}
+.EE
+.PP
+Setting a key to
+.B #null
+(or removing it on reload) unsets it for spawned processes and via
+.BR "systemctl --user unset-environment" .
+Compositor\-managed variables
+.RB ( WAYLAND_DISPLAY ,
+.BR LEAF_SOCKET ,
+.BR XDG_ACTIVATION_TOKEN ,
+.BR DESKTOP_STARTUP_ID )
+remain authoritative.
 .SS spawn\-at\-startup "<program>" ["<arg>" ...]
 Spawns a command once during compositor startup (never re\-run on reload).
+.SS spawn\-on\-reload "<program>" ["<arg>" ...]
+Spawns a command at startup and after every successful
+.B reload\-config
+(never executed if config validation fails).
 .SS switches
 Hardware switch event handlers:
 .TP
@@ -390,6 +457,9 @@ Rule directives:
 .B workspace \fI"<name>"\fR,
 .B scratchpad \fI#true|#false\fR,
 .B size width=\fI<px>\fB height=\fI<px>\fR,
+.B floating\-rect x=\fI<px>\fB y=\fI<px>\fB width=\fI<px>\fB height=\fI<px>\fR,
+.B border \fI"none"|"pixel" <px>\fR,
+.B inhibit\-idle \fI"none"|"visible"|"focus"|"fullscreen"|"open"\fR,
 and
 .B focus \fI#true|#false\fR.
 .SS binds / mode "<name>" [one\-shot=#true]
@@ -411,11 +481,19 @@ Each child node is a key chord (modifiers
 joined by
 .B +
 with an XKB keysym) containing a single action block.
-Adding
+Optional binding properties:
 .B allow\-when\-locked=#true
-allows the binding to run while
+(allows running while
 .B ext\-session\-lock\-v1
-is active.
+is active),
+.B allow\-when\-inhibited=#true
+(bypasses
+.BR zwp_keyboard_shortcuts_inhibit_v1 ),
+and
+.B repeat=#true
+(repeats using keyboard
+.BR repeat\-delay / repeat\-rate
+while held).
 .SH ACTIONS
 Actions usable inside
 .BR binds ,
@@ -443,6 +521,7 @@ blocks:
 .BR focus\-parent ,
 .BR focus\-child ,
 .BR focus\-mru ,
+.BR focus\-urgent ,
 .BR focus\-layer\-toggle ,
 .BR collapse\-to\-leaf ,
 .BR "focus\-monitor \"west\"|\"south\"|\"north\"|\"east\"|\"next\"|\"prev\"|\"<name>\"" .
@@ -486,6 +565,7 @@ blocks:
 .BR "set\-layout \"tiled\"|\"monocle\"|\"toggle\"" ,
 .BR "workspace \"<name>\"" ,
 .BR "move\-to\-workspace \"<name>\"" ,
+.BR "move\-workspace\-to\-output \"west\"|\"south\"|\"north\"|\"east\"|\"next\"|\"prev\"|\"<name>\"" ,
 .BR workspace\-next ,
 .BR workspace\-prev ,
 .BR scratchpad\-move ,

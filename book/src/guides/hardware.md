@@ -47,13 +47,16 @@ output "eDP-1" {
     mode "2256x1504@59.999"
     position x=1920 y=0
     scale 1.5
+    allow-overlay-scanout #true  // Opt-in hardware overlay plane scanout (falls back to GL on rejection)
 }
 ```
 
 - **Zero 1px seams:** `leaf` computes edge-rounded physical coordinates for fractional scales (`1.5x`, `1.25x`, etc.) so adjacent tiled windows and borders meet cleanly with zero subpixel gaps.
-- **Crisp HiDPI XWayland:** Integrated `xwayland_shell_v1` supports configurable scaling (`"auto"`, `"integer"`, `"none"`, or a custom factor) along with `XSettings` (`Xft/DPI`, `Gdk/WindowScalingFactor`) and `RESOURCE_MANAGER` sync:
+- **Hardware overlay planes:** Set `allow-overlay-scanout #true` on an output to allow DRM overlay plane scanout (e.g., windowed video playback on Intel/AMD laptops). If the driver rejects overlay scanout, `leaf` automatically falls back to GL compositing (or set `LEAF_NO_OVERLAY_SCANOUT=1` to disable globally).
+- **Crisp HiDPI XWayland (or pure-Wayland mode):** Integrated `xwayland_shell_v1` supports configurable scaling (`"auto"`, `"integer"`, `"none"`, or a custom factor) along with `XSettings` (`Xft/DPI`, `Gdk/WindowScalingFactor`) and `RESOURCE_MANAGER` sync, or can be disabled entirely for pure-Wayland sessions:
   ```kdl
   xwayland {
+      enabled #true   // Set #false to run without launching Xwayland
       scale "auto"
   }
   ```
