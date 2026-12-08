@@ -23,6 +23,11 @@ pub const SYSTEM_CONFIG_PATH: &str = "/etc/leaf/config.kdl";
 /// compositor exit.
 pub const SESSION_TARGET: &str = "leaf-session.target";
 
+/// Standard `systemd --user` graphical session target bound to [`SESSION_TARGET`] and explicitly
+/// stopped on clean compositor exit so `PartOf=graphical-session.target` services tear down
+/// cleanly rather than relying on `StopWhenUnneeded=yes`.
+pub const GRAPHICAL_SESSION_TARGET: &str = "graphical-session.target";
+
 /// How `leaf` resolves its configuration file on startup and `leafctl reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -384,37 +389,41 @@ pub fn export_session_environment(state: &LeafState) {
 ///
 /// Silently ignored on non-systemd systems or when the unit is not installed.
 fn start_session_target() {
-    run_systemctl_session_target("start");
+    run_systemctl_targets("start", &[SESSION_TARGET]);
 }
 
-/// Best-effort, non-blocking deactivation of `leaf-session.target` via `systemctl --user` on
-/// clean compositor exit.
+/// Best-effort, non-blocking deactivation of `leaf-session.target` and `graphical-session.target`
+/// via `systemctl --user` on clean compositor exit.
+///
+/// Stopping `graphical-session.target` explicitly (using systemd's default `replace` job mode)
+/// avoids relying on `StopWhenUnneeded=yes`, which can silently abort if another unit has a queued
+/// start job and leave `PartOf=graphical-session.target` services crash-looping across logout.
 ///
 /// Never blocks teardown or fails exit on non-systemd systems.
 pub fn stop_session_target() {
-    run_systemctl_session_target("stop");
+    run_systemctl_targets("stop", &[SESSION_TARGET, GRAPHICAL_SESSION_TARGET]);
 }
 
-fn run_systemctl_session_target(verb: &str) {
+fn run_systemctl_targets(verb: &str, targets: &[&str]) {
     let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", verb, "--no-block", SESSION_TARGET])
+    cmd.args(["--user", verb, "--no-block"])
+        .args(targets)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::state::reset_child_signals(&mut cmd);
+    let target_list = targets.join(" ");
     match cmd.status() {
         Ok(status) if status.success() => {
-            debug!("systemctl --user {verb} --no-block {SESSION_TARGET} succeeded");
+            debug!("systemctl --user {verb} --no-block {target_list} succeeded");
         }
         Ok(status) => {
             debug!(
-                "best-effort systemctl --user {verb} --no-block {SESSION_TARGET} exited with {status}"
+                "best-effort systemctl --user {verb} --no-block {target_list} exited with {status}"
             );
         }
         Err(err) => {
-            debug!(
-                "best-effort systemctl --user {verb} --no-block {SESSION_TARGET} skipped: {err}"
-            );
+            debug!("best-effort systemctl --user {verb} --no-block {target_list} skipped: {err}");
         }
     }
 }
