@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
 ### Added
 - **Pure BSP Tiling Engine (`leaf-core`)**: Alternating N-ary binary space partitioning tree, global workspace pool with monitors-as-viewports, preselection, persistent receptacles, monocle mode, floating layer, persistent Mark, sticky-depth tree navigation, scratchpad drawer, window urgency propagation, and declarative window rules.
 - **Declarative KDL Config (`leaf-config`)**: `config.kdl` schema with `miette` diagnostics, atomic live reload, multi-file `include` directives (with `optional=#true`, cycle detection, and bounded include depth/size), built-in safe fallback configuration, per-device `libinput` configuration (`touchpad`, `pointer`, `trackpoint`, `tablet`, `device` rules), multi-finger `gestures`, output `mirror` and `allow-tearing`, and `xwayland { scale }` configuration.
