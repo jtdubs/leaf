@@ -12,6 +12,7 @@ See also the installed man page `man 5 leaf-config`.
 // General behavior
 general {
     focus-follows-mouse #false
+    warp-cursor "none"               // "none", "monitor", or "window" (keyboard/IPC focus switches only)
     floating-modifier "Mod4"
     quasi-modifier "Mod4"            // Hold to enter `quasi-mode` (or "none" to disable)
     quasi-mode "layout"              // Mode entered while `quasi-modifier` is held
@@ -40,10 +41,19 @@ theme {
     urgent-border "#BF616A"
 }
 
-// Cursor theme & size (exported via XCURSOR_THEME / XCURSOR_SIZE)
+// Cursor theme, size & auto-hide (exported via XCURSOR_THEME / XCURSOR_SIZE)
 cursor {
     theme "Adwaita"
     size 24
+    hide-when-typing #false          // Hide cursor on non-modifier keypress; unhide on pointer activity
+    hide-after-inactive-ms 5000      // Optional inactivity timeout in ms (0 or omit to disable)
+}
+
+// Optional session environment exported to systemd/D-Bus and spawned child processes
+environment {
+    QT_QPA_PLATFORM "wayland"
+    MOZ_ENABLE_WAYLAND "1"
+    LEGACY_VAR #null                 // `#null` unsets a variable for spawned children and systemd user env
 }
 
 // Modular includes (resolved relative to this file; supports `~/`)
@@ -127,8 +137,10 @@ output "HDMI-A-1" {
     mirror "eDP-1"          // Mirror/clone eDP-1
 }
 
-// Integrated XWayland HiDPI scaling ("auto", "integer", "none", or positive finite factor)
+// Integrated XWayland (`enabled #false` skips launching Xwayland for pure-Wayland sessions;
+// `scale`: "auto", "integer", "none", or positive finite factor)
 xwayland {
+    enabled #true
     scale "auto"
 }
 
@@ -139,6 +151,9 @@ workspace "2" output="eDP-1"
 // Startup commands (run once at startup, never on reload)
 spawn-at-startup "waybar"
 spawn-at-startup "/usr/libexec/hyprpolkitagent"
+
+// Reload hooks (run at startup after `spawn-at-startup` and after every valid config reload)
+spawn-on-reload "pkill" "-USR2" "waybar"
 
 // Hardware switch bindings
 switches {
@@ -161,15 +176,26 @@ window-rule {
     match app-id="^dropdown-term$"
     scratchpad #true
 }
+
+window-rule {
+    match app-id="^mpv$"
+    floating #true
+    floating-rect x=100 y=80 width=1280 height=720
+    border "none"                    // "none", "pixel" <px>, or <px> (non-negative)
+    inhibit-idle "fullscreen"        // "none", "visible", "focus", "fullscreen", "open" (or #true/#false)
+}
 ```
 
 ---
 
-## Keybinding Modes
+## Keybinding Modes & Properties
 
 The keybinding engine supports three complementary styles:
 
-- **Top-level `binds { ... }`:** Active in Passthrough (`"default"` mode). Add `allow-when-locked=#true` for media/brightness/screenshot keys that should work while locked.
+- **Top-level `binds { ... }`:** Active in Passthrough (`"default"` mode). Individual bindings accept boolean properties:
+  - `allow-when-locked=#true` — execute even while the session is locked (`ext-session-lock-v1`).
+  - `repeat=#true` — auto-repeat at `input.keyboard.repeat-delay` / `repeat-rate` while held (e.g. volume, brightness, or resize binds).
+  - `allow-when-inhibited=#true` — execute even when the focused surface has an active `zwp_keyboard_shortcuts_inhibit_v1` inhibitor (e.g. media/lock keys inside VMs or remote-desktop clients).
 - **Named `mode "<name>" { ... }`:** Used for `"layout"` (entered via `quasi-modifier` or `enter-mode`), `"visual"`, `"resize"`, or any custom mode you define.
 - **One-shot leader modes:** `mode "leader" one-shot=#true { ... }` executes a single matching action and immediately returns to `"default"`.
 
@@ -180,11 +206,13 @@ The keybinding engine supports three complementary styles:
 When you run `leafctl reload` (or press <kbd>Mod4</kbd>+<kbd>Shift</kbd>+<kbd>c</kbd>):
 
 1. If `--config` was omitted at startup, `leaf` re-evaluates the lookup chain (`$XDG_CONFIG_HOME/leaf/config.kdl` → `/etc/leaf/config.kdl`) so newly created user configs take effect immediately.
-2. The root config and all `include`d files are parsed and semantically validated (valid key names, hex colors, known actions, regexes, mode references, cycle detection up to depth 16).
-3. If validation fails, the live session is **untouched** and structured errors are returned.
+2. The root config and all `include`d files are parsed and semantically validated (valid key names, hex colors, known actions, non-negative sizes/borders, valid `environment` keys, regexes, mode references, cycle detection up to depth 16).
+3. If validation fails, the live session is **untouched**, `spawn-on-reload` is skipped, and structured errors are returned.
 4. If valid, updates apply immediately:
-   - `general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`, `mode`: applied live (`libinput` properties and per-device rules re-apply to all attached devices); current mode resets to `"default"`.
+   - `general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`, `mode`: applied live (`libinput` properties and per-device rules re-apply to all attached devices, cursor inactivity timers are reconciled); current mode resets to `"default"`. (`xwayland.enabled` takes effect at session startup.)
+   - `environment`: updated keys are exported to systemd/D-Bus and keys set to `#null` or removed are unset (while keeping `WAYLAND_DISPLAY`, `LEAF_SOCKET`, and `XDG_ACTIVATION_TOKEN` intact).
    - `output` blocks: diffed and applied; removed outputs fall back to preferred/auto mode.
    - `workspace ... output=...`: updates `preferred_output` metadata only without shuffling currently viewed workspaces.
    - `window-rule`: applies to newly mapped windows only.
    - `spawn-at-startup`: startup only; never re-run on reload.
+   - `spawn-on-reload`: runs at startup (after `spawn-at-startup`) and after every valid reload.

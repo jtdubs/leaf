@@ -1115,20 +1115,26 @@ impl LeafState {
     /// Reset Quasi-Normal / latched modal state back to Passthrough (`"default"`), cancelling
     /// any active marquee grab, keybind repeat timer, and collapsing elevated selections/submodes
     /// (while preserving `Mark`).
-    pub fn reset_interaction_mode(&mut self) {
+    pub fn reset_interaction_mode(&mut self) -> bool {
         self.cancel_keybind_repeat();
+        let was_quasi = self.keybinds.quasi_active;
+        let prev_mode = self.keybinds.current_mode.clone();
         self.keybinds.quasi_active = false;
         self.set_keybind_mode(keybinds::DEFAULT_MODE.to_string());
-        if matches!(
+        let canceled_marquee = matches!(
             self.pointer.grab,
             Some(ActivePointerGrab {
                 kind: PointerGrab::MarqueeSelect { .. },
                 ..
             })
-        ) {
+        );
+        if canceled_marquee {
             pointer::cancel_active_grab(self);
         }
-        let _ = self.apply_core_action(CoreAction::CollapseToLeaf);
+        let collapsed = self
+            .apply_core_action(CoreAction::CollapseToLeaf)
+            .unwrap_or(false);
+        was_quasi || prev_mode != keybinds::DEFAULT_MODE || canceled_marquee || collapsed
     }
 
     /// Advertise `zwp_linux_dmabuf_v1` with the given renderer-supported formats and enable

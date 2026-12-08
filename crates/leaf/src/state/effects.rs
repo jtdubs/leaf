@@ -15,8 +15,9 @@ use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 
 impl LeafState {
-    /// Apply a pure `CoreAction` and execute all resulting shell effects.
-    pub fn apply_core_action(&mut self, action: CoreAction) -> Result<(), CoreError> {
+    /// Apply a pure `CoreAction`, execute all resulting shell effects, and return whether
+    /// `leaf-core` state mutated (`true`) or the action was a non-fatal boundary no-op (`false`).
+    pub fn apply_core_action(&mut self, action: CoreAction) -> Result<bool, CoreError> {
         let may_remove_receptacle = matches!(
             action,
             CoreAction::KillReceptacles
@@ -30,15 +31,15 @@ impl LeafState {
             action,
             CoreAction::ScratchpadMove { .. } | CoreAction::ScratchpadToggle
         );
-        let effects = self.core.apply(action)?;
+        let outcome = self.core.apply_action(action)?;
         if may_remove_receptacle {
             self.solid_elements.prune_stale_receptacles(&self.core);
         }
         if may_hide_window && self.pointer.grab.is_some() {
             pointer::cancel_grab_if_invalidated(self);
         }
-        self.execute_effects(effects);
-        Ok(())
+        self.execute_effects(outcome.effects);
+        Ok(outcome.changed)
     }
 
     /// Apply a pure `CoreEvent` and execute all resulting shell effects.

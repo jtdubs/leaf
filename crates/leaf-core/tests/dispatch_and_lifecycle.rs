@@ -91,10 +91,11 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
     assert_eq!(state.derived_focused_window(), Some(w2));
 
     // Close on Split is a no-op (prevents accidental subtree loss).
-    let close_eff = state
+    let close_out = state
         .apply_action(CoreAction::Close { target: None })
         .unwrap();
-    assert!(close_eff.is_empty());
+    assert!(close_out.effects.is_empty());
+    assert!(!close_out.changed);
     assert_eq!(state.windows.len(), 2);
 
     // ToggleFloating / ToggleFullscreen / MoveToWorkspace on Split are no-ops.
@@ -175,13 +176,18 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
     assert!(state.nodes.contains_key(rec_nid));
 
     // Close on receptacle deletes it immediately without emitting CloseWindow.
-    let eff = state
+    let out = state
         .apply_action(CoreAction::Close {
             target: Some(NodeSelector::Node(rec_nid)),
         })
         .unwrap();
+    assert!(out.changed);
     assert!(!state.nodes.contains_key(rec_nid));
-    assert!(!eff.iter().any(|e| matches!(e, Effect::CloseWindow { .. })));
+    assert!(
+        !out.effects
+            .iter()
+            .any(|e| matches!(e, Effect::CloseWindow { .. }))
+    );
 
     // Floating window dispatch: toggle-floating, close emits CloseWindow, focus-layer-toggle switches back to tiled.
     state
@@ -195,8 +201,10 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
     let close_float = state
         .apply_action(CoreAction::Close { target: None })
         .unwrap();
+    assert!(close_float.changed);
     assert!(
         close_float
+            .effects
             .iter()
             .any(|e| matches!(e, Effect::CloseWindow { id } if *id == w2))
     );
@@ -869,7 +877,7 @@ fn set_split_dividers_applies_both_atomically_and_rejects_partial_error() {
     );
 
     // Valid combined update applies both and emits configures & redraw once for the workspace.
-    let effects = state
+    let outcome = state
         .apply_action(CoreAction::SetSplitDividers {
             primary: SplitDividerUpdate {
                 split_id: root,
@@ -883,8 +891,10 @@ fn set_split_dividers_applies_both_atomically_and_rejects_partial_error() {
             }),
         })
         .unwrap();
+    assert!(outcome.changed);
     assert_eq!(state.layout_generation(), gen_before_err + 1);
-    let redraw_count = effects
+    let redraw_count = outcome
+        .effects
         .iter()
         .filter(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == mid))
         .count();
@@ -892,7 +902,8 @@ fn set_split_dividers_applies_both_atomically_and_rejects_partial_error() {
         redraw_count, 1,
         "combined resize must emit exactly one RequestRedraw"
     );
-    let configure_count = effects
+    let configure_count = outcome
+        .effects
         .iter()
         .filter(|e| matches!(e, Effect::ConfigureWindow { .. }))
         .count();
@@ -925,8 +936,9 @@ fn layout_generation_is_monotonic_across_all_layout_affecting_transitions() {
     assert!(g3 > g2);
 
     // No-op action (preselect cancel when no preselect is active) does not bump generation.
-    let effects = state.apply_action(CoreAction::PreselectCancel).unwrap();
-    assert!(effects.is_empty());
+    let outcome = state.apply_action(CoreAction::PreselectCancel).unwrap();
+    assert!(outcome.effects.is_empty());
+    assert!(!outcome.changed);
     assert_eq!(state.layout_generation(), g3);
 
     // ConfigUpdated always bumps generation even with 0 effects or unchanged gaps.
@@ -2009,5 +2021,200 @@ fn window_rule_border_and_inhibit_idle_apply_to_tiled_floating_and_monocle_layou
         state.windows[w_float].inhibit_idle,
         Some(InhibitIdleRule::Focus)
     );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn explicit_action_outcome_changed_tracks_zero_effect_mutations_and_noops() {
+    // 1. 0-monitor state mutations emit zero Effects yet accurately report changed == true.
+    let mut headless = State::new(CoreConfig::default());
+    let (w0, _) = headless.on_window_pending(WindowMeta {
+        app_id: Some("term".into()),
+        ..WindowMeta::default()
+    });
+    headless.apply_event(CoreEvent::WindowActivated { window_id: w0 });
+    let (w0b, _) = headless.on_window_pending(WindowMeta {
+        app_id: Some("term2".into()),
+        ..WindowMeta::default()
+    });
+    headless.apply_event(CoreEvent::WindowActivated { window_id: w0b });
+
+    // AddOneShotRule emits 0 effects and mutates state -> changed == true.
+    let add_rule_out = headless
+        .apply_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^foo$".into()),
+                    ..RuleMatcher::default()
+                },
+                action: RuleAction {
+                    floating: Some(true),
+                    ..RuleAction::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    assert!(add_rule_out.effects.is_empty());
+    assert!(add_rule_out.changed);
+
+    // ClearOneShotRules when non-empty -> 0 effects, changed == true.
+    let clear_nonempty = headless
+        .apply_action(CoreAction::ClearOneShotRules)
+        .unwrap();
+    assert!(clear_nonempty.effects.is_empty());
+    assert!(clear_nonempty.changed);
+
+    // ClearOneShotRules when already empty -> 0 effects, changed == false.
+    let clear_empty = headless
+        .apply_action(CoreAction::ClearOneShotRules)
+        .unwrap();
+    assert!(clear_empty.effects.is_empty());
+    assert!(!clear_empty.changed);
+
+    // 0-monitor Preselect / PreselectCancel / ToggleMark / ClearMark / Visual / ResizeAutoEdge
+    // all emit 0 effects (no monitor to redraw) yet report changed == true.
+    let pre = headless
+        .apply_action(CoreAction::Preselect {
+            direction: Direction::East,
+            ratio: None,
+            target: None,
+        })
+        .unwrap();
+    assert!(pre.effects.is_empty());
+    assert!(pre.changed);
+
+    let cancel = headless.apply_action(CoreAction::PreselectCancel).unwrap();
+    assert!(cancel.effects.is_empty());
+    assert!(cancel.changed);
+    assert!(
+        !headless
+            .apply_action(CoreAction::PreselectCancel)
+            .unwrap()
+            .changed
+    );
+
+    let mark_on = headless.apply_action(CoreAction::ToggleMark).unwrap();
+    assert!(mark_on.effects.is_empty());
+    assert!(mark_on.changed);
+    let mark_clear = headless.apply_action(CoreAction::ClearMark).unwrap();
+    assert!(mark_clear.effects.is_empty());
+    assert!(mark_clear.changed);
+    assert!(
+        !headless
+            .apply_action(CoreAction::ClearMark)
+            .unwrap()
+            .changed
+    );
+
+    let vis_start = headless.apply_action(CoreAction::VisualStart).unwrap();
+    assert!(vis_start.effects.is_empty());
+    assert!(vis_start.changed);
+    let vis_exit = headless.apply_action(CoreAction::VisualExit).unwrap();
+    assert!(vis_exit.effects.is_empty());
+    assert!(vis_exit.changed);
+
+    let resize_auto = headless.apply_action(CoreAction::ResizeAutoEdge).unwrap();
+    assert!(resize_auto.effects.is_empty());
+    assert!(resize_auto.changed);
+    let resize_exit = headless.apply_action(CoreAction::ResizeExit).unwrap();
+    assert!(resize_exit.effects.is_empty());
+    assert!(resize_exit.changed);
+
+    // 2. Populated monitor: verify boundary no-ops report changed == false and real mutations true.
+    let mut state = State::new(CoreConfig::default());
+    let (_mid, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let w1 = map_active_window(&mut state, "a");
+    let w2 = map_active_window(&mut state, "b");
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Focus west moves from w2 -> w1 (changed == true), then west again at left edge (changed == false).
+    let focus_ok = state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert!(focus_ok.changed);
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    let focus_edge = state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert!(!focus_edge.changed);
+    assert!(focus_edge.effects.is_empty());
+
+    // FocusUrgent when no window is urgent -> changed == false.
+    assert!(!state.apply_action(CoreAction::FocusUrgent).unwrap().changed);
+
+    // MoveWorkspaceToOutput to current monitor -> changed == false.
+    assert!(
+        !state
+            .apply_action(CoreAction::MoveWorkspaceToOutput {
+                target: MonitorTarget::Name("DP-1".into()),
+            })
+            .unwrap()
+            .changed
+    );
+
+    // SelectShrink on a leaf -> changed == false.
+    assert!(
+        !state
+            .apply_action(CoreAction::SelectShrink)
+            .unwrap()
+            .changed
+    );
+
+    // ScratchpadShow / ScratchpadToggle when scratchpad is empty -> changed == false.
+    assert!(
+        !state
+            .apply_action(CoreAction::ScratchpadShow { index: None })
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !state
+            .apply_action(CoreAction::ScratchpadToggle)
+            .unwrap()
+            .changed
+    );
+
+    // Floating resize clamped at min_size bound -> changed == false.
+    assert!(
+        state
+            .apply_action(CoreAction::ToggleFloating { target: None })
+            .unwrap()
+            .changed
+    );
+    state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: w1,
+        min_size: Some(Size::new(300, 200)),
+        max_size: Some(Size::new(300, 200)),
+    });
+    let border = state.config.border_width;
+    let exact_frame = Rect::new(100, 100, 300 + 2 * border, 200 + 2 * border);
+    assert!(
+        state
+            .apply_action(CoreAction::SetFloatingRect {
+                window_id: w1,
+                rect: exact_frame,
+            })
+            .unwrap()
+            .changed
+    );
+    let clamped_resize = state
+        .apply_action(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: 50,
+            target: None,
+        })
+        .unwrap();
+    assert!(!clamped_resize.changed);
+    assert!(clamped_resize.effects.is_empty());
     state.check_invariants().unwrap();
 }

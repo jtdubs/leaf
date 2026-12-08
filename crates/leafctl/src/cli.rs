@@ -20,6 +20,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
 
+    /// Output machine-readable JSON instead of human-readable text.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -44,6 +48,8 @@ pub enum Command {
     Rule(RuleArgs),
     /// Save and restore workspace layouts.
     Layout(LayoutArgs),
+    /// Launch a command through the compositor's session environment.
+    Spawn(SpawnArgs),
     /// Atomically reload the declarative KDL configuration file.
     Reload,
     /// Gracefully exit the compositor session.
@@ -59,11 +65,19 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
-pub struct QueryArgs {
-    /// Output machine-readable JSON instead of human-readable text.
-    #[arg(long, global = true)]
-    pub json: bool,
+pub struct SpawnArgs {
+    /// Command and arguments to execute (flags after `<COMMAND>` are forwarded verbatim).
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        required = true,
+        value_name = "COMMAND"
+    )]
+    pub argv: Vec<String>,
+}
 
+#[derive(Debug, Args)]
+pub struct QueryArgs {
     #[command(subcommand)]
     pub target: QueryCommand,
 }
@@ -313,11 +327,7 @@ pub enum RuleCommand {
     /// Add an ephemeral one-shot window rule evaluated on the next matching window.
     Add(Box<RuleAddArgs>),
     /// List configured static rules and active ephemeral one-shot rules.
-    List {
-        /// Output machine-readable JSON instead of human-readable text.
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Clear all pending ephemeral one-shot window rules.
     Clear,
 }
@@ -419,10 +429,6 @@ pub enum LayoutCommand {
 
 #[derive(Debug, Args)]
 pub struct SubscribeArgs {
-    /// Output newline-delimited JSON events instead of human-readable lines.
-    #[arg(long)]
-    pub json: bool,
-
     /// Event categories to subscribe to (`monitor`, `workspace`, `focus`, `window`, `mode`, or `all`).
     #[arg(required = true, num_args = 1..)]
     pub events: Vec<EventKindArg>,
@@ -1387,10 +1393,10 @@ mod tests {
 
         let q = Cli::try_parse_from(["leafctl", "query", "inputs", "--json"])
             .expect("parse query inputs");
+        assert!(q.json);
         let Command::Query(args) = q.command else {
             panic!("expected query command");
         };
-        assert!(args.json);
         assert_eq!(query_from_command(args.target), Query::Inputs);
     }
 
@@ -1510,5 +1516,65 @@ mod tests {
         assert!(parse_window_border("-1").is_err());
         assert!(parse_floating_rect("10,20,0x100").is_err());
         assert!(parse_floating_rect("bad").is_err());
+    }
+
+    #[test]
+    fn cli_debug_assert_and_spawn_and_global_json_parsing() {
+        use clap::CommandFactory;
+
+        // Ensure no duplicate global/subcommand flags or conflicting clap definitions exist.
+        Cli::command().debug_assert();
+
+        // Flags appearing after `<command>` are forwarded verbatim to the spawned process.
+        let spawn = Cli::try_parse_from(["leafctl", "spawn", "cmd", "--json", "-e", "arg"])
+            .expect("parse spawn with trailing flags");
+        assert!(
+            !spawn.json,
+            "--json after spawn <command> must be forwarded, not consumed by leafctl"
+        );
+        let Command::Spawn(spawn_args) = spawn.command else {
+            panic!("expected spawn command");
+        };
+        assert_eq!(spawn_args.argv, vec!["cmd", "--json", "-e", "arg"]);
+
+        // `--` separator also forwards leading hyphenated tokens verbatim.
+        let spawn_dash =
+            Cli::try_parse_from(["leafctl", "spawn", "--", "--json", "-e", "arg"]).unwrap();
+        assert!(!spawn_dash.json);
+        let Command::Spawn(dash_args) = spawn_dash.command else {
+            panic!("expected spawn command");
+        };
+        assert_eq!(dash_args.argv, vec!["--json", "-e", "arg"]);
+
+        // `--json` before `spawn` enables JSON output on leafctl while forwarding flags after cmd.
+        let spawn_json =
+            Cli::try_parse_from(["leafctl", "--json", "spawn", "alacritty", "-e", "htop"]).unwrap();
+        assert!(spawn_json.json);
+        let Command::Spawn(json_args) = spawn_json.command else {
+            panic!("expected spawn command");
+        };
+        assert_eq!(json_args.argv, vec!["alacritty", "-e", "htop"]);
+
+        // Empty `leafctl spawn` without a command is rejected.
+        assert!(Cli::try_parse_from(["leafctl", "spawn"]).is_err());
+
+        // Global `--json` works before action subcommands and after query/rule/subscribe subcommands.
+        let action_json = Cli::try_parse_from(["leafctl", "--json", "node", "focus", "west"])
+            .expect("parse global --json with action");
+        assert!(action_json.json);
+        assert!(matches!(action_json.command, Command::Node(_)));
+
+        let rule_list_json = Cli::try_parse_from(["leafctl", "rule", "list", "--json"]).unwrap();
+        assert!(rule_list_json.json);
+        assert!(matches!(
+            rule_list_json.command,
+            Command::Rule(RuleArgs {
+                command: RuleCommand::List
+            })
+        ));
+
+        let sub_json = Cli::try_parse_from(["leafctl", "subscribe", "focus", "--json"]).unwrap();
+        assert!(sub_json.json);
+        assert!(matches!(sub_json.command, Command::Subscribe(_)));
     }
 }

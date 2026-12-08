@@ -38,7 +38,7 @@ pub use rules::{
     CompiledRuleMatcher, InhibitIdleRule, RuleAction, RuleMatcher, WindowBorder, WindowRule,
     evaluate_compiled_rules,
 };
-pub use state::State;
+pub use state::{ActionOutcome, State};
 pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};
 pub use types::{
     AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,

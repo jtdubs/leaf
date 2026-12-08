@@ -1777,3 +1777,163 @@ fn xwayland_disabled_skips_startup_and_does_not_fabricate_display() {
     assert_eq!(comp.state().xwayland_display, None);
     assert!(!comp.state().xwayland_enabled);
 }
+
+#[test]
+fn e2e_ipc_action_changed_and_spawn_session_lock_enforcement() {
+    let socket_path = unique_temp_path("ipc-changed-spawn", "sock");
+    let out_file = unique_temp_path("ipc-spawn-out", "txt");
+    let _ = fs::remove_file(&out_file);
+
+    let cfg = leaf_config::parse_and_validate(
+        "<test>",
+        r#"
+        environment {
+            LEAF_SPAWN_IPC_TEST "from-session-env"
+        }
+        "#,
+    )
+    .expect("parse config with environment block");
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+    let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // 1. AddOneShotRule (0 effects, mutates state) -> {"ok": true, "changed": true}
+    let add_rule_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::AddOneShotRule {
+            rule: leaf_core::WindowRule {
+                matcher: leaf_core::RuleMatcher {
+                    app_id: Some("^test-app$".to_string()),
+                    ..leaf_core::RuleMatcher::default()
+                },
+                action: leaf_core::RuleAction {
+                    floating: Some(true),
+                    ..leaf_core::RuleAction::default()
+                },
+                one_shot: true,
+            },
+        })),
+    );
+    assert_eq!(add_rule_resp, Response::ok_action(true));
+
+    // 2. ClearOneShotRules when non-empty -> changed: true; when empty -> changed: false
+    let clear_nonempty = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules)),
+    );
+    assert_eq!(clear_nonempty, Response::ok_action(true));
+
+    let clear_empty = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules)),
+    );
+    assert_eq!(clear_empty, Response::ok_action(false));
+
+    // 3. Non-fatal boundary no-ops: FocusUrgent with none urgent, Focus at edge, EnterMode default
+    let focus_urgent_noop = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::FocusUrgent)),
+    );
+    assert_eq!(focus_urgent_noop, Response::ok_action(false));
+
+    let focus_edge_noop = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::Focus {
+            direction: leaf_core::FocusDirection::West,
+        })),
+    );
+    assert_eq!(focus_edge_noop, Response::ok_action(false));
+
+    let mode_noop = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::EnterMode {
+            name: "default".to_string(),
+        }),
+    );
+    assert_eq!(mode_noop, Response::ok_action(false));
+
+    // 4. Mutating workspace switch -> changed: true, then repeating same workspace -> changed: false
+    let ws_switch = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })),
+    );
+    assert_eq!(ws_switch, Response::ok_action(true));
+
+    let ws_same = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })),
+    );
+    assert_eq!(ws_same, Response::ok_action(false));
+
+    // 5. Query responses omit `changed`.
+    let query_resp = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Focused));
+    assert!(query_resp.is_ok());
+    assert_eq!(query_resp.changed, None);
+
+    // 6. ShellAction::Spawn over IPC executes child with session environment and returns changed: true.
+    let spawn_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Spawn {
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s|%s|%s|%s' \"$LEAF_SPAWN_IPC_TEST\" \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" \"$XDG_ACTIVATION_TOKEN\" > '{}'",
+                    out_file.display()
+                ),
+            ],
+        }),
+    );
+    assert_eq!(spawn_resp, Response::ok_action(true));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if fs::metadata(&out_file).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let captured = fs::read_to_string(&out_file).expect("spawned IPC child should write env file");
+    let parts: Vec<&str> = captured.split('|').collect();
+    assert_eq!(parts.len(), 4, "unexpected captured output: {captured:?}");
+    assert_eq!(parts[0], "from-session-env");
+    assert!(!parts[1].is_empty(), "WAYLAND_DISPLAY must be set");
+    assert_eq!(parts[2], socket_path.to_string_lossy());
+    assert!(!parts[3].is_empty(), "XDG_ACTIVATION_TOKEN must be set");
+
+    // 7. While session-locked, ShellAction::Spawn is rejected with ok: false and changed: None.
+    comp.state_mut().session_lock = leaf::SessionLockState::LockedClientDied;
+    let locked_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Spawn {
+            argv: vec!["true".to_string()],
+        }),
+    );
+    assert!(!locked_resp.is_ok());
+    assert_eq!(locked_resp.changed, None);
+    assert!(
+        locked_resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("locked")),
+        "expected session-lock error, got: {locked_resp:?}"
+    );
+
+    let _ = fs::remove_file(&out_file);
+}

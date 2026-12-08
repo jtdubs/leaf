@@ -16,6 +16,16 @@ use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, WindowMeta, Window
 use crate::window::{Window, WindowLifecycle};
 use crate::workspace::Workspace;
 
+/// Outcome of applying a [`CoreAction`] to [`State`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOutcome {
+    /// Synchronous shell effects produced by the transition.
+    pub effects: Vec<Effect>,
+    /// `true` if the action mutated compositor state (or initiated a close request),
+    /// `false` for non-fatal boundary no-ops.
+    pub changed: bool,
+}
+
 /// Deterministic, 100% pure window-management state machine.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -148,9 +158,12 @@ impl State {
     }
 
     /// Clear all pending ephemeral one-shot window rules.
-    pub(crate) fn clear_one_shot_rules(&mut self) {
+    /// Returns `true` if at least one rule was removed.
+    pub(crate) fn clear_one_shot_rules(&mut self) -> bool {
+        let had_rules = !self.one_shot_rules.is_empty();
         self.one_shot_rules.clear();
         self.compiled_one_shot_rules.clear();
+        had_rules
     }
 
     /// Retain only one-shot window rules matching `keep`, keeping compiled matchers in sync.
@@ -186,7 +199,7 @@ impl State {
     /// Unified state transition entrypoint (`State + CoreMessage -> Result<Vec<Effect>, CoreError>`).
     pub fn apply(&mut self, msg: impl Into<CoreMessage>) -> Result<Vec<Effect>, CoreError> {
         let res = match msg.into() {
-            CoreMessage::Action(action) => self.apply_action(action),
+            CoreMessage::Action(action) => self.apply_action(action).map(|outcome| outcome.effects),
             CoreMessage::Event(event) => Ok(self.apply_event(event)),
         };
         self.assert_invariants();
@@ -620,13 +633,16 @@ impl State {
         effects
     }
 
-    /// Apply a user/IPC [`CoreAction`] and return emitted [`Effect`]s.
-    pub fn apply_action(&mut self, action: CoreAction) -> Result<Vec<Effect>, CoreError> {
+    /// Apply a user/IPC [`CoreAction`] and return both emitted [`Effect`]s and whether state
+    /// actually mutated (distinguishing zero-effect mutations from non-fatal boundary no-ops).
+    pub fn apply_action(&mut self, action: CoreAction) -> Result<ActionOutcome, CoreError> {
         let mut effects = Vec::new();
+        let mut changed = false;
         match action {
             CoreAction::Focus { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.navigate_focus(ws_id, direction) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -636,11 +652,12 @@ impl State {
                 }
             }
             CoreAction::FocusUrgent => {
-                self.focus_most_recent_urgent(&mut effects);
+                changed = self.focus_most_recent_urgent(&mut effects);
             }
             CoreAction::SelectExtend { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.select_extend(ws_id, direction) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -652,6 +669,7 @@ impl State {
             CoreAction::SelectShrink => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.select_shrink(ws_id) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -668,22 +686,26 @@ impl State {
                 if let Some((ws_id, ft)) = self.resolve_target(target)?
                     && let Some(pt) = focus_target_to_preselect_target(ft)
                     && self.set_preselect(ws_id, pt, direction, ratio)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
                 {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::PreselectCancel => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.cancel_preselect(ws_id)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.cancel_preselect(ws_id) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::InsertReceptacle => {
                 let ws_id = self.active_or_fallback_workspace();
                 self.insert_receptacle_in_workspace(ws_id);
+                changed = true;
                 self.emit_workspace_configures(ws_id, &mut effects);
                 effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
                     workspace_id: ws_id,
@@ -695,6 +717,7 @@ impl State {
             CoreAction::KillReceptacles => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.kill_receptacles_in_workspace(ws_id) > 0 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
@@ -710,6 +733,7 @@ impl State {
                 if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(source)?
                     && self.swap_with_target(ws_id, nid, target)?
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -720,6 +744,7 @@ impl State {
                 if let Some((ws_id, FocusTarget::TiledNode(nid))) = self.resolve_target(target)?
                     && self.move_leaf_in_direction(ws_id, nid, direction)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -733,6 +758,7 @@ impl State {
                     && let Some(pt) = focus_target_to_preselect_target(ft)
                     && self.rotate_subtree(ws_id, pt, angle)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -744,6 +770,7 @@ impl State {
                     && let Some(pt) = focus_target_to_preselect_target(ft)
                     && self.flip_subtree(ws_id, pt, axis)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -755,6 +782,7 @@ impl State {
                     && let Some(pt) = focus_target_to_preselect_target(ft)
                     && self.balance_subtree(pt)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -766,6 +794,7 @@ impl State {
                     && let Some(pt) = focus_target_to_preselect_target(ft)
                     && self.equalize_subtree(pt)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -778,7 +807,7 @@ impl State {
                 target,
             } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)? {
-                    let changed = match ft {
+                    let resized = match ft {
                         FocusTarget::TiledNode(nid) => self.resize_tiled_edge(
                             ws_id,
                             PreselectTarget::Node(nid),
@@ -795,7 +824,8 @@ impl State {
                             self.resize_floating_edge(wid, direction, delta_px)
                         }
                     };
-                    if changed {
+                    if resized {
+                        changed = true;
                         self.emit_workspace_configures(ws_id, &mut effects);
                         if let Some(mid) = self.monitor_for_workspace(ws_id) {
                             effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -805,6 +835,7 @@ impl State {
             }
             CoreAction::SetSplitDividers { primary, secondary } => {
                 let (ws_primary, ws_secondary) = self.set_split_dividers(primary, secondary)?;
+                changed = true;
                 self.emit_workspace_configures(ws_primary, &mut effects);
                 if let Some(mid) = self.monitor_for_workspace(ws_primary) {
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -822,6 +853,7 @@ impl State {
                 placement,
             } => {
                 let (ws_src, ws_dst) = self.reposition_node(source, target, placement)?;
+                changed = true;
                 if self.workspaces.contains_key(ws_src) {
                     self.emit_workspace_configures(ws_src, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_src) {
@@ -845,9 +877,11 @@ impl State {
                     .ok_or(CoreError::UnknownWindow(window_id))?;
                 if let Some(ws_id) = ws_opt
                     && self.move_floating_window(window_id, dx, dy)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
                 {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::SetFloatingRect { window_id, rect } => {
@@ -859,6 +893,7 @@ impl State {
                 if let Some(ws_id) = ws_opt
                     && self.set_floating_rect(window_id, rect)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -870,19 +905,23 @@ impl State {
                     if !self.windows.contains_key(wid) {
                         return Err(CoreError::UnknownWindow(wid));
                     }
+                    changed = true;
                     effects.push(Effect::CloseWindow { id: wid });
                 } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     match ft {
                         FocusTarget::Floating(wid) => {
+                            changed = true;
                             effects.push(Effect::CloseWindow { id: wid });
                         }
                         FocusTarget::TiledNode(nid) => {
                             if let Some(node) = self.nodes.get(nid) {
                                 match node.kind {
                                     NodeKind::Leaf(LeafContent::Window(wid)) => {
+                                        changed = true;
                                         effects.push(Effect::CloseWindow { id: wid });
                                     }
                                     NodeKind::Leaf(LeafContent::Receptacle) => {
+                                        changed = true;
                                         self.remove_tiled_leaf(ws_id, nid);
                                         self.emit_workspace_configures(ws_id, &mut effects);
                                         effects.push(Effect::ReevaluateFocus);
@@ -905,6 +944,7 @@ impl State {
                 if let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
                     && self.toggle_window_floating(wid)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
@@ -920,6 +960,7 @@ impl State {
                 if let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
                     && self.toggle_window_fullscreen(wid)
                 {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                         window_id: wid,
@@ -930,23 +971,26 @@ impl State {
                 }
             }
             CoreAction::FocusWorkspace { name } => {
-                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_by_name(&name)
-                    && changed
+                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_by_name(&name)
+                    && ws_changed
                 {
+                    changed = true;
                     self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
             CoreAction::FocusWorkspaceNext => {
-                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_cycle(true)
-                    && changed
+                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(true)
+                    && ws_changed
                 {
+                    changed = true;
                     self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
             CoreAction::FocusWorkspacePrev => {
-                if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_cycle(false)
-                    && changed
+                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(false)
+                    && ws_changed
                 {
+                    changed = true;
                     self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
                 }
             }
@@ -954,6 +998,7 @@ impl State {
                 if let Some((src_mid, dst_mid, moved_ws, swapped_ws)) =
                     self.move_workspace_to_output(&target)
                 {
+                    changed = true;
                     self.emit_workspace_configures(moved_ws, &mut effects);
                     self.emit_workspace_configures(swapped_ws, &mut effects);
                     effects.push(Effect::RequestRedraw {
@@ -982,6 +1027,7 @@ impl State {
                 if let Some((_, wid)) = self.resolve_concrete_window(target)?
                     && let Some((src_ws, dst_ws)) = self.move_window_to_workspace(wid, &name)
                 {
+                    changed = true;
                     if self.workspaces.contains_key(src_ws) {
                         self.emit_workspace_configures(src_ws, &mut effects);
                         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
@@ -1008,6 +1054,7 @@ impl State {
             CoreAction::SetLayout { selection } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.set_workspace_layout(ws_id, selection) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
                         workspace_id: ws_id,
@@ -1020,6 +1067,7 @@ impl State {
             CoreAction::FocusMonitor { target } => {
                 let prev_mon = self.focused_monitor;
                 if self.focus_monitor(&target) {
+                    changed = true;
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if prev_mon != self.focused_monitor {
@@ -1072,14 +1120,16 @@ impl State {
                 }
                 rule.one_shot = true;
                 self.push_one_shot_rule(rule);
+                changed = true;
             }
             CoreAction::ClearOneShotRules => {
-                self.clear_one_shot_rules();
+                changed = self.clear_one_shot_rules();
             }
             CoreAction::ToggleMark => {
                 let prev_ws = self.mark.map(|m| m.workspace_id);
                 let ws_id = self.active_or_fallback_workspace();
                 if self.toggle_mark(ws_id) {
+                    changed = true;
                     if let Some(pws) = prev_ws
                         && pws != ws_id
                         && let Some(mid) = self.monitor_for_workspace(pws)
@@ -1093,16 +1143,19 @@ impl State {
             }
             CoreAction::ClearMark => {
                 let prev_ws = self.mark.map(|m| m.workspace_id);
-                if self.clear_mark()
-                    && let Some(pws) = prev_ws
-                    && let Some(mid) = self.monitor_for_workspace(pws)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.clear_mark() {
+                    changed = true;
+                    if let Some(pws) = prev_ws
+                        && let Some(mid) = self.monitor_for_workspace(pws)
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::SwapWithMark => {
                 let ws_id = self.active_or_fallback_workspace();
                 if let Some((ws_a, ws_b)) = self.swap_with_mark(ws_id) {
+                    changed = true;
                     if self.workspaces.contains_key(ws_a) {
                         self.emit_workspace_configures(ws_a, &mut effects);
                         if let Some(mid) = self.monitor_for_workspace(ws_a) {
@@ -1122,6 +1175,7 @@ impl State {
             CoreAction::MoveMarkToFocused => {
                 let ws_id = self.active_or_fallback_workspace();
                 if let Some((src_ws, dst_ws)) = self.move_mark_to_focused(ws_id) {
+                    changed = true;
                     if self.workspaces.contains_key(src_ws) {
                         self.emit_workspace_configures(src_ws, &mut effects);
                         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
@@ -1147,6 +1201,7 @@ impl State {
             CoreAction::OpenReceptacle { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
                 self.open_receptacle_in_workspace(ws_id, direction);
+                changed = true;
                 self.emit_workspace_configures(ws_id, &mut effects);
                 effects.push(Effect::ReevaluateFocus);
                 effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
@@ -1160,6 +1215,7 @@ impl State {
             CoreAction::CollapseToLeaf => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.collapse_to_leaf(ws_id) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -1171,6 +1227,7 @@ impl State {
             CoreAction::FocusMru => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.focus_mru(ws_id) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -1181,15 +1238,17 @@ impl State {
             }
             CoreAction::VisualStart => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.visual_start(ws_id)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.visual_start(ws_id) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::VisualMove { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.visual_move(ws_id, direction) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -1200,26 +1259,29 @@ impl State {
             }
             CoreAction::VisualExit => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.visual_exit(ws_id)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.visual_exit(ws_id) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::ResizeAutoEdge => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.resize_auto_edge(ws_id)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.resize_auto_edge(ws_id) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::ResizeSelectEdge { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.resize_select_edge(ws_id, direction)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.resize_select_edge(ws_id, direction) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::ResizePushEdge {
@@ -1228,6 +1290,7 @@ impl State {
             } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.resize_push_edge(ws_id, direction, delta_px) {
+                    changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
@@ -1236,15 +1299,17 @@ impl State {
             }
             CoreAction::ResizeExit => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.resize_exit(ws_id)
-                    && let Some(mid) = self.monitor_for_workspace(ws_id)
-                {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
+                if self.resize_exit(ws_id) {
+                    changed = true;
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
                 }
             }
             CoreAction::SetFocusTarget { target } => {
                 let ws_id = self.active_or_fallback_workspace();
                 if self.set_focus_target(ws_id, target) {
+                    changed = true;
                     let next_depth = match target {
                         FocusTarget::TiledNode(nid)
                             if self.nodes.get(nid).is_some_and(Node::is_split) =>
@@ -1268,37 +1333,43 @@ impl State {
             }
             CoreAction::ScratchpadMove { target } => {
                 if let Some((_, wid)) = self.resolve_concrete_window(target)? {
-                    self.move_window_to_scratchpad(wid, &mut effects);
+                    changed = self.move_window_to_scratchpad(wid, &mut effects);
                 }
             }
             CoreAction::ScratchpadToggle => {
                 if let Some((_, wid)) = self.resolve_concrete_window(None)?
                     && self.windows.get(wid).is_some_and(|w| w.scratchpad_tagged)
                 {
-                    self.move_window_to_scratchpad(wid, &mut effects);
+                    changed = self.move_window_to_scratchpad(wid, &mut effects);
                 } else {
-                    self.show_scratchpad_window(0, &mut effects);
+                    changed = self.show_scratchpad_window(0, &mut effects);
                 }
             }
             CoreAction::ScratchpadShow { index } => {
-                self.show_scratchpad_window(index.unwrap_or(0), &mut effects);
+                changed = self.show_scratchpad_window(index.unwrap_or(0), &mut effects);
             }
         }
+        let prev_effect_len = effects.len();
         self.clear_urgency_on_derived_focused(&mut effects);
+        if effects.len() > prev_effect_len {
+            changed = true;
+        }
         if !effects.is_empty() {
             self.bump_layout_generation();
         }
-        Ok(effects)
+        self.assert_invariants();
+        Ok(ActionOutcome { effects, changed })
     }
 
     /// Detach `wid` from its current workspace and hide it in `self.scratchpad`.
-    fn move_window_to_scratchpad(&mut self, wid: WindowId, effects: &mut Vec<Effect>) {
+    /// Returns `true` if the window was moved to the scratchpad.
+    fn move_window_to_scratchpad(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
         let Some((src_ws, was_floating)) = self
             .windows
             .get(wid)
             .and_then(|w| w.workspace.map(|ws| (ws, w.floating)))
         else {
-            return;
+            return false;
         };
 
         if let Some(ws) = self.workspaces.get_mut(src_ws)
@@ -1322,7 +1393,7 @@ impl State {
             win.scratchpad_tagged = true;
             win.floating_rect.clamp_min_one()
         } else {
-            return;
+            return false;
         };
 
         self.scratchpad.push(wid);
@@ -1349,13 +1420,14 @@ impl State {
             window_id: wid,
         }));
         effects.push(self.focus_changed_event());
+        true
     }
 
     /// Pop the scratchpad window at `index` onto the active workspace as a centered floating window
-    /// and focus it.
-    fn show_scratchpad_window(&mut self, index: usize, effects: &mut Vec<Effect>) {
+    /// and focus it. Returns `true` if a scratchpad window was surfaced.
+    fn show_scratchpad_window(&mut self, index: usize, effects: &mut Vec<Effect>) -> bool {
         if index >= self.scratchpad.len() {
-            return;
+            return false;
         }
         let wid = self.scratchpad.remove(index);
         let ws_id = self.active_or_fallback_workspace();
@@ -1367,7 +1439,7 @@ impl State {
             win.scratchpad_tagged = true;
             win.floating_rect = centered_rect;
         } else {
-            return;
+            return false;
         }
 
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
@@ -1387,11 +1459,12 @@ impl State {
         if let Some(mid) = self.monitor_for_workspace(ws_id) {
             effects.push(Effect::RequestRedraw { monitor_id: mid });
         }
+        true
     }
 
     /// Focus the most recently urgent `Active` window across all workspaces, monitors, and the
-    /// scratchpad drawer. No-op when no active urgent window exists.
-    fn focus_most_recent_urgent(&mut self, effects: &mut Vec<Effect>) {
+    /// scratchpad drawer. Returns `false` when no active urgent window exists.
+    fn focus_most_recent_urgent(&mut self, effects: &mut Vec<Effect>) -> bool {
         let Some(target_wid) = self
             .windows
             .iter()
@@ -1399,18 +1472,19 @@ impl State {
             .max_by_key(|(wid, w)| (w.urgent_seq.unwrap_or(0), wid.to_ffi()))
             .map(|(wid, _)| wid)
         else {
-            return;
+            return false;
         };
 
         let Some(target_ws) = self.windows.get(target_wid).and_then(|w| w.workspace) else {
             // Urgent window is hidden in the scratchpad drawer -> surface and focus it.
             if let Some(idx) = self.scratchpad.iter().position(|&id| id == target_wid) {
-                self.show_scratchpad_window(idx, effects);
+                let surfaced = self.show_scratchpad_window(idx, effects);
                 if self.focused_monitor.is_none() {
                     self.clear_urgency_on_window(target_wid, effects);
                 }
+                return surfaced;
             }
-            return;
+            return false;
         };
 
         if let Some(target_mon) = self.monitor_for_workspace(target_ws) {
@@ -1431,10 +1505,11 @@ impl State {
             effects.push(Effect::RequestRedraw {
                 monitor_id: target_mon,
             });
+            true
         } else if self.focused_monitor.is_some() {
-            if let Some((ws_id, changed, swapped_mon)) = self.focus_workspace_by_id(target_ws) {
+            if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_by_id(target_ws) {
                 let _ = self.focus_window_in_workspace(ws_id, target_wid);
-                if changed {
+                if ws_changed {
                     self.emit_workspace_switch_effects(ws_id, swapped_mon, effects);
                 } else {
                     self.emit_workspace_configures(ws_id, effects);
@@ -1444,6 +1519,9 @@ impl State {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
                     }
                 }
+                true
+            } else {
+                false
             }
         } else {
             // 0-monitor mode: focus inside the target workspace and clear urgency explicitly.
@@ -1452,6 +1530,7 @@ impl State {
             effects.push(Effect::ReevaluateFocus);
             effects.push(self.focus_changed_event());
             self.clear_urgency_on_window(target_wid, effects);
+            true
         }
     }
 

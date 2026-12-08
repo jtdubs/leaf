@@ -92,7 +92,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let stdout = io::stdout();
             let mut handle = stdout.lock();
             client::subscribe(&socket_path, kinds, |event| {
-                let line = format::format_event(&event, args.json)
+                let line = format::format_event(&event, cli.json)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                 writeln!(handle, "{line}")?;
                 handle.flush()
@@ -101,20 +101,22 @@ fn run(cli: Cli) -> Result<(), AppError> {
         }
         Command::Query(args) => {
             let req = Request::Query(cli::query_from_command(args.target));
-            execute_query_request(cli.socket.as_deref(), &req, args.json)
+            execute_query_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Rule(args) => match args.command {
-            RuleCommand::List { json } => {
-                execute_query_request(cli.socket.as_deref(), &Request::Query(Query::Rules), json)
-            }
+            RuleCommand::List => execute_query_request(
+                cli.socket.as_deref(),
+                &Request::Query(Query::Rules),
+                cli.json,
+            ),
             RuleCommand::Add(add) => {
                 let rule = cli::rule_from_add_args(*add).map_err(AppError::Message)?;
                 let req = Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule }));
-                execute_action_request(cli.socket.as_deref(), &req)
+                execute_action_request(cli.socket.as_deref(), &req, cli.json)
             }
             RuleCommand::Clear => {
                 let req = Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules));
-                execute_action_request(cli.socket.as_deref(), &req)
+                execute_action_request(cli.socket.as_deref(), &req, cli.json)
             }
         },
         Command::Layout(args) => match args.command {
@@ -161,40 +163,48 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     spawn,
                     replace,
                 };
-                execute_action_request(cli.socket.as_deref(), &req)
+                execute_action_request(cli.socket.as_deref(), &req, cli.json)
             }
         },
+        Command::Spawn(args) => execute_action_request(
+            cli.socket.as_deref(),
+            &Request::Action(ShellAction::Spawn { argv: args.argv }),
+            cli.json,
+        ),
         Command::Node(args) => {
             let req = cli::request_from_node(args).map_err(AppError::Message)?;
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Workspace(args) => {
             let req = cli::request_from_workspace(args.command);
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Scratchpad(args) => {
             let req = cli::request_from_scratchpad(args.command);
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Monitor(args) => {
             let req = cli::request_from_monitor(args.command);
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Output(args) => {
             let req = cli::request_from_output(args.command);
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Input(args) => {
             let req = cli::request_from_input(args.command).map_err(AppError::Message)?;
-            execute_action_request(cli.socket.as_deref(), &req)
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Reload => execute_action_request(
             cli.socket.as_deref(),
             &Request::Action(ShellAction::ReloadConfig),
+            cli.json,
         ),
-        Command::Exit => {
-            execute_action_request(cli.socket.as_deref(), &Request::Action(ShellAction::Exit))
-        }
+        Command::Exit => execute_action_request(
+            cli.socket.as_deref(),
+            &Request::Action(ShellAction::Exit),
+            cli.json,
+        ),
     }
 }
 
@@ -220,6 +230,7 @@ fn execute_query_request(
 fn execute_action_request(
     socket_override: Option<&Path>,
     request: &Request,
+    json: bool,
 ) -> Result<(), AppError> {
     let socket_path = client::resolve_socket_path(socket_override)?;
     let resp = client::send_request(&socket_path, request)?;
@@ -227,6 +238,9 @@ fn execute_action_request(
         return Err(AppError::Message(resp.error.unwrap_or_else(|| {
             "compositor returned an unspecified error".to_string()
         })));
+    }
+    if json {
+        println!("{}", serde_json::to_string(&resp)?);
     }
     Ok(())
 }

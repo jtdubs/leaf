@@ -2,7 +2,7 @@
 
 `leafctl` is a lightweight, zero-Smithay CLI binary that communicates with `leaf` over a newline-delimited JSON (NDJSON) Unix domain socket (`$LEAF_SOCKET`, located at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` with `0o600` permissions and `SO_PEERCRED` peer-UID verification).
 
-All query commands print human-readable output by default and accept `--json` for scripting. See also `man 1 leafctl`.
+All query commands print human-readable output by default; pass the global `--json` flag for machine-readable JSON on queries, event streams, and action responses (`{"ok":true,"changed":true|false}`, where `changed: false` denotes a non-fatal boundary no-op). See also `man 1 leafctl`.
 
 ---
 
@@ -26,6 +26,7 @@ All targetable operations accept an optional `--node <id>` or `--window <id>` (o
 ```bash
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
 leafctl node focus-mru
+leafctl node focus-urgent
 leafctl node collapse
 leafctl node select-extend <west|south|north|east>
 leafctl node select-shrink
@@ -51,6 +52,7 @@ leafctl node toggle-fullscreen
 leafctl workspace focus <name>
 leafctl workspace next
 leafctl workspace prev
+leafctl workspace move-to-output <west|south|north|east|next|prev|<name>>
 leafctl workspace send-window <name>
 leafctl workspace layout <tiled|monocle|toggle>
 
@@ -70,7 +72,9 @@ leafctl rule add --one-shot \
     [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] \
     [--window-type <type>] [--xwayland <bool>] \
     [--floating] [--fullscreen] [--scratchpad] [--focus <bool>] \
-    [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
+    [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] \
+    [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] \
+    [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 ```
@@ -85,9 +89,13 @@ leafctl layout save [--workspace <name> | --all] [--with-apps] > layout.json
 leafctl layout restore --file layout.json [--workspace <name>] [--spawn] [--replace]
 ```
 
-### Session, Events & Offline Tools
+### Session, Process Launch, Events & Offline Tools
 
 ```bash
+# Launch a command through the compositor's session environment
+# (flags after <command> are forwarded verbatim to the spawned process)
+leafctl spawn [--] <command> [args...]
+
 leafctl reload
 leafctl exit
 
@@ -105,4 +113,4 @@ leafctl man <out-dir>
 ## Event Stream & Session-Lock Policy
 
 - **Events:** `monitor_changed`, `workspace_changed`, `focus_changed`, `window_changed`, and `mode_changed` stream as NDJSON lines over a non-blocking, bounded per-client queue (slow subscribers are disconnected rather than stalling the compositor).
-- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed, while mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `reload`, `exit`) are rejected.
+- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed, while mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `spawn`, `reload`, `exit`) are rejected.

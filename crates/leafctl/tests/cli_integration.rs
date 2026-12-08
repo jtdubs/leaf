@@ -102,11 +102,13 @@ fn spawn_mock_state_server(
 
             let resp = match req {
                 Request::Query(q) => execute_query(&state, &q),
-                Request::Action(ShellAction::Core(core_action)) => match state.apply(core_action) {
-                    Ok(_) => Response::ok_empty(),
-                    Err(err) => Response::err(err.to_string()),
-                },
-                Request::Action(_) => Response::ok_empty(),
+                Request::Action(ShellAction::Core(core_action)) => {
+                    match state.apply_action(core_action) {
+                        Ok(outcome) => Response::ok_action(outcome.changed),
+                        Err(err) => Response::err(err.to_string()),
+                    }
+                }
+                Request::Action(_) => Response::ok_action(true),
                 Request::Subscribe(_) => Response::err("use subscribe mock server"),
                 Request::LayoutSave { workspace, all, .. } => {
                     let target = if all {
@@ -1252,5 +1254,77 @@ fn query_inputs_human_and_json_output() {
     assert_eq!(
         *reqs,
         vec![Request::Query(Query::Inputs), Request::Query(Query::Inputs)]
+    );
+}
+
+#[test]
+fn spawn_and_global_json_action_responses() {
+    let dir = temp_dir("spawn-and-json-actions");
+    let socket = dir.join("leaf.sock");
+    let state = populated_state();
+    let (recorded, handle) = spawn_mock_state_server(&socket, state, 5);
+
+    // 1. Default human mode for `leafctl spawn` with trailing flags (--json, -e) is silent exit 0
+    //    and forwards all arguments verbatim.
+    let spawn_human =
+        run_leafctl_with_socket(&socket, &["spawn", "alacritty", "--json", "-e", "htop"]);
+    assert!(
+        spawn_human.status.success(),
+        "leafctl spawn failed: {}",
+        String::from_utf8_lossy(&spawn_human.stderr)
+    );
+    assert!(
+        spawn_human.stdout.is_empty(),
+        "default human action output must remain silent, got: {}",
+        String::from_utf8_lossy(&spawn_human.stdout)
+    );
+
+    // 2. `--json` before `spawn` prints `{"ok":true,"changed":true}` while forwarding trailing args.
+    let spawn_json =
+        run_leafctl_with_socket(&socket, &["--json", "spawn", "--", "sh", "-c", "true"]);
+    assert!(spawn_json.status.success());
+    let resp: Response =
+        serde_json::from_slice(&spawn_json.stdout).expect("parse spawn --json response");
+    assert_eq!(resp, Response::ok_action(true));
+
+    // 3. `leafctl --json node focus west` when moving focus -> `{"ok":true,"changed":true}`.
+    let focus_ok = run_leafctl_with_socket(&socket, &["--json", "node", "focus", "west"]);
+    assert!(focus_ok.status.success());
+    let resp: Response =
+        serde_json::from_slice(&focus_ok.stdout).expect("parse focus west --json response");
+    assert_eq!(resp, Response::ok_action(true));
+
+    // 4. `leafctl --json node focus west` again at left edge -> `{"ok":true,"changed":false}`.
+    let focus_edge = run_leafctl_with_socket(&socket, &["--json", "node", "focus", "west"]);
+    assert!(focus_edge.status.success());
+    let resp: Response =
+        serde_json::from_slice(&focus_edge.stdout).expect("parse focus edge --json response");
+    assert_eq!(resp, Response::ok_action(false));
+
+    // 5. `leafctl --json rule clear` when no one-shot rules exist -> `{"ok":true,"changed":false}`.
+    let clear_noop = run_leafctl_with_socket(&socket, &["--json", "rule", "clear"]);
+    assert!(clear_noop.status.success());
+    let resp: Response =
+        serde_json::from_slice(&clear_noop.stdout).expect("parse rule clear --json response");
+    assert_eq!(resp, Response::ok_action(false));
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        reqs[0],
+        Request::Action(ShellAction::Spawn {
+            argv: vec![
+                "alacritty".to_string(),
+                "--json".to_string(),
+                "-e".to_string(),
+                "htop".to_string(),
+            ],
+        })
+    );
+    assert_eq!(
+        reqs[1],
+        Request::Action(ShellAction::Spawn {
+            argv: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
+        })
     );
 }

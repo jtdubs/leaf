@@ -132,11 +132,28 @@ mod tests {
         let ok_empty = Response::ok_empty();
         let line = encode_line(&ok_empty).unwrap();
         assert_eq!(line, "{\"ok\":true}\n");
+        assert!(!line.contains("changed"));
         assert_eq!(decode_line::<Response>(&line).unwrap(), ok_empty);
+
+        let ok_changed = Response::ok_action(true);
+        let changed_line = encode_line(&ok_changed).unwrap();
+        assert_eq!(changed_line, "{\"ok\":true,\"changed\":true}\n");
+        assert_eq!(decode_line::<Response>(&changed_line).unwrap(), ok_changed);
+
+        let ok_noop = Response::ok_action(false);
+        let noop_line = encode_line(&ok_noop).unwrap();
+        assert_eq!(noop_line, "{\"ok\":true,\"changed\":false}\n");
+        assert_eq!(decode_line::<Response>(&noop_line).unwrap(), ok_noop);
+
+        let query_resp = Response::ok(ResponseData::Monitors(Vec::new()));
+        let query_line = encode_line(&query_resp).unwrap();
+        assert!(!query_line.contains("changed"));
+        assert_eq!(decode_line::<Response>(&query_line).unwrap(), query_resp);
 
         let err = Response::err("session is locked");
         let err_line = encode_line(&err).unwrap();
         assert_eq!(err_line, "{\"ok\":false,\"error\":\"session is locked\"}\n");
+        assert!(!err_line.contains("changed"));
         assert_eq!(decode_line::<Response>(&err_line).unwrap(), err);
     }
 

@@ -167,22 +167,22 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 9: Daily-Driver Ergonomics (WM, Config, Input & `leafctl`) — **Planned (P1)**
+## Phase 9: Daily-Driver Ergonomics (WM, Config, Input & `leafctl`) — **Complete**
 **Goal:** Close high-value everyday window-management, cursor, declarative-config, keybinding, and `leafctl` gaps while preserving `leaf-core`'s invariants and simple noun/verb vocabulary.
 
 ### Window Management & Floating Constraints (`leaf-core` + Shell)
-- [ ] **Urgency & multi-monitor workspace actions:** Add `focus-urgent` (jump to latest/next urgent window, completing the urgency workflow alongside `Window.urgent` and `theme.urgent_border`) and `move-workspace-to-output` (push the active workspace to a target output).
-- [ ] **Floating min/max size constraints:** Enforce XWayland `WM_NORMAL_HINTS` in `send_window_configure` (`crates/leaf/src/state/effects.rs`) and interactive pointer resize (`crates/leaf/src/input/pointer/grab.rs`), and clamp keyboard floating resize (`CoreAction::Resize`) to client `min_size`/`max_size` bounds while keeping tiled slots strictly governed by the exact-partition invariant.
-- [ ] **Expanded `window-rule` actions:** Expose existing `floating-rect` in KDL (`crates/leaf-config/src/parser/blocks.rs`) and add `border` (style/width override) and `inhibit-idle` rule directives (`crates/leaf-core/src/rules.rs`).
+- [x] **Urgency & multi-monitor workspace actions:** Add `focus-urgent` (jump to latest/next urgent window, completing the urgency workflow alongside `Window.urgent` and `theme.urgent_border`) and `move-workspace-to-output` (push the active workspace to a target output).
+- [x] **Floating min/max size constraints:** Enforce XWayland `WM_NORMAL_HINTS` in `send_window_configure` (`crates/leaf/src/state/effects.rs`) and interactive pointer resize (`crates/leaf/src/input/pointer/grab.rs`), and clamp keyboard floating resize (`CoreAction::Resize`) to client `min_size`/`max_size` bounds while keeping tiled slots strictly governed by the exact-partition invariant.
+- [x] **Expanded `window-rule` actions:** Expose existing `floating-rect` in KDL (`crates/leaf-config/src/parser/blocks.rs`) and add `border` (style/width override) and `inhibit-idle` rule directives (`crates/leaf-core/src/rules.rs`).
 
 ### Cursor & Focus Ergonomics
-- [ ] **Cursor auto-hide:** Add `cursor { hide-when-typing; hide-after-inactive-ms }` (`CursorConfig` in `crates/leaf-config/src/schema.rs`) driving `CursorImageStatus::Hidden` (`crates/leaf/src/render/cursor.rs`) on typing and pointer inactivity, unhiding cleanly on pointer motion/button input.
-- [ ] **Pointer & focus polish:** Fix `general.focus-follows-mouse` (`crates/leaf/src/input/pointer/mod.rs`) so moving the pointer onto an empty monitor focuses that monitor, and add optional pointer warping to the newly focused window/monitor on keyboard focus switches.
+- [x] **Cursor auto-hide:** Add `cursor { hide-when-typing; hide-after-inactive-ms }` (`CursorConfig` in `crates/leaf-config/src/schema.rs`) driving `CursorImageStatus::Hidden` (`crates/leaf/src/render/cursor.rs`) on typing and pointer inactivity, unhiding cleanly on pointer motion/button input.
+- [x] **Pointer & focus polish:** Fix `general.focus-follows-mouse` (`crates/leaf/src/input/pointer/mod.rs`) so moving the pointer onto an empty monitor focuses that monitor, and add optional pointer warping to the newly focused window/monitor on keyboard focus switches.
 
 ### Declarative KDL Config, Keybindings & `leafctl`
-- [ ] **Session environment & reload hooks (`leaf-config` + Shell):** Add an `environment { ... }` block exported alongside standard Wayland/XDG vars in `export_session_environment()` (`crates/leaf/src/config_reload.rs`) and spawned processes (e.g. `QT_QPA_PLATFORM`, `MOZ_ENABLE_WAYLAND`, `NVD_BACKEND`), add `spawn-on-reload` (`exec_always`) for companion reload hooks, and add `xwayland { enabled false }` to allow pure-Wayland sessions without launching `Xwayland`.
-- [ ] **Keybinding repeat & inhibit bypass:** Add `--repeat` (hold-to-repeat for volume/brightness/resize binds) and per-bind `--inhibited` (bypass `zwp_keyboard_shortcuts_inhibit_v1` for media/lock keys while inside VMs or remote-desktop clients) while preserving the single-trigger, single-verb binding model.
-- [ ] **`leafctl` scripting polish:** Expose existing `ShellAction::Spawn` as `leafctl spawn` (`crates/leafctl/src/cli.rs`) and include `changed: bool` in `Request::Action` JSON responses (keeping `ok: true` for non-fatal boundary no-ops).
+- [x] **Session environment & reload hooks (`leaf-config` + Shell):** Add an `environment { ... }` block exported alongside standard Wayland/XDG vars in `export_session_environment()` (`crates/leaf/src/config_reload.rs`) and spawned processes (e.g. `QT_QPA_PLATFORM`, `MOZ_ENABLE_WAYLAND`, `NVD_BACKEND`), add `spawn-on-reload` (`exec_always`) for companion reload hooks, and add `xwayland { enabled false }` to allow pure-Wayland sessions without launching `Xwayland`.
+- [x] **Keybinding repeat & inhibit bypass:** Add `repeat=#true` (hold-to-repeat for volume/brightness/resize binds) and per-bind `allow-when-inhibited=#true` (bypass `zwp_keyboard_shortcuts_inhibit_v1` for media/lock keys while inside VMs or remote-desktop clients) while preserving the single-trigger, single-verb binding model.
+- [x] **`leafctl` scripting polish:** Expose existing `ShellAction::Spawn` as `leafctl spawn` (`crates/leafctl/src/cli.rs`) and include `changed: bool` in `Request::Action` JSON responses (keeping `ok: true` for non-fatal boundary no-ops).
 
 **Exit criteria:** `leaf-core` property tests remain green; everyday urgency jump, floating size constraints, cursor auto-hide, custom session env vars, `--repeat`/`--inhibited` keybinds, and `leafctl spawn` work seamlessly.
 

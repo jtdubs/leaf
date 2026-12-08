@@ -86,7 +86,7 @@ Operational batch plan for **Phase 9** of [docs/roadmap.md](../roadmap.md).
   - **Verification Tier:** `Tier 2: Headless/Nested Wayland`
   - **Suggested Worktree Name:** `.worktrees/p9-config-keybinds`
 
-- [ ] **Batch 4: `leafctl spawn`, Action `changed: bool` IPC Response, Docs & Phase 9 Closure**
+- [x] **Batch 4: `leafctl spawn`, Action `changed: bool` IPC Response, Docs & Phase 9 Closure**
   - **Scope & Primary Files:**
     - `crates/leaf-core/src/state.rs` & `crates/leaf/src/state/effects.rs`:
       - Track `changed: bool` **explicitly** in `leaf-core` rather than inferring it from `!effects.is_empty()` (because `AddOneShotRule`, `ClearOneShotRules`, and 0-monitor state mutations legitimately change state while emitting zero `Effect`s). Add an explicit `ActionOutcome { pub effects: Vec<Effect>, pub changed: bool }` (or `State::apply_action(&mut self, action: CoreAction) -> Result<ActionOutcome, CoreError>`, updating all call sites in lockstep with no shims) so every `CoreAction` branch accurately reports whether state mutated (`false` for non-fatal boundary no-ops like `focus west` at the left edge, `focus-urgent` with no urgent window, `move-workspace-to-output` to the current monitor, `select-shrink` on a leaf, or `resize_floating_edge` returning `false` at a size bound).

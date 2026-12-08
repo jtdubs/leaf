@@ -23,8 +23,10 @@ use crate::handlers::{desktop_protocols, pointer_constraints};
 use crate::render::cursor;
 use crate::state::LeafState;
 
-/// Dispatch a unified [`ShellAction`] against live [`LeafState`].
-pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Result<(), String> {
+/// Dispatch a unified [`ShellAction`] against live [`LeafState`], returning `Ok(true)` if
+/// compositor state mutated (or an external side effect was triggered) and `Ok(false)` for
+/// non-fatal boundary no-ops.
+pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Result<bool, String> {
     match action {
         ShellAction::Core(core_action) => {
             let prev_focus = (
@@ -40,34 +42,45 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             }
             res
         }
-        ShellAction::Spawn { argv } => spawn_command(state, &argv),
+        ShellAction::Spawn { argv } => spawn_command(state, &argv).map(|()| true),
         ShellAction::EnterMode { name } => {
             if name != keybinds::DEFAULT_MODE && !state.config.modes.contains_key(&name) {
                 return Err(format!("unknown keybinding mode '{name}'"));
             }
             if name == keybinds::DEFAULT_MODE {
-                state.reset_interaction_mode();
-                return Ok(());
+                return Ok(state.reset_interaction_mode());
             }
             let prev = state.keybinds.current_mode.clone();
+            let was_quasi = state.keybinds.quasi_active;
+            let mut submode_changed = false;
             if prev == "visual" && name != "visual" {
-                let _ = state.apply_core_action(CoreAction::VisualExit);
+                submode_changed |= state
+                    .apply_core_action(CoreAction::VisualExit)
+                    .unwrap_or(false);
             }
             if prev == "resize" && name != "resize" {
-                let _ = state.apply_core_action(CoreAction::ResizeExit);
+                submode_changed |= state
+                    .apply_core_action(CoreAction::ResizeExit)
+                    .unwrap_or(false);
             }
             // Entering a named mode (e.g. `visual` or `resize` via `Mod4+v` / `Mod4+z`)
             // auto-latches so releasing the quasi-modifier keeps the submode active until `Esc`.
             state.keybinds.quasi_active = false;
             state.set_keybind_mode(name.clone());
             if name == "visual" {
-                let _ = state.apply_core_action(CoreAction::VisualStart);
+                submode_changed |= state
+                    .apply_core_action(CoreAction::VisualStart)
+                    .unwrap_or(false);
             } else if name == "resize" {
-                let _ = state.apply_core_action(CoreAction::ResizeAutoEdge);
+                submode_changed |= state
+                    .apply_core_action(CoreAction::ResizeAutoEdge)
+                    .unwrap_or(false);
             }
-            Ok(())
+            Ok(prev != name || was_quasi || submode_changed)
         }
         ShellAction::LatchNormal => {
+            let prev_mode = state.keybinds.current_mode.clone();
+            let was_quasi = state.keybinds.quasi_active;
             state.keybinds.quasi_active = false;
             if state.keybinds.current_mode == keybinds::DEFAULT_MODE {
                 let normal = state.config.general.quasi_mode.clone();
@@ -75,14 +88,14 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
                     state.set_keybind_mode(normal);
                 }
             }
-            Ok(())
+            Ok(was_quasi || state.keybinds.current_mode != prev_mode)
         }
         ShellAction::StepBackMode => {
             if state.keybinds.quasi_active {
                 // Escape while holding Mod4 latches the current mode (Normal/Visual/Resize),
                 // preserving selection, navigation_depth, submode, and mark.
                 state.keybinds.quasi_active = false;
-                return Ok(());
+                return Ok(true);
             }
             let cur = state.keybinds.current_mode.clone();
             let normal = state.config.general.quasi_mode.clone();
@@ -95,6 +108,7 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
                 } else {
                     keybinds::DEFAULT_MODE.to_string()
                 });
+                Ok(true)
             } else if cur == "resize" {
                 let _ = state.apply_core_action(CoreAction::ResizeExit);
                 state.set_keybind_mode(if normal_exists {
@@ -102,31 +116,35 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
                 } else {
                     keybinds::DEFAULT_MODE.to_string()
                 });
+                Ok(true)
             } else {
-                state.reset_interaction_mode();
+                Ok(state.reset_interaction_mode())
             }
-            Ok(())
         }
         ShellAction::Exit => {
             info!("exit action dispatched; stopping compositor");
             state.running = false;
-            Ok(())
+            Ok(true)
         }
         ShellAction::OutputEnable { name } => {
             info!("output-enable requested for '{name}'");
             state.output_enabled_overrides.insert(name, true);
             state.output_config_dirty = true;
-            Ok(())
+            Ok(true)
         }
         ShellAction::OutputDisable { name } => {
             info!("output-disable requested for '{name}'");
             state.output_enabled_overrides.insert(name, false);
             state.output_config_dirty = true;
-            Ok(())
+            Ok(true)
         }
-        ShellAction::OutputMirror { output, source } => handle_output_mirror(state, output, source),
-        ShellAction::SwitchXkbLayout { target } => keybinds::switch_xkb_layout(state, target),
-        ShellAction::ReloadConfig => config_reload::reload_config(state),
+        ShellAction::OutputMirror { output, source } => {
+            handle_output_mirror(state, output, source).map(|()| true)
+        }
+        ShellAction::SwitchXkbLayout { target } => {
+            keybinds::switch_xkb_layout(state, target).map(|()| true)
+        }
+        ShellAction::ReloadConfig => config_reload::reload_config(state).map(|()| true),
     }
 }
 

@@ -111,10 +111,13 @@ pub enum ResponseData {
     Layout(LayoutTemplate),
 }
 
-/// Server-to-client NDJSON response frame (`{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`).
+/// Server-to-client NDJSON response frame (`{ "ok": true, "data": ... }`,
+/// `{ "ok": true, "changed": true|false }`, or `{ "ok": false, "error": "..." }`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<ResponseData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +130,18 @@ impl Response {
     pub const fn ok_empty() -> Self {
         Self {
             ok: true,
+            changed: None,
+            data: None,
+            error: None,
+        }
+    }
+
+    /// Construct a successful action response (`{ "ok": true, "changed": true|false }`).
+    #[must_use]
+    pub const fn ok_action(changed: bool) -> Self {
+        Self {
+            ok: true,
+            changed: Some(changed),
             data: None,
             error: None,
         }
@@ -137,6 +152,7 @@ impl Response {
     pub const fn ok(data: ResponseData) -> Self {
         Self {
             ok: true,
+            changed: None,
             data: Some(data),
             error: None,
         }
@@ -147,6 +163,7 @@ impl Response {
     pub fn err(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            changed: None,
             data: None,
             error: Some(message.into()),
         }

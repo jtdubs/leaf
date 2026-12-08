@@ -17,6 +17,7 @@ KDL provides clean block nesting similar to `sway`/`niri`, with a battle-tested 
 // General behavior
 general {
     focus-follows-mouse #false
+    warp-cursor "none"               // "none", "monitor", or "window" (keyboard/IPC focus switches only)
     floating-modifier "Mod4"
     quasi-modifier "Mod4"            // Hold to enter `quasi-mode` (or "none" to disable)
     quasi-mode "layout"              // Mode entered while `quasi-modifier` is held
@@ -45,10 +46,19 @@ theme {
     urgent-border "#BF616A"
 }
 
-// Cursor theme & size (exported via XCURSOR_THEME / XCURSOR_SIZE)
+// Cursor theme, size & auto-hide (exported via XCURSOR_THEME / XCURSOR_SIZE)
 cursor {
     theme "Adwaita"
     size 24
+    hide-when-typing #false          // Hide cursor on non-modifier keypress; unhide on pointer activity
+    hide-after-inactive-ms 5000      // Optional inactivity timeout in ms (0 or omit to disable)
+}
+
+// Optional session environment exported to systemd/D-Bus and spawned child processes
+environment {
+    QT_QPA_PLATFORM "wayland"
+    MOZ_ENABLE_WAYLAND "1"
+    LEGACY_VAR #null                 // `#null` unsets a variable for spawned children and systemd user env
 }
 
 // Optional modular includes (resolved relative to this file; supports `~/`)
@@ -132,8 +142,10 @@ output "HDMI-A-1" {
     mirror "eDP-1"  // Mirror/clone eDP-1 (letterboxed/pillarboxed; falls back if eDP-1 disconnects)
 }
 
-// Integrated XWayland HiDPI scaling ("auto", "integer", "none" [= 1.0], or positive finite factor)
+// Integrated XWayland (`enabled #false` skips launching Xwayland for pure-Wayland sessions;
+// `scale`: "auto", "integer", "none" [= 1.0], or positive finite factor)
 xwayland {
+    enabled #true
     scale "auto"
 }
 
@@ -144,6 +156,9 @@ workspace "2" output="eDP-1"
 // Startup commands (run once at startup, never on reload)
 spawn-at-startup "waybar"
 spawn-at-startup "/usr/libexec/hyprpolkitagent"
+
+// Reload hooks (run at startup after `spawn-at-startup` and after every valid config reload)
+spawn-on-reload "pkill" "-USR2" "waybar"
 
 // Hardware switch bindings
 switches {
@@ -167,6 +182,14 @@ window-rule {
     scratchpad #true
 }
 
+window-rule {
+    match app-id="^mpv$"
+    floating #true
+    floating-rect x=100 y=80 width=1280 height=720
+    border "none"                    // "none", "pixel" <px>, or <px> (non-negative)
+    inhibit-idle "fullscreen"        // "none", "visible", "focus", "fullscreen", "open" (or #true/#false)
+}
+
 // Keybindings (see Section 3 for mode/leader support)
 binds {
     Mod4+Return  { spawn "alacritty" }
@@ -175,6 +198,7 @@ binds {
     Mod4+m       { toggle-monocle }
     Mod4+Shift+t { toggle-floating }
     Mod4+t       { focus-layer-toggle }
+    Mod4+u       { focus-urgent }
     Mod4+Shift+c { reload-config }
     Mod4+Space   { switch-xkb-layout "next" } // "next", "prev", or 0-based index
 
@@ -209,27 +233,32 @@ binds {
     Mod4+Shift+1 { move-to-workspace "1" }
     Mod4+BracketRight { workspace-next }
     Mod4+BracketLeft  { workspace-prev }
+    Mod4+Shift+BracketRight { move-workspace-to-output "next" }
 
-    // Locked-screen media / brightness / screenshot keys
-    XF86AudioRaiseVolume allow-when-locked=#true { spawn "sh" "-c" "..." }
+    // Locked-screen, hold-to-repeat, and shortcut-inhibitor-bypassing media keys
+    XF86AudioRaiseVolume allow-when-locked=#true repeat=#true allow-when-inhibited=#true {
+        spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%+"
+    }
 }
 ```
 
 ### Startup Config Lookup, Fallback & `include` Directives
 - **Lookup chain (when `--config` is omitted):** `$XDG_CONFIG_HOME/leaf/config.kdl` (or `~/.config/leaf/config.kdl`) → `/etc/leaf/config.kdl` → built-in safe fallback (`Config::fallback_default()`), ensuring display-manager users without a config file always have working terminal, navigation, close, workspace, reload, and exit bindings.
-- **`include "<path>" [optional=#true]`:** Resolves relative to the including file's parent directory (with `~/` expansion), enforces cycle detection and bounded nesting depth (16), and merges repeated blocks across files (last-wins for scalar fields in `general`/`theme`/`cursor`/`input`/`switches`, while still rejecting duplicate output names, duplicate workspace names, or duplicate keybindings in the same mode). Syntax and semantic errors report the exact included file and span via `miette`.
+- **`include "<path>" [optional=#true]`:** Resolves relative to the including file's parent directory (with `~/` expansion), enforces cycle detection and bounded nesting depth (16), and merges repeated blocks across files (last-wins for scalar fields in `general`/`theme`/`cursor`/`input`/`switches`/`xwayland`/`environment`, appending `spawn-at-startup` and `spawn-on-reload`, while still rejecting duplicate output names, duplicate workspace names, or duplicate keybindings in the same mode). Syntax and semantic errors report the exact included file and span via `miette`.
 
 ### Atomic Reload & Live-State Reconciliation
 1. When `--config` was omitted at startup, re-evaluate the lookup chain (`$XDG_CONFIG_HOME/leaf/config.kdl` → `/etc/leaf/config.kdl`) so newly created user configs take effect immediately on reload.
 2. Read and parse the root config and all `include`d files in `leaf-config`.
-3. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes, `accel-speed` in `-1.0..=1.0`, finite `scroll-factor > 0.0`, valid regexes, valid mode references).
-4. If validation fails: keep the existing live config untouched and return structured errors (logged + returned to `leafctl reload`).
+3. Run semantic validation (valid key names, valid hex colors, known actions, non-negative sizes/borders, valid `environment` keys, `accel-speed` in `-1.0..=1.0`, finite `scroll-factor > 0.0`, valid regexes, valid mode references).
+4. If validation fails: keep the existing live config untouched, skip `spawn-on-reload`, and return structured errors (logged + returned to `leafctl reload`).
 5. If valid, apply updates with explicit reconciliation rules:
-   - **`general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user.
+   - **`general`, `theme`, `cursor`, `input`, `gestures`, `xwayland`, `switches`, `binds`**: Applied immediately (`libinput` properties and per-device rules are re-applied live to all attached devices, cursor inactivity timers are re-armed/canceled); `current_mode` is always reset to `"default"` (with `mode_changed` emitted) so renaming/removing a mode can never trap the user. (`xwayland.enabled` takes effect at session startup.)
+   - **`environment`**: Diffed against the previous environment block; updated values are exported via `dbus-update-activation-environment --systemd`, and keys set to `#null` or removed are unset via `systemctl --user unset-environment` (while keeping `WAYLAND_DISPLAY`, `LEAF_SOCKET`, and `XDG_ACTIVATION_TOKEN` authoritative).
    - **`output` blocks**: Diffed and applied (mode/position/scale); outputs whose block was removed fall back to preferred/auto mode.
    - **`workspace ... output=...`**: Updates `preferred_output` metadata only; never forcibly shuffles currently viewed workspaces.
    - **`window-rule`**: Applies to newly mapped windows only; never retroactively moves/floats existing windows.
    - **`spawn-at-startup`**: Startup only; never re-run on reload.
+   - **`spawn-on-reload`**: Runs at startup (after `spawn-at-startup`) and after every successful reload; never runs when reload validation fails.
 
 ---
 
@@ -249,14 +278,15 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
 ### Transport & Framing
 - Unix domain socket at `$XDG_RUNTIME_DIR/leaf-<wayland-display>.sock` (`0o600`, peer-UID verified via `SO_PEERCRED`, exported to child processes as `$LEAF_SOCKET`).
 - **Newline-delimited JSON** (NDJSON) framing:
-  - Request: one JSON line → Response: one JSON line (`{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`).
+  - Query request: one JSON line → Response: `{ "ok": true, "data": ... }` (or `{ "ok": false, "error": "..." }`).
+  - Action request (`Request::Action`): one JSON line → Response: `{ "ok": true, "changed": true|false }` (keeping `ok: true` with `changed: false` for non-fatal boundary no-ops like focusing at an edge, `focus-urgent` with no urgent window, or resizing at a size clamp; `{ "ok": false, "error": "..." }` on error).
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query` and `subscribe` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule`, `layout`, `spawn`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
-Modern, readable subcommands via `clap`. Human-readable output by default; `--json` flag on all query/subscribe commands for scripting and status bar integration.
+Modern, readable subcommands via `clap`. Human-readable output by default (silent exit 0 for actions); global `--json` flag outputs machine-readable JSON for queries, subscriptions, and action responses (`{"ok":true,"changed":...}`).
 
 ```text
 # State interrogation
@@ -270,6 +300,7 @@ leafctl query inputs [--json]
 # Tree & window manipulation (all targetable ops accept optional --node <id> or --window <id>)
 leafctl node focus <west|south|north|east|next|prev|parent|child|tiled|floating|toggle-layer>
 leafctl node focus-mru
+leafctl node focus-urgent
 leafctl node collapse
 leafctl node select-extend <west|south|north|east>
 leafctl node select-shrink
@@ -294,6 +325,7 @@ leafctl node toggle-fullscreen
 leafctl workspace focus <name>
 leafctl workspace next
 leafctl workspace prev
+leafctl workspace move-to-output <west|south|north|east|next|prev|<name>>
 leafctl workspace send-window <name>
 leafctl workspace layout <tiled|monocle|toggle>
 leafctl scratchpad move [--node <id> | --window <id>]
@@ -304,7 +336,7 @@ leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--scratchpad] [--focus <bool>] [--size <w>x<h>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--scratchpad] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 
@@ -312,7 +344,8 @@ leafctl rule clear
 leafctl layout save [--workspace <name> | --all] [--with-apps]
 leafctl layout restore [--workspace <name>] [--spawn] [--replace]   # Reads JSON template from stdin (or --file <path>)
 
-# Session & config
+# Session, process launch & config
+leafctl spawn [--] <command> [args...]   # Launch through compositor session env (flags after <command> forwarded verbatim)
 leafctl reload
 leafctl exit
 leafctl subscribe <event-types...>   # Streams NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)

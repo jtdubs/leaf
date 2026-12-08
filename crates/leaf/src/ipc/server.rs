@@ -812,7 +812,7 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
         }
         Request::Query(query) => leaf_ipc::execute_query(&state.core, &query),
         Request::Action(action) => match input::dispatch_shell_action(state, action) {
-            Ok(()) => Response::ok_empty(),
+            Ok(changed) => Response::ok_action(changed),
             Err(err) => Response::err(err),
         },
         Request::Subscribe(kinds) => {
