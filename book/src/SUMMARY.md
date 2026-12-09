@@ -15,7 +15,8 @@
 - [5. Mark, Move & Swap](tutorial/05-mark-move-swap.md)
 - [6. Resize Mode](tutorial/06-resize-mode.md)
 - [7. Mouse Gestures](tutorial/07-mouse-gestures.md)
-- [8. Workspaces, Monitors & The Ring](tutorial/08-workspaces.md)
+- [8. Workspaces & Monitors](tutorial/08-workspaces.md)
+- [9. The Ring: Orthogonal Utility Overlay](tutorial/09-ring.md)
 
 # Guides & Ecosystem
 - [NVIDIA, HiDPI & Multi-GPU](guides/hardware.md)

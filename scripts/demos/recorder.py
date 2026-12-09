@@ -35,6 +35,7 @@ general {
     inner-gap 6
     outer-gap 10
     background "#161920"
+    default-floating-size width=700 height=420
 }
 
 theme {

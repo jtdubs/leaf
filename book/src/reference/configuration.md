@@ -23,6 +23,7 @@ general {
     outer-gap 0
     background "#161920"
     default-floating-size width=960 height=640
+    ring-show-on-add #false          // #true to auto-show the Ring when adding a window while hidden
 }
 
 // Borders & interaction-model indicators

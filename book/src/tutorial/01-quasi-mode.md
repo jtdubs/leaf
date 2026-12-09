@@ -28,6 +28,11 @@ Because releasing <kbd>Mod4</kbd> immediately drops back to Passthrough, single-
 | <kbd>f</kbd> | Toggle Monocle (single-window maximized) layout on the workspace |
 | <kbd>F11</kbd> | Force-toggle compositor fullscreen (bare <kbd>F11</kbd> in Passthrough still goes to your app) |
 | <kbd>1</kbd>.. <kbd>9</kbd>, <kbd>0</kbd> | Switch to workspace `1`..`10` |
+| <kbd>-</kbd> | Toggle the global **Ring** overlay (orthogonal to workspaces—covered in [Lesson 9](09-ring.md)) |
+
+<div class="callout callout-note">
+<strong>Two orthogonal systems:</strong> Lessons 1–8 build the <strong>workspace tiling grammar</strong>—trees, receptacles, Visual slices, Marks, and workspaces. Alongside it, <code>leaf</code> provides a separate, workspace-independent <strong>Ring</strong> overlay for floating utility windows (dropdown terminals, notes, calculators) that floats above any workspace—even fullscreen apps. We’ll dive into it in <a href="09-ring.md">Lesson 9: The Ring</a>.
+</div>
 
 ---
 

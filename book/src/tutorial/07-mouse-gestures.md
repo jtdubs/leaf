@@ -41,4 +41,4 @@ gestures {
 }
 ```
 
-Next, let’s wrap up the tutorial with **Workspaces, Monitors & The Ring**.
+Next, let’s explore **Workspaces & Monitors**—how `leaf` decouples workspaces from physical displays.

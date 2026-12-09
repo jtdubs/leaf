@@ -6,7 +6,7 @@ Most tiling window managers force an awkward tradeoff:
 - **Manual binary-tree tilers (`bspwm`)** give you expressive trees and receptacles, but leak binary-tree associativity quirks (splitting twice horizontally creates nested binary splits `[50%, [25%, 25%]]` instead of an even 3-column strip) and rely on sprawling `Mod4+Ctrl+Alt+Shift` chords.
 - **Purely modal tilers** eliminate modifier gymnastics, but add a mode-switch tax to the 90% of actions that should just be a quick chord.
 
-`leaf` is designed to resolve that tradeoff with five core ideas.
+`leaf` is designed to resolve that tradeoff with six core ideas.
 
 ---
 
@@ -40,7 +40,14 @@ Workspaces live in a global pool rather than being pinned to a specific monitor.
 - Summoning a workspace that is currently visible on another monitor cleanly **swaps** the two viewports.
 - Disconnecting a monitor or closing a laptop lid detaches the viewport while keeping every workspace and window intact.
 
-## 5. Pure Core, Tiny CLI, Modern Wayland + XWayland
+## 5. The Global Ring (Orthogonal Utility Overlay)
+
+Not every window belongs in a tiling tree. Alongside workspaces and tiling, `leaf` provides a completely **orthogonal** spatial layer called **the Ring**—a global circular overlay of floating utility windows (dropdown terminal, notes, calculator, music player).
+
+- At most **one** Ring window is visible at a time, centered above tiled, floating, and even fullscreen windows.
+- Switching workspaces leaves the Ring visible and focused, and on multi-monitor setups a single keystroke summons it to whichever monitor you’re looking at.
+
+## 6. Pure Core, Tiny CLI, Modern Wayland + XWayland
 
 - **`leaf-core`** holds the entire tiling, workspace, focus, and window-rule state machine in 100% pure, property-tested Rust—completely decoupled from Wayland and Smithay.
 - **`leafctl`** is a lightweight zero-Smithay CLI for live queries, tree commands, event streaming, layout save/restore, and offline config validation.
