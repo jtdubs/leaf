@@ -1795,6 +1795,7 @@ fn e2e_ipc_action_changed_and_spawn_session_lock_enforcement() {
     .expect("parse config with environment block");
 
     let mut comp = HeadlessCompositor::new(cfg);
+    comp.state_mut().wayland_display = Some("wayland-ipc-spawn-test".to_string());
     comp.start_ipc(socket_path.clone())
         .expect("start IPC server");
     let _mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
@@ -1912,7 +1913,7 @@ fn e2e_ipc_action_changed_and_spawn_session_lock_enforcement() {
     let parts: Vec<&str> = captured.split('|').collect();
     assert_eq!(parts.len(), 4, "unexpected captured output: {captured:?}");
     assert_eq!(parts[0], "from-session-env");
-    assert!(!parts[1].is_empty(), "WAYLAND_DISPLAY must be set");
+    assert_eq!(parts[1], "wayland-ipc-spawn-test");
     assert_eq!(parts[2], socket_path.to_string_lossy());
     assert!(!parts[3].is_empty(), "XDG_ACTIVATION_TOKEN must be set");
 

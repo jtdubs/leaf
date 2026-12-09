@@ -12,7 +12,7 @@ clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
 test:
-    cargo test --workspace
+    env -u WAYLAND_DISPLAY -u DISPLAY -u LEAF_SOCKET -u XDG_ACTIVATION_TOKEN cargo test --workspace
 
 presubmit: fmt-check clippy test
 

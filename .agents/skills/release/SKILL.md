@@ -52,12 +52,14 @@ Analyze all commits since the latest `v*.*.*` tag (or all commits on `main` if n
 
 ### Stage 0 — Pre-Flight & Change Analysis
 
-1. Verify repo cleanliness and check for active worktrees:
+1. Verify repo cleanliness, active worktrees, and remote `main` CI health:
    ```bash
    jj status --no-pager -R <repo-root>
    jj workspace list --no-pager -R <repo-root>
+   gh run list --repo jtdubs/leaf --branch main --workflow ci.yml --limit 1
    ```
    - If other active feature worktrees exist, mention them so the user doesn't accidentally cut a release before an in-flight fix lands.
+   - If the latest `CI` run on `main` is failing, stop and investigate/fix it before preparing a release.
 2. Find the latest release tag and inspect the changelist since that tag:
    ```bash
    git -C <repo-root> describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || true
