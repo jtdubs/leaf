@@ -2039,3 +2039,201 @@ fn floating_committed_size_snaps_border_flush_without_configure_loop() {
     xdg_surface.destroy();
     surface.destroy();
 }
+
+#[test]
+fn e2e_output_device_edid_ipc_and_reload() {
+    use leaf_config::parse_and_validate;
+    use leaf_core::{CoreAction, MonitorTarget};
+    use smithay::output::{PhysicalProperties, Subpixel};
+    use smithay::utils::Transform;
+
+    let socket_path = unique_temp_path("output-device-ipc", "sock");
+    let cfg = parse_and_validate(
+        "test.kdl",
+        r#"
+        output-device "desk-oled" {
+            match make="GSM" model="LG TV SSCR2" serial="0x01010101"
+            scale 1.0
+            vrr "on-demand"
+        }
+        output-port "eDP-1" {
+            scale 1.5
+        }
+        workspace "1" output="eDP-1"
+        workspace "2" output="desk-oled"
+        "#,
+    )
+    .expect("valid config");
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.start_ipc(socket_path.clone())
+        .expect("start IPC server");
+
+    let _edp = comp.add_output("eDP-1", (2256, 1504), 1.5, (0, 0));
+    let _oled = comp.state_mut().add_output(
+        "DP-3".to_string(),
+        (3840, 2160),
+        120_000,
+        1.0,
+        (1504, 0),
+        Transform::Normal,
+        PhysicalProperties {
+            size: (930, 520).into(),
+            subpixel: Subpixel::Unknown,
+            make: "GSM".to_string(),
+            model: "LG TV SSCR2".to_string(),
+            serial_number: "0x01010101".to_string(),
+        },
+    );
+
+    // Query::Monitors surfaces device_name + EDID make/model/serial and honors workspace affinity.
+    let q = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Monitors));
+    let Some(ResponseData::Monitors(monitors)) = q.data else {
+        panic!("expected ResponseData::Monitors");
+    };
+    assert_eq!(monitors.len(), 2);
+    let oled_snap = monitors
+        .iter()
+        .find(|m| m.output_name == "DP-3")
+        .expect("DP-3 snapshot");
+    assert_eq!(oled_snap.device_name.as_deref(), Some("desk-oled"));
+    assert_eq!(oled_snap.make.as_deref(), Some("GSM"));
+    assert_eq!(oled_snap.model.as_deref(), Some("LG TV SSCR2"));
+    assert_eq!(oled_snap.serial.as_deref(), Some("0x01010101"));
+    assert_eq!(oled_snap.active_workspace_name, "2");
+
+    // FocusMonitor and OutputMirror resolve by device name.
+    let focus_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::Core(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("desk-oled".to_string()),
+        })),
+    );
+    assert!(focus_resp.is_ok());
+    assert_eq!(comp.state().core.focused_monitor, Some(oled_snap.id));
+
+    let mirror_resp = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "HDMI-A-1".to_string(),
+            source: Some("desk-oled".to_string()),
+        }),
+    );
+    assert!(mirror_resp.is_ok());
+    let q_mirrored = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Monitors));
+    let Some(ResponseData::Monitors(monitors_mirrored)) = q_mirrored.data else {
+        panic!("expected ResponseData::Monitors");
+    };
+    let oled_mirrored = monitors_mirrored
+        .iter()
+        .find(|m| m.output_name == "DP-3")
+        .expect("DP-3 snapshot");
+    assert_eq!(oled_mirrored.mirrors, vec!["HDMI-A-1".to_string()]);
+
+    // Live config reload updates Monitor.device_name on connected outputs.
+    let reloaded = parse_and_validate(
+        "reloaded.kdl",
+        r#"
+        output-device "living-room-tv" {
+            match make="GSM" model="LG TV SSCR2"
+            scale 1.0
+        }
+        "#,
+    )
+    .expect("valid reloaded config");
+    leaf::config_reload::apply_config(comp.state_mut(), reloaded).expect("reload should succeed");
+    let q_reloaded = ipc_request(&mut comp, &socket_path, &Request::Query(Query::Monitors));
+    let Some(ResponseData::Monitors(monitors_reloaded)) = q_reloaded.data else {
+        panic!("expected ResponseData::Monitors");
+    };
+    let tv_snap = monitors_reloaded
+        .iter()
+        .find(|m| m.output_name == "DP-3")
+        .expect("DP-3 snapshot after reload");
+    assert_eq!(tv_snap.device_name.as_deref(), Some("living-room-tv"));
+
+    // Regression: device-name override followed by connector-name override (and wlr clear)
+    // must never leave a stale device-name alias shadowing the connector override.
+    // 1. Seed a disconnected device-name override, then override by connector name.
+    comp.state_mut()
+        .output_enabled_overrides
+        .insert("living-room-tv".to_string(), false);
+    let enable_by_port = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputEnable {
+            name: "DP-3".to_string(),
+        }),
+    );
+    assert!(enable_by_port.is_ok());
+    assert!(
+        !comp
+            .state()
+            .output_enabled_overrides
+            .contains_key("living-room-tv"),
+        "connector enable must clear stale device-name alias"
+    );
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("DP-3"),
+        Some(&true)
+    );
+
+    // 2. Disable by device name -> resolves to connector key, and wlr clear removes it cleanly.
+    let disable_by_dev = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputDisable {
+            name: "living-room-tv".to_string(),
+        }),
+    );
+    assert!(disable_by_dev.is_ok());
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("DP-3"),
+        Some(&false)
+    );
+    assert!(
+        !comp
+            .state()
+            .output_enabled_overrides
+            .contains_key("living-room-tv")
+    );
+    // Also verify clear_output_enabled_override clears both connector and any offline device alias.
+    comp.state_mut()
+        .output_enabled_overrides
+        .insert("living-room-tv".to_string(), false);
+    comp.state_mut().clear_output_enabled_override("DP-3");
+    assert!(!comp.state().output_enabled_overrides.contains_key("DP-3"));
+    assert!(
+        !comp
+            .state()
+            .output_enabled_overrides
+            .contains_key("living-room-tv")
+    );
+
+    // 3. Disconnected mirror override under device name is cleared when disabling mirror by port.
+    comp.state_mut()
+        .output_mirror_overrides
+        .insert("living-room-tv".to_string(), Some("eDP-1".to_string()));
+    let mirror_off_by_port = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputMirror {
+            output: "DP-3".to_string(),
+            source: None,
+        }),
+    );
+    assert!(mirror_off_by_port.is_ok());
+    assert!(
+        !comp
+            .state()
+            .output_mirror_overrides
+            .contains_key("living-room-tv"),
+        "connector mirror-off must clear stale device-name alias"
+    );
+    assert_eq!(
+        comp.state().output_mirror_overrides.get("DP-3"),
+        Some(&None)
+    );
+}

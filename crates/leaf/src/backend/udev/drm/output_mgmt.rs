@@ -58,6 +58,11 @@ impl DrmManager {
                     } else {
                         let effective_vrr = output_config::resolve_output_vrr(
                             name,
+                            output_config::non_empty_metadata(&conn.physical_properties.make),
+                            output_config::non_empty_metadata(&conn.physical_properties.model),
+                            output_config::non_empty_metadata(
+                                &conn.physical_properties.serial_number,
+                            ),
                             &state.config.outputs,
                             &state.wlr_output_overrides,
                         );
@@ -182,7 +187,7 @@ impl DrmManager {
                 Some(false) => Some(VrrMode::Off),
                 None => prev_wlr_overrides.get(&head.name).and_then(|o| o.vrr),
             };
-            state.output_enabled_overrides.remove(&head.name);
+            state.clear_output_enabled_override(&head.name);
             state.wlr_output_overrides.insert(
                 head.name.clone(),
                 RuntimeOutputOverride {

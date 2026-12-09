@@ -2736,6 +2736,7 @@ fn activating_focused_urgent_ring_window_clears_urgency() {
         .unwrap();
     state.apply_event(CoreEvent::MonitorAdded {
         output_name: "DP-1".into(),
+        device_name: None,
         geometry: Rect::new(0, 0, 1920, 1080),
         workarea: Rect::new(0, 0, 1920, 1080),
     });
@@ -3532,5 +3533,93 @@ fn hud_pin_from_ring_preserves_inactive_ring_focus_and_restores_workspace_on_hid
             ..
         } if *id == ws_win
     )));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn monitor_device_name_precedence_and_hotplug_restore() {
+    let mut state = State::new(CoreConfig::default());
+    state.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+        name: "1".into(),
+        preferred_output: Some("HDMI-A-1".into()),
+    });
+    state.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+        name: "2".into(),
+        preferred_output: Some("desk-oled".into()),
+    });
+    state.apply_event(CoreEvent::WorkspacePreferredOutputUpdated {
+        name: "3".into(),
+        preferred_output: Some("eDP-1".into()),
+    });
+
+    // Connecting HDMI-A-1 with device_name "desk-oled" prefers workspace "2" (device name)
+    // over workspace "1" (connector name).
+    let (m_oled, _) = state.on_monitor_added_with_device(
+        "HDMI-A-1".into(),
+        Some("desk-oled".into()),
+        Rect::new(0, 0, 3840, 2160),
+        Rect::new(0, 0, 3840, 2160),
+    );
+    assert_eq!(
+        state.workspaces[state.monitors[m_oled].active_workspace].name,
+        "2"
+    );
+
+    let (m_edp, _) = state.on_monitor_added_with_device(
+        "eDP-1".into(),
+        None,
+        Rect::new(3840, 0, 1504, 1003),
+        Rect::new(3840, 0, 1504, 1003),
+    );
+    assert_eq!(
+        state.workspaces[state.monitors[m_edp].active_workspace].name,
+        "3"
+    );
+
+    // FocusMonitor and MoveWorkspaceToOutput resolve by device name and connector name.
+    assert_eq!(state.monitor_by_name("desk-oled"), Some(m_oled));
+    assert_eq!(state.monitor_by_name("HDMI-A-1"), Some(m_oled));
+    assert_eq!(state.monitor_by_name("eDP-1"), Some(m_edp));
+
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("eDP-1".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m_edp));
+
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("desk-oled".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m_oled));
+
+    // Switch desk-oled to workspace "4", unplug from HDMI-A-1, and replug on DP-3:
+    // last_workspace_by_output restores workspace "4" via device_name across ports.
+    state
+        .apply(CoreAction::FocusWorkspace { name: "4".into() })
+        .unwrap();
+    assert_eq!(
+        state.workspaces[state.monitors[m_oled].active_workspace].name,
+        "4"
+    );
+    state.apply_event(CoreEvent::MonitorRemoved { monitor_id: m_oled });
+
+    let (m_oled_replugged, _) = state.on_monitor_added_with_device(
+        "DP-3".into(),
+        Some("desk-oled".into()),
+        Rect::new(0, 0, 3840, 2160),
+        Rect::new(0, 0, 3840, 2160),
+    );
+    assert_eq!(
+        state.workspaces[state.monitors[m_oled_replugged].active_workspace].name,
+        "4"
+    );
+
+    // If a device name matches one monitor and a connector name matches another, device name wins.
+    state.set_monitor_device_name(m_edp, Some("DP-3".into()));
+    assert_eq!(state.monitor_by_name("DP-3"), Some(m_edp));
+
     state.check_invariants().unwrap();
 }

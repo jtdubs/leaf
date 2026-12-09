@@ -702,6 +702,14 @@ impl DrmManager {
                 connector_owner.insert(name.clone(), node);
                 discovered.push(DiscoveredOutput {
                     name: name.clone(),
+                    make: output_config::non_empty_metadata(&conn.physical_properties.make)
+                        .map(str::to_string),
+                    model: output_config::non_empty_metadata(&conn.physical_properties.model)
+                        .map(str::to_string),
+                    serial: output_config::non_empty_metadata(
+                        &conn.physical_properties.serial_number,
+                    )
+                    .map(str::to_string),
                     modes: conn.modes.iter().map(|(cm, _)| *cm).collect(),
                 });
             }
@@ -798,13 +806,26 @@ impl DrmManager {
         // active surfaces (VRR-only or tearing-only config reloads produce no `OutputChange`).
         for (&node, gpu) in &mut self.devices {
             for (&crtc, surface) in &mut gpu.surfaces {
-                let output_cfg = state
-                    .config
-                    .outputs
-                    .iter()
-                    .find(|o| o.name == surface.connector_name);
+                let props = gpu
+                    .scanned_connectors
+                    .get(&surface.connector_name)
+                    .map(|c| &c.physical_properties);
+                let make = props.and_then(|p| output_config::non_empty_metadata(&p.make));
+                let model = props.and_then(|p| output_config::non_empty_metadata(&p.model));
+                let serial =
+                    props.and_then(|p| output_config::non_empty_metadata(&p.serial_number));
+                let output_cfg = leaf_config::resolve_output_config(
+                    &state.config.outputs,
+                    &surface.connector_name,
+                    make,
+                    model,
+                    serial,
+                );
                 let new_vrr = output_config::resolve_output_vrr(
                     &surface.connector_name,
+                    make,
+                    model,
+                    serial,
                     &state.config.outputs,
                     &state.wlr_output_overrides,
                 );
@@ -1103,7 +1124,7 @@ impl DrmManager {
                 resolved.scale,
                 resolved.position,
                 resolved.transform,
-                conn.physical_properties,
+                conn.physical_properties.clone(),
             );
             let output = state
                 .outputs
@@ -1199,13 +1220,21 @@ impl DrmManager {
         }
 
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
-        let output_cfg = state
-            .config
-            .outputs
-            .iter()
-            .find(|o| o.name == resolved.name);
+        let make = output_config::non_empty_metadata(&conn.physical_properties.make);
+        let model = output_config::non_empty_metadata(&conn.physical_properties.model);
+        let serial = output_config::non_empty_metadata(&conn.physical_properties.serial_number);
+        let output_cfg = leaf_config::resolve_output_config(
+            &state.config.outputs,
+            &resolved.name,
+            make,
+            model,
+            serial,
+        );
         let vrr_mode = output_config::resolve_output_vrr(
             &resolved.name,
+            make,
+            model,
+            serial,
             &state.config.outputs,
             &state.wlr_output_overrides,
         );

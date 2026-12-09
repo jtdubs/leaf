@@ -137,14 +137,16 @@ gestures {
     swipe fingers=3 direction="right" { workspace-prev }
 }
 
-// Output layouts
-output "eDP-1" {
+// Output layouts (`output-device` matches by EDID and takes precedence over `output-port`;
+// run `leafctl query monitors` to inspect connector names and EDID `make`/`model`/`serial`)
+output-port "eDP-1" {
     mode "2256x1504@59.999"
     position x=1920 y=0
     scale 1.5
 }
 
-output "DP-1" {
+output-device "desk-4k" {
+    match make="DEL" model="DELL U2723QE" serial="CN0ABC12345"
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
@@ -153,9 +155,9 @@ output "DP-1" {
     allow-overlay-scanout #false // Opt-in DRM overlay plane scanout (LEAF_NO_OVERLAY_SCANOUT=1 disables globally; LEAF_NO_HW_CURSOR=1 forces software cursor)
 }
 
-output "HDMI-A-1" {
+output-port "HDMI-A-1" {
     mode "1920x1080@60"
-    mirror "eDP-1"  // Mirror/clone eDP-1 (letterboxed/pillarboxed; falls back if eDP-1 disconnects)
+    mirror "eDP-1"  // Mirror/clone eDP-1 (or an `output-device` friendly name; falls back if source disconnects)
 }
 
 // Integrated XWayland (`enabled #false` skips launching Xwayland for pure-Wayland sessions;
@@ -165,8 +167,8 @@ xwayland {
     scale "auto"
 }
 
-// Workspace monitor affinity (optional hints, not hard ownership)
-workspace "1" output="DP-1"
+// Workspace monitor affinity (optional hints; matches `output-device` names first, then connector names)
+workspace "1" output="desk-4k"
 workspace "2" output="eDP-1"
 
 // Startup commands (run once at startup, never on reload)

@@ -34,7 +34,7 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
   - **Pass Criteria**: Smooth 120 Hz cadence with no dropped-frame stutters; continuous pointer motion does not starve client frame callbacks.
 - **`DRM-03` — VRR / Adaptive Sync (`48–255 Hz` on `HDMI-A-1`)**
   - **Steps**:
-    1. Configure `output "HDMI-A-1" { vrr "on" }` → `leafctl reload`. Check monitor OSD refresh-rate counter while idle vs running `mpv` / `vkcube`.
+    1. Configure `output-port "HDMI-A-1" { vrr "on" }` → `leafctl reload`. Check monitor OSD refresh-rate counter while idle vs running `mpv` / `vkcube`.
     2. Switch to `vrr "on-demand"` → `leafctl reload`. Verify VRR stays off on desktop/terminals and engages when fullscreening a video/game client (`mpv --fs`, `vkcube` fullscreen, or a client setting `wp_content_type_manager_v1`).
     3. Toggle `adaptive_sync` via `wlr-randr --output HDMI-A-1 --adaptive-sync enabled|disabled`.
   - **Pass Criteria**: Monitor VRR engages and disengages cleanly without blanking lockups or flicker; `leaf.log` reports no DRM atomic commit failures.
@@ -42,14 +42,14 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
   - **Steps**: Move the Logitech G502 X rapidly across `HDMI-A-1` over idle and busy windows; trigger cursor shape changes (text I-beam, resize arrows, pointer hand, custom app cursor in `firefox`).
   - **Pass Criteria**: Low-latency, tear-free cursor movement on the hardware cursor plane; no clipping, trails, or invisible cursor under fractional scaling or output transforms.
 - **`DRM-05` — Opt-In Hardware Overlay Plane Scanout**
-  - **Steps**: Enable `output "HDMI-A-1" { allow-overlay-scanout #true }` → `leafctl reload`. Play hardware-decoded video in both **windowed** and **fullscreen** `mpv` / `firefox`. Repeatedly trigger and dismiss an overlay (`fuzzel` or `mako` notification) over the video. Optionally verify `LEAF_NO_OVERLAY_SCANOUT=1` kill-switch behavior on restart.
+  - **Steps**: Enable `output-port "HDMI-A-1" { allow-overlay-scanout #true }` → `leafctl reload`. Play hardware-decoded video in both **windowed** and **fullscreen** `mpv` / `firefox`. Repeatedly trigger and dismiss an overlay (`fuzzel` or `mako` notification) over the video. Optionally verify `LEAF_NO_OVERLAY_SCANOUT=1` kill-switch behavior on restart.
   - **Pass Criteria**: Windowed and fullscreen video play cleanly with no color corruption, black frames, or stutter; overlays trigger smooth fallback to GL composition without flicker; `$XDG_RUNTIME_DIR/leaf.log` shows no spurious overlay-scanout disable latch caused by primary-plane fallback.
 - **`DRM-06` — Tearing Control Safe Fallback (`wp_tearing_control_manager_v1`)**
-  - **Steps**: Set `output "HDMI-A-1" { allow-tearing #true }` → `leafctl reload`. Launch a fullscreen Vulkan/GL client requesting async presentation (`vkcube` or a game).
+  - **Steps**: Set `output-port "HDMI-A-1" { allow-tearing #true }` → `leafctl reload`. Launch a fullscreen Vulkan/GL client requesting async presentation (`vkcube` or a game).
   - **Pass Criteria**: Protocol negotiates without client crash; compositor safely falls back to VSync/VRR (pending upstream Smithay `PAGE_FLIP_ASYNC` support), with no DRM commit errors in `leaf.log`.
 - **`DRM-07` — Fractional Scaling, Modes & Transforms (`HDMI-A-1`)**
   - **Steps**:
-    1. Test `output "HDMI-A-1" { scale 1.25 }` and `scale 1.5` via `config.kdl` + `leafctl reload` (and via `wlr-randr`). Tile 4 terminals side-by-side and inspect borders/edges.
+    1. Test `output-port "HDMI-A-1" { scale 1.25 }` and `scale 1.5` via `config.kdl` + `leafctl reload` (and via `wlr-randr`). Tile 4 terminals side-by-side and inspect borders/edges.
     2. Test `mode "1920x1080@60"` and restore `mode "2560x1080@120"`.
     3. Test `transform "90"` / `"180"` and restore `"normal"`.
   - **Pass Criteria**: Zero 1px gaps/seams between adjacent tiled windows at `1.25`/`1.5`; uniform integer-snapped border widths; pointer coordinates align accurately under rotation; `waybar` workarea recalculates cleanly.

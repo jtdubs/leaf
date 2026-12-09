@@ -150,10 +150,7 @@ impl State {
         }
         let win = self.windows.get(wid)?;
         if let Some(ref output_name) = win.hud_output
-            && let Some(mid) = self
-                .monitors
-                .iter()
-                .find_map(|(mid, m)| (m.output_name == *output_name).then_some(mid))
+            && let Some(mid) = self.monitor_by_name(output_name)
         {
             return Some(mid);
         }
@@ -303,12 +300,24 @@ impl State {
         geometry: Rect,
         workarea: Rect,
     ) -> (MonitorId, Vec<Effect>) {
+        self.on_monitor_added_with_device(output_name, None, geometry, workarea)
+    }
+
+    /// Connect a monitor with an optional matched `output-device` friendly name and return both
+    /// its newly assigned [`MonitorId`] and emitted effects.
+    pub fn on_monitor_added_with_device(
+        &mut self,
+        output_name: String,
+        device_name: Option<String>,
+        geometry: Rect,
+        workarea: Rect,
+    ) -> (MonitorId, Vec<Effect>) {
         let prev_hud_monitors: Vec<(WindowId, Option<MonitorId>)> = self
             .hud
             .iter()
             .map(|&wid| (wid, self.effective_hud_monitor(wid)))
             .collect();
-        let mid = self.add_monitor(output_name, geometry, workarea);
+        let mid = self.add_monitor(output_name, device_name, geometry, workarea);
         let ws_id = self.monitors[mid].active_workspace;
         let mut effects = Vec::new();
         let mut hud_focus_cleared = false;
@@ -573,10 +582,12 @@ impl State {
         match event {
             CoreEvent::MonitorAdded {
                 output_name,
+                device_name,
                 geometry,
                 workarea,
             } => {
-                let (_, eff) = self.on_monitor_added(output_name, geometry, workarea);
+                let (_, eff) =
+                    self.on_monitor_added_with_device(output_name, device_name, geometry, workarea);
                 return eff;
             }
             CoreEvent::MonitorRemoved { monitor_id } => {

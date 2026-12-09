@@ -31,10 +31,21 @@ impl ConnectorMode {
     }
 }
 
-/// A physically connected output and its advertised hardware modes.
+/// Normalize a Smithay `PhysicalProperties` metadata field (`make`, `model`, `serial_number`),
+/// filtering out empty strings and the `"Unknown"` placeholder.
+#[must_use]
+pub fn non_empty_metadata(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed != "Unknown").then_some(trimmed)
+}
+
+/// A physically connected output and its advertised hardware modes + optional EDID metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredOutput {
     pub name: String,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
     pub modes: Vec<ConnectorMode>,
 }
 
@@ -42,6 +53,8 @@ pub struct DiscoveredOutput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedOutput {
     pub name: String,
+    /// Matched `output-device` friendly name (e.g. `"desk-oled"`), if configured.
+    pub device_name: Option<String>,
     pub enabled: bool,
     pub mode: ConnectorMode,
     pub scale: f64,
@@ -51,7 +64,7 @@ pub struct ResolvedOutput {
     /// When `Some(source_name)`, this output mirrors/clones `source_name` instead of creating
     /// an independent `leaf-core` `Monitor` / viewport or consuming logical layout space.
     pub mirror_of: Option<String>,
-    /// Opt-in hardware overlay plane scanout flag resolved from `output { allow-overlay-scanout }`.
+    /// Opt-in hardware overlay plane scanout flag resolved from `allow-overlay-scanout`.
     pub allow_overlay_scanout: bool,
 }
 
@@ -67,8 +80,8 @@ pub struct ActiveOutputSnapshot {
 }
 
 /// Runtime output override applied dynamically via `zwlr_output_manager_v1` (e.g. `kanshi` /
-/// `wdisplays`), taking precedence over static `config.kdl` `output` blocks without fighting
-/// live config reloads or hotplug.
+/// `wdisplays`), taking precedence over static `config.kdl` `output-port` / `output-device`
+/// blocks without fighting live config reloads or hotplug.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeOutputOverride {
     pub enabled: bool,
@@ -80,11 +93,14 @@ pub struct RuntimeOutputOverride {
     pub vrr: Option<VrrMode>,
 }
 
-/// Resolve the effective [`VrrMode`] for `name` with precedence:
-/// `wlr_overrides.vrr` > `config.kdl` `output.vrr` > [`VrrMode::Off`].
+/// Resolve the effective [`VrrMode`] for a discovered output with precedence:
+/// `wlr_overrides.vrr` > matched `output-device` / `output-port` `vrr` > [`VrrMode::Off`].
 #[must_use]
 pub fn resolve_output_vrr(
     name: &str,
+    make: Option<&str>,
+    model: Option<&str>,
+    serial: Option<&str>,
     config_outputs: &[OutputConfig],
     wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
 ) -> VrrMode {
@@ -92,9 +108,7 @@ pub fn resolve_output_vrr(
         .get(name)
         .and_then(|o| o.vrr)
         .or_else(|| {
-            config_outputs
-                .iter()
-                .find(|o| o.name == name)
+            leaf_config::resolve_output_config(config_outputs, name, make, model, serial)
                 .map(|o| o.vrr)
         })
         .unwrap_or(VrrMode::Off)
@@ -224,13 +238,9 @@ pub fn reconcile_outputs(
     wlr_overrides: &HashMap<String, RuntimeOutputOverride>,
     mirror_overrides: &HashMap<String, Option<String>>,
 ) -> Vec<ResolvedOutput> {
-    let config_by_name: HashMap<&str, &OutputConfig> = config_outputs
-        .iter()
-        .map(|cfg| (cfg.name.as_str(), cfg))
-        .collect();
-
     struct PendingResolved {
         name: String,
+        device_name: Option<String>,
         enabled: bool,
         mode: ConnectorMode,
         scale: f64,
@@ -245,7 +255,14 @@ pub fn reconcile_outputs(
     let mut pending = Vec::with_capacity(discovered.len());
 
     for output in discovered {
-        let cfg = config_by_name.get(output.name.as_str()).copied();
+        let cfg = leaf_config::resolve_output_config(
+            config_outputs,
+            &output.name,
+            output.make.as_deref(),
+            output.model.as_deref(),
+            output.serial.as_deref(),
+        );
+        let device_name = cfg.and_then(|c| c.device_name().map(str::to_string));
         let wlr = wlr_overrides.get(&output.name);
 
         let override_mode = wlr.and_then(|o| o.mode).and_then(|target| {
@@ -272,8 +289,10 @@ pub fn reconcile_outputs(
             continue;
         };
 
-        let enabled = enabled_overrides
-            .get(&output.name)
+        let enabled = device_name
+            .as_deref()
+            .and_then(|dev| enabled_overrides.get(dev))
+            .or_else(|| enabled_overrides.get(&output.name))
             .copied()
             .or_else(|| wlr.map(|o| o.enabled))
             .unwrap_or_else(|| cfg.is_none_or(|c| c.enabled));
@@ -290,7 +309,11 @@ pub fn reconcile_outputs(
         let explicit_position = wlr
             .and_then(|o| o.position)
             .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)));
-        let raw_mirror = match mirror_overrides.get(&output.name) {
+        let raw_mirror = match device_name
+            .as_deref()
+            .and_then(|dev| mirror_overrides.get(dev))
+            .or_else(|| mirror_overrides.get(&output.name))
+        {
             Some(overridden) => overridden.clone(),
             None => cfg.and_then(|c| c.mirror.clone()),
         };
@@ -298,6 +321,7 @@ pub fn reconcile_outputs(
 
         pending.push(PendingResolved {
             name: output.name.clone(),
+            device_name,
             enabled,
             mode,
             scale,
@@ -310,18 +334,35 @@ pub fn reconcile_outputs(
         });
     }
 
+    // Map device names (higher precedence) and connector names to connector names so mirror
+    // references work with either `output-device` friendly names or connector names.
+    let mut device_to_connector: HashMap<String, String> = HashMap::new();
+    let mut enabled_names: HashSet<String> = HashSet::new();
+    for p in &pending {
+        if p.enabled {
+            enabled_names.insert(p.name.clone());
+            if let Some(ref dev) = p.device_name {
+                device_to_connector
+                    .entry(dev.clone())
+                    .or_insert_with(|| p.name.clone());
+            }
+        }
+    }
+
     // Resolve valid mirrors: reject self-mirror, cycles, chains, and disconnected/disabled sources.
-    let enabled_names: HashSet<String> = pending
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.name.clone())
-        .collect();
     let raw_mirror_targets: HashMap<String, String> = pending
         .iter()
         .filter(|p| p.enabled)
         .filter_map(|p| {
-            let src = p.raw_mirror.as_deref()?.trim();
-            (!src.is_empty()).then(|| (p.name.clone(), src.to_string()))
+            let raw_src = p.raw_mirror.as_deref()?.trim();
+            if raw_src.is_empty() {
+                return None;
+            }
+            let resolved_src = device_to_connector
+                .get(raw_src)
+                .cloned()
+                .unwrap_or_else(|| raw_src.to_string());
+            Some((p.name.clone(), resolved_src))
         })
         .collect();
 
@@ -369,6 +410,7 @@ pub fn reconcile_outputs(
 
         resolved.push(ResolvedOutput {
             name: item.name,
+            device_name: item.device_name,
             enabled: item.enabled,
             mode: item.mode,
             scale: item.scale,
@@ -562,26 +604,35 @@ mod tests {
         let discovered = vec![
             DiscoveredOutput {
                 name: "DP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
             },
             DiscoveredOutput {
                 name: "eDP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
             },
             DiscoveredOutput {
                 name: "DP-2".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
             },
         ];
 
-        let mut dp1 = OutputConfig::new("DP-1".into());
+        let mut dp1 = OutputConfig::new_port("DP-1".into());
         dp1.scale = Some(2.0);
         dp1.position = Some(Point::new(0, 0));
 
-        let mut edp1 = OutputConfig::new("eDP-1".into());
+        let mut edp1 = OutputConfig::new_port("eDP-1".into());
         edp1.scale = Some(1.5);
 
-        let mut dp2 = OutputConfig::new("DP-2".into());
+        let mut dp2 = OutputConfig::new_port("DP-2".into());
         dp2.scale = Some(2.0);
         dp2.transform = OutputTransform::Rot90; // 2160x3840 @ 2.0 -> 1080x1920
 
@@ -612,19 +663,25 @@ mod tests {
         let discovered = vec![
             DiscoveredOutput {
                 name: "eDP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
             },
             DiscoveredOutput {
                 name: "DP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
             },
         ];
 
-        let mut edp1 = OutputConfig::new("eDP-1".into());
+        let mut edp1 = OutputConfig::new_port("eDP-1".into());
         edp1.enabled = true;
         edp1.scale = Some(1.5);
 
-        let mut dp1 = OutputConfig::new("DP-1".into());
+        let mut dp1 = OutputConfig::new_port("DP-1".into());
         dp1.enabled = false;
         dp1.scale = Some(2.0);
 
@@ -651,6 +708,9 @@ mod tests {
         let discovered = vec![
             DiscoveredOutput {
                 name: "DP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![
                     mode(3840, 2160, 60_000, true),
                     mode(2560, 1440, 144_000, false),
@@ -658,16 +718,19 @@ mod tests {
             },
             DiscoveredOutput {
                 name: "eDP-1".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
             },
         ];
 
-        let mut dp1_cfg = OutputConfig::new("DP-1".into());
+        let mut dp1_cfg = OutputConfig::new_port("DP-1".into());
         dp1_cfg.scale = Some(2.0);
         dp1_cfg.position = Some(Point::new(0, 0));
         dp1_cfg.vrr = VrrMode::OnDemand;
 
-        let mut edp1_cfg = OutputConfig::new("eDP-1".into());
+        let mut edp1_cfg = OutputConfig::new_port("eDP-1".into());
         edp1_cfg.scale = Some(1.5);
         edp1_cfg.vrr = VrrMode::OnDemand;
 
@@ -709,23 +772,32 @@ mod tests {
         assert!((resolved[0].scale - 1.25).abs() < 1e-6);
         assert_eq!(resolved[0].transform, Transform::_90);
         assert_eq!(resolved[0].position, (100, 200));
-        assert_eq!(resolve_output_vrr("DP-1", &configs, &wlr), VrrMode::On);
+        assert_eq!(
+            resolve_output_vrr("DP-1", None, None, None, &configs, &wlr),
+            VrrMode::On
+        );
 
         // eDP-1 has vrr: None in wlr override -> preserves config.kdl's VrrMode::OnDemand
         assert!(resolved[1].enabled);
         assert!((resolved[1].scale - 1.5).abs() < 1e-6);
         assert_eq!(
-            resolve_output_vrr("eDP-1", &configs, &wlr),
+            resolve_output_vrr("eDP-1", None, None, None, &configs, &wlr),
             VrrMode::OnDemand
         );
         // Unconfigured output defaults to VrrMode::Off
-        assert_eq!(resolve_output_vrr("HDMI-A-1", &configs, &wlr), VrrMode::Off);
+        assert_eq!(
+            resolve_output_vrr("HDMI-A-1", None, None, None, &configs, &wlr),
+            VrrMode::Off
+        );
     }
 
     #[test]
     fn diff_outputs_reverts_removed_output_block_to_preferred_defaults() {
         let discovered = vec![DiscoveredOutput {
             name: "DP-1".into(),
+            make: None,
+            model: None,
+            serial: None,
             modes: vec![
                 mode(3840, 2160, 60_000, true),
                 mode(2560, 1440, 144_000, false),
@@ -796,7 +868,7 @@ mod tests {
         );
 
         // Toggling `allow-overlay-scanout` alone emits OutputChange::Update.
-        let mut overlay_cfg = OutputConfig::new("DP-1".into());
+        let mut overlay_cfg = OutputConfig::new_port("DP-1".into());
         overlay_cfg.allow_overlay_scanout = Some(true);
         let overlay_changes = diff_outputs(
             &discovered,
@@ -851,20 +923,29 @@ mod tests {
     fn mirror_reconciliation_excludes_layout_space_and_handles_disconnect_reconnect() {
         let edp1_disc = DiscoveredOutput {
             name: "eDP-1".into(),
+            make: None,
+            model: None,
+            serial: None,
             modes: vec![mode(2256, 1504, 60_000, true)],
         };
         let hdmi_disc = DiscoveredOutput {
             name: "HDMI-A-1".into(),
+            make: None,
+            model: None,
+            serial: None,
             modes: vec![mode(1920, 1080, 60_000, true)],
         };
         let dp2_disc = DiscoveredOutput {
             name: "DP-2".into(),
+            make: None,
+            model: None,
+            serial: None,
             modes: vec![mode(1920, 1080, 60_000, true)],
         };
 
-        let mut edp1_cfg = OutputConfig::new("eDP-1".into());
+        let mut edp1_cfg = OutputConfig::new_port("eDP-1".into());
         edp1_cfg.scale = Some(1.5);
-        let mut hdmi_cfg = OutputConfig::new("HDMI-A-1".into());
+        let mut hdmi_cfg = OutputConfig::new_port("HDMI-A-1".into());
         hdmi_cfg.mirror = Some("eDP-1".into());
 
         // 1. All three connected: HDMI-A-1 mirrors eDP-1 and consumes NO layout space;
@@ -966,20 +1047,29 @@ mod tests {
         let discovered = vec![
             DiscoveredOutput {
                 name: "A".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
             },
             DiscoveredOutput {
                 name: "B".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
             },
             DiscoveredOutput {
                 name: "C".into(),
+                make: None,
+                model: None,
+                serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
             },
         ];
 
         // Self-mirror A -> A falls back to independent.
-        let mut a_self = OutputConfig::new("A".into());
+        let mut a_self = OutputConfig::new_port("A".into());
         a_self.mirror = Some("A".into());
         let resolved_self = reconcile_outputs(
             &discovered[..1],
@@ -991,9 +1081,9 @@ mod tests {
         assert_eq!(resolved_self[0].mirror_of, None);
 
         // Cycle A -> B -> A falls back to independent for both.
-        let mut a_cyc = OutputConfig::new("A".into());
+        let mut a_cyc = OutputConfig::new_port("A".into());
         a_cyc.mirror = Some("B".into());
-        let mut b_cyc = OutputConfig::new("B".into());
+        let mut b_cyc = OutputConfig::new_port("B".into());
         b_cyc.mirror = Some("A".into());
         let resolved_cycle = reconcile_outputs(
             &discovered[..2],
@@ -1006,9 +1096,9 @@ mod tests {
         assert_eq!(resolved_cycle[1].mirror_of, None);
 
         // Chain A -> B -> C: B mirrors C cleanly, while A -> B is rejected as a chain.
-        let mut a_chain = OutputConfig::new("A".into());
+        let mut a_chain = OutputConfig::new_port("A".into());
         a_chain.mirror = Some("B".into());
-        let mut b_chain = OutputConfig::new("B".into());
+        let mut b_chain = OutputConfig::new_port("B".into());
         b_chain.mirror = Some("C".into());
         let resolved_chain = reconcile_outputs(
             &discovered,
@@ -1032,5 +1122,89 @@ mod tests {
             &mirror_overrides,
         );
         assert_eq!(resolved_override[0].mirror_of, None);
+    }
+
+    #[test]
+    fn output_device_matching_overrides_and_mirror_resolution() {
+        use leaf_config::OutputDeviceMatch;
+
+        let discovered = vec![
+            DiscoveredOutput {
+                name: "DP-3".into(),
+                make: Some("GSM".into()),
+                model: Some("LG TV SSCR2".into()),
+                serial: Some("0x01010101".into()),
+                modes: vec![mode(3840, 2160, 120_000, true)],
+            },
+            DiscoveredOutput {
+                name: "eDP-1".into(),
+                make: Some("BOE".into()),
+                model: Some("0x095F".into()),
+                serial: None,
+                modes: vec![mode(2256, 1504, 60_000, true)],
+            },
+        ];
+
+        let mut port_fallback = OutputConfig::new_port("DP-3".into());
+        port_fallback.scale = Some(2.0);
+        port_fallback.vrr = VrrMode::Off;
+
+        let mut oled_device = OutputConfig::new_device(
+            "desk-oled".into(),
+            OutputDeviceMatch {
+                make: Some("GSM".into()),
+                model: Some("LG TV SSCR2".into()),
+                serial: None,
+                port: None,
+            },
+        );
+        oled_device.scale = Some(1.0);
+        oled_device.vrr = VrrMode::OnDemand;
+
+        let mut edp_port = OutputConfig::new_port("eDP-1".into());
+        edp_port.scale = Some(1.5);
+        edp_port.mirror = Some("desk-oled".into());
+
+        let configs = vec![port_fallback, oled_device, edp_port];
+
+        // 1. output-device beats output-port, and `mirror "desk-oled"` resolves to DP-3.
+        let resolved = reconcile_outputs(
+            &discovered,
+            &configs,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved[0].name, "DP-3");
+        assert_eq!(resolved[0].device_name.as_deref(), Some("desk-oled"));
+        assert_eq!(resolved[0].scale, 1.0);
+        assert_eq!(resolved[1].name, "eDP-1");
+        assert_eq!(resolved[1].mirror_of.as_deref(), Some("DP-3"));
+
+        // 2. VRR resolves via output-device EDID match.
+        assert_eq!(
+            resolve_output_vrr(
+                "DP-3",
+                Some("GSM"),
+                Some("LG TV SSCR2"),
+                Some("0x01010101"),
+                &configs,
+                &HashMap::new(),
+            ),
+            VrrMode::OnDemand
+        );
+
+        // 3. `enabled_overrides` by device name disables DP-3 and drops eDP-1's mirror fallback.
+        let mut enabled_overrides = HashMap::new();
+        enabled_overrides.insert("desk-oled".to_string(), false);
+        let resolved_disabled = reconcile_outputs(
+            &discovered,
+            &configs,
+            &enabled_overrides,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(!resolved_disabled[0].enabled);
+        assert_eq!(resolved_disabled[1].mirror_of, None);
     }
 }

@@ -44,22 +44,23 @@ input {
 }
 
 // Example output configuration (uncomment and adjust to match your displays;
-// run `leafctl query monitors` to list connected output names):
+// run `leafctl query monitors` to list connected connector names and EDID metadata):
 //
-// output "DP-1" {
+// output-device "desk-4k" {
+//     match make="DEL" model="DELL U2723QE"
 //     mode "3840x2160@60"
 //     position x=0 y=0
 //     scale 2.0
 // }
 //
-// output "eDP-1" {
+// output-port "eDP-1" {
 //     mode "2256x1504@60"
 //     position x=1920 y=0
 //     scale 1.5
 // }
 
-// Optional workspace monitor affinity hints:
-// workspace "1" output="DP-1"
+// Optional workspace monitor affinity hints (matches `output-device` names first, then ports):
+// workspace "1" output="desk-4k"
 // workspace "2" output="eDP-1"
 
 // Startup commands (run once at startup, never re-run on reload):

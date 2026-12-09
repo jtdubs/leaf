@@ -325,11 +325,34 @@ Accumulated dominant\-axis logical pixel delta required to trigger a swipe bindi
 Binds an
 .IR n \-finger
 (>= 3) swipe in the given direction to a single action.
-.SS output "<connector>"
-Configure a physical output connector (e.g.,
+.SS output\-port "<connector>" / output\-device "<friendly\-name>"
+Configure a display either by physical connector name
+.RB ( output\-port ,
+e.g.,
 .BR "eDP\-1" ,
 .BR "DP\-1" ,
-.BR "HDMI\-A\-1" ):
+.BR "HDMI\-A\-1" )
+or by EDID identity
+.RB ( output\-device ,
+giving the display a unique friendly name and a required
+.B match
+child).
+.B output\-device
+always takes precedence over
+.BR output\-port ,
+and output references elsewhere (such as
+.BR workspace ,
+.BR mirror ,
+and IPC/keybind actions) resolve against matched
+.B output\-device
+friendly names first before falling back to connector names.
+.TP
+.B match \fI[make="<pnp>"] [model="<model>"] [serial="<serial>"] [port="<connector>"]\fR
+Required inside
+.B output\-device
+(at least one property must be specified; all specified properties must match exactly). Run
+.B leafctl query monitors
+to inspect connected EDID metadata.
 .TP
 .B mode \fI"<width>x<height>[@<refresh_hz>]"\fR
 Display mode (e.g.,
@@ -602,7 +625,7 @@ general {
     smart-gaps #true
 }
 
-output "DP-1" {
+output-port "DP-1" {
     mode "3840x2160@144"
     scale 2.0
     vrr "on-demand"

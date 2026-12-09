@@ -56,13 +56,13 @@ gestures {
     swipe fingers=3 direction="right" { workspace-prev }
 }
 
-output "eDP-1" {
+output-port "eDP-1" {
     mode "2256x1504@59.999"
     position x=1920 y=0
     scale 1.5
 }
 
-output "DP-1" {
+output-port "DP-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
@@ -70,7 +70,7 @@ output "DP-1" {
     allow-tearing #true
 }
 
-output "HDMI-A-1" {
+output-port "HDMI-A-1" {
     mode "3840x2160@60"
     position x=0 y=0
     scale 1.0

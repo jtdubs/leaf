@@ -12,10 +12,10 @@ use leaf_core::{
 use crate::schema::{
     AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
     DeviceInputRule, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, Keybind,
-    KeyboardConfig, Modifier, OutputConfig, OutputMode, OutputTransform, PointerConfig,
-    ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap,
-    ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig,
-    XWaylandConfig, XWaylandScale,
+    KeyboardConfig, Modifier, OutputConfig, OutputDeviceMatch, OutputMode, OutputTarget,
+    OutputTransform, PointerConfig, ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig,
+    TabletConfig, TapButtonMap, ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode,
+    WorkspaceConfig, XWaylandConfig, XWaylandScale,
 };
 use crate::validate::{
     DeviceInputSpans, GestureSwipeSpans, LocatedSpan, OutputSpans, WindowRuleSpans,
@@ -809,122 +809,213 @@ fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, D
     (DeviceInputRule { matcher, overrides }, spans)
 }
 
-pub(super) fn parse_output(
+pub(super) fn parse_output_port(
     node: &KdlNode,
     ctx: &mut ParseCtx,
 ) -> Option<(OutputConfig, OutputSpans)> {
     let (name, _) = expect_single_str(node, ctx)?;
-    let mut cfg = OutputConfig::new(name.to_string());
+    let mut cfg = OutputConfig::new_port(name.to_string());
     let mut spans = OutputSpans {
         node: ctx.loc(node.span()),
+        match_node: None,
         scale: None,
         mirror: None,
     };
 
     if let Some(children) = node.children() {
         for child in children.nodes() {
-            match child.name().value() {
-                "mode" => {
-                    if let Some((s, span)) = expect_single_str(child, ctx) {
-                        match OutputMode::parse(s) {
-                            Ok(mode) => cfg.mode = Some(mode),
-                            Err(err) => ctx.error(err.to_string(), "invalid output mode", span),
-                        }
-                    }
-                }
-                "position" => {
-                    let mut x = None;
-                    let mut y = None;
-                    for entry in child.entries() {
-                        match entry.name().map(|n| n.value()) {
-                            Some("x") => x = entry_as_i32(entry, ctx),
-                            Some("y") => y = entry_as_i32(entry, ctx),
-                            Some(other) => ctx.error(
-                                format!("unknown property '{other}' on `position`"),
-                                "expected `x` or `y`",
-                                entry.span(),
-                            ),
-                            None => ctx.error(
-                                "`position` expects named properties `x=<int> y=<int>`",
-                                "unexpected positional argument",
-                                entry.span(),
-                            ),
-                        }
-                    }
-                    match (x, y) {
-                        (Some(px), Some(py)) => cfg.position = Some(Point::new(px, py)),
-                        _ => ctx.error(
-                            "`position` requires both `x` and `y` integer properties",
-                            "missing x or y",
-                            child.span(),
-                        ),
-                    }
-                }
-                "scale" => {
-                    if let Some((s, span)) = expect_single_f64(child, ctx) {
-                        cfg.scale = Some(s);
-                        spans.scale = Some(ctx.loc(span));
-                    }
-                }
-                "enabled" => {
-                    if let Some(v) = expect_single_bool(child, ctx) {
-                        cfg.enabled = v;
-                    }
-                }
-                "transform" => {
-                    if let Some((s, span)) = expect_single_str(child, ctx) {
-                        match OutputTransform::parse(s) {
-                            Some(t) => cfg.transform = t,
-                            None => ctx.error_with_help(
-                                format!("unknown output transform '{s}'"),
-                                "invalid transform",
-                                span,
-                                "expected one of: normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270",
-                            ),
-                        }
-                    }
-                }
-                "vrr" => {
-                    if let Some((s, span)) = expect_single_str(child, ctx) {
-                        match VrrMode::parse(s) {
-                            Some(vrr) => cfg.vrr = vrr,
-                            None => ctx.error_with_help(
-                                format!("unknown output vrr mode '{s}'"),
-                                "invalid vrr mode",
-                                span,
-                                "expected one of: off, on, on-demand",
-                            ),
-                        }
-                    }
-                }
-                "allow-tearing" => {
-                    if let Some(v) = expect_single_bool(child, ctx) {
-                        cfg.allow_tearing = v;
-                    }
-                }
-                "allow-overlay-scanout" => {
-                    if let Some(v) = expect_single_bool(child, ctx) {
-                        cfg.allow_overlay_scanout = Some(v);
-                    }
-                }
-                "mirror" => {
-                    if let Some((s, span)) = expect_single_str(child, ctx) {
-                        cfg.mirror = Some(s.to_string());
-                        spans.mirror = Some(ctx.loc(span));
-                    }
-                }
-                other => {
-                    ctx.error(
-                        format!("unknown option '{other}' in `output` block"),
-                        "unknown output option",
-                        child.span(),
-                    );
-                }
-            }
+            parse_output_option(child, "output-port", &mut cfg, &mut spans, ctx);
         }
     }
 
     Some((cfg, spans))
+}
+
+pub(super) fn parse_output_device(
+    node: &KdlNode,
+    ctx: &mut ParseCtx,
+) -> Option<(OutputConfig, OutputSpans)> {
+    let (name, _) = expect_single_str(node, ctx)?;
+    let mut matcher = OutputDeviceMatch::default();
+    let mut cfg = OutputConfig::new_device(name.to_string(), OutputDeviceMatch::default());
+    let mut spans = OutputSpans {
+        node: ctx.loc(node.span()),
+        match_node: None,
+        scale: None,
+        mirror: None,
+    };
+    let mut saw_match = false;
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() == "match" {
+                if saw_match {
+                    ctx.error(
+                        "`output-device` accepts only one `match` directive",
+                        "duplicate `match` directive",
+                        child.span(),
+                    );
+                    continue;
+                }
+                saw_match = true;
+                spans.match_node = Some(ctx.loc(child.span()));
+                if child.children().is_some() {
+                    ctx.error(
+                        "`match` does not accept a child block",
+                        "unexpected child block",
+                        child.span(),
+                    );
+                }
+                for entry in child.entries() {
+                    match entry.name().map(|n| n.value()) {
+                        Some("make") => {
+                            if let Some(s) = entry_as_str(entry, ctx) {
+                                matcher.make = Some(s.to_string());
+                            }
+                        }
+                        Some("model") => {
+                            if let Some(s) = entry_as_str(entry, ctx) {
+                                matcher.model = Some(s.to_string());
+                            }
+                        }
+                        Some("serial") => {
+                            if let Some(s) = entry_as_str(entry, ctx) {
+                                matcher.serial = Some(s.to_string());
+                            }
+                        }
+                        Some("port") => {
+                            if let Some(s) = entry_as_str(entry, ctx) {
+                                matcher.port = Some(s.to_string());
+                            }
+                        }
+                        Some(other) => ctx.error_with_help(
+                            format!("unknown match criterion '{other}' in `output-device`"),
+                            "unknown match property",
+                            entry.span(),
+                            "expected `make`, `model`, `serial`, or `port`",
+                        ),
+                        None => ctx.error(
+                            "`match` expects named properties (`make=\"...\"`, `model=\"...\"`, `serial=\"...\"`, `port=\"...\"`)",
+                            "unexpected positional argument",
+                            entry.span(),
+                        ),
+                    }
+                }
+            } else {
+                parse_output_option(child, "output-device", &mut cfg, &mut spans, ctx);
+            }
+        }
+    }
+
+    cfg.target = OutputTarget::Device(matcher);
+    Some((cfg, spans))
+}
+
+fn parse_output_option(
+    child: &KdlNode,
+    block_name: &str,
+    cfg: &mut OutputConfig,
+    spans: &mut OutputSpans,
+    ctx: &mut ParseCtx,
+) {
+    match child.name().value() {
+        "mode" => {
+            if let Some((s, span)) = expect_single_str(child, ctx) {
+                match OutputMode::parse(s) {
+                    Ok(mode) => cfg.mode = Some(mode),
+                    Err(err) => ctx.error(err.to_string(), "invalid output mode", span),
+                }
+            }
+        }
+        "position" => {
+            let mut x = None;
+            let mut y = None;
+            for entry in child.entries() {
+                match entry.name().map(|n| n.value()) {
+                    Some("x") => x = entry_as_i32(entry, ctx),
+                    Some("y") => y = entry_as_i32(entry, ctx),
+                    Some(other) => ctx.error(
+                        format!("unknown property '{other}' on `position`"),
+                        "expected `x` or `y`",
+                        entry.span(),
+                    ),
+                    None => ctx.error(
+                        "`position` expects named properties `x=<int> y=<int>`",
+                        "unexpected positional argument",
+                        entry.span(),
+                    ),
+                }
+            }
+            match (x, y) {
+                (Some(px), Some(py)) => cfg.position = Some(Point::new(px, py)),
+                _ => ctx.error(
+                    "`position` requires both `x` and `y` integer properties",
+                    "missing x or y",
+                    child.span(),
+                ),
+            }
+        }
+        "scale" => {
+            if let Some((s, span)) = expect_single_f64(child, ctx) {
+                cfg.scale = Some(s);
+                spans.scale = Some(ctx.loc(span));
+            }
+        }
+        "enabled" => {
+            if let Some(v) = expect_single_bool(child, ctx) {
+                cfg.enabled = v;
+            }
+        }
+        "transform" => {
+            if let Some((s, span)) = expect_single_str(child, ctx) {
+                match OutputTransform::parse(s) {
+                    Some(t) => cfg.transform = t,
+                    None => ctx.error_with_help(
+                        format!("unknown output transform '{s}'"),
+                        "invalid transform",
+                        span,
+                        "expected one of: normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270",
+                    ),
+                }
+            }
+        }
+        "vrr" => {
+            if let Some((s, span)) = expect_single_str(child, ctx) {
+                match VrrMode::parse(s) {
+                    Some(vrr) => cfg.vrr = vrr,
+                    None => ctx.error_with_help(
+                        format!("unknown output vrr mode '{s}'"),
+                        "invalid vrr mode",
+                        span,
+                        "expected one of: off, on, on-demand",
+                    ),
+                }
+            }
+        }
+        "allow-tearing" => {
+            if let Some(v) = expect_single_bool(child, ctx) {
+                cfg.allow_tearing = v;
+            }
+        }
+        "allow-overlay-scanout" => {
+            if let Some(v) = expect_single_bool(child, ctx) {
+                cfg.allow_overlay_scanout = Some(v);
+            }
+        }
+        "mirror" => {
+            if let Some((s, span)) = expect_single_str(child, ctx) {
+                cfg.mirror = Some(s.to_string());
+                spans.mirror = Some(ctx.loc(span));
+            }
+        }
+        other => {
+            ctx.error(
+                format!("unknown option '{other}' in `{block_name}` block"),
+                "unknown output option",
+                child.span(),
+            );
+        }
+    }
 }
 
 pub(super) fn parse_workspace(node: &KdlNode, ctx: &mut ParseCtx) -> Option<WorkspaceConfig> {

@@ -16,6 +16,18 @@ use crate::action::ShellAction;
 pub struct MonitorSnapshot {
     pub id: MonitorId,
     pub output_name: String,
+    /// Matched `output-device` friendly name (e.g. `"desk-oled"`), if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// EDID manufacturer / PNP ID (populated by the compositor shell when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make: Option<String>,
+    /// EDID model name (populated by the compositor shell when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// EDID serial number (populated by the compositor shell when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
     pub geometry: Rect,
     pub workarea: Rect,
     pub active_workspace: WorkspaceId,
@@ -247,6 +259,10 @@ pub fn snapshot_monitors(state: &State) -> Vec<MonitorSnapshot> {
             MonitorSnapshot {
                 id,
                 output_name: mon.output_name.clone(),
+                device_name: mon.device_name.clone(),
+                make: None,
+                model: None,
+                serial: None,
                 geometry: mon.geometry,
                 workarea: mon.workarea,
                 active_workspace: mon.active_workspace,

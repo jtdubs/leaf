@@ -31,14 +31,7 @@ pub fn resolve_touch_monitor(
     device_name: Option<&str>,
     output_monitor: Option<MonitorId>,
 ) -> Option<MonitorId> {
-    let find_connected = |output_name: &str| {
-        state
-            .core
-            .monitors
-            .iter()
-            .find(|(_, m)| m.output_name == output_name)
-            .map(|(mid, _)| mid)
-    };
+    let find_connected = |output_name: &str| state.core.monitor_by_name(output_name);
 
     // 1. Per-device `map-to-output` (cached by sysname including negative `None` entries,
     //    or resolved by device name when uncached).

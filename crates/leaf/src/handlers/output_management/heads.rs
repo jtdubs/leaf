@@ -217,6 +217,9 @@ pub fn on_non_udev_output_added(
         .is_some_and(|existing| existing.vrr_capable);
     let effective_vrr = output_config::resolve_output_vrr(
         &name,
+        output_config::non_empty_metadata(&physical_properties.make),
+        output_config::non_empty_metadata(&physical_properties.model),
+        output_config::non_empty_metadata(&physical_properties.serial_number),
         &state.config.outputs,
         &state.wlr_output_overrides,
     );
@@ -329,8 +332,14 @@ pub fn set_head_vrr_capable(state: &mut LeafState, name: &str, vrr_capable: bool
         return;
     };
     head.vrr_capable = vrr_capable;
-    let effective_vrr =
-        output_config::resolve_output_vrr(name, &state.config.outputs, &state.wlr_output_overrides);
+    let effective_vrr = output_config::resolve_output_vrr(
+        name,
+        head.make.as_deref(),
+        head.model.as_deref(),
+        head.serial_number.as_deref(),
+        &state.config.outputs,
+        &state.wlr_output_overrides,
+    );
     head.adaptive_sync = vrr_mode_to_adaptive_sync(vrr_capable, effective_vrr);
     sync_heads(state, heads);
 }

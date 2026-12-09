@@ -1,5 +1,7 @@
 //! Monitor viewports, hotplug workspace assignment, and monitor focus navigation.
 
+use std::iter;
+
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Rect;
@@ -12,6 +14,9 @@ use crate::types::{Direction, MonitorTarget};
 pub struct Monitor {
     pub id: MonitorId,
     pub output_name: String,
+    /// Optional matched `output-device` friendly name (e.g. `"desk-oled"`), set by the shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     /// Full logical output rectangle.
     pub geometry: Rect,
     /// Usable rectangle after subtracting layer-shell exclusive zones (e.g. `waybar`).
@@ -34,20 +39,54 @@ impl State {
         self.monitor_for_workspace(ws_id).is_some()
     }
 
+    /// Resolve a connected monitor by `output-device` friendly name first, falling back to
+    /// connector `output_name`.
+    #[must_use]
+    pub fn monitor_by_name(&self, name: &str) -> Option<MonitorId> {
+        self.monitors
+            .iter()
+            .find_map(|(mid, m)| (m.device_name.as_deref() == Some(name)).then_some(mid))
+            .or_else(|| {
+                self.monitors
+                    .iter()
+                    .find_map(|(mid, m)| (m.output_name == name).then_some(mid))
+            })
+    }
+
+    /// Update the matched `output-device` friendly name for a connected monitor (e.g. after live
+    /// config reload). Returns `true` if the monitor existed and its device name changed.
+    pub fn set_monitor_device_name(
+        &mut self,
+        monitor_id: MonitorId,
+        device_name: Option<String>,
+    ) -> bool {
+        let Some(monitor) = self.monitors.get_mut(monitor_id) else {
+            return false;
+        };
+        if monitor.device_name == device_name {
+            return false;
+        }
+        monitor.device_name = device_name;
+        true
+    }
+
     /// Connect a new monitor, assigning an unviewed workspace in 3-tier priority order:
-    /// 1. `last_workspace_by_output[output_name]` (if it still exists and is unviewed),
-    /// 2. First unviewed workspace whose `preferred_output == Some(output_name)`,
+    /// 1. `last_workspace_by_output` (`device_name` first, then `output_name`),
+    /// 2. First unviewed workspace whose `preferred_output` matches (`device_name` first, then
+    ///    `output_name`),
     /// 3. Lowest-numbered unviewed workspace (auto-creating the next integer workspace if needed).
     pub(crate) fn add_monitor(
         &mut self,
         output_name: String,
+        device_name: Option<String>,
         geometry: Rect,
         workarea: Rect,
     ) -> MonitorId {
-        let ws_id = self.select_workspace_for_new_monitor(&output_name);
+        let ws_id = self.select_workspace_for_new_monitor(&output_name, device_name.as_deref());
         let mid = self.monitors.insert_with_key(|id| Monitor {
             id,
             output_name,
+            device_name,
             geometry,
             workarea,
             active_workspace: ws_id,
@@ -58,22 +97,31 @@ impl State {
         mid
     }
 
-    fn select_workspace_for_new_monitor(&mut self, output_name: &str) -> WorkspaceId {
-        // Priority 1: last workspace viewed on this output.
-        if let Some(&last_ws) = self.last_workspace_by_output.get(output_name)
-            && self.workspaces.contains_key(last_ws)
-            && !self.is_workspace_viewed(last_ws)
-        {
-            return last_ws;
+    fn select_workspace_for_new_monitor(
+        &mut self,
+        output_name: &str,
+        device_name: Option<&str>,
+    ) -> WorkspaceId {
+        // Priority 1: last workspace viewed on this output (device name takes precedence over port).
+        for key in device_name.into_iter().chain(iter::once(output_name)) {
+            if let Some(&last_ws) = self.last_workspace_by_output.get(key)
+                && self.workspaces.contains_key(last_ws)
+                && !self.is_workspace_viewed(last_ws)
+            {
+                return last_ws;
+            }
         }
 
-        // Priority 2: first unviewed workspace with preferred_output == Some(output_name).
-        for &ws_id in &self.workspace_order {
-            if let Some(ws) = self.workspaces.get(ws_id)
-                && ws.preferred_output.as_deref() == Some(output_name)
-                && !self.is_workspace_viewed(ws_id)
-            {
-                return ws_id;
+        // Priority 2: first unviewed workspace with matching preferred_output (device name first,
+        // then connector name).
+        for key in device_name.into_iter().chain(iter::once(output_name)) {
+            for &ws_id in &self.workspace_order {
+                if let Some(ws) = self.workspaces.get(ws_id)
+                    && ws.preferred_output.as_deref() == Some(key)
+                    && !self.is_workspace_viewed(ws_id)
+                {
+                    return ws_id;
+                }
             }
         }
 
@@ -103,6 +151,10 @@ impl State {
     /// Disconnect a monitor, recording `last_workspace_by_output` and preserving its workspace.
     pub(crate) fn remove_monitor(&mut self, monitor_id: MonitorId) -> Option<Monitor> {
         let monitor = self.monitors.remove(monitor_id)?;
+        if let Some(ref device_name) = monitor.device_name {
+            self.last_workspace_by_output
+                .insert(device_name.clone(), monitor.active_workspace);
+        }
         self.last_workspace_by_output
             .insert(monitor.output_name.clone(), monitor.active_workspace);
 
@@ -147,10 +199,7 @@ impl State {
         target: &MonitorTarget,
     ) -> Option<MonitorId> {
         match target {
-            MonitorTarget::Name(name) => self
-                .monitors
-                .iter()
-                .find_map(|(mid, m)| (m.output_name == *name).then_some(mid)),
+            MonitorTarget::Name(name) => self.monitor_by_name(name),
             MonitorTarget::Next | MonitorTarget::Prev => {
                 let mut ordered: Vec<(i32, i32, MonitorId)> = self
                     .monitors

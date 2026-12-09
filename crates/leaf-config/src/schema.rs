@@ -870,10 +870,86 @@ pub struct CursorConfig {
     pub hide_after_inactive_ms: Option<u64>,
 }
 
-/// Declarative per-output configuration.
+/// EDID + optional connector matcher for an `output-device` block.
+///
+/// All specified fields must match exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OutputDeviceMatch {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub port: Option<String>,
+}
+
+impl OutputDeviceMatch {
+    /// Returns `true` if no match criteria are specified.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.make.is_none() && self.model.is_none() && self.serial.is_none() && self.port.is_none()
+    }
+
+    /// Returns `true` if all specified criteria match the discovered output metadata.
+    #[must_use]
+    pub fn matches(
+        &self,
+        port: &str,
+        make: Option<&str>,
+        model: Option<&str>,
+        serial: Option<&str>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(ref expected) = self.port
+            && expected != port
+        {
+            return false;
+        }
+        if let Some(ref expected) = self.make
+            && make != Some(expected.as_str())
+        {
+            return false;
+        }
+        if let Some(ref expected) = self.model
+            && model != Some(expected.as_str())
+        {
+            return false;
+        }
+        if let Some(ref expected) = self.serial
+            && serial != Some(expected.as_str())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Specificity rank for single best-match selection (higher wins):
+    /// `serial` > number of matched EDID fields (`make`/`model`/`serial`) > optional `port`.
+    #[must_use]
+    pub const fn specificity(&self) -> (u8, u8, u8) {
+        let has_serial = self.serial.is_some() as u8;
+        let edid_fields = self.make.is_some() as u8 + self.model.is_some() as u8 + has_serial;
+        let has_port = self.port.is_some() as u8;
+        (has_serial, edid_fields, has_port)
+    }
+}
+
+/// How an [`OutputConfig`] matches a discovered physical/virtual output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputTarget {
+    /// `output-port "<connector>"` — matches by connector name (e.g. `"eDP-1"`, `"DP-1"`).
+    Port,
+    /// `output-device "<friendly-name>" { match ... }` — matches by EDID (and optional `port`).
+    Device(OutputDeviceMatch),
+}
+
+/// Declarative per-output configuration (`output-port` or `output-device`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputConfig {
+    /// Connector name (for [`OutputTarget::Port`]) or user-chosen friendly name (for
+    /// [`OutputTarget::Device`]).
     pub name: String,
+    pub target: OutputTarget,
     pub mode: Option<OutputMode>,
     pub position: Option<Point>,
     pub scale: Option<f64>,
@@ -886,16 +962,18 @@ pub struct OutputConfig {
     /// Opt-in flag permitting DRM hardware overlay plane scanout (`FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT`)
     /// for eligible surfaces on this output. `None` defaults to `false`.
     pub allow_overlay_scanout: Option<bool>,
-    /// Optional source output connector name to mirror/clone instead of acting as an independent
-    /// monitor viewport.
+    /// Optional source output reference (friendly `output-device` name or connector name) to
+    /// mirror/clone instead of acting as an independent monitor viewport.
     pub mirror: Option<String>,
 }
 
 impl OutputConfig {
+    /// Construct a connector-based `output-port` configuration with default settings.
     #[must_use]
-    pub fn new(name: String) -> Self {
+    pub fn new_port(name: String) -> Self {
         Self {
             name,
+            target: OutputTarget::Port,
             mode: None,
             position: None,
             scale: None,
@@ -907,6 +985,71 @@ impl OutputConfig {
             mirror: None,
         }
     }
+
+    /// Construct an EDID-based `output-device` configuration with default settings.
+    #[must_use]
+    pub fn new_device(name: String, matcher: OutputDeviceMatch) -> Self {
+        Self {
+            name,
+            target: OutputTarget::Device(matcher),
+            mode: None,
+            position: None,
+            scale: None,
+            enabled: true,
+            transform: OutputTransform::Normal,
+            vrr: VrrMode::Off,
+            allow_tearing: false,
+            allow_overlay_scanout: None,
+            mirror: None,
+        }
+    }
+
+    /// Returns `true` if this is an `output-device` block.
+    #[must_use]
+    pub const fn is_device(&self) -> bool {
+        matches!(self.target, OutputTarget::Device(_))
+    }
+
+    /// Returns the friendly device name if this is an `output-device` block, or `None` for
+    /// `output-port`.
+    #[must_use]
+    pub fn device_name(&self) -> Option<&str> {
+        self.is_device().then_some(self.name.as_str())
+    }
+}
+
+/// Resolve the single best-matching [`OutputConfig`] for a discovered output.
+///
+/// Precedence (highest first):
+/// 1. Matching `output-device` blocks, ranked by [`OutputDeviceMatch::specificity`]
+///    (`serial` > number of EDID fields > optional `port`), with later declaration order
+///    breaking exact ties.
+/// 2. Matching `output-port` block whose `name == port`.
+#[must_use]
+pub fn resolve_output_config<'a>(
+    outputs: &'a [OutputConfig],
+    port: &str,
+    make: Option<&str>,
+    model: Option<&str>,
+    serial: Option<&str>,
+) -> Option<&'a OutputConfig> {
+    let best_device = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cfg)| match &cfg.target {
+            OutputTarget::Device(m) if m.matches(port, make, model, serial) => {
+                Some(((m.specificity(), idx), cfg))
+            }
+            _ => None,
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, cfg)| cfg);
+
+    best_device.or_else(|| {
+        outputs
+            .iter()
+            .find(|cfg| matches!(cfg.target, OutputTarget::Port) && cfg.name == port)
+    })
 }
 
 /// Declarative workspace monitor affinity hint.

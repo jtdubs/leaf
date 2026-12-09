@@ -78,7 +78,7 @@ fn parses_all_top_level_blocks_and_options() {
             }
         }
 
-        output "DP-1" {
+        output-port "DP-1" {
             mode "3840x2160@144"
             position x=0 y=0
             scale 1.5
@@ -87,7 +87,7 @@ fn parses_all_top_level_blocks_and_options() {
             vrr "on-demand"
         }
 
-        output "eDP-1" {
+        output-port "eDP-1" {
             mode "2256x1504"
             position x=2560 y=0
             scale 1.75
@@ -382,7 +382,7 @@ fn rejects_unknown_nodes_properties_and_type_mismatches() {
                 accel-speed "fast"
             }
         }
-        output "DP-1" {
+        output-port "DP-1" {
             mode "badmode"
             position 10 20
             position x=10
@@ -466,13 +466,13 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
                 accel-speed 2.5
             }
         }
-        output "" {
+        output-port "" {
             scale 0.0
         }
-        output "DP-1" {
+        output-port "DP-1" {
             scale -1.0
         }
-        output "DP-1" {}
+        output-port "DP-1" {}
         workspace ""
         workspace "1"
         workspace "1"
@@ -511,8 +511,8 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
         "repeat-delay must be non-negative",
         "repeat-rate must be non-negative",
         "touchpad accel-speed must be within -1.0..=1.0",
-        "output name cannot be empty",
-        "duplicate output block for 'DP-1'",
+        "output-port name cannot be empty",
+        "duplicate `output-port` block for 'DP-1'",
         "scale must be > 0",
         "workspace name cannot be empty",
         "duplicate workspace block for '1'",
@@ -720,7 +720,7 @@ fn include_merges_multi_file_tree_with_overrides_and_optional_missing() {
         switches {
             lid-close { output-disable "eDP-1" }
         }
-        output "DP-1" {
+        output-port "DP-1" {
             scale 2.0
         }
         workspace "1" output="DP-1"
@@ -765,7 +765,7 @@ fn include_merges_multi_file_tree_with_overrides_and_optional_missing() {
         switches {
             lid-open { output-enable "eDP-1" }
         }
-        output "eDP-1" {
+        output-port "eDP-1" {
             scale 1.5
         }
         workspace "2" output="eDP-1"
@@ -912,7 +912,7 @@ fn include_reports_file_accurate_miette_diagnostics_for_syntax_and_semantic_erro
     std::fs::write(
         &root_sem,
         r#"
-        output "DP-1" { scale 2.0 }
+        output-port "DP-1" { scale 2.0 }
         workspace "1" output="DP-1"
         mode "layout" {
             h { focus-direction "west" }
@@ -927,7 +927,7 @@ fn include_reports_file_accurate_miette_diagnostics_for_syntax_and_semantic_erro
         general {
             inner-gap -7
         }
-        output "DP-1" { scale 1.5 }
+        output-port "DP-1" { scale 1.5 }
         workspace "1" output="eDP-1"
         mode "layout" {
             h { focus-direction "east" }
@@ -1434,11 +1434,11 @@ fn parses_output_mirror_configuration_and_action() {
     let cfg = parse_and_validate(
         "mirror.kdl",
         r#"
-        output "eDP-1" {
+        output-port "eDP-1" {
             mode "2256x1504@60"
             scale 1.5
         }
-        output "HDMI-A-1" {
+        output-port "HDMI-A-1" {
             mode "1920x1080@60"
             mirror "eDP-1"
         }
@@ -1478,7 +1478,7 @@ fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
     // Self-mirror
     let self_errs = expect_validation_errors(
         r#"
-        output "DP-1" {
+        output-port "DP-1" {
             mirror "DP-1"
         }
         "#,
@@ -1493,8 +1493,8 @@ fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
     // Cycle A -> B -> A
     let cycle_errs = expect_validation_errors(
         r#"
-        output "A" { mirror "B" }
-        output "B" { mirror "A" }
+        output-port "A" { mirror "B" }
+        output-port "B" { mirror "A" }
         "#,
     );
     assert!(
@@ -1507,9 +1507,9 @@ fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
     // Chain A -> B -> C
     let chain_errs = expect_validation_errors(
         r#"
-        output "A" { mirror "B" }
-        output "B" { mirror "C" }
-        output "C" { scale 1.0 }
+        output-port "A" { mirror "B" }
+        output-port "B" { mirror "C" }
+        output-port "C" { scale 1.0 }
         "#,
     );
     assert!(
@@ -1522,7 +1522,7 @@ fn rejects_output_mirror_self_cycle_chain_and_empty_target() {
     // Empty mirror target
     let empty_errs = expect_validation_errors(
         r#"
-        output "HDMI-A-1" { mirror "   " }
+        output-port "HDMI-A-1" { mirror "   " }
         "#,
     );
     assert!(
@@ -1591,13 +1591,13 @@ fn rejects_invalid_xwayland_scale_values() {
 #[test]
 fn parses_output_allow_tearing_opt_in() {
     let kdl = r#"
-        output "DP-1" {
+        output-port "DP-1" {
             allow-tearing #true
         }
-        output "DP-2" {
+        output-port "DP-2" {
             allow-tearing #false
         }
-        output "eDP-1" {
+        output-port "eDP-1" {
             scale 1.5
         }
     "#;
@@ -1611,7 +1611,7 @@ fn parses_output_allow_tearing_opt_in() {
 
 #[test]
 fn rejects_non_boolean_output_allow_tearing() {
-    let errs = expect_validation_errors(r#"output "DP-1" { allow-tearing "yes" }"#);
+    let errs = expect_validation_errors(r#"output-port "DP-1" { allow-tearing "yes" }"#);
     assert!(
         errs.iter().any(|m| m.contains("boolean")),
         "expected boolean type error, got {errs:?}"
@@ -1621,13 +1621,13 @@ fn rejects_non_boolean_output_allow_tearing() {
 #[test]
 fn parses_output_allow_overlay_scanout_opt_in() {
     let kdl = r#"
-        output "DP-1" {
+        output-port "DP-1" {
             allow-overlay-scanout #true
         }
-        output "DP-2" {
+        output-port "DP-2" {
             allow-overlay-scanout #false
         }
-        output "eDP-1" {
+        output-port "eDP-1" {
             scale 1.5
         }
     "#;
@@ -1641,7 +1641,7 @@ fn parses_output_allow_overlay_scanout_opt_in() {
 
 #[test]
 fn rejects_non_boolean_output_allow_overlay_scanout() {
-    let errs = expect_validation_errors(r#"output "DP-1" { allow-overlay-scanout "yes" }"#);
+    let errs = expect_validation_errors(r#"output-port "DP-1" { allow-overlay-scanout "yes" }"#);
     assert!(
         errs.iter().any(|m| m.contains("boolean")),
         "expected boolean type error, got {errs:?}"
@@ -2645,4 +2645,149 @@ fn rejects_invalid_hud_colors_and_ring_hud_rule_conflict() {
             .any(|m| m.contains("cannot set both `ring #true` and `hud #true`")),
         "expected standalone ring+hud conflict error, got {standalone_errs:?}"
     );
+}
+
+#[test]
+fn parses_output_device_and_resolves_specificity() {
+    let kdl = r#"
+        output-port "HDMI-A-1" {
+            scale 1.0
+            vrr "off"
+        }
+        output-device "generic-lg" {
+            match make="GSM" model="LG TV SSCR2"
+            mode "3840x2160@120"
+            scale 1.0
+            vrr "on-demand"
+            allow-tearing #true
+        }
+        output-device "desk-oled" {
+            match make="GSM" model="LG TV SSCR2" serial="0x01010101"
+            mode "3840x2160@120"
+            scale 1.25
+            vrr "on"
+        }
+        output-device "left-dell" {
+            match make="DEL" model="DELL U2723QE" port="DP-1"
+            position x=0 y=0
+            scale 2.0
+        }
+        output-device "right-dell" {
+            match make="DEL" model="DELL U2723QE" port="DP-2"
+            position x=1920 y=0
+            scale 2.0
+        }
+        workspace "1" output="desk-oled"
+    "#;
+
+    let cfg = parse_and_validate("devices.kdl", kdl).expect("valid output-device config");
+    assert_eq!(cfg.outputs.len(), 5);
+    assert!(!cfg.outputs[0].is_device());
+    assert_eq!(cfg.outputs[0].device_name(), None);
+    assert!(cfg.outputs[1].is_device());
+    assert_eq!(cfg.outputs[1].device_name(), Some("generic-lg"));
+    assert_eq!(cfg.outputs[2].device_name(), Some("desk-oled"));
+
+    // 1. Exact serial beats make+model and output-port.
+    let resolved = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "HDMI-A-1",
+        Some("GSM"),
+        Some("LG TV SSCR2"),
+        Some("0x01010101"),
+    )
+    .expect("should resolve desk-oled");
+    assert_eq!(resolved.name, "desk-oled");
+    assert_eq!(resolved.scale, Some(1.25));
+    assert_eq!(resolved.vrr, VrrMode::On);
+
+    // 2. Without matching serial, make+model beats output-port.
+    let resolved = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "HDMI-A-1",
+        Some("GSM"),
+        Some("LG TV SSCR2"),
+        Some("OTHER"),
+    )
+    .expect("should resolve generic-lg");
+    assert_eq!(resolved.name, "generic-lg");
+    assert_eq!(resolved.vrr, VrrMode::OnDemand);
+    assert!(resolved.allow_tearing);
+
+    // 3. Unmatched EDID falls back to output-port.
+    let resolved = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "HDMI-A-1",
+        Some("SAM"),
+        Some("Odyssey"),
+        None,
+    )
+    .expect("should fall back to HDMI-A-1 port");
+    assert_eq!(resolved.name, "HDMI-A-1");
+    assert!(!resolved.is_device());
+
+    // 4. Identical serial-less monitors disambiguated by `port=`.
+    let left = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "DP-1",
+        Some("DEL"),
+        Some("DELL U2723QE"),
+        None,
+    )
+    .expect("should resolve left-dell");
+    assert_eq!(left.name, "left-dell");
+    let right = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "DP-2",
+        Some("DEL"),
+        Some("DELL U2723QE"),
+        None,
+    )
+    .expect("should resolve right-dell");
+    assert_eq!(right.name, "right-dell");
+}
+
+#[test]
+fn rejects_invalid_output_device_and_name_collisions() {
+    let bad_kdl = r#"
+        output-port "DP-1" {
+            scale 1.0
+        }
+        output-device "DP-1" {
+            match make="DEL" model="U2723QE"
+        }
+        output-device "missing-match" {
+            scale 1.5
+        }
+        output-device "empty-match" {
+            match make="   "
+        }
+        output-device "dup-matcher-a" {
+            match make="GSM" model="LG TV"
+        }
+        output-device "dup-matcher-b" {
+            match make="GSM" model="LG TV"
+        }
+        output-device "bad-prop" {
+            match vendor="GSM"
+        }
+        output "DP-2" {
+            scale 1.0
+        }
+    "#;
+
+    let errs = expect_validation_errors(bad_kdl);
+    for needle in [
+        "collides with an existing `output-port` block",
+        "`output-device` 'missing-match' requires a `match` block",
+        "`match` property `make` cannot be empty",
+        "duplicate `output-device` match criteria on 'dup-matcher-b'",
+        "unknown match criterion 'vendor'",
+        "unknown top-level configuration block 'output'",
+    ] {
+        assert!(
+            errs.iter().any(|m| m.contains(needle)),
+            "expected error containing {needle:?}, got: {errs:?}"
+        );
+    }
 }

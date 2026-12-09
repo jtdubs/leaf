@@ -128,14 +128,12 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
         }
         ShellAction::OutputEnable { name } => {
             info!("output-enable requested for '{name}'");
-            state.output_enabled_overrides.insert(name, true);
-            state.output_config_dirty = true;
+            state.set_output_enabled_override(&name, true);
             Ok(true)
         }
         ShellAction::OutputDisable { name } => {
             info!("output-disable requested for '{name}'");
-            state.output_enabled_overrides.insert(name, false);
-            state.output_config_dirty = true;
+            state.set_output_enabled_override(&name, false);
             Ok(true)
         }
         ShellAction::OutputMirror { output, source } => {
@@ -245,11 +243,17 @@ fn handle_output_mirror(
     if output.trim().is_empty() {
         return Err("output name cannot be empty".to_string());
     }
+    let resolved_output = state
+        .resolve_output_connector(&output)
+        .unwrap_or_else(|| output.clone());
     if let Some(ref src) = source {
         if src.trim().is_empty() {
             return Err("mirror source output name cannot be empty".to_string());
         }
-        if src == &output {
+        let resolved_src = state
+            .resolve_output_connector(src)
+            .unwrap_or_else(|| src.clone());
+        if resolved_src == resolved_output {
             return Err(format!("output '{output}' cannot mirror itself"));
         }
 
@@ -260,23 +264,38 @@ fn handle_output_mirror(
             .iter()
             .filter_map(|o| {
                 let target = o.mirror.as_deref()?.trim();
-                (!target.is_empty()).then(|| (o.name.clone(), target.to_string()))
+                if target.is_empty() {
+                    return None;
+                }
+                let k = state
+                    .resolve_output_connector(&o.name)
+                    .unwrap_or_else(|| o.name.clone());
+                let v = state
+                    .resolve_output_connector(target)
+                    .unwrap_or_else(|| target.to_string());
+                Some((k, v))
             })
             .collect();
         for (out_name, over) in &state.output_mirror_overrides {
+            let k = state
+                .resolve_output_connector(out_name)
+                .unwrap_or_else(|| out_name.clone());
             match over {
                 Some(target) => {
-                    effective.insert(out_name.clone(), target.clone());
+                    let v = state
+                        .resolve_output_connector(target)
+                        .unwrap_or_else(|| target.clone());
+                    effective.insert(k, v);
                 }
                 None => {
-                    effective.remove(out_name);
+                    effective.remove(&k);
                 }
             }
         }
-        effective.remove(&output);
+        effective.remove(&resolved_output);
 
-        if let Some(src_parent) = effective.get(src) {
-            if src_parent == &output {
+        if let Some(src_parent) = effective.get(&resolved_src) {
+            if src_parent == &resolved_output {
                 return Err(format!(
                     "mirror cycle detected: '{src}' already mirrors '{output}'"
                 ));
@@ -285,28 +304,41 @@ fn handle_output_mirror(
                 "chained mirror not allowed: '{src}' is already mirroring '{src_parent}'"
             ));
         }
-        if let Some((dependent, _)) = effective.iter().find(|(_, target)| *target == &output) {
+        if let Some((dependent, _)) = effective
+            .iter()
+            .find(|(_, target)| *target == &resolved_output)
+        {
             return Err(format!(
                 "chained mirror not allowed: '{dependent}' is already mirroring '{output}'"
             ));
         }
 
         info!("output-mirror requested: '{output}' -> '{src}'");
+        if let Some(dev) = state.matched_device_name_for_connector(&resolved_output) {
+            state.output_mirror_overrides.remove(&dev);
+        }
+        state.output_mirror_overrides.remove(&output);
         state
             .output_mirror_overrides
-            .insert(output.clone(), Some(src.clone()));
+            .insert(resolved_output.clone(), Some(resolved_src.clone()));
         if !state.udev_backend_active {
             // In non-udev (headless/nested) sessions where there is no DRM reconciliation pass,
             // keep `active_mirrors` synchronized directly when the source monitor exists.
-            if state.monitor_id_by_name(src).is_some() {
-                state.active_mirrors.insert(output, src.clone());
+            if state.monitor_id_by_name(&resolved_src).is_some() {
+                state.active_mirrors.insert(resolved_output, resolved_src);
             }
         }
     } else {
         info!("output-mirror disabled for '{output}'");
-        state.output_mirror_overrides.insert(output.clone(), None);
+        if let Some(dev) = state.matched_device_name_for_connector(&resolved_output) {
+            state.output_mirror_overrides.remove(&dev);
+        }
+        state.output_mirror_overrides.remove(&output);
+        state
+            .output_mirror_overrides
+            .insert(resolved_output.clone(), None);
         if !state.udev_backend_active {
-            state.active_mirrors.remove(&output);
+            state.active_mirrors.remove(&resolved_output);
         }
     }
     state.output_config_dirty = true;

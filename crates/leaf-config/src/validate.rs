@@ -9,7 +9,9 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
 use thiserror::Error;
 
-use crate::schema::{Config, Modifier, XWaylandScale, is_valid_keysym_syntax};
+use crate::schema::{
+    Config, Modifier, OutputDeviceMatch, OutputTarget, XWaylandScale, is_valid_keysym_syntax,
+};
 
 /// Identifier for a source file in a multi-file configuration (root + `include`d files).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -229,6 +231,7 @@ impl DeviceInputSpans {
 #[derive(Debug)]
 pub struct OutputSpans {
     pub node: LocatedSpan,
+    pub match_node: Option<LocatedSpan>,
     pub scale: Option<LocatedSpan>,
     pub mirror: Option<LocatedSpan>,
 }
@@ -476,31 +479,112 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Outputs: unique names, valid scales, valid modes.
-    let mut seen_outputs: HashSet<&str> = HashSet::new();
+    // Outputs: unique names across `output-port` and `output-device`, valid matchers, scales.
+    let mut seen_outputs: HashMap<&str, bool> = HashMap::new();
+    let mut seen_device_matchers: HashSet<&OutputDeviceMatch> = HashSet::new();
     for (idx, out) in config.outputs.iter().enumerate() {
         let out_spans = spans.outputs.get(idx);
         let node_span = out_spans.map_or(fallback_span, |s| s.node);
+        let kind_label = if out.is_device() {
+            "output-device"
+        } else {
+            "output-port"
+        };
         if out.name.trim().is_empty() {
             issues.push(ValidationIssue::new(
-                "output name cannot be empty",
+                format!("{kind_label} name cannot be empty"),
                 "empty output name",
                 node_span,
                 None,
             ));
-        } else if !seen_outputs.insert(out.name.as_str()) {
+        } else if let Some(&prev_is_device) = seen_outputs.get(out.name.as_str()) {
+            let (msg, help) = if prev_is_device == out.is_device() {
+                (
+                    format!("duplicate `{kind_label}` block for '{}'", out.name),
+                    format!("merge settings into a single `{kind_label}` block"),
+                )
+            } else {
+                (
+                    format!(
+                        "`{kind_label}` name '{}' collides with an existing `{}` block",
+                        out.name,
+                        if prev_is_device {
+                            "output-device"
+                        } else {
+                            "output-port"
+                        }
+                    ),
+                    "choose a unique friendly name for `output-device` that does not match any `output-port` connector name".to_string(),
+                )
+            };
             issues.push(ValidationIssue::new(
-                format!("duplicate output block for '{}'", out.name),
+                msg,
                 "duplicate output declaration",
                 node_span,
-                Some("merge settings into a single `output` block per connector".to_string()),
+                Some(help),
             ));
+        } else {
+            seen_outputs.insert(out.name.as_str(), out.is_device());
         }
+
+        if let OutputTarget::Device(ref matcher) = out.target {
+            let match_span = out_spans.and_then(|s| s.match_node).unwrap_or(node_span);
+            if matcher.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`output-device` '{}' requires a `match` block with at least one criterion",
+                        out.name
+                    ),
+                    "empty or missing match criteria",
+                    match_span,
+                    Some(
+                        "specify at least one of `make=\"...\"`, `model=\"...\"`, `serial=\"...\"`, or `port=\"...\"`"
+                            .to_string(),
+                    ),
+                ));
+            } else {
+                for (field, val) in [
+                    ("make", matcher.make.as_deref()),
+                    ("model", matcher.model.as_deref()),
+                    ("serial", matcher.serial.as_deref()),
+                    ("port", matcher.port.as_deref()),
+                ] {
+                    if let Some(v) = val
+                        && v.trim().is_empty()
+                    {
+                        issues.push(ValidationIssue::new(
+                            format!(
+                                "`output-device` '{}' `match` property `{field}` cannot be empty",
+                                out.name
+                            ),
+                            "empty match value",
+                            match_span,
+                            None,
+                        ));
+                    }
+                }
+                if !seen_device_matchers.insert(matcher) {
+                    issues.push(ValidationIssue::new(
+                        format!("duplicate `output-device` match criteria on '{}'", out.name),
+                        "duplicate device matcher",
+                        match_span,
+                        Some(
+                            "each `output-device` block must have distinct `match` criteria"
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
+        }
+
         if let Some(scale) = out.scale
             && (!scale.is_finite() || scale <= 0.0)
         {
             issues.push(ValidationIssue::new(
-                format!("output '{}' scale must be > 0 (got {scale})", out.name),
+                format!(
+                    "{kind_label} '{}' scale must be > 0 (got {scale})",
+                    out.name
+                ),
                 "must be a positive number",
                 out_spans.and_then(|s| s.scale).unwrap_or(node_span),
                 None,

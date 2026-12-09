@@ -85,15 +85,27 @@ fn format_monitors(monitors: &[MonitorSnapshot]) -> String {
             out.push('\n');
         }
         let marker = if mon.focused { '*' } else { ' ' };
+        let _ = write!(out, "{marker} {}", mon.output_name);
+        if let Some(ref device_name) = mon.device_name {
+            let _ = write!(out, " [{device_name}]");
+        }
         let _ = write!(
             out,
-            "{marker} {} (id={}) {} workarea={} workspace={}",
-            mon.output_name,
+            " (id={}) {} workarea={} workspace={}",
             mon.id.to_ffi(),
             format_rect(mon.geometry),
             format_rect(mon.workarea),
             mon.active_workspace_name,
         );
+        if let Some(ref make) = mon.make {
+            let _ = write!(out, " make={make:?}");
+        }
+        if let Some(ref model) = mon.model {
+            let _ = write!(out, " model={model:?}");
+        }
+        if let Some(ref serial) = mon.serial {
+            let _ = write!(out, " serial={serial:?}");
+        }
         if !mon.mirrors.is_empty() {
             let _ = write!(out, " mirrors={}", mon.mirrors.join(","));
         }
@@ -748,14 +760,26 @@ mod tests {
         assert_eq!(parsed["keyboard"]["active_layout_name"], "German");
         assert_eq!(parsed["devices"][0]["name"], "USB Optical Mouse");
 
-        // Verify MonitorSnapshot.mirrors renders in both human and JSON output.
+        // Verify MonitorSnapshot.mirrors, device_name, and EDID metadata render in both human and JSON output.
         let mut mon_snaps = leaf_ipc::snapshot_monitors(&state);
+        mon_snaps[0].device_name = Some("desk-oled".to_string());
+        mon_snaps[0].make = Some("GSM".to_string());
+        mon_snaps[0].model = Some("LG TV SSCR2".to_string());
+        mon_snaps[0].serial = Some("0x01010101".to_string());
         mon_snaps[0].mirrors = vec!["HDMI-A-1".to_string(), "DP-2".to_string()];
         let mon_data = ResponseData::Monitors(mon_snaps);
         let mon_human = format_response_data(&mon_data, false).unwrap();
+        assert!(mon_human.contains("[desk-oled]"));
+        assert!(mon_human.contains(r#"make="GSM""#));
+        assert!(mon_human.contains(r#"model="LG TV SSCR2""#));
+        assert!(mon_human.contains(r#"serial="0x01010101""#));
         assert!(mon_human.contains("mirrors=HDMI-A-1,DP-2"));
         let mon_json = format_response_data(&mon_data, true).unwrap();
         let mon_parsed: serde_json::Value = serde_json::from_str(&mon_json).unwrap();
+        assert_eq!(mon_parsed[0]["device_name"], "desk-oled");
+        assert_eq!(mon_parsed[0]["make"], "GSM");
+        assert_eq!(mon_parsed[0]["model"], "LG TV SSCR2");
+        assert_eq!(mon_parsed[0]["serial"], "0x01010101");
         assert_eq!(mon_parsed[0]["mirrors"][0], "HDMI-A-1");
         assert_eq!(mon_parsed[0]["mirrors"][1], "DP-2");
 

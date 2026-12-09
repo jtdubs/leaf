@@ -207,6 +207,8 @@ pub enum FloatingReorder {
 pub enum CoreEvent {
     MonitorAdded {
         output_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
         geometry: Rect,
         workarea: Rect,
     },

@@ -4302,7 +4302,7 @@ fn wlr_output_manager_adaptive_sync_vrr_lifecycle_and_version_gating() {
     use leaf_config::{OutputConfig, VrrMode};
 
     let mut cfg = Config::default();
-    let mut dp1_cfg = OutputConfig::new("DP-1".into());
+    let mut dp1_cfg = OutputConfig::new_port("DP-1".into());
     dp1_cfg.vrr = VrrMode::OnDemand;
     cfg.outputs.push(dp1_cfg);
 

@@ -253,6 +253,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     // 3. Commit the new validated config (`general`, `theme`, `cursor`, `input`, `outputs`, `xwayland`, `environment`, `switches`, `modes`).
     state.cancel_keybind_repeat();
     state.config = new_config;
+    state.sync_output_device_names();
     state.keybinds.set_keymap(compiled_keymap);
     if old_xwayland_enabled != state.config.xwayland.enabled {
         info!(

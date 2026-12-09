@@ -115,13 +115,112 @@ impl LeafState {
         mirrors
     }
 
-    /// Resolve the active independent [`MonitorId`] for an output connector name, if connected.
+    /// Resolve the active independent [`MonitorId`] for an output reference (`output-device`
+    /// friendly name first, falling back to connector name), if connected.
     #[must_use]
     pub fn monitor_id_by_name(&self, output_name: &str) -> Option<MonitorId> {
-        self.outputs
+        self.core.monitor_by_name(output_name)
+    }
+
+    /// Resolve an output reference (`output-device` friendly name first, falling back to
+    /// connector name) to the live connector name of a connected output.
+    #[must_use]
+    pub fn resolve_output_connector(&self, name: &str) -> Option<String> {
+        if let Some(mid) = self.core.monitor_by_name(name)
+            && let Some(mon) = self.core.monitors.get(mid)
+        {
+            return Some(mon.output_name.clone());
+        }
+        // Also check non-independent heads (e.g. mirrored or currently disabled outputs)
+        // in `output_management_state.heads`.
+        for (connector, head) in self.output_management_state.heads() {
+            let cfg = leaf_config::resolve_output_config(
+                &self.config.outputs,
+                connector,
+                head.make.as_deref(),
+                head.model.as_deref(),
+                head.serial_number.as_deref(),
+            );
+            if cfg.and_then(|c| c.device_name()) == Some(name) {
+                return Some(connector.clone());
+            }
+        }
+        self.output_management_state
+            .heads()
+            .contains_key(name)
+            .then(|| name.to_string())
+    }
+
+    /// Return the matched `output-device` friendly name for `connector`, if any.
+    #[must_use]
+    pub fn matched_device_name_for_connector(&self, connector: &str) -> Option<String> {
+        if let Some(mon) = self
+            .core
+            .monitors
+            .values()
+            .find(|m| m.output_name == connector)
+        {
+            return mon.device_name.clone();
+        }
+        if let Some(head) = self.output_management_state.heads().get(connector) {
+            return leaf_config::resolve_output_config(
+                &self.config.outputs,
+                connector,
+                head.make.as_deref(),
+                head.model.as_deref(),
+                head.serial_number.as_deref(),
+            )
+            .and_then(|c| c.device_name().map(str::to_string));
+        }
+        None
+    }
+
+    /// Clear `connector` and any matched `output-device` alias from `output_enabled_overrides`.
+    pub fn clear_output_enabled_override(&mut self, connector: &str) {
+        self.output_enabled_overrides.remove(connector);
+        if let Some(dev) = self.matched_device_name_for_connector(connector) {
+            self.output_enabled_overrides.remove(&dev);
+        }
+    }
+
+    /// Set a runtime `output-enable` / `output-disable` override for `name` (friendly device name
+    /// or connector name), clearing any conflicting alias so device and connector commands never
+    /// shadow each other.
+    pub fn set_output_enabled_override(&mut self, name: &str, enabled: bool) {
+        let resolved = self
+            .resolve_output_connector(name)
+            .unwrap_or_else(|| name.to_string());
+        self.clear_output_enabled_override(&resolved);
+        self.output_enabled_overrides.remove(name);
+        self.output_enabled_overrides.insert(resolved, enabled);
+        self.output_config_dirty = true;
+    }
+
+    /// Re-evaluate matched `output-device` friendly names for all connected monitors against the
+    /// current `self.config.outputs` (e.g. after live config reload).
+    pub fn sync_output_device_names(&mut self) {
+        let updates: Vec<(MonitorId, Option<String>)> = self
+            .outputs
             .iter()
-            .find(|(_, out)| out.name() == output_name)
-            .map(|(&mid, _)| mid)
+            .map(|(&mid, output)| {
+                let props = output.physical_properties();
+                let make = output_config::non_empty_metadata(&props.make);
+                let model = output_config::non_empty_metadata(&props.model);
+                let serial = output_config::non_empty_metadata(&props.serial_number);
+                let device_name = leaf_config::resolve_output_config(
+                    &self.config.outputs,
+                    &output.name(),
+                    make,
+                    model,
+                    serial,
+                )
+                .and_then(|cfg| cfg.device_name().map(str::to_string));
+                (mid, device_name)
+            })
+            .collect();
+        for (mid, device_name) in updates {
+            self.core.set_monitor_device_name(mid, device_name);
+        }
     }
 
     /// Register a Wayland output (`wl_output` global) and connect it in `leaf-core`.
@@ -171,6 +270,13 @@ impl LeafState {
         transform: Transform,
         physical_properties: PhysicalProperties,
     ) -> MonitorId {
+        let make = output_config::non_empty_metadata(&physical_properties.make);
+        let model = output_config::non_empty_metadata(&physical_properties.model);
+        let serial = output_config::non_empty_metadata(&physical_properties.serial_number);
+        let device_name =
+            leaf_config::resolve_output_config(&self.config.outputs, &name, make, model, serial)
+                .and_then(|cfg| cfg.device_name().map(str::to_string));
+
         let output = Output::new(name.clone(), physical_properties);
         let mode = Mode {
             size: (physical_size.0.max(1), physical_size.1.max(1)).into(),
@@ -190,7 +296,9 @@ impl LeafState {
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
 
         self.output_power_modes.insert(name.clone(), true);
-        let (monitor_id, effects) = self.core.on_monitor_added(name, geometry, geometry);
+        let (monitor_id, effects) =
+            self.core
+                .on_monitor_added_with_device(name, device_name, geometry, geometry);
         self.outputs.insert(monitor_id, output);
         self.output_globals.insert(monitor_id, global_id);
         self.execute_effects(effects);

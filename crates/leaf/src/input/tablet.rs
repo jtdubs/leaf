@@ -35,11 +35,7 @@ pub fn resolve_tablet_monitor(
     output_monitor: Option<MonitorId>,
 ) -> Option<MonitorId> {
     if let Some(ref output_name) = state.config.input.tablet.output
-        && let Some((mid, _)) = state
-            .core
-            .monitors
-            .iter()
-            .find(|(_, m)| m.output_name == *output_name)
+        && let Some(mid) = state.core.monitor_by_name(output_name)
     {
         return Some(mid);
     }

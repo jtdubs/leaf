@@ -35,7 +35,8 @@
 Configure per-output resolution, position, scale, VRR, and tearing in `config.kdl`:
 
 ```kdl
-output "DP-1" {
+output-device "desk-4k" {
+    match make="DEL" model="DELL U2723QE"
     mode "3840x2160@60"
     position x=0 y=0
     scale 2.0
@@ -43,7 +44,7 @@ output "DP-1" {
     allow-tearing #false    // Opt-in tearing for unoccluded fullscreen async clients
 }
 
-output "eDP-1" {
+output-port "eDP-1" {
     mode "2256x1504@59.999"
     position x=1920 y=0
     scale 1.5
@@ -68,7 +69,7 @@ output "eDP-1" {
 - **Hybrid / Multi-GPU:** `leaf` uses Smithay’s `MultiRenderer` for cross-GPU dmabuf import/copy, per-surface `render_node.dev_id()` dmabuf feedback tranches, render-less secondary DRM / USB-C dock outputs (`GbmFramebufferExporter`), and GPU hotplug with primary re-election.
 - **Output Mirroring / Cloning:** Mirror a presentation display or projector in `config.kdl` or live via `leafctl`:
   ```kdl
-  output "HDMI-A-1" {
+  output-port "HDMI-A-1" {
       mode "1920x1080@60"
       mirror "eDP-1"
   }

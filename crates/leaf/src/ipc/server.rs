@@ -25,6 +25,7 @@ use smithay::reexports::rustix::net::sockopt;
 use smithay::reexports::rustix::process as rustix_process;
 use tracing::{debug, info, warn};
 
+use crate::backend::output_config;
 use crate::input;
 use crate::state::LeafState;
 
@@ -816,6 +817,13 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
             let mut monitors = leaf_ipc::snapshot_monitors(&state.core);
             for mon in &mut monitors {
                 mon.mirrors = state.mirrors_for_source(&mon.output_name);
+                if let Some(output) = state.outputs.get(&mon.id) {
+                    let props = output.physical_properties();
+                    mon.make = output_config::non_empty_metadata(&props.make).map(str::to_string);
+                    mon.model = output_config::non_empty_metadata(&props.model).map(str::to_string);
+                    mon.serial =
+                        output_config::non_empty_metadata(&props.serial_number).map(str::to_string);
+                }
             }
             Response::ok(ResponseData::Monitors(monitors))
         }

@@ -17,11 +17,11 @@ pub use schema::{
     AccelProfile, ClickMethod, Color, ColorParseError, Config, CursorConfig,
     DEFAULT_SWIPE_THRESHOLD, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule,
     EffectiveDeviceConfig, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, KeyChord,
-    KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig, OutputMode,
-    OutputModeParseError, OutputTransform, PointerConfig, ScrollMethod, SwipeBinding,
-    SwipeDirection, SwitchConfig, TabletConfig, TapButtonMap, ThemeConfig, TouchConfig,
-    TouchpadConfig, VrrMode, WarpCursorMode, WorkspaceConfig, XWaylandConfig, XWaylandScale,
-    is_valid_keysym_syntax,
+    KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig,
+    OutputDeviceMatch, OutputMode, OutputModeParseError, OutputTarget, OutputTransform,
+    PointerConfig, ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig,
+    TapButtonMap, ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode,
+    WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax, resolve_output_config,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,
@@ -303,10 +303,10 @@ mod tests {
                 inner-gap -5
                 background "not-a-color"
             }
-            output "DP-1" {
+            output-port "DP-1" {
                 scale -1.0
             }
-            output "DP-1" {
+            output-port "DP-1" {
                 scale 2.0
             }
             window-rule {
@@ -331,7 +331,11 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("inner-gap")));
         assert!(messages.iter().any(|m| m.contains("invalid hex color")));
         assert!(messages.iter().any(|m| m.contains("scale")));
-        assert!(messages.iter().any(|m| m.contains("duplicate output")));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("duplicate `output-port`"))
+        );
         assert!(messages.iter().any(|m| m.contains("invalid regex")));
         assert!(messages.iter().any(|m| m.contains("does-not-exist")));
 
@@ -399,16 +403,16 @@ mod tests {
                 theme "Yaru"
                 size 32
             }
-            output "DP-1" {
+            output-port "DP-1" {
                 vrr "on-demand"
             }
-            output "DP-2" {
+            output-port "DP-2" {
                 vrr "on"
             }
-            output "HDMI-A-1" {
+            output-port "HDMI-A-1" {
                 vrr "off"
             }
-            output "eDP-1" {
+            output-port "eDP-1" {
                 scale 1.5
             }
             "#,
@@ -432,7 +436,7 @@ mod tests {
                 theme "   "
                 size 4
             }
-            output "DP-1" {
+            output-port "DP-1" {
                 vrr "always"
             }
             "#,

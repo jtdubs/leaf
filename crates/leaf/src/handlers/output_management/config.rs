@@ -211,7 +211,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
             Some(false) => Some(VrrMode::Off),
             None => prev_wlr_overrides.get(&req.name).and_then(|o| o.vrr),
         };
-        state.output_enabled_overrides.remove(&req.name);
+        state.clear_output_enabled_override(&req.name);
         state.wlr_output_overrides.insert(
             req.name.clone(),
             RuntimeOutputOverride {
@@ -240,6 +240,9 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
                 head.current_mode = None;
                 let effective_vrr = output_config::resolve_output_vrr(
                     &req.name,
+                    head.make.as_deref(),
+                    head.model.as_deref(),
+                    head.serial_number.as_deref(),
                     &state.config.outputs,
                     &state.wlr_output_overrides,
                 );
@@ -294,6 +297,9 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
             head.position = position;
             let effective_vrr = output_config::resolve_output_vrr(
                 &req.name,
+                head.make.as_deref(),
+                head.model.as_deref(),
+                head.serial_number.as_deref(),
                 &state.config.outputs,
                 &state.wlr_output_overrides,
             );
