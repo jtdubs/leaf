@@ -182,12 +182,14 @@ jobs:
           merge-multiple: true
 
       - name: Populate PKGBUILD sha256sums from GitHub tag archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ARCHIVE_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          ARCHIVE_URL="https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/tags/${GITHUB_REF_NAME}"
           TMP_ARCHIVE="$(mktemp)"
           trap 'rm -f "$TMP_ARCHIVE"' EXIT
-          curl -fsSL --retry 3 --retry-delay 2 "$ARCHIVE_URL" -o "$TMP_ARCHIVE"
+          curl -fsSL --retry 3 --retry-delay 2 -H "Authorization: Bearer ${GH_TOKEN}" "$ARCHIVE_URL" -o "$TMP_ARCHIVE"
           ARCHIVE_SHA256="$(sha256sum "$TMP_ARCHIVE" | awk '{ print $1 }')"
           echo "Tag archive (${GITHUB_REF_NAME}.tar.gz) SHA256: ${ARCHIVE_SHA256}"
           sed "s/^sha256sums=('SKIP')$/sha256sums=('${ARCHIVE_SHA256}')/" \
