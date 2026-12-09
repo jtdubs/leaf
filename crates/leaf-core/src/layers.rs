@@ -26,7 +26,7 @@ impl State {
         }
 
         if was_floating {
-            // Save floating rect, detach from floating list, insert into BSP tree.
+            // Save floating rect, detach from floating list, insert into tiling tree.
             if let Some(win) = self.windows.get_mut(wid) {
                 win.last_floating_rect = Some(win.floating_rect);
                 win.floating = false;
@@ -46,7 +46,7 @@ impl State {
                 ws.resize_edge = None;
             }
         } else {
-            // Detach from BSP tree, restore or center floating rect, push onto floating stack.
+            // Detach from tiling tree, restore or center floating rect, push onto floating stack.
             if let Some(nid) = self.window_node(wid) {
                 self.remove_tiled_leaf(ws_id, nid);
             }

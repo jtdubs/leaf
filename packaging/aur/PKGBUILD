@@ -2,7 +2,7 @@
 pkgname=leaf
 pkgver=0.3.0
 pkgrel=1
-pkgdesc="A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay"
+pkgdesc="A Wayland tiling compositor inspired by bspwm and Vim"
 arch=('x86_64' 'aarch64')
 url="https://github.com/jtdubs/leaf"
 license=('MIT-0')

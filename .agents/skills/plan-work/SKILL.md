@@ -28,7 +28,7 @@ Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](../../../
      - **Scope & Primary Files**: Concrete crates/modules to create or modify.
      - **Key Invariants / Acceptance Criteria**: Specific behaviors and unit/property/integration tests required.
      - **Verification Tier**: Tier 1, Tier 2, or Tier 3.
-     - **Suggested Worktree Name**: e.g. `.worktrees/core-bsp-tree`.
+     - **Suggested Worktree Name**: e.g. `.worktrees/core-tiling-tree`.
 3. **Write Plan**:
    - Write `docs/plans/<name>-plan.md`.
    - Add an entry to `docs/plans/README.md`.

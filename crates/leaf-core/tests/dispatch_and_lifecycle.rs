@@ -1,4 +1,4 @@
-//! Unit & integration tests covering the BSP dispatch matrix, two-stage window lifecycle,
+//! Unit & integration tests covering the core dispatch matrix, two-stage window lifecycle,
 //! monitor hotplug, 0-monitor fallback, ad-hoc workspace GC, rules, and layout edge cases.
 
 use leaf_core::{

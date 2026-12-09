@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
 publish = false
-description = "A Wayland BSP tiling compositor written in Rust on top of Smithay"
+description = "A Wayland tiling compositor inspired by bspwm and Vim"
 
 [features]
 default = ["dbus"]

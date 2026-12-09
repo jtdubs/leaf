@@ -27,7 +27,7 @@ Use this workflow to perform a thorough, evidence-backed, read-only audit of `le
 ### 1. Choose Partitioning Strategy
 
 - **Full Codebase Audit** (partition along crate & subsystem boundaries — 6 parallel `research` subagents):
-  1. **Pure Core (`crates/leaf-core`)**: Data structures, invariants, BSP/focus/layout algorithms, `State`/`Effect` boundary, `proptest` coverage.
+  1. **Pure Core (`crates/leaf-core`)**: Data structures, invariants, tiling/focus/layout algorithms, `State`/`Effect` boundary, `proptest` coverage.
   2. **Config, IPC & CLI (`leaf-config`, `leaf-ipc`, `leafctl`, `leaf/src/ipc`, `config_reload.rs`, `logging.rs`)**: Schema/parser structure, atomic reload safety, IPC backpressure/DoS/socket permissions, snapshot efficiency.
   3. **Shell State & Protocol Handlers (`leaf/src/state/`, `leaf/src/handlers/`)**: `leaf-core` ↔ `leaf` state sync, lifecycle/leak audit, session-lock isolation, XWayland/output-management/screencopy correctness.
   4. **Input & Interaction Hot Paths (`leaf/src/input/`, `backend/udev/input.rs`, `pointer_constraints.rs`)**: 1000 Hz+ pointer motion allocations, grab state-machine safety, keybind lookup, child reaping.

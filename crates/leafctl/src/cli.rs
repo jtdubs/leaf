@@ -32,7 +32,7 @@ pub struct Cli {
 pub enum Command {
     /// Interrogate live compositor state without mutating it.
     Query(QueryArgs),
-    /// Manipulate BSP tree nodes and windows.
+    /// Manipulate tiling tree nodes and windows.
     Node(NodeArgs),
     /// Manage workspaces and layouts.
     Workspace(WorkspaceArgs),
@@ -109,7 +109,7 @@ pub enum QueryCommand {
     },
     /// Show HUD visibility, focus, and pinned windows.
     Hud,
-    /// Inspect the BSP tree of a workspace (defaults to the active workspace).
+    /// Inspect the tiling tree of a workspace (defaults to the active workspace).
     Tree {
         /// Workspace name to inspect.
         #[arg(long, value_name = "NAME")]
@@ -132,7 +132,7 @@ pub enum QueryCommand {
 /// Optional explicit target override (`--node <id>` or `--window <id>`).
 #[derive(Debug, Clone, Copy, Default, Args)]
 pub struct TargetOverride {
-    /// Target a specific BSP node by its opaque u64 ID.
+    /// Target a specific tiling tree node by its opaque u64 ID.
     #[arg(long, global = true, value_name = "ID", conflicts_with = "window")]
     pub node: Option<u64>,
 

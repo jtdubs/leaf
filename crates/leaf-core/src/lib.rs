@@ -1,4 +1,4 @@
-//! `leaf-core`: 100% pure, deterministic BSP window-management state machine.
+//! `leaf-core`: 100% pure, deterministic tiling window-management state machine.
 //!
 //! This crate intentionally has zero dependencies on Smithay, Wayland, DRM, input,
 //! or async/IO runtimes.

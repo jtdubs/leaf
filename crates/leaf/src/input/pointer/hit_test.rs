@@ -679,7 +679,7 @@ fn hit_test_window_popups(
     None
 }
 
-/// Hit-test BSP split dividers on `layout` (only when tiled mode is visible and no floating
+/// Hit-test split dividers on `layout` (only when tiled mode is visible and no floating
 /// window covers `pos`).
 #[must_use]
 pub fn hit_test_divider(

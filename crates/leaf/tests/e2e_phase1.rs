@@ -506,7 +506,7 @@ fn e2e_tile_receptacle_split_swap_ipc_hotplug_and_atomic_reload() {
                 }))
     );
 
-    // Verify BSP tree node still valid.
+    // Verify tiling tree node still valid.
     let active_ws = comp.state().core.monitors[mon1].active_workspace;
     let root = comp.state().core.workspaces[active_ws].root.unwrap();
     assert!(matches!(

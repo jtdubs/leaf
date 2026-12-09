@@ -44,7 +44,7 @@ impl Direction {
     }
 }
 
-/// Orientation of an internal BSP split node.
+/// Orientation of an internal split node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SplitAxis {
@@ -73,7 +73,7 @@ pub enum LayoutMode {
     Monocle,
 }
 
-/// Strategy for choosing split axis during automatic BSP insertion.
+/// Strategy for choosing split axis during automatic insertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutomaticScheme {
@@ -84,7 +84,7 @@ pub enum AutomaticScheme {
     Spiral,
 }
 
-/// Clockwise rotation angle for BSP subtree rotation.
+/// Clockwise rotation angle for subtree rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RotationAngle {
     #[serde(rename = "90")]
@@ -95,7 +95,7 @@ pub enum RotationAngle {
     Deg270,
 }
 
-/// Mirror axis for BSP subtree flipping.
+/// Mirror axis for subtree flipping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FlipAxis {

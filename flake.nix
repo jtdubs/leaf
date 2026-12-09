@@ -1,5 +1,5 @@
 {
-  description = "leaf — a selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay";
+  description = "leaf — a Wayland tiling compositor inspired by bspwm and Vim";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -76,7 +76,7 @@
           '';
 
           meta = with pkgs.lib; {
-            description = "A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay";
+            description = "A Wayland tiling compositor inspired by bspwm and Vim";
             homepage = "https://github.com/jtdubs/leaf";
             license = licenses.mit0;
             mainProgram = "leaf";

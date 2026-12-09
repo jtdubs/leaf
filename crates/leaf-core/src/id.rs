@@ -8,7 +8,7 @@ new_key_type! {
     pub struct MonitorId;
     /// Generational identifier for a workspace in the global pool.
     pub struct WorkspaceId;
-    /// Generational identifier for a BSP tree node (internal `Split` or `Leaf`).
+    /// Generational identifier for a tiling tree node (internal `Split` or `Leaf`).
     pub struct NodeId;
     /// Generational identifier for a managed window.
     pub struct WindowId;

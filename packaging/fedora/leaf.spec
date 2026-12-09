@@ -1,7 +1,7 @@
 Name:           leaf
 Version:        0.3.0
 Release:        1%{?dist}
-Summary:        A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay
+Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
 License:        MIT-0
 URL:            https://github.com/jtdubs/leaf

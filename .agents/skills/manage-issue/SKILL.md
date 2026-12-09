@@ -45,7 +45,7 @@ Evaluate against [docs/maintenance.md](../../../docs/maintenance.md) and [docs/a
   - `tier-1`: Pure logic (`leaf-core`, `leaf-config`, `leaf-ipc`, `leafctl`).
   - `tier-2`: Wayland protocols, headless rendering, input/keybinding engine, IPC server.
   - `tier-3-hardware`: Bare-metal DRM/GBM/udev, NVIDIA explicit sync, hardware cursors, `libinput` touchpad/lid, VT switching.
-- **Out-of-Scope Handling**: If a feature request conflicts with `leaf`'s explicit non-goals (e.g., animations/blur, non-BSP layouts, legacy X11), explain the design philosophy calmly citing the relevant doc, apply `out-of-scope` + `needs-maintainer`, and do **not** close unilaterally.
+- **Out-of-Scope Handling**: If a feature request conflicts with `leaf`'s explicit non-goals (e.g., animations/blur, alternative layout engines, legacy X11), explain the design philosophy calmly citing the relevant doc, apply `out-of-scope` + `needs-maintainer`, and do **not** close unilaterally.
 
 ### 5. Diagnostics Completeness Check (Bug Reports)
 Check whether the report includes the diagnostics listed in [CONTRIBUTING.md](../../../CONTRIBUTING.md) as applicable to the symptom:

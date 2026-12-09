@@ -123,7 +123,7 @@ pub struct TreeNodeSnapshot {
     pub kind: TreeNodeKindSnapshot,
 }
 
-/// Snapshot of a workspace's BSP tree and floating layer.
+/// Snapshot of a workspace's tiling tree and floating layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeSnapshot {
     pub workspace_id: WorkspaceId,

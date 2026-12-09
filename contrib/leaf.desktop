@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=leaf
-Comment=BSP Wayland tiling compositor
+Comment=Wayland tiling compositor
 Exec=leaf
 Icon=leaf
 Type=Application

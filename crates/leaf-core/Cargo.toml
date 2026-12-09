@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
-description = "Pure, deterministic BSP tiling and workspace state machine for leaf"
+description = "Pure, deterministic tiling and workspace state machine for leaf"
 
 [dependencies]
 regex.workspace = true

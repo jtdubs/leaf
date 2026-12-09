@@ -1,4 +1,4 @@
-//! Logical coordinate geometry and exact integer BSP rectangle partitioning.
+//! Logical coordinate geometry and exact integer rectangle partitioning.
 
 use serde::{Deserialize, Serialize};
 
