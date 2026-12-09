@@ -1,7 +1,7 @@
 //! Interactive pointer grabs (floating move/resize, tiled reposition with drop-zone preview,
 //! split-divider drag, tiled split resize, and marquee range selection).
 
-use leaf_core::tree::{self, NodeKind, PreselectTarget};
+use leaf_core::tree::{self, NodeKind, TiledTarget};
 use leaf_core::{
     CoreAction, Direction, DropPlacement, FocusTarget, LeafContent, MonitorId, NodeId, Rect,
     SplitAxis, SplitDividerUpdate, WindowId, WorkspaceLayout, geometry,
@@ -181,10 +181,8 @@ pub(super) fn compute_marquee_preview(
         return (Some(target), None);
     };
     let pt = match target {
-        FocusTarget::TiledNode(nid) => PreselectTarget::Node(nid),
-        FocusTarget::TiledSlice { parent, start, end } => {
-            PreselectTarget::Slice { parent, start, end }
-        }
+        FocusTarget::TiledNode(nid) => TiledTarget::Node(nid),
+        FocusTarget::TiledSlice { parent, start, end } => TiledTarget::Slice { parent, start, end },
         FocusTarget::Floating(_) => return (Some(target), None),
     };
     let rect = state.core.target_raw_rect(ws_id, pt);

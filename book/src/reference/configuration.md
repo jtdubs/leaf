@@ -31,7 +31,7 @@ theme {
     focused-border "#28303D"
     focused-inactive-border "#161920"
     unfocused-border "#161920"
-    preselect-color "#4C566A80"
+    drop-preview-color "#4C566A80"
     mark-border "#EBCB8B"
     resize-edge-color "#88C0D0"
     mode-layout-border "#81A1C1"

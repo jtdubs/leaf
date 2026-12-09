@@ -910,7 +910,7 @@ fn test_keybind_config() -> Config {
         Keybind {
             chord: KeyChord::parse("Mod4+p").unwrap(),
             action: ShellAction::EnterMode {
-                name: "preselect".into(),
+                name: "split".into(),
             },
             allow_when_locked: false,
             allow_when_inhibited: false,
@@ -927,17 +927,15 @@ fn test_keybind_config() -> Config {
         },
     ];
     cfg.modes.insert(
-        "preselect".into(),
+        "split".into(),
         ModeConfig {
-            name: "preselect".into(),
+            name: "split".into(),
             one_shot: false,
             binds: vec![
                 Keybind {
                     chord: KeyChord::parse("h").unwrap(),
-                    action: ShellAction::Core(CoreAction::Preselect {
+                    action: ShellAction::Core(CoreAction::OpenReceptacle {
                         direction: Direction::West,
-                        ratio: Some(0.4),
-                        target: None,
                     }),
                     allow_when_locked: false,
                     allow_when_inhibited: false,
@@ -1044,27 +1042,30 @@ fn chords_persistent_modes_and_one_shot_leaders_zero_key_leak() {
     press_chord(&mut comp, &[KEY_LEFTMETA, KEY_LEFTSHIFT], KEY_T, 350);
     assert!(!comp.state().core.windows[win1_id].floating);
 
-    // 4. Persistent mode: `Mod4+p` -> `"preselect"`, `h` preselects west, `x` swallowed, `Escape` -> `"default"`.
+    // 4. Persistent mode: `Mod4+p` -> `"split"`, `h` opens a receptacle west, `x` swallowed, `Escape` -> `"default"`.
     comp.state_mut().ipc_events.clear();
     client1.data.received_keys.clear();
     press_chord(&mut comp, &[KEY_LEFTMETA], KEY_P, 400);
-    assert_eq!(comp.state().keybinds.current_mode(), "preselect");
+    assert_eq!(comp.state().keybinds.current_mode(), "split");
     assert!(comp.state().ipc_events.contains(&IpcEvent::ModeChanged {
-        mode: "preselect".into()
+        mode: "split".into()
     }));
 
     press_and_release(&mut comp, KEY_H, 450);
     let layout = compute_layout(&comp.state().core, mid).unwrap();
     assert!(
-        layout.preselect_rect.is_some(),
-        "preselect mode 'h' should set preselect_rect"
+        layout
+            .leaves
+            .iter()
+            .any(|l| matches!(l.content, LeafContent::Receptacle)),
+        "split mode 'h' should open a receptacle"
     );
-    assert_eq!(comp.state().keybinds.current_mode(), "preselect");
+    assert_eq!(comp.state().keybinds.current_mode(), "split");
 
     // Unmatched key `x` in persistent mode must stay in mode and not leak to client.
     press_and_release(&mut comp, KEY_X, 500);
     client1.roundtrip(&mut comp);
-    assert_eq!(comp.state().keybinds.current_mode(), "preselect");
+    assert_eq!(comp.state().keybinds.current_mode(), "split");
     assert!(
         !client1
             .data
@@ -2962,10 +2963,8 @@ fn tiled_resize_quantizes_subpixel_motion_and_combines_hv_dividers() {
     let mut c2 = TestClient::connect(&mut comp);
     let _w2 = c2.spawn_mapped_window(&mut comp, None);
     comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
+        .apply_core_action(CoreAction::OpenReceptacle {
             direction: Direction::South,
-            ratio: None,
-            target: None,
         })
         .unwrap();
     let mut c3 = TestClient::connect(&mut comp);

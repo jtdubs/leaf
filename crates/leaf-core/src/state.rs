@@ -11,7 +11,7 @@ use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::compute_workspace_layout;
 use crate::monitor::Monitor;
 use crate::rules::{CompiledRuleMatcher, WindowBorder, WindowRule, evaluate_compiled_rules};
-use crate::tree::{LeafContent, Node, NodeKind, PreselectTarget};
+use crate::tree::{LeafContent, Node, NodeKind, TiledTarget};
 use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, WindowMeta, WindowType};
 use crate::window::{Window, WindowLifecycle};
 use crate::workspace::Workspace;
@@ -766,30 +766,6 @@ impl State {
                     }
                 }
             }
-            CoreAction::Preselect {
-                direction,
-                ratio,
-                target,
-            } => {
-                if let Some((ws_id, ft)) = self.resolve_target(target)?
-                    && let Some(pt) = focus_target_to_preselect_target(ft)
-                    && self.set_preselect(ws_id, pt, direction, ratio)
-                {
-                    changed = true;
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
-                    }
-                }
-            }
-            CoreAction::PreselectCancel => {
-                let ws_id = self.active_or_fallback_workspace();
-                if self.cancel_preselect(ws_id) {
-                    changed = true;
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
-                    }
-                }
-            }
             CoreAction::InsertReceptacle => {
                 let ws_id = self.active_or_fallback_workspace();
                 self.insert_receptacle_in_workspace(ws_id);
@@ -843,7 +819,7 @@ impl State {
             }
             CoreAction::Rotate { angle, target } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)?
-                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && let Some(pt) = focus_target_to_tiled_target(ft)
                     && self.rotate_subtree(ws_id, pt, angle)
                 {
                     changed = true;
@@ -855,7 +831,7 @@ impl State {
             }
             CoreAction::Flip { axis, target } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)?
-                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && let Some(pt) = focus_target_to_tiled_target(ft)
                     && self.flip_subtree(ws_id, pt, axis)
                 {
                     changed = true;
@@ -867,7 +843,7 @@ impl State {
             }
             CoreAction::Balance { target } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)?
-                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && let Some(pt) = focus_target_to_tiled_target(ft)
                     && self.balance_subtree(pt)
                 {
                     changed = true;
@@ -879,7 +855,7 @@ impl State {
             }
             CoreAction::Equalize { target } => {
                 if let Some((ws_id, ft)) = self.resolve_target(target)?
-                    && let Some(pt) = focus_target_to_preselect_target(ft)
+                    && let Some(pt) = focus_target_to_tiled_target(ft)
                     && self.equalize_subtree(pt)
                 {
                     changed = true;
@@ -898,13 +874,13 @@ impl State {
                     let resized = match ft {
                         FocusTarget::TiledNode(nid) => self.resize_tiled_edge(
                             ws_id,
-                            PreselectTarget::Node(nid),
+                            TiledTarget::Node(nid),
                             direction,
                             delta_px,
                         ),
                         FocusTarget::TiledSlice { parent, start, end } => self.resize_tiled_edge(
                             ws_id,
-                            PreselectTarget::Slice { parent, start, end },
+                            TiledTarget::Slice { parent, start, end },
                             direction,
                             delta_px,
                         ),
@@ -1814,11 +1790,11 @@ impl State {
     }
 }
 
-const fn focus_target_to_preselect_target(ft: FocusTarget) -> Option<PreselectTarget> {
+const fn focus_target_to_tiled_target(ft: FocusTarget) -> Option<TiledTarget> {
     match ft {
-        FocusTarget::TiledNode(nid) => Some(PreselectTarget::Node(nid)),
+        FocusTarget::TiledNode(nid) => Some(TiledTarget::Node(nid)),
         FocusTarget::TiledSlice { parent, start, end } => {
-            Some(PreselectTarget::Slice { parent, start, end })
+            Some(TiledTarget::Slice { parent, start, end })
         }
         FocusTarget::Floating(_) => None,
     }

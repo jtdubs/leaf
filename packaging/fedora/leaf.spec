@@ -31,7 +31,7 @@ Recommends:     xdg-desktop-portal-gtk
 
 %description
 leaf is a Wayland tiling compositor built in Rust on top of Smithay,
-combining bspwm-style binary space partitioning (preselection, receptacles,
+combining bspwm-style tiling (receptacles,
 monocle mode) with a declarative KDL configuration, a global workspace pool,
 and the leafctl IPC CLI.
 

@@ -395,15 +395,7 @@ fn node_and_rule_commands_mutate_state_over_ipc() {
     let _guard = TempDirGuard(dir.clone());
     let socket = dir.join("leaf.sock");
 
-    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 7);
-
-    // node preselect west --ratio 0.4
-    let out = run_leafctl_with_socket(&socket, &["node", "preselect", "west", "--ratio", "0.4"]);
-    assert!(out.status.success());
-
-    // node preselect cancel
-    let out = run_leafctl_with_socket(&socket, &["node", "preselect", "cancel"]);
-    assert!(out.status.success());
+    let (recorded, handle) = spawn_mock_state_server(&socket, populated_state(), 5);
 
     // node resize east -25
     let out = run_leafctl_with_socket(&socket, &["node", "resize", "east", "-25"]);
@@ -449,34 +441,22 @@ fn node_and_rule_commands_mutate_state_over_ipc() {
     handle.join().expect("server thread finished");
 
     let reqs = recorded.lock().unwrap();
-    assert_eq!(reqs.len(), 7);
+    assert_eq!(reqs.len(), 5);
     assert_eq!(
         reqs[0],
-        Request::Action(ShellAction::Core(CoreAction::Preselect {
-            direction: Direction::West,
-            ratio: Some(0.4),
-            target: None,
-        }))
-    );
-    assert_eq!(
-        reqs[1],
-        Request::Action(ShellAction::Core(CoreAction::PreselectCancel))
-    );
-    assert_eq!(
-        reqs[2],
         Request::Action(ShellAction::Core(CoreAction::Resize {
             direction: Direction::East,
             delta_px: -25,
             target: None,
         }))
     );
-    let Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule })) = &reqs[3] else {
+    let Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule })) = &reqs[1] else {
         panic!("expected AddOneShotRule");
     };
     assert!(rule.one_shot);
     assert_eq!(rule.action.size, Some(Size::new(640, 480)));
     assert_eq!(
-        reqs[6],
+        reqs[4],
         Request::Action(ShellAction::Core(CoreAction::ClearOneShotRules))
     );
 }
@@ -512,7 +492,7 @@ fn subscribe_streams_events_after_initial_ok_ack() {
                 window_id: None,
             };
             let ev2 = IpcEvent::ModeChanged {
-                mode: "preselect".to_string(),
+                mode: "resize".to_string(),
             };
             stream
                 .write_all(encode_line(&ev1).unwrap().as_bytes())
@@ -542,7 +522,7 @@ fn subscribe_streams_events_after_initial_ok_ack() {
         human_lines,
         vec![
             "focus_changed monitor=none workspace=none window=none",
-            "mode_changed mode=preselect",
+            "mode_changed mode=resize",
         ]
     );
 
@@ -564,7 +544,7 @@ fn subscribe_streams_events_after_initial_ok_ack() {
     let parsed2: serde_json::Value = serde_json::from_str(json_lines[1]).unwrap();
     assert_eq!(parsed1["event"], "focus_changed");
     assert_eq!(parsed2["event"], "mode_changed");
-    assert_eq!(parsed2["mode"], "preselect");
+    assert_eq!(parsed2["mode"], "resize");
 
     handle.join().expect("subscribe server finished");
 }
@@ -867,7 +847,7 @@ fn format_edge_cases_empty_and_rich_states() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("(none)"));
     handle.join().expect("empty mock server finished");
 
-    // 2. Rich state: receptacles, preselect, floating layer, mark, depth, resize, visual.
+    // 2. Rich state: receptacles, floating layer, mark, depth, resize, visual.
     let rich_socket = dir.join("rich.sock");
     let mut state = populated_state();
     state
@@ -876,13 +856,6 @@ fn format_edge_cases_empty_and_rich_states() {
     state
         .apply(CoreAction::OpenReceptacle {
             direction: Direction::East,
-        })
-        .unwrap();
-    state
-        .apply(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: Some(0.35),
-            target: None,
         })
         .unwrap();
     state.apply(CoreAction::ToggleMark).unwrap();
@@ -895,7 +868,6 @@ fn format_edge_cases_empty_and_rich_states() {
     assert!(tree_out.status.success());
     let tree_str = String::from_utf8_lossy(&tree_out.stdout);
     assert!(tree_str.contains("Receptacle"), "tree: {tree_str}");
-    assert!(tree_str.contains("preselect"), "tree: {tree_str}");
     assert!(tree_str.contains("Floating:"), "tree: {tree_str}");
 
     let focused_out = run_leafctl_with_socket(&rich_socket, &["query", "focused"]);

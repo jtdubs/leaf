@@ -102,7 +102,7 @@ mod tests {
         );
         assert_eq!(cfg.theme.border_width, 2);
         assert_eq!(
-            cfg.theme.preselect_color,
+            cfg.theme.drop_preview_color,
             Color::from_rgba(0x4C, 0x56, 0x6A, 0x80)
         );
 
@@ -304,7 +304,6 @@ mod tests {
             }
             binds {
                 Mod4+p { enter-mode "does-not-exist" }
-                Mod4+r { preselect "west" ratio=0.99 }
             }
         "##;
         let err = parse_and_validate("invalid.kdl", bad_cfg).unwrap_err();
@@ -324,7 +323,6 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("duplicate output")));
         assert!(messages.iter().any(|m| m.contains("invalid regex")));
         assert!(messages.iter().any(|m| m.contains("does-not-exist")));
-        assert!(messages.iter().any(|m| m.contains("preselect ratio")));
 
         let rendered = format!("{:?}", Report::new(err));
         assert!(rendered.contains("invalid.kdl"));

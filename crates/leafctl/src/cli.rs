@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use leaf_core::{
-    CoreAction, Direction, FlipAxis, FocusDirection, InhibitIdleRule, LayoutSelection, MAX_RATIO,
-    MIN_RATIO, MonitorTarget, NodeId, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher,
-    Size, SwapTarget, WindowBorder, WindowId, WindowRule, WindowType,
+    CoreAction, Direction, FlipAxis, FocusDirection, InhibitIdleRule, LayoutSelection,
+    MonitorTarget, NodeId, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
+    SwapTarget, WindowBorder, WindowId, WindowRule, WindowType,
 };
 use leaf_ipc::{EventKind, Query, Request, ShellAction, XkbLayoutTarget};
 
@@ -163,15 +163,7 @@ pub enum NodeCommand {
     SelectExtend { direction: DirectionArg },
     /// Shrink the current slice or split selection toward the most recently used child.
     SelectShrink,
-    /// Set or cancel a workspace preselection split direction.
-    Preselect {
-        /// Direction to split (`west`, `south`, `north`, `east`) or `cancel`.
-        direction: PreselectArg,
-        /// Optional split ratio in [0.05, 0.95].
-        #[arg(long, value_parser = parse_ratio)]
-        ratio: Option<f32>,
-    },
-    /// Insert an empty receptacle at the focused target / preselection.
+    /// Insert an empty receptacle at the focused target.
     InsertReceptacle,
     /// Open a new focused empty receptacle on the given side of the current selection.
     OpenReceptacle { direction: DirectionArg },
@@ -507,19 +499,6 @@ impl From<DirectionArg> for Direction {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum PreselectArg {
-    #[value(alias = "left")]
-    West,
-    #[value(alias = "down")]
-    South,
-    #[value(alias = "up")]
-    North,
-    #[value(alias = "right")]
-    East,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum FocusDirectionArg {
     #[value(alias = "left")]
     West,
@@ -788,35 +767,6 @@ pub fn request_from_node(args: NodeArgs) -> Result<Request, String> {
             reject_selector("select-shrink")?;
             CoreAction::SelectShrink
         }
-        NodeCommand::Preselect { direction, ratio } => match direction {
-            PreselectArg::Cancel => {
-                reject_selector("preselect cancel")?;
-                if ratio.is_some() {
-                    return Err("--ratio cannot be used with 'node preselect cancel'".to_string());
-                }
-                CoreAction::PreselectCancel
-            }
-            PreselectArg::West => CoreAction::Preselect {
-                direction: Direction::West,
-                ratio,
-                target: selector,
-            },
-            PreselectArg::South => CoreAction::Preselect {
-                direction: Direction::South,
-                ratio,
-                target: selector,
-            },
-            PreselectArg::North => CoreAction::Preselect {
-                direction: Direction::North,
-                ratio,
-                target: selector,
-            },
-            PreselectArg::East => CoreAction::Preselect {
-                direction: Direction::East,
-                ratio,
-                target: selector,
-            },
-        },
         NodeCommand::InsertReceptacle => {
             reject_selector("insert-receptacle")?;
             CoreAction::InsertReceptacle
@@ -1026,18 +976,6 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
     })
 }
 
-fn parse_ratio(raw: &str) -> Result<f32, String> {
-    let val: f32 = raw
-        .parse()
-        .map_err(|_| format!("invalid ratio '{raw}': expected a number in 0.05..=0.95"))?;
-    if !val.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&val) {
-        return Err(format!(
-            "ratio {val} out of bounds: must be between {MIN_RATIO} and {MAX_RATIO}"
-        ));
-    }
-    Ok(val)
-}
-
 fn parse_size(raw: &str) -> Result<Size, String> {
     let Some((w_str, h_str)) = raw.split_once(['x', 'X']) else {
         return Err(format!(
@@ -1124,20 +1062,9 @@ mod tests {
     }
 
     #[test]
-    fn preselect_cancel_rejects_ratio() {
-        let cli = Cli::try_parse_from(["leafctl", "node", "preselect", "cancel", "--ratio", "0.5"])
-            .expect("parse preselect cancel");
-        let Command::Node(args) = cli.command else {
-            panic!("expected node command");
-        };
-        assert!(request_from_node(args).is_err());
-    }
-
-    #[test]
     fn targetless_node_subcommands_reject_selector() {
         for argv in [
             vec!["leafctl", "node", "focus", "west", "--node", "1"],
-            vec!["leafctl", "node", "preselect", "cancel", "--window", "2"],
             vec!["leafctl", "node", "insert-receptacle", "--node", "3"],
             vec!["leafctl", "node", "kill-receptacles", "--window", "4"],
         ] {
@@ -1147,17 +1074,6 @@ mod tests {
             };
             assert!(request_from_node(args).is_err());
         }
-    }
-
-    #[test]
-    fn preselect_ratio_bounds_enforced() {
-        assert!(
-            Cli::try_parse_from(["leafctl", "node", "preselect", "west", "--ratio", "0.99"])
-                .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["leafctl", "node", "preselect", "west", "--ratio", "0.4"]).is_ok()
-        );
     }
 
     #[test]
@@ -1366,11 +1282,6 @@ mod tests {
             assert_eq!(
                 parse_node(&["leafctl", "node", "swap", cardinal]),
                 parse_node(&["leafctl", "node", "swap", alias]),
-            );
-            // PreselectArg
-            assert_eq!(
-                parse_node(&["leafctl", "node", "preselect", cardinal]),
-                parse_node(&["leafctl", "node", "preselect", alias]),
             );
             // MonitorTarget
             assert_eq!(parse_monitor_target(cardinal), parse_monitor_target(alias));

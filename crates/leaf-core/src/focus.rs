@@ -6,7 +6,7 @@ use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::{WorkspaceLayout, compute_layout};
 use crate::state::State;
 use crate::tree::{
-    LeafContent, Node, NodeKind, PreselectTarget, canonicalize_focus_slice, child_index_in_parent,
+    LeafContent, Node, NodeKind, TiledTarget, canonicalize_focus_slice, child_index_in_parent,
     collect_leaf_rects, collect_leaves, collect_window_leaves, is_ancestor, is_node_in_target,
     target_rect_in_tree,
 };
@@ -285,10 +285,9 @@ impl State {
                 true
             }
             FocusTarget::TiledSlice { parent, start, end } => {
-                if !self.target_belongs_to_workspace(
-                    ws_id,
-                    PreselectTarget::Slice { parent, start, end },
-                ) {
+                if !self
+                    .target_belongs_to_workspace(ws_id, TiledTarget::Slice { parent, start, end })
+                {
                     return false;
                 }
                 if let Some(wid) = self.derived_window_for_slice(ws_id, parent, start, end) {
@@ -311,10 +310,7 @@ impl State {
                 None => non_empty,
                 Some(FocusTarget::TiledNode(nid)) => !self.node_belongs_to_workspace(ws_id, nid),
                 Some(FocusTarget::TiledSlice { parent, start, end }) => !self
-                    .target_belongs_to_workspace(
-                        ws_id,
-                        PreselectTarget::Slice { parent, start, end },
-                    ),
+                    .target_belongs_to_workspace(ws_id, TiledTarget::Slice { parent, start, end }),
                 Some(FocusTarget::Floating(wid)) => !ws.floating.contains(&wid),
             }
         })
@@ -786,7 +782,7 @@ impl State {
         match focused {
             Some(FocusTarget::TiledNode(cur_nid)) => {
                 let Some(target_nid) =
-                    self.find_tiled_neighbor_for_target(ws_id, PreselectTarget::Node(cur_nid), dir)
+                    self.find_tiled_neighbor_for_target(ws_id, TiledTarget::Node(cur_nid), dir)
                 else {
                     return false;
                 };
@@ -795,7 +791,7 @@ impl State {
             Some(FocusTarget::TiledSlice { parent, start, end }) => {
                 let Some(target_nid) = self.find_tiled_neighbor_for_target(
                     ws_id,
-                    PreselectTarget::Slice { parent, start, end },
+                    TiledTarget::Slice { parent, start, end },
                     dir,
                 ) else {
                     return false;
@@ -1162,7 +1158,7 @@ impl State {
         source_nid: NodeId,
         dir: Direction,
     ) -> Option<NodeId> {
-        self.find_tiled_neighbor_for_target(ws_id, PreselectTarget::Node(source_nid), dir)
+        self.find_tiled_neighbor_for_target(ws_id, TiledTarget::Node(source_nid), dir)
     }
 
     /// Find the nearest tiled leaf in `dir` strictly outside `source` (node or slice).
@@ -1170,7 +1166,7 @@ impl State {
     pub fn find_tiled_neighbor_for_target(
         &self,
         ws_id: WorkspaceId,
-        source: PreselectTarget,
+        source: TiledTarget,
         dir: Direction,
     ) -> Option<NodeId> {
         let ws = self.workspaces.get(ws_id)?;

@@ -42,7 +42,7 @@ section = "x11"
 priority = "optional"
 extended-description = """\
 leaf is a Wayland tiling compositor built in Rust on top of Smithay, \
-combining bspwm-style binary space partitioning (preselection, receptacles, \
+combining bspwm-style tiling (receptacles, \
 monocle mode) with a declarative KDL configuration, a global workspace pool, \
 and the leafctl IPC CLI."""
 depends = "$auto, libegl1, libgles2"

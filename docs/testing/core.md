@@ -28,9 +28,9 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 - **`TILE-01` — Canonical Alternating N-ary Tree (`longest-side` & `spiral`)**
   - **Steps**: On an empty workspace, spawn 5 terminal windows (`foot`/`alacritty`) sequentially under `longest-side`, inspect `leafctl query tree`. Repeat with `general { automatic-scheme "spiral" }` via `leafctl reload`.
   - **Pass Criteria**: Splits alternate axes canonically; tree contains no single-child internal splits; all 5 windows partition the exclusive workarea cleanly without overlap.
-- **`TILE-02` — Preselection & Receptacles**
-  - **Steps**: Preselect `east` with ratio `0.3` on a focused window (verify translucent preselect overlay), spawn a terminal into it. Insert an empty receptacle (`leafctl node insert-receptacle` and `open-receptacle south`), spawn a window into it, then insert another receptacle and run `leafctl node kill-receptacles`.
-  - **Pass Criteria**: Preselect overlay renders accurately and clears on cancel/consume; receptacles hold layout space, absorb newly spawned windows, and are cleaned up by `kill-receptacles`.
+- **`TILE-02` — Receptacles**
+  - **Steps**: Open a receptacle (`open-receptacle south` or `leafctl node insert-receptacle`), spawn a window into it, then insert another receptacle and run `leafctl node kill-receptacles`.
+  - **Pass Criteria**: Receptacles hold layout space, absorb newly spawned windows, and are cleaned up by `kill-receptacles`.
 - **`TILE-03` — Structural Operations & Persistent Mark**
   - **Steps**: With 4 tiled windows: test `swap` (`west|east|north|south|biggest|last`), `move` (cardinal), `rotate 90`/`180`/`270`, `flip horizontal`/`vertical`, `balance`, `equalize`. Mark a window (`leafctl node mark`), focus another window and `swap --mark`, then focus a receptacle and `move --mark`.
   - **Pass Criteria**: Mark border highlight renders on the marked node; swap and move-into-receptacle collapse the old slot cleanly; all operations preserve tree invariants.

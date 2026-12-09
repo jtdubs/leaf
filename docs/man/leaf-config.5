@@ -143,7 +143,7 @@ Solid root background color (default:
 .B default\-floating\-size width=\fI<px>\fB height=\fI<px>\fR
 Default logical size for newly floated windows without a client size hint (default: 800x600).
 .SS theme
-Minimalist border, preselection, and modal indicator colors (all colors accept
+Minimalist border, drop-preview, and modal indicator colors (all colors accept
 .B "#RRGGBB"
 or
 .BR "#RRGGBBAA" ):
@@ -161,8 +161,8 @@ Border color of the active window on an unfocused monitor.
 .B unfocused\-border \fI<color>\fR
 Border color of unfocused windows in Passthrough.
 .TP
-.B preselect\-color \fI<color>\fR
-Translucent fill color for preselection and selection overlays.
+.B drop\-preview\-color \fI<color>\fR
+Translucent fill color for tiled drag-and-drop reposition preview overlays.
 .TP
 .B mark\-border \fI<color>\fR
 High\-contrast border color for the persistent Mark (visible even in Passthrough).
@@ -536,9 +536,7 @@ blocks:
 .BR swap\-mark ,
 .BR move\-mark .
 .TP
-.B Preselection & Receptacles
-.BR "preselect \"<dir>\" [ratio=<f>]" ,
-.BR preselect\-cancel ,
+.B Receptacles
 .BR insert\-receptacle ,
 .BR "open\-receptacle \"<dir>\"" ,
 .BR kill\-receptacles .

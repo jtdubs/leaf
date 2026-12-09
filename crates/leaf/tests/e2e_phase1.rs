@@ -108,7 +108,7 @@ impl TestSubscriber {
 }
 
 #[test]
-fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
+fn e2e_tile_receptacle_split_swap_ipc_hotplug_and_atomic_reload() {
     let mut cfg = Config::default();
     cfg.modes.insert(
         "resize".to_string(),
@@ -187,14 +187,12 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
         "subscriber should receive FocusChanged on map: {evs:?}"
     );
 
-    // 2. Preselect south via IPC, then map Window 2 -> vertical split!
+    // 2. Open a receptacle south via IPC, then map Window 2 -> vertical split!
     let resp = ipc_request(
         &mut comp,
         &socket_path,
-        &Request::Action(ShellAction::Core(CoreAction::Preselect {
+        &Request::Action(ShellAction::Core(CoreAction::OpenReceptacle {
             direction: Direction::South,
-            ratio: Some(0.4),
-            target: None,
         })),
     );
     assert!(resp.is_ok());
@@ -207,7 +205,10 @@ fn e2e_tile_preselect_split_swap_ipc_hotplug_and_atomic_reload() {
     // Window 2 should be placed south (higher y) of Window 1.
     let min_y = layout.leaves.iter().map(|l| l.frame_rect.y).min().unwrap();
     let max_y = layout.leaves.iter().map(|l| l.frame_rect.y).max().unwrap();
-    assert!(max_y > min_y, "preselect south must produce vertical split");
+    assert!(
+        max_y > min_y,
+        "open-receptacle south must produce vertical split"
+    );
 
     // 3. Swap via IPC (`node swap north`) and verify query endpoints.
     let resp = ipc_request(

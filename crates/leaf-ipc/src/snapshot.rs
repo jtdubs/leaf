@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use leaf_core::{
-    Direction, FocusTarget, LayoutMode, LeafContent, Mark, MonitorId, NodeId, NodeKind, Preselect,
-    PreselectTarget, Rect, SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule,
-    WorkspaceId, WorkspaceLayout, layout, tree,
+    Direction, FocusTarget, LayoutMode, LeafContent, Mark, MonitorId, NodeId, NodeKind, Rect,
+    SplitAxis, State, WindowId, WindowLifecycle, WindowMeta, WindowRule, WorkspaceId,
+    WorkspaceLayout, layout, tree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -99,13 +99,6 @@ pub struct TreeNodeSnapshot {
     pub kind: TreeNodeKindSnapshot,
 }
 
-/// Snapshot of an active workspace preselection.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PreselectSnapshot {
-    pub target: PreselectTarget,
-    pub preselect: Preselect,
-}
-
 /// Snapshot of a workspace's BSP tree and floating layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeSnapshot {
@@ -114,7 +107,6 @@ pub struct TreeSnapshot {
     pub layout: LayoutMode,
     pub root: Option<TreeNodeSnapshot>,
     pub floating: Vec<WindowSnapshot>,
-    pub preselect: Option<PreselectSnapshot>,
 }
 
 /// Snapshot of current focus state across monitor, workspace, target, and derived window.
@@ -460,17 +452,12 @@ pub fn snapshot_tree(state: &State, workspace: Option<&str>) -> Option<TreeSnaps
         })
         .collect();
 
-    let preselect = ws
-        .preselect
-        .map(|(target, preselect)| PreselectSnapshot { target, preselect });
-
     Some(TreeSnapshot {
         workspace_id: ws_id,
         workspace_name: ws.name.clone(),
         layout: ws.layout,
         root,
         floating,
-        preselect,
     })
 }
 

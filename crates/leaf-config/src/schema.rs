@@ -263,14 +263,15 @@ impl Default for GeneralConfig {
     }
 }
 
-/// Minimalist border, preselection, and interaction-model overlay styling.
+/// Minimalist border, drop-preview, and interaction-model overlay styling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeConfig {
     pub border_width: i32,
     pub focused_border: Color,
     pub focused_inactive_border: Color,
     pub unfocused_border: Color,
-    pub preselect_color: Color,
+    /// Translucent overlay color for tiled drag-and-drop reposition previews.
+    pub drop_preview_color: Color,
     /// High-contrast border color for the persistent `Mark` (visible even in Passthrough).
     pub mark_border: Color,
     /// Bright highlight color for the grabbed edge in Resize mode.
@@ -295,7 +296,7 @@ impl Default for ThemeConfig {
             focused_border: Color::from_rgba(0x28, 0x30, 0x3D, 0xFF),
             focused_inactive_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
             unfocused_border: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
-            preselect_color: Color::from_rgba(0x4C, 0x56, 0x6A, 0x80),
+            drop_preview_color: Color::from_rgba(0x4C, 0x56, 0x6A, 0x80),
             mark_border: Color::from_rgba(0xEB, 0xCB, 0x8B, 0xFF),
             resize_edge_color: Color::from_rgba(0x88, 0xC0, 0xD0, 0xFF),
             mode_layout_border: Color::from_rgba(0x81, 0xA1, 0xC1, 0xFF),
@@ -1121,7 +1122,7 @@ theme {
     focused-border "#28303D"
     focused-inactive-border "#161920"
     unfocused-border "#161920"
-    preselect-color "#4C566A80"
+    drop-preview-color "#4C566A80"
     mark-border "#EBCB8B"
     resize-edge-color "#88C0D0"
     mode-layout-border "#81A1C1"

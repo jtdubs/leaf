@@ -40,12 +40,6 @@ pub enum CoreAction {
         direction: Direction,
     },
     SelectShrink,
-    Preselect {
-        direction: Direction,
-        ratio: Option<f32>,
-        target: Option<NodeSelector>,
-    },
-    PreselectCancel,
     InsertReceptacle,
     KillReceptacles,
     Swap {

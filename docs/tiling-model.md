@@ -1,6 +1,6 @@
 # `leaf` Spatial & Tiling Tree Model
 
-This document defines the domain model and invariants owned by `leaf-core`. The goal is to combine the spatial clarity of `bspwm` (visual directional preselection, receptacles, monocle) with a **canonical alternating N-ary split tree**, **contiguous slice selection**, and a **global workspace pool** — eliminating binary-tree associativity leakage while preserving expressive subtree targeting.
+This document defines the domain model and invariants owned by `leaf-core`. The goal is to combine the spatial clarity of `bspwm` (receptacles, monocle) with a **canonical alternating N-ary split tree**, **contiguous slice selection**, and a **global workspace pool** — eliminating binary-tree associativity leakage while preserving expressive subtree targeting.
 
 ---
 
@@ -29,7 +29,6 @@ Using generational indices (`slotmap`) eliminates raw pointer/Rc cycles, prevent
   - `floating: Vec<WindowId>` — z-ordered floating windows (top-most last); each floating window stores its `Rect` in **workspace-local coordinates relative to the hosting monitor's `workarea` origin** (clamped/re-centered when viewed on a smaller monitor)
   - `layout: LayoutMode` — `Tiled` or `Monocle`
   - `fullscreen: Option<WindowId>` — optional per-workspace fullscreen window
-  - `preselect: Option<(PreselectTarget, Preselect)>` — at most **one** active preselection per workspace (can target any leaf, internal `Split`, or contiguous `TiledSlice` in this workspace)
   - `focused_target: Option<FocusTarget>` — currently selected target:
     - `TiledNode(NodeId)` — single window leaf, receptacle, or full internal `Split`
     - `TiledSlice { parent: NodeId, start: usize, end: usize }` — contiguous slice `start..end` of `parent`'s children (canonical invariant: `2 <= end - start < parent.children.len()`; length `1` canonicalizes to `TiledNode(child)` and length `len` canonicalizes to `TiledNode(parent)`)
@@ -81,7 +80,7 @@ Every workspace's tiled layer is a **canonical alternating N-ary tree**:
   - Any `Split` whose `children.len() == 1` collapses to its sole child.
   - Any child `Split` whose `axis == parent.axis` is spliced into `parent.children` at that index, scaling its children's weights proportionally so the combined weight equals the spliced child's weight (preserving visual geometry).
 - Every leaf is either a **Window** or a **Receptacle** (an empty placeholder).
-- **Any node or contiguous sibling slice** can be selected and targeted by `Workspace.preselect`.
+- **Any node or contiguous sibling slice** can be selected, marked, and split with a receptacle (`open-receptacle <dir>`).
 
 ```rust
 const MIN_RATIO: f32 = 0.05;
@@ -110,7 +109,7 @@ enum LeafContent {
     Receptacle,            // Empty slot reserved for a future window
 }
 
-enum PreselectTarget {
+enum TiledTarget {
     Node(NodeId),
     Slice {
         parent: NodeId,
@@ -118,30 +117,15 @@ enum PreselectTarget {
         end: usize,
     },
 }
-
-struct Preselect {
-    direction: Direction,  // North | South | East | West
-    ratio: Option<f32>,    // None => auto-equalize (default); Some(r) clamped to [MIN_RATIO, MAX_RATIO]
-}
 ```
 
 ### Insertion Rules (When a New Tiled Window Maps)
 In priority order on the target workspace:
 1. **Explicit target receptacle from a one-shot rule** (if that `NodeId` still exists as a `Receptacle` on the workspace):
-   - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place (and clear `ws.preselect` if it targeted that node).
-2. **Active workspace preselection (`ws.preselect == Some((target, presel))`)**:
-   - Determine split axis from `presel.direction` (`West`/`East` → `Horizontal`, `North`/`South` → `Vertical`) and placement side (`West`/`North` → before, `East`/`South` → after).
-   - **If `target` is `Node(nid)`**:
-     - If `nid`'s parent is already a `Split` with the **same axis** and `presel.ratio.is_none()`: insert `new_id` directly into `parent.children` immediately before/after `nid` with **average sibling weight** (auto-equalizing strips: `[50, 50]` → `[33, 33, 33]`).
-     - Otherwise (orthogonal axis, root node, or explicit `presel.ratio`): wrap `nid` and `new_id` in a new `Split` with ratio `presel.ratio.unwrap_or(0.5)` (and run `normalize()`).
-   - **If `target` is `Slice { parent, start, end }`**:
-     - If `presel.direction`'s axis matches `parent.axis`: insert `new_id` into `parent.children` at `start` (before) or `end` (after) with average sibling weight.
-     - If `presel.direction`'s axis is orthogonal to `parent.axis`: replace `parent.children[start..end]` (combined weight `W_slice`) with a new orthogonal `Split` containing `[H/V(slice_children), new_id]` (or `[new_id, H/V(slice_children)]`) with total weight `W_slice` and ratio `presel.ratio.unwrap_or(0.5)`, then run `normalize()`.
-     - *(Example: selecting `[A, B]` in `H([A, B, C])` and preselecting `south` yields `H([V([H([A, B]), D]), C])`.)*
-   - Clear `ws.preselect` and focus the new window leaf.
-3. **Focused receptacle** (when `focused_target == Some(TiledNode(nid))` and `nid` is a `Receptacle` with no active preselection):
    - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place.
-4. **Automatic insertion** (when no receptacle or preselection applies):
+2. **Focused receptacle** (when `focused_target == Some(TiledNode(nid))` and `nid` is a `Receptacle`):
+   - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place.
+3. **Automatic insertion** (when no receptacle applies):
    - Choose target (`focused_target` if tiled, else `root`).
    - Pick split axis via `automatic_scheme`:
      - **`LongestSide`** (default): `Horizontal` if `rect.width >= rect.height`, else `Vertical`.
@@ -151,12 +135,11 @@ In priority order on the target workspace:
 
 ### Removal & Collapse Repair Rules
 When a tiled leaf `A` (window or receptacle) is removed:
-- If `A` was `root`: `ws.root = None`; clear `ws.preselect`.
+- If `A` was `root`: `ws.root = None`.
 - Otherwise, remove `A` from `parent.children` (at index `idx`):
-  - Repair `TiledSlice` targets in `ws.focused_target` and `ws.preselect` referencing `parent`: shrink/shift `[start..end]`, canonicalizing length `1` → `TiledNode(sole_child)`, length `len` → `TiledNode(parent)`, or length `0` → fallback focus / cleared preselect.
-  - If `parent.children.len() == 1`, collapse `parent` to its sole surviving child `B` (rewriting any `TiledNode(parent)` focus/preselect target to `B`), then run `normalize()` (if `B` is a `Split` with the same axis as `parent`'s parent, splice `B` into grandparent and repair targets cleanly).
+  - Repair `TiledSlice` targets in `ws.focused_target` and `mark` referencing `parent`: shrink/shift `[start..end]`, canonicalizing length `1` → `TiledNode(sole_child)`, length `len` → `TiledNode(parent)`, or length `0` → fallback focus / cleared mark.
+  - If `parent.children.len() == 1`, collapse `parent` to its sole surviving child `B` (rewriting any `TiledNode(parent)` focus/mark target to `B`), then run `normalize()` (if `B` is a `Split` with the same axis as `parent`'s parent, splice `B` into grandparent and repair targets cleanly).
   - If `ws.focused_target == Some(TiledNode(A))`: focus the most recent remaining window in `ws.focus_history` (or an adjacent surviving sibling if receptacle-only, or `None` if workspace is empty).
-  - If `ws.preselect` targeted `A`: clear `ws.preselect`.
 - If `A` was `ws.fullscreen`: clear `ws.fullscreen`.
 - `kill-receptacles` removes all receptacles and normalizes; on a receptacle-only workspace, `ws.root` and `ws.focused_target` cleanly become `None`.
 
@@ -170,7 +153,7 @@ When a tiled leaf `A` (window or receptacle) is removed:
 | `select-extend <dir>` | Extend along parent's axis to include adjacent sibling (creating a `TiledSlice` or full `parent`) | Same as `Leaf(Window)` | Extend along grandparent's axis (if any) | Grow `start..end` by 1 in `<dir>` along `parent.axis` (canonicalizing to `TiledNode(parent)` when full) | No-op |
 | `select-shrink` | No-op | No-op | Same as `focus child` | Shrink slice by 1 from the end away from MRU child (canonicalizing length 1 to `TiledNode`) | No-op |
 | `focus-layer-toggle` | Focus top floating window (if any) | Focus top floating window | Focus top floating window | Focus top floating window | Focus most-recent tiled node (if any) |
-| `preselect <dir>` | Set `ws.preselect` on this leaf | Set `ws.preselect` on this receptacle | Set `ws.preselect` on this `Split` | Set `ws.preselect` on this `TiledSlice` | No-op |
+| `open-receptacle <dir>` | Open focused receptacle on `<dir>` side | Open focused receptacle on `<dir>` side | Open focused receptacle on `<dir>` side of `Split` | Open focused receptacle on `<dir>` side of `TiledSlice` | Open receptacle at root/auto-split |
 | `close` | Request client close | Delete receptacle | **No-op** (prevents accidental subtree loss) | **No-op** | Request client close |
 | `toggle-floating` | Move to floating layer (exits fullscreen first) | No-op | No-op | No-op | Re-insert into tiled tree (exits fullscreen first) |
 | `toggle-fullscreen` | Toggle `ws.fullscreen` | No-op | No-op | No-op | Toggle `ws.fullscreen` |
@@ -179,14 +162,12 @@ When a tiled leaf `A` (window or receptacle) is removed:
 | `balance` / `equalize` | Equalize weights in parent `Split` (or subtree) | Equalize weights in parent `Split` | Equalize all weights in subtree to `1.0` | Equalize weights within `start..end` | No-op |
 
 Additional tree operation rules:
-- **Preselection (`preselect <dir> [ratio]`, `preselect cancel`)**: Arming replaces any existing `ws.preselect`; `preselect cancel` always clears `ws.preselect` regardless of current focus.
 - **Swap (`swap <dir|biggest|last>`)**: Swaps two nodes in place. **Cycle guard**: swapping a node with its own ancestor or descendant is forbidden (clean no-op / IPC error). `swap last` targets the most recent non-self, non-descendant entry in `focus_history`.
 - **Move (`move <dir>`)**: Detaches the focused leaf and re-inserts it next to the adjacent leaf in `<dir>` (or into an adjacent receptacle), then runs `normalize()`.
 - **Rotate & Flip (`rotate <90|180|270>` clockwise, `flip <horizontal|vertical>`)**:
   - `rotate 90` / `270`: Flips `Horizontal ↔ Vertical` on the target `Split` (reversing `children` order as appropriate for clockwise rotation) and runs `normalize()`.
   - `rotate 180`: Reverses `children` order recursively.
   - `flip`: Reverses `children` order on matching axis.
-  - Cancels `ws.preselect` if its target lies inside the transformed subtree.
 - **Resize (`resize <west|south|north|east> <delta_px>`)**:
   - `<dir>` specifies the **edge** to move, `<delta_px>` is in **logical pixels**.
   - For tiled nodes: finds the nearest ancestor `Split` of the matching axis where the focused node has a neighbor on the `<dir>` side (i.e. `idx + 1 < len` for `east`/`south`, or `idx > 0` for `west`/`north`), and transfers weight strictly between `children[idx]` and that adjacent sibling (clamped so neither falls below `MIN_RATIO` of their combined pair weight).
@@ -195,7 +176,7 @@ Additional tree operation rules:
   - **Rich layout geometry**: `compute_layout` returns every visible leaf `(NodeId, LeafContent, Rect)` (so drags can target receptacles too) and every visible `Split` divider `SplitDivider { split_id, divider_index, axis, rect }` (`N - 1` dividers per N-ary `Split`) for direct divider hover/drag.
   - **Direct split divider set (`set_split_divider(split_id, divider_index, ratio)`)**: Transfers weight strictly between `children[divider_index]` and `children[divider_index + 1]` (clamped to `[MIN_RATIO, MAX_RATIO]` of their combined pair weight), leaving all other siblings completely untouched. Powers both `Mod4 + right-drag` (floating and tiled splits) and direct split-divider dragging.
   - **Atomic reposition (`reposition_node(source, target, DropPlacement)`)**: Supports `DropPlacement::Swap` (center drop: swap in place) and `DropPlacement::Split(Direction)` (edge drop: detach `source` with collapse repair and insert/wrap at `target` on that side, including across monitors/workspaces, followed by `normalize()`), with ancestor/descendant cycle guards.
-  - **Commit-on-drop preview**: During tiled left-drags, the shell hit-tests `(x, y)` to classify the target zone (`Center` vs edge band) and renders a translucent drop preview reusing the `preselect` overlay pass, committing the tree mutation only on mouse-up to avoid mid-drag configure thrashing.
+  - **Commit-on-drop preview**: During tiled left-drags, the shell hit-tests `(x, y)` to classify the target zone (`Center` vs edge band) and renders a translucent drop preview (`drop-preview-color`), committing the tree mutation only on mouse-up to avoid mid-drag configure thrashing.
 
 ---
 
@@ -232,14 +213,13 @@ Rules are evaluated **once** at initial window placement (on `xdg_toplevel` init
 
 ## 6. Core Invariants (Property-Tested)
 
-`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/preselect/receptacle/slice-select/swap/reposition/resize/rotate/workspace-switch/monitor-hotplug operations:
+`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/receptacle/slice-select/swap/reposition/resize/rotate/workspace-switch/monitor-hotplug operations:
 1. **Canonical N-ary tree validity**: Every `NodeId` reachable from a workspace `root` exists in `nodes`, has a consistent `parent` pointer, forms an acyclic tree, and no unreachable orphan nodes remain in `nodes`. Every `Split` has `children.len() >= 2`, strictly alternating `axis` (no child `Split` has `child.axis == parent.axis`), and all `weight` values finite and `> 0.0`.
 2. **Window exclusivity**: Every `WindowId` in `windows` appears in *exactly one* place (either one tiled leaf or one workspace's `floating` list), never both and never in two workspaces.
 3. **Exact partition**: In `Tiled` mode with zero gaps, the union of all leaf rects (windows + receptacles) equals `monitor.workarea` with zero overlap, and every emitted configure rect has `width >= 1 && height >= 1`.
 4. **Viewport & workspace-order bijection**: No two active monitors reference the same `WorkspaceId`; `workspace_order` is a bijection with `workspaces.keys()`; every `WorkspaceId` in `last_workspace_by_output` exists in `workspaces`.
 5. **Referential workspace integrity**: For every workspace `ws`:
    - `ws.focused_target`: `TiledNode(nid)` is reachable from `ws.root`; `TiledSlice { parent, start, end }` references a reachable `Split` with `start < end`, `end <= parent.children.len()`, and `2 <= end - start < parent.children.len()`; `Floating(wid)` is in `ws.floating`; `Some` iff `ws.root.is_some() || !ws.floating.is_empty()`.
-   - `ws.preselect`: if `Some((target, _))`, `target` is a valid reachable `NodeId` or canonical `TiledSlice` in `ws.root`.
    - `ws.fullscreen`: if `Some(wid)`, `wid` belongs to `ws` (tiled or floating).
    - `ws.focus_history`: deduplicated, every `wid` belongs to `ws`, and every entry has `WindowLifecycle::Active`.
 6. **Monitor focus**: `focused_monitor` is `Some` iff `monitors` is non-empty.

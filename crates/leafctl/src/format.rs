@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use leaf_core::{
-    Direction, FocusTarget, LayoutMode, PreselectTarget, Rect, SplitAxis, WindowLifecycle,
-    WindowRule, WindowType,
+    Direction, FocusTarget, LayoutMode, Rect, SplitAxis, TiledTarget, WindowLifecycle, WindowRule,
+    WindowType,
 };
 use leaf_ipc::{
     FocusedSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, MonitorSnapshot, ResponseData,
@@ -187,23 +187,6 @@ fn format_tree(tree: &TreeSnapshot) -> String {
         tree.workspace_id.to_ffi(),
         format_layout(tree.layout),
     );
-    if let Some(pre) = &tree.preselect {
-        let target_str = match pre.target {
-            PreselectTarget::Node(id) => format!("node={}", id.to_ffi()),
-            PreselectTarget::Slice { parent, start, end } => {
-                format!("slice={}@{start}..{end}", parent.to_ffi())
-            }
-        };
-        let ratio_str = pre
-            .preselect
-            .ratio
-            .map_or_else(|| "auto".to_string(), |r| format!("{r:.2}"));
-        let _ = write!(
-            out,
-            " [preselect {target_str} dir={} ratio={ratio_str}]",
-            format_direction(pre.preselect.direction),
-        );
-    }
 
     match &tree.root {
         Some(root) => {
@@ -341,10 +324,10 @@ fn format_focused(focused: &FocusedSnapshot) -> String {
     );
     if let Some(mark) = focused.mark {
         let mark_str = match mark.target {
-            PreselectTarget::Node(id) => {
+            TiledTarget::Node(id) => {
                 format!("node {} (ws={})", id.to_ffi(), mark.workspace_id.to_ffi())
             }
-            PreselectTarget::Slice { parent, start, end } => {
+            TiledTarget::Slice { parent, start, end } => {
                 format!(
                     "slice {}[{start}..{end}] (ws={})",
                     parent.to_ffi(),

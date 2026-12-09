@@ -52,12 +52,10 @@ fn headless_wayland_layout_save_restore_roundtrip() {
     let w_browser = c2.spawn_mapped_window(&mut comp, "browser", "Docs");
 
     comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
+        .apply_core_action(CoreAction::OpenReceptacle {
             direction: Direction::South,
-            ratio: Some(0.35),
-            target: None,
         })
-        .expect("preselect south");
+        .expect("open-receptacle south");
 
     let mut c3 = TestClient::connect(&mut comp);
     let w_terminal = c3.spawn_mapped_window(&mut comp, "terminal", "zsh");

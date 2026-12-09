@@ -9,7 +9,6 @@ use crate::rules::WindowBorder;
 use crate::state::State;
 use crate::tree::{
     LeafContent, Node, NodeKind, for_each_split_child_rect, node_rect_in_tree, slice_rect_in_tree,
-    target_rect_in_tree,
 };
 use crate::types::{FocusTarget, LayoutMode, SplitAxis};
 use crate::window::Window;
@@ -68,7 +67,6 @@ pub struct WorkspaceLayout {
     pub floating: Vec<FloatingLayout>,
     pub fullscreen: Option<(WindowId, Rect)>,
     pub monocle_window: Option<MonocleLayout>,
-    pub preselect_rect: Option<Rect>,
     /// Bounding rect of the currently focused internal `NodeKind::Split` or `TiledSlice`, if any.
     pub selected_split_rect: Option<Rect>,
 }
@@ -158,23 +156,6 @@ pub fn compute_workspace_layout(
             &mut layout.leaves,
             &mut layout.dividers,
         );
-
-        // Preselection overlay preview rect (for both Node and Slice targets).
-        if let Some((target, presel)) = ws.preselect
-            && let Some(target_rect) = target_rect_in_tree(&state.nodes, root, workarea, target)
-        {
-            let ratio = presel.ratio.unwrap_or(0.5);
-            let (first, second) = match presel.direction.split_axis() {
-                SplitAxis::Horizontal => target_rect.split_horizontal(ratio),
-                SplitAxis::Vertical => target_rect.split_vertical(ratio),
-            };
-            let preview = if presel.direction.is_first_child() {
-                first
-            } else {
-                second
-            };
-            layout.preselect_rect = Some(preview.clamp_min_one());
-        }
 
         // Selected internal split or contiguous slice bounding-box rect.
         match ws.focused_target {

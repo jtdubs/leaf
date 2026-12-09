@@ -4,39 +4,21 @@
 use serde::{Deserialize, Serialize};
 use slotmap::SlotMap;
 
-use crate::geometry::{Rect, clamp_ratio};
+use crate::geometry::Rect;
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::types::{AutomaticScheme, Direction, FocusTarget, Mark, SplitAxis};
 
-/// Target of a workspace preselection (any node or canonical contiguous sibling slice).
+/// Target of a tiled tree operation (any node or canonical contiguous sibling slice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
-pub enum PreselectTarget {
+pub enum TiledTarget {
     Node(NodeId),
     Slice {
         parent: NodeId,
         start: usize,
         end: usize,
     },
-}
-
-/// Workspace-scoped preselection targeting a leaf, internal `Split`, or contiguous `TiledSlice`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Preselect {
-    pub direction: Direction,
-    /// `None` => auto-equalize (default); `Some(r)` clamped to `[MIN_RATIO, MAX_RATIO]`.
-    pub ratio: Option<f32>,
-}
-
-impl Preselect {
-    #[must_use]
-    pub fn new(direction: Direction, ratio: Option<f32>) -> Self {
-        Self {
-            direction,
-            ratio: ratio.map(clamp_ratio),
-        }
-    }
 }
 
 /// Content of a tree leaf node.
@@ -227,14 +209,10 @@ pub fn is_ancestor(nodes: &SlotMap<NodeId, Node>, maybe_ancestor: NodeId, node: 
 /// Returns `true` if `node` lies within `target` (either inside `Node(nid)` or inside any
 /// child of `Slice { parent, start, end }`).
 #[must_use]
-pub fn is_node_in_target(
-    nodes: &SlotMap<NodeId, Node>,
-    target: PreselectTarget,
-    node: NodeId,
-) -> bool {
+pub fn is_node_in_target(nodes: &SlotMap<NodeId, Node>, target: TiledTarget, node: NodeId) -> bool {
     match target {
-        PreselectTarget::Node(nid) => is_ancestor(nodes, nid, node),
-        PreselectTarget::Slice { parent, start, end } => {
+        TiledTarget::Node(nid) => is_ancestor(nodes, nid, node),
+        TiledTarget::Slice { parent, start, end } => {
             let Some(Node {
                 kind: NodeKind::Split { children, .. },
                 ..
@@ -298,14 +276,14 @@ pub fn canonicalize_focus_slice(
     }
 }
 
-/// Canonicalize a slice `(parent, start..end)` into a [`PreselectTarget`].
+/// Canonicalize a slice `(parent, start..end)` into a [`TiledTarget`].
 #[must_use]
-pub fn canonicalize_preselect_slice(
+pub fn canonicalize_tiled_slice(
     nodes: &SlotMap<NodeId, Node>,
     parent: NodeId,
     start: usize,
     end: usize,
-) -> Option<PreselectTarget> {
+) -> Option<TiledTarget> {
     let Node {
         kind: NodeKind::Split { children, .. },
         ..
@@ -319,11 +297,11 @@ pub fn canonicalize_preselect_slice(
     }
     let count = end - start;
     if count == 1 {
-        Some(PreselectTarget::Node(children[start].node))
+        Some(TiledTarget::Node(children[start].node))
     } else if count == len {
-        Some(PreselectTarget::Node(parent))
+        Some(TiledTarget::Node(parent))
     } else {
-        Some(PreselectTarget::Slice { parent, start, end })
+        Some(TiledTarget::Slice { parent, start, end })
     }
 }
 
@@ -384,7 +362,7 @@ fn average_child_weight(children: &[SplitChild]) -> f32 {
 }
 
 /// Structural tree mutation descriptor for unified workspace target repair
-/// (`focused_target`, `preselect`, `mark`, and `visual_anchor`).
+/// (`focused_target`, `mark`, and `visual_anchor`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TargetOp {
     /// A 0-child `Split` node was removed (e.g. from root).
@@ -423,24 +401,24 @@ pub(crate) enum TargetOp {
     },
 }
 
-fn map_preselect_target(
+fn map_tiled_target(
     nodes: &SlotMap<NodeId, Node>,
-    target: PreselectTarget,
+    target: TiledTarget,
     op: TargetOp,
-) -> Option<PreselectTarget> {
+) -> Option<TiledTarget> {
     match op {
         TargetOp::EmptySplitRemoved { split_id } => match target {
-            PreselectTarget::Node(id) if id == split_id => None,
-            PreselectTarget::Slice { parent, .. } if parent == split_id => None,
+            TiledTarget::Node(id) if id == split_id => None,
+            TiledTarget::Slice { parent, .. } if parent == split_id => None,
             other => Some(other),
         },
         TargetOp::SplitCollapsed {
             split_id,
             sole_child,
         } => match target {
-            PreselectTarget::Node(id) if id == split_id => Some(PreselectTarget::Node(sole_child)),
-            PreselectTarget::Slice { parent, .. } if parent == split_id => {
-                Some(PreselectTarget::Node(sole_child))
+            TiledTarget::Node(id) if id == split_id => Some(TiledTarget::Node(sole_child)),
+            TiledTarget::Slice { parent, .. } if parent == split_id => {
+                Some(TiledTarget::Node(sole_child))
             }
             other => Some(other),
         },
@@ -450,17 +428,17 @@ fn map_preselect_target(
             idx,
             child_count,
         } => match target {
-            PreselectTarget::Node(id) if id == child_split_id => {
-                canonicalize_preselect_slice(nodes, parent_id, idx, idx + child_count)
+            TiledTarget::Node(id) if id == child_split_id => {
+                canonicalize_tiled_slice(nodes, parent_id, idx, idx + child_count)
             }
-            PreselectTarget::Slice { parent, start, end } if parent == child_split_id => {
-                canonicalize_preselect_slice(nodes, parent_id, idx + start, idx + end)
+            TiledTarget::Slice { parent, start, end } if parent == child_split_id => {
+                canonicalize_tiled_slice(nodes, parent_id, idx + start, idx + end)
             }
-            PreselectTarget::Slice { parent, start, end } if parent == parent_id => {
+            TiledTarget::Slice { parent, start, end } if parent == parent_id => {
                 let delta = child_count.saturating_sub(1);
                 let ns = if idx < start { start + delta } else { start };
                 let ne = if idx < end { end + delta } else { end };
-                canonicalize_preselect_slice(nodes, parent_id, ns, ne)
+                canonicalize_tiled_slice(nodes, parent_id, ns, ne)
             }
             other => Some(other),
         },
@@ -468,14 +446,14 @@ fn map_preselect_target(
             parent_id,
             insert_idx,
         } => match target {
-            PreselectTarget::Slice { parent, start, end } if parent == parent_id => {
+            TiledTarget::Slice { parent, start, end } if parent == parent_id => {
                 let ns = if insert_idx <= start {
                     start + 1
                 } else {
                     start
                 };
                 let ne = if insert_idx < end { end + 1 } else { end };
-                canonicalize_preselect_slice(nodes, parent_id, ns, ne)
+                canonicalize_tiled_slice(nodes, parent_id, ns, ne)
             }
             other => Some(other),
         },
@@ -484,15 +462,15 @@ fn map_preselect_target(
             idx,
             removed_node,
         } => match target {
-            PreselectTarget::Node(id) if id == removed_node => None,
-            PreselectTarget::Slice { parent, .. } if parent == removed_node => None,
-            PreselectTarget::Slice { parent, start, end } if parent == parent_id => {
+            TiledTarget::Node(id) if id == removed_node => None,
+            TiledTarget::Slice { parent, .. } if parent == removed_node => None,
+            TiledTarget::Slice { parent, start, end } if parent == parent_id => {
                 let ns = if idx < start { start - 1 } else { start };
                 let ne = if idx < end { end - 1 } else { end };
                 if ns >= ne {
                     None
                 } else {
-                    canonicalize_preselect_slice(nodes, parent_id, ns, ne)
+                    canonicalize_tiled_slice(nodes, parent_id, ns, ne)
                 }
             }
             other => Some(other),
@@ -503,25 +481,25 @@ fn map_preselect_target(
             end,
             replacement,
         } => match target {
-            PreselectTarget::Slice {
+            TiledTarget::Slice {
                 parent,
                 start: s,
                 end: e,
             } if parent == parent_id => {
                 let delta = (end - start).saturating_sub(1);
                 if s == start && e == end {
-                    Some(PreselectTarget::Node(replacement))
+                    Some(TiledTarget::Node(replacement))
                 } else if e <= start {
-                    canonicalize_preselect_slice(nodes, parent_id, s, e)
+                    canonicalize_tiled_slice(nodes, parent_id, s, e)
                 } else if s >= end {
-                    canonicalize_preselect_slice(nodes, parent_id, s - delta, e - delta)
+                    canonicalize_tiled_slice(nodes, parent_id, s - delta, e - delta)
                 } else if start <= s && e <= end {
-                    canonicalize_preselect_slice(nodes, replacement, s - start, e - start)
+                    canonicalize_tiled_slice(nodes, replacement, s - start, e - start)
                 } else if s <= start && end <= e {
-                    canonicalize_preselect_slice(nodes, parent_id, s, e - delta)
+                    canonicalize_tiled_slice(nodes, parent_id, s, e - delta)
                 } else {
                     // Partially overlapping slice: fall back to parent Split.
-                    Some(PreselectTarget::Node(parent_id))
+                    Some(TiledTarget::Node(parent_id))
                 }
             }
             other => Some(other),
@@ -529,43 +507,34 @@ fn map_preselect_target(
     }
 }
 
-const fn preselect_target_to_focus_target(pt: PreselectTarget) -> FocusTarget {
+const fn tiled_target_to_focus_target(pt: TiledTarget) -> FocusTarget {
     match pt {
-        PreselectTarget::Node(nid) => FocusTarget::TiledNode(nid),
-        PreselectTarget::Slice { parent, start, end } => {
-            FocusTarget::TiledSlice { parent, start, end }
-        }
+        TiledTarget::Node(nid) => FocusTarget::TiledNode(nid),
+        TiledTarget::Slice { parent, start, end } => FocusTarget::TiledSlice { parent, start, end },
     }
 }
 
 impl State {
-    /// Uniformly repair `ws.focused_target`, `ws.preselect`, `self.mark`, and `ws.visual_anchor`
+    /// Uniformly repair `ws.focused_target`, `self.mark`, and `ws.visual_anchor`
     /// on `ws_id` after a structural tree mutation described by `op`.
     pub(crate) fn repair_workspace_targets(&mut self, ws_id: WorkspaceId, op: TargetOp) {
         let cur_focus = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
         let new_focus = cur_focus.and_then(|ft| match ft {
             FocusTarget::Floating(wid) => Some(FocusTarget::Floating(wid)),
             FocusTarget::TiledNode(nid) => {
-                map_preselect_target(&self.nodes, PreselectTarget::Node(nid), op)
-                    .map(preselect_target_to_focus_target)
+                map_tiled_target(&self.nodes, TiledTarget::Node(nid), op)
+                    .map(tiled_target_to_focus_target)
             }
-            FocusTarget::TiledSlice { parent, start, end } => map_preselect_target(
-                &self.nodes,
-                PreselectTarget::Slice { parent, start, end },
-                op,
-            )
-            .map(preselect_target_to_focus_target),
-        });
-
-        let cur_presel = self.workspaces.get(ws_id).and_then(|ws| ws.preselect);
-        let new_presel = cur_presel.and_then(|(pt, presel)| {
-            map_preselect_target(&self.nodes, pt, op).map(|t| (t, presel))
+            FocusTarget::TiledSlice { parent, start, end } => {
+                map_tiled_target(&self.nodes, TiledTarget::Slice { parent, start, end }, op)
+                    .map(tiled_target_to_focus_target)
+            }
         });
 
         if let Some(mark) = self.mark
             && mark.workspace_id == ws_id
         {
-            self.mark = map_preselect_target(&self.nodes, mark.target, op).map(|target| Mark {
+            self.mark = map_tiled_target(&self.nodes, mark.target, op).map(|target| Mark {
                 workspace_id: ws_id,
                 target,
             });
@@ -590,7 +559,6 @@ impl State {
 
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.focused_target = new_focus;
-            ws.preselect = new_presel;
             if ws.visual_anchor.is_some_and(|va| clear_visual(va.parent)) {
                 ws.visual_anchor = None;
             }
@@ -601,7 +569,7 @@ impl State {
     /// - Removes any 0-child `Split` and collapses any 1-child `Split` to its sole child.
     /// - Splices any child `Split` whose `axis == parent.axis` into `parent.children`
     ///   with proportional weight preservation.
-    /// - Repairs `ws.focused_target`, `ws.preselect`, `self.mark`, and `ws.visual_anchor`
+    /// - Repairs `ws.focused_target`, `self.mark`, and `ws.visual_anchor`
     ///   across collapses and splices.
     pub(crate) fn normalize_workspace(&mut self, ws_id: WorkspaceId) {
         loop {
@@ -796,39 +764,37 @@ impl State {
         false
     }
 
-    /// Wrap `target_id` with a new binary `Split` containing `new_node_id` according to
-    /// `direction` and `ratio`, then run `normalize_workspace`.
+    /// Wrap `target_id` with a new equal-weight binary `Split` containing `new_node_id`
+    /// according to `direction`, then run `normalize_workspace`.
     pub(crate) fn wrap_node_with_split(
         &mut self,
         ws_id: WorkspaceId,
         target_id: NodeId,
         new_node_id: NodeId,
         direction: Direction,
-        ratio: f32,
     ) {
         let parent_opt = self.nodes.get(target_id).and_then(|n| n.parent);
         let axis = direction.split_axis();
-        let clamped = clamp_ratio(ratio);
         let children = if direction.is_first_child() {
             vec![
                 SplitChild {
                     node: new_node_id,
-                    weight: clamped,
+                    weight: 0.5,
                 },
                 SplitChild {
                     node: target_id,
-                    weight: 1.0 - clamped,
+                    weight: 0.5,
                 },
             ]
         } else {
             vec![
                 SplitChild {
                     node: target_id,
-                    weight: clamped,
+                    weight: 0.5,
                 },
                 SplitChild {
                     node: new_node_id,
-                    weight: 1.0 - clamped,
+                    weight: 0.5,
                 },
             ]
         };
@@ -858,24 +824,23 @@ impl State {
         self.normalize_workspace(ws_id);
     }
 
-    /// Canonical N-ary insertion of `new_node_id` relative to `target` in `direction` with
-    /// optional `ratio` (`None` => auto-equalize).
+    /// Canonical N-ary insertion of `new_node_id` relative to `target` in `direction`
+    /// (auto-equalizing when inserting along the parent's axis).
     pub(crate) fn insert_node_at_target(
         &mut self,
         ws_id: WorkspaceId,
-        target: PreselectTarget,
+        target: TiledTarget,
         new_node_id: NodeId,
         direction: Direction,
-        ratio: Option<f32>,
     ) {
         let axis = direction.split_axis();
         let before = direction.is_first_child();
 
         match target {
-            PreselectTarget::Node(target_id) => {
-                // If target's parent is already a Split with the same axis and no explicit ratio,
+            TiledTarget::Node(target_id) => {
+                // If target's parent is already a Split with the same axis,
                 // insert directly into parent.children with average sibling weight (auto-equalize).
-                let same_axis_parent = if ratio.is_none() {
+                let same_axis_parent =
                     self.nodes
                         .get(target_id)
                         .and_then(|n| n.parent)
@@ -893,10 +858,7 @@ impl State {
                             } else {
                                 None
                             }
-                        })
-                } else {
-                    None
-                };
+                        });
 
                 if let Some((parent_id, idx)) = same_axis_parent {
                     let insert_idx = if before { idx } else { idx + 1 };
@@ -926,16 +888,10 @@ impl State {
                     );
                     self.normalize_workspace(ws_id);
                 } else {
-                    self.wrap_node_with_split(
-                        ws_id,
-                        target_id,
-                        new_node_id,
-                        direction,
-                        ratio.unwrap_or(0.5),
-                    );
+                    self.wrap_node_with_split(ws_id, target_id, new_node_id, direction);
                 }
             }
-            PreselectTarget::Slice { parent, start, end } => {
+            TiledTarget::Slice { parent, start, end } => {
                 let Some(parent_axis) = self.nodes.get(parent).and_then(|n| match n.kind {
                     NodeKind::Split { axis, .. } => Some(axis),
                     NodeKind::Leaf(_) => None,
@@ -943,7 +899,7 @@ impl State {
                     return;
                 };
 
-                if parent_axis == axis && ratio.is_none() {
+                if parent_axis == axis {
                     // Same-axis slice insertion: insert into parent at `start` (before) or `end` (after).
                     let insert_idx = if before { start } else { end };
                     if let Some(Node {
@@ -972,10 +928,9 @@ impl State {
                     );
                     self.normalize_workspace(ws_id);
                 } else {
-                    // Orthogonal axis (or explicit ratio on same-axis slice):
-                    // wrap parent.children[start..end] into an inner Split(parent_axis),
-                    // pair it with new_node_id inside outer Split(axis), and place outer
-                    // Split in parent.children[start] with combined weight W_slice.
+                    // Orthogonal axis: wrap parent.children[start..end] into an inner
+                    // Split(parent_axis), pair it with new_node_id inside outer Split(axis),
+                    // and place outer Split in parent.children[start] with combined weight W_slice.
                     let slice_children: Vec<SplitChild> = match self.nodes.get_mut(parent) {
                         Some(Node {
                             kind: NodeKind::Split { children, .. },
@@ -1012,27 +967,26 @@ impl State {
                         }
                     }
 
-                    let r = clamp_ratio(ratio.unwrap_or(0.5));
                     let outer_children = if before {
                         vec![
                             SplitChild {
                                 node: new_node_id,
-                                weight: r,
+                                weight: 0.5,
                             },
                             SplitChild {
                                 node: inner_split,
-                                weight: 1.0 - r,
+                                weight: 0.5,
                             },
                         ]
                     } else {
                         vec![
                             SplitChild {
                                 node: inner_split,
-                                weight: r,
+                                weight: 0.5,
                             },
                             SplitChild {
                                 node: new_node_id,
-                                weight: 1.0 - r,
+                                weight: 0.5,
                             },
                         ]
                     };
@@ -1084,13 +1038,13 @@ impl State {
     pub(crate) fn auto_split_direction(
         &self,
         ws_id: WorkspaceId,
-        target: PreselectTarget,
+        target: TiledTarget,
     ) -> Direction {
         match self.config.automatic_scheme {
             AutomaticScheme::Spiral => {
                 // Orthogonal to the target's parent axis (or Horizontal at root).
                 let parent_axis = match target {
-                    PreselectTarget::Node(nid) => {
+                    TiledTarget::Node(nid) => {
                         self.nodes.get(nid).and_then(|n| n.parent).and_then(|pid| {
                             match self.nodes.get(pid)?.kind {
                                 NodeKind::Split { axis, .. } => Some(axis),
@@ -1098,7 +1052,7 @@ impl State {
                             }
                         })
                     }
-                    PreselectTarget::Slice { parent, .. } => {
+                    TiledTarget::Slice { parent, .. } => {
                         self.nodes.get(parent).and_then(|n| match n.kind {
                             NodeKind::Split { axis, .. } => Some(axis),
                             NodeKind::Leaf(_) => None,
@@ -1120,11 +1074,10 @@ impl State {
         }
     }
 
-    /// Insert a new tiled window into `ws_id` following the 4-priority insertion rules:
+    /// Insert a new tiled window into `ws_id` following the 3-priority insertion rules:
     /// 1. Explicit `target_receptacle` (if it still exists as a receptacle in `ws_id`),
-    /// 2. Active `ws.preselect` (node or slice),
-    /// 3. Focused receptacle (when `focused_target == Some(TiledNode(nid))` and `nid` is a receptacle),
-    /// 4. Automatic insertion (`LongestSide` or `Spiral`) with auto-equalize, or `root` if empty.
+    /// 2. Focused receptacle (when `focused_target == Some(TiledNode(nid))` and `nid` is a receptacle),
+    /// 3. Automatic insertion (`LongestSide` or `Spiral`) with auto-equalize, or `root` if empty.
     pub(crate) fn insert_window_into_tree(
         &mut self,
         ws_id: WorkspaceId,
@@ -1139,34 +1092,10 @@ impl State {
                 node.kind = NodeKind::Leaf(LeafContent::Window(win_id));
             }
             self.window_nodes.insert(win_id, rec_id);
-            if let Some(ws) = self.workspaces.get_mut(ws_id)
-                && ws
-                    .preselect
-                    .is_some_and(|(t, _)| t == PreselectTarget::Node(rec_id))
-            {
-                ws.preselect = None;
-            }
             return rec_id;
         }
 
-        // Priority 2: active workspace preselection.
-        let active_presel = self.workspaces.get(ws_id).and_then(|ws| ws.preselect);
-        if let Some((target, presel)) = active_presel
-            && self.target_belongs_to_workspace(ws_id, target)
-        {
-            let new_leaf = self.nodes.insert(Node {
-                parent: None,
-                kind: NodeKind::Leaf(LeafContent::Window(win_id)),
-            });
-            self.window_nodes.insert(win_id, new_leaf);
-            if let Some(ws) = self.workspaces.get_mut(ws_id) {
-                ws.preselect = None;
-            }
-            self.insert_node_at_target(ws_id, target, new_leaf, presel.direction, presel.ratio);
-            return new_leaf;
-        }
-
-        // Priority 3: focused receptacle (with no active preselection).
+        // Priority 2: focused receptacle.
         let focused_target = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
         if let Some(FocusTarget::TiledNode(nid)) = focused_target
             && self.is_receptacle_in_workspace(ws_id, nid)
@@ -1178,7 +1107,7 @@ impl State {
             return nid;
         }
 
-        // Priority 4: automatic insertion or empty root.
+        // Priority 3: automatic insertion or empty root.
         let new_leaf = self.nodes.insert(Node {
             parent: None,
             kind: NodeKind::Leaf(LeafContent::Window(win_id)),
@@ -1198,40 +1127,29 @@ impl State {
 
         let split_target = match focused_target {
             Some(FocusTarget::TiledNode(nid)) if self.node_belongs_to_workspace(ws_id, nid) => {
-                PreselectTarget::Node(nid)
+                TiledTarget::Node(nid)
             }
             Some(FocusTarget::TiledSlice { parent, start, end })
                 if self.target_belongs_to_workspace(
                     ws_id,
-                    PreselectTarget::Slice { parent, start, end },
+                    TiledTarget::Slice { parent, start, end },
                 ) =>
             {
-                PreselectTarget::Slice { parent, start, end }
+                TiledTarget::Slice { parent, start, end }
             }
-            _ => PreselectTarget::Node(root_id),
+            _ => TiledTarget::Node(root_id),
         };
         let direction = self.auto_split_direction(ws_id, split_target);
-        self.insert_node_at_target(ws_id, split_target, new_leaf, direction, None);
+        self.insert_node_at_target(ws_id, split_target, new_leaf, direction);
         new_leaf
     }
 
-    /// Insert a new empty `Receptacle` leaf into `ws_id` using active preselection or auto-split.
+    /// Insert a new empty `Receptacle` leaf into `ws_id` using auto-split.
     pub(crate) fn insert_receptacle_in_workspace(&mut self, ws_id: WorkspaceId) -> NodeId {
         let new_leaf = self.nodes.insert(Node {
             parent: None,
             kind: NodeKind::Leaf(LeafContent::Receptacle),
         });
-
-        let active_presel = self.workspaces.get(ws_id).and_then(|ws| ws.preselect);
-        if let Some((target, presel)) = active_presel
-            && self.target_belongs_to_workspace(ws_id, target)
-        {
-            if let Some(ws) = self.workspaces.get_mut(ws_id) {
-                ws.preselect = None;
-            }
-            self.insert_node_at_target(ws_id, target, new_leaf, presel.direction, presel.ratio);
-            return new_leaf;
-        }
 
         let root_opt = self.workspaces.get(ws_id).and_then(|ws| ws.root);
         let Some(root_id) = root_opt else {
@@ -1247,20 +1165,20 @@ impl State {
         let focused_target = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
         let split_target = match focused_target {
             Some(FocusTarget::TiledNode(nid)) if self.node_belongs_to_workspace(ws_id, nid) => {
-                PreselectTarget::Node(nid)
+                TiledTarget::Node(nid)
             }
             Some(FocusTarget::TiledSlice { parent, start, end })
                 if self.target_belongs_to_workspace(
                     ws_id,
-                    PreselectTarget::Slice { parent, start, end },
+                    TiledTarget::Slice { parent, start, end },
                 ) =>
             {
-                PreselectTarget::Slice { parent, start, end }
+                TiledTarget::Slice { parent, start, end }
             }
-            _ => PreselectTarget::Node(root_id),
+            _ => TiledTarget::Node(root_id),
         };
         let direction = self.auto_split_direction(ws_id, split_target);
-        self.insert_node_at_target(ws_id, split_target, new_leaf, direction, None);
+        self.insert_node_at_target(ws_id, split_target, new_leaf, direction);
         new_leaf
     }
 
@@ -1291,20 +1209,20 @@ impl State {
         let focused_target = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
         let split_target = match focused_target {
             Some(FocusTarget::TiledNode(nid)) if self.node_belongs_to_workspace(ws_id, nid) => {
-                PreselectTarget::Node(nid)
+                TiledTarget::Node(nid)
             }
             Some(FocusTarget::TiledSlice { parent, start, end })
                 if self.target_belongs_to_workspace(
                     ws_id,
-                    PreselectTarget::Slice { parent, start, end },
+                    TiledTarget::Slice { parent, start, end },
                 ) =>
             {
-                PreselectTarget::Slice { parent, start, end }
+                TiledTarget::Slice { parent, start, end }
             }
-            _ => PreselectTarget::Node(root_id),
+            _ => TiledTarget::Node(root_id),
         };
 
-        self.insert_node_at_target(ws_id, split_target, new_leaf, direction, None);
+        self.insert_node_at_target(ws_id, split_target, new_leaf, direction);
         if let Some(ws) = self.workspaces.get_mut(ws_id) {
             ws.focused_target = Some(FocusTarget::TiledNode(new_leaf));
             ws.navigation_depth = None;
@@ -1340,7 +1258,6 @@ impl State {
                     if ws.root == Some(leaf_id) {
                         ws.root = None;
                     }
-                    ws.preselect = None;
                     ws.visual_anchor = None;
                     ws.navigation_depth = None;
                 }
@@ -1452,13 +1369,13 @@ impl State {
         is_ancestor(&self.nodes, root, nid)
     }
 
-    /// Check whether a [`PreselectTarget`] (node or canonical slice) is valid and reachable
+    /// Check whether a [`TiledTarget`] (node or canonical slice) is valid and reachable
     /// from `ws_id.root`.
     #[must_use]
-    pub fn target_belongs_to_workspace(&self, ws_id: WorkspaceId, target: PreselectTarget) -> bool {
+    pub fn target_belongs_to_workspace(&self, ws_id: WorkspaceId, target: TiledTarget) -> bool {
         match target {
-            PreselectTarget::Node(nid) => self.node_belongs_to_workspace(ws_id, nid),
-            PreselectTarget::Slice { parent, start, end } => {
+            TiledTarget::Node(nid) => self.node_belongs_to_workspace(ws_id, nid),
+            TiledTarget::Slice { parent, start, end } => {
                 self.node_belongs_to_workspace(ws_id, parent)
                     && is_valid_canonical_slice(&self.nodes, parent, start, end)
             }
@@ -1484,9 +1401,9 @@ impl State {
         node_rect_in_tree(&self.nodes, root, workarea, node_id)
     }
 
-    /// Compute the raw (zero-gap) bounding rectangle of a [`PreselectTarget`] on `ws_id`.
+    /// Compute the raw (zero-gap) bounding rectangle of a [`TiledTarget`] on `ws_id`.
     #[must_use]
-    pub fn target_raw_rect(&self, ws_id: WorkspaceId, target: PreselectTarget) -> Option<Rect> {
+    pub fn target_raw_rect(&self, ws_id: WorkspaceId, target: TiledTarget) -> Option<Rect> {
         let root = self.workspaces.get(ws_id)?.root?;
         let workarea = self
             .monitor_for_workspace(ws_id)
@@ -1674,17 +1591,17 @@ pub fn slice_rect_in_tree(
     acc
 }
 
-/// Compute the raw bounding rectangle of a [`PreselectTarget`] (node or slice).
+/// Compute the raw bounding rectangle of a [`TiledTarget`] (node or slice).
 #[must_use]
 pub fn target_rect_in_tree(
     nodes: &SlotMap<NodeId, Node>,
     root: NodeId,
     workarea: Rect,
-    target: PreselectTarget,
+    target: TiledTarget,
 ) -> Option<Rect> {
     match target {
-        PreselectTarget::Node(nid) => node_rect_in_tree(nodes, root, workarea, nid),
-        PreselectTarget::Slice { parent, start, end } => {
+        TiledTarget::Node(nid) => node_rect_in_tree(nodes, root, workarea, nid),
+        TiledTarget::Slice { parent, start, end } => {
             slice_rect_in_tree(nodes, root, workarea, parent, start, end)
         }
     }

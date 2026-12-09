@@ -466,7 +466,6 @@ impl State {
             removed_windows.append(&mut ws.floating);
             ws.root = None;
             ws.fullscreen = None;
-            ws.preselect = None;
             ws.focused_target = None;
             ws.navigation_depth = None;
             ws.visual_anchor = None;
@@ -665,10 +664,8 @@ mod tests {
         let w1 = spawn_window(&mut state, "alacritty", "editor");
         let w2 = spawn_window(&mut state, "firefox", "docs");
         state
-            .apply(CoreAction::Preselect {
+            .apply(CoreAction::OpenReceptacle {
                 direction: Direction::South,
-                ratio: Some(0.35),
-                target: None,
             })
             .unwrap();
         let _w3 = spawn_window(&mut state, "foot", "logs");

@@ -1,5 +1,5 @@
 //! `GlesRenderer` render element assembly, borders, CSD alignment, clipping,
-//! preselection/split overlays, and unclipped `xdg_popup` passes.
+//! drop-preview/split overlays, and unclipped `xdg_popup` passes.
 
 pub mod cursor;
 mod frame_callbacks;
@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use leaf_config::{Color, GeneralConfig, ThemeConfig};
 use leaf_core::{
-    Direction, FocusTarget, LeafContent, MonitorId, Node, PreselectTarget, Rect, WindowId,
-    WorkspaceId, WorkspaceLayout,
+    Direction, FocusTarget, LeafContent, MonitorId, Node, Rect, TiledTarget, WindowId, WorkspaceId,
+    WorkspaceLayout,
 };
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::GbmAllocator;
@@ -1187,12 +1187,12 @@ fn push_output_elements<R>(
         && let Some(ft) = ws.focused_target
     {
         let target_rect = match ft {
-            FocusTarget::TiledNode(nid) => state
-                .core
-                .target_raw_rect(ws_id, PreselectTarget::Node(nid)),
+            FocusTarget::TiledNode(nid) => {
+                state.core.target_raw_rect(ws_id, TiledTarget::Node(nid))
+            }
             FocusTarget::TiledSlice { parent, start, end } => state
                 .core
-                .target_raw_rect(ws_id, PreselectTarget::Slice { parent, start, end }),
+                .target_raw_rect(ws_id, TiledTarget::Slice { parent, start, end }),
             FocusTarget::Floating(_) => None,
         };
         if let Some(r) = target_rect {
@@ -1219,7 +1219,7 @@ fn push_output_elements<R>(
     {
         let mark_rect = if let Some(monocle) = layout.monocle_window {
             match mark.target {
-                PreselectTarget::Node(nid)
+                TiledTarget::Node(nid)
                     if state.core.nodes.get(nid).and_then(Node::window_id)
                         == Some(monocle.window_id) =>
                 {
@@ -1260,7 +1260,7 @@ fn push_output_elements<R>(
             output_origin,
             output_phys_bounds,
             scale,
-            color_to_premultiplied_f32(state.config.theme.preselect_color),
+            color_to_premultiplied_f32(state.config.theme.drop_preview_color),
             elements,
         );
     }
@@ -1277,21 +1277,7 @@ fn push_output_elements<R>(
         );
     }
 
-    // 4. Translucent preselection preview overlay (above tiled/monocle windows).
-    if let Some(presel_rect) = layout.preselect_rect {
-        push_solid_overlay(
-            &mut state.solid_elements,
-            SolidElementKey::Overlay(monitor_id, OverlayKind::Preselect),
-            presel_rect,
-            output_origin,
-            output_phys_bounds,
-            scale,
-            color_to_premultiplied_f32(state.config.theme.preselect_color),
-            elements,
-        );
-    }
-
-    // 5. Translucent internal-Split / TiledSlice selection bounding-box highlight.
+    // 4. Translucent internal-Split / TiledSlice selection bounding-box highlight.
     if let Some(split_rect) = layout.selected_split_rect {
         push_solid_overlay(
             &mut state.solid_elements,

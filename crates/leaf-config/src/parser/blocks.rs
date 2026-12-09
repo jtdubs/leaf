@@ -171,7 +171,7 @@ pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut Par
             "focused-border" => &mut theme.focused_border,
             "focused-inactive-border" => &mut theme.focused_inactive_border,
             "unfocused-border" => &mut theme.unfocused_border,
-            "preselect-color" => &mut theme.preselect_color,
+            "drop-preview-color" => &mut theme.drop_preview_color,
             "mark-border" => &mut theme.mark_border,
             "resize-edge-color" => &mut theme.resize_edge_color,
             "mode-layout-border" => &mut theme.mode_layout_border,

@@ -49,12 +49,6 @@ enum Op {
     Focus(FocusDirection),
     SelectExtend(Direction),
     SelectShrink,
-    Preselect {
-        dir: Direction,
-        ratio: Option<f32>,
-        target: TargetChoice,
-    },
-    PreselectCancel,
     InsertReceptacle,
     KillReceptacles,
     Swap {
@@ -288,8 +282,6 @@ fn arb_op() -> impl Strategy<Value = Op> {
         5 => arb_focus_direction().prop_map(Op::Focus),
         4 => arb_direction().prop_map(Op::SelectExtend),
         3 => Just(Op::SelectShrink),
-        3 => (arb_direction(), option::of(-0.5f32..1.5f32), arb_target_choice()).prop_map(|(dir, ratio, target)| Op::Preselect { dir, ratio, target }),
-        2 => Just(Op::PreselectCancel),
         3 => Just(Op::InsertReceptacle),
         2 => Just(Op::KillReceptacles),
         3 => (arb_swap_target(), arb_target_choice()).prop_map(|(target, source)| Op::Swap { target, source }),
@@ -511,16 +503,6 @@ fn apply_op(state: &mut State, op: Op) {
         }
         Op::SelectShrink => {
             let _ = state.apply_action(CoreAction::SelectShrink);
-        }
-        Op::Preselect { dir, ratio, target } => {
-            let _ = state.apply_action(CoreAction::Preselect {
-                direction: dir,
-                ratio,
-                target: resolve_choice(target, &node_ids, &window_ids),
-            });
-        }
-        Op::PreselectCancel => {
-            let _ = state.apply_action(CoreAction::PreselectCancel);
         }
         Op::InsertReceptacle => {
             let _ = state.apply_action(CoreAction::InsertReceptacle);

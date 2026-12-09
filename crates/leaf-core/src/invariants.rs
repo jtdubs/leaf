@@ -4,13 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::geometry::{MAX_RATIO, MIN_RATIO};
 use crate::id::{NodeId, WindowId, WorkspaceId};
 use crate::layout::compute_layout;
 use crate::state::State;
-use crate::tree::{
-    LeafContent, Node, NodeKind, PreselectTarget, is_ancestor, is_valid_canonical_slice,
-};
+use crate::tree::{LeafContent, Node, NodeKind, is_ancestor, is_valid_canonical_slice};
 use crate::types::{FocusTarget, SplitAxis};
 use crate::window::Window;
 
@@ -254,37 +251,6 @@ impl State {
                     ));
                 }
                 Some(FocusTarget::Floating(_)) | None => {}
-            }
-
-            if let Some((presel_target, presel)) = ws.preselect {
-                let root = ws.root.ok_or_else(|| {
-                    format!("Invariant 5 violated: preselect set on {ws_id:?} with no root")
-                })?;
-                match presel_target {
-                    PreselectTarget::Node(presel_nid) => {
-                        if !is_ancestor(&self.nodes, root, presel_nid) {
-                            return Err(format!(
-                                "Invariant 5 violated: preselect node {presel_nid:?} not reachable from root {root:?}"
-                            ));
-                        }
-                    }
-                    PreselectTarget::Slice { parent, start, end } => {
-                        if !is_ancestor(&self.nodes, root, parent)
-                            || !is_valid_canonical_slice(&self.nodes, parent, start, end)
-                        {
-                            return Err(format!(
-                                "Invariant 5 violated: preselect slice ({parent:?}, {start}..{end}) invalid on {ws_id:?}"
-                            ));
-                        }
-                    }
-                }
-                if let Some(r) = presel.ratio
-                    && (!r.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&r))
-                {
-                    return Err(format!(
-                        "Invariant 5 violated: preselect ratio {r} out of bounds"
-                    ));
-                }
             }
 
             if let Some(va) = ws.visual_anchor {

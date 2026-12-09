@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 
-use leaf_core::{CoreAction, MAX_RATIO, MIN_RATIO, WindowBorder};
+use leaf_core::{CoreAction, WindowBorder};
 use leaf_ipc::ShellAction;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use regex::Regex;
@@ -194,7 +194,6 @@ pub struct SpanTable {
     pub window_rules: Vec<WindowRuleSpans>,
     pub mode_bind_spans: HashMap<String, Vec<LocatedSpan>>,
     pub mode_references: Vec<(String, LocatedSpan)>,
-    pub preselect_ratios: Vec<(f32, LocatedSpan)>,
     pub spawns: Vec<(Vec<String>, LocatedSpan)>,
     pub non_empty_action_args: Vec<(&'static str, String, LocatedSpan)>,
 }
@@ -846,18 +845,6 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Preselect ratios (from KDL spans).
-    for &(ratio, span) in &spans.preselect_ratios {
-        if !ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
-            issues.push(ValidationIssue::new(
-                format!("preselect ratio {ratio} out of range ({MIN_RATIO}..={MAX_RATIO})"),
-                "ratio out of bounds",
-                span,
-                None,
-            ));
-        }
-    }
-
     // Spawn commands (from KDL spans).
     for (argv, span) in &spans.spawns {
         if argv.is_empty() || argv[0].trim().is_empty() {
@@ -902,7 +889,6 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
 
     // Fallback action scan for any category not populated in `SpanTable` (e.g. programmatic configs).
     let check_modes_fallback = spans.mode_references.is_empty();
-    let check_ratios_fallback = spans.preselect_ratios.is_empty();
     // Gestures validation: threshold > 0, fingers in 3..=5, no duplicate (fingers, direction).
     if !config.gestures.swipe_threshold.is_finite() || config.gestures.swipe_threshold <= 0.0 {
         issues.push(ValidationIssue::new(
@@ -946,11 +932,7 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
 
     let check_spawns_fallback = spans.spawns.is_empty();
     let check_non_empty_args_fallback = spans.non_empty_action_args.is_empty();
-    if check_modes_fallback
-        || check_ratios_fallback
-        || check_spawns_fallback
-        || check_non_empty_args_fallback
-    {
+    if check_modes_fallback || check_spawns_fallback || check_non_empty_args_fallback {
         let mut all_actions: Vec<&ShellAction> = Vec::new();
         for mode in config.modes.values() {
             for bind in &mode.binds {
@@ -986,18 +968,6 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                     issues.push(ValidationIssue::new(
                         "spawn action requires a non-empty command",
                         "missing executable name",
-                        fallback_span,
-                        None,
-                    ));
-                }
-                ShellAction::Core(CoreAction::Preselect {
-                    ratio: Some(ratio), ..
-                }) if check_ratios_fallback
-                    && (!ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(ratio)) =>
-                {
-                    issues.push(ValidationIssue::new(
-                        format!("preselect ratio {ratio} out of range ({MIN_RATIO}..={MAX_RATIO})"),
-                        "ratio out of bounds",
                         fallback_span,
                         None,
                     ));

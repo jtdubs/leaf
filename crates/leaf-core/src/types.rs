@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Size;
 use crate::id::{NodeId, WindowId, WorkspaceId};
-use crate::tree::PreselectTarget;
+use crate::tree::TiledTarget;
 
 /// Cardinal direction in 2D screen space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,7 +122,7 @@ pub enum FocusTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Mark {
     pub workspace_id: WorkspaceId,
-    pub target: PreselectTarget,
+    pub target: TiledTarget,
 }
 
 /// Active visual-mode anchor constraining slice extension strictly to `parent.axis`.

@@ -42,7 +42,7 @@ theme {
     focused-border "#3B4252"
     focused-inactive-border "#232832"
     unfocused-border "#232832"
-    preselect-color "#4C566A80"
+    drop-preview-color "#4C566A80"
     mark-border "#EBCB8B"
     resize-edge-color "#88C0D0"
     mode-layout-border "#81A1C1"

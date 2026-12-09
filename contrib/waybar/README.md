@@ -7,7 +7,7 @@ zero polling scripts.
 
 Pair it with `leaf-waybar.sh` (`custom/leaf`) for an optional `sway/mode`-style badge
 that stays hidden during normal tiled operation and appears only in monocle layout or
-non-default keybinding modes (`preselect`, `leader`, `resize`).
+non-default keybinding modes (`layout`, `visual`, `resize`).
 
 ## Waybar Configuration (`~/.config/waybar/config`)
 

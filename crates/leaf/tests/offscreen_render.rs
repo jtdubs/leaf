@@ -2,7 +2,7 @@
 //!
 //! Verifies fractional-scaling edge rounding (zero seams/overlaps at `1.5x`), uniform physical
 //! border thickness at `1.5x` and `2.0x`, CSD `window_geometry` offset alignment, oversized
-//! client buffer clipping, alpha-blended preselection + internal-`Split` overlays, layer ordering,
+//! client buffer clipping, alpha-blended drop-preview + internal-`Split` overlays, layer ordering,
 //! session-lock opacity, and `zwlr_screencopy_manager_v1` pixel readback.
 
 mod common;
@@ -17,6 +17,7 @@ use common::{
 };
 
 use leaf::handlers::screencopy;
+use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer;
 use leaf::render;
 use leaf::render::cursor::CursorThemeCache;
@@ -28,7 +29,7 @@ use leaf_core::{
     compute_layout,
 };
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::input::{ButtonState, InputTime};
+use smithay::backend::input::{ButtonState, InputTime, KeyState, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
@@ -957,7 +958,7 @@ fn oversized_client_buffer_clipped_to_content_rect() {
 }
 
 #[test]
-fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
+fn selected_split_highlight_alpha_blend() {
     let mut renderer = create_offscreen_renderer();
 
     let mut config = Config::default();
@@ -968,7 +969,6 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
     config.general.smart_borders = false;
     config.theme.border_width = 0;
     config.theme.focused_border = Color::from_rgba(255, 0, 0, 255);
-    config.theme.preselect_color = Color::from_rgba(0, 0, 255, 0x80); // ~50% translucent blue
 
     let mut comp = HeadlessCompositor::new(config);
     let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
@@ -997,37 +997,7 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
         [0, 255, 0, 255],
     );
 
-    // 1. Preselect South (bottom half of focused right window [100..200, 50..100)).
-    comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: Some(0.5),
-            target: None,
-        })
-        .expect("preselect failed");
-    let layout_presel = compute_layout(&comp.state().core, mid).unwrap();
-    assert!(layout_presel.preselect_rect.is_some());
-
-    let img_presel = render_output_to_rgba(&mut renderer, &mut comp, mid);
-    // Top half of right window: unblended pure green.
-    assert_rgb_near(
-        img_presel.pixel(150, 25),
-        [0, 255, 0],
-        1,
-        "above preselect overlay",
-    );
-    // Bottom half of right window: ~50% blue over green -> [0, ~127, ~128].
-    assert_rgb_near(
-        img_presel.pixel(150, 75),
-        [0, 127, 128],
-        3,
-        "inside preselect overlay",
-    );
-
-    // 2. Cancel preselect and focus parent internal Split node -> covers full workarea.
-    comp.state_mut()
-        .apply_core_action(CoreAction::PreselectCancel)
-        .expect("cancel preselect failed");
+    // Focus parent internal Split node -> covers full workarea.
     comp.state_mut()
         .apply_core_action(CoreAction::Focus {
             direction: FocusDirection::Parent,
@@ -1055,7 +1025,151 @@ fn preselect_overlay_and_selected_split_highlight_alpha_blend() {
 }
 
 #[test]
-fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
+fn drop_preview_overlay_alpha_blend_and_clear_on_release() {
+    const KEY_LEFTMETA: u32 = 125 + 8;
+
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.theme.border_width = 0;
+    config.theme.drop_preview_color = Color::from_rgba(0, 0, 255, 0x80); // ~50% translucent blue
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut c2 = TestClient::connect(&mut comp);
+
+    let mut w1 = c1.map_solid_window(&mut comp, [255, 255, 255, 255]); // Left [0..100, 0..100)
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 255, 0, 255]); // Right [100..200, 0..100)
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_cfg = c1.data.last_configure.clone();
+    let w2_cfg = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_cfg.width,
+        w1_cfg.height,
+        [255, 255, 255, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_cfg.width,
+        w2_cfg.height,
+        [0, 255, 0, 255],
+    );
+
+    let ts = InputTime::from_millis;
+
+    // Start `Mod4 + Left-drag` on left white window and hover the bottom edge band of right green
+    // window -> DropPreview covers bottom half [100..200, 50..100).
+    pointer::handle_pointer_motion_at(comp.state_mut(), Point::from((50.0, 50.0)), ts(100));
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(105),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        ts(110),
+    );
+    pointer::handle_pointer_motion_at(comp.state_mut(), Point::from((150.0, 90.0)), ts(120));
+
+    let preview = comp.state().pointer.drop_preview_rect_for_monitor(mid);
+    assert_eq!(
+        preview,
+        Some(Rect::new(100, 50, 100, 50)),
+        "expected bottom-half drop preview rect over right window"
+    );
+
+    let img_drag = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    // Top half of right window: unblended pure green.
+    assert_rgb_near(
+        img_drag.pixel(150, 25),
+        [0, 255, 0],
+        1,
+        "above drop-preview overlay",
+    );
+    // Bottom half of right window: ~50% blue over green -> [0, ~127, ~128].
+    assert_rgb_near(
+        img_drag.pixel(150, 75),
+        [0, 127, 128],
+        3,
+        "inside drop-preview overlay",
+    );
+    // Left window outside drop-preview: pure white.
+    assert_rgb_near(
+        img_drag.pixel(50, 50),
+        [255, 255, 255],
+        1,
+        "left window outside drop-preview",
+    );
+
+    // Release button & Mod4 -> commits vertical split and clears the drop-preview overlay.
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        ts(130),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(135),
+    );
+    assert_eq!(
+        comp.state().pointer.drop_preview_rect_for_monitor(mid),
+        None
+    );
+
+    // Reattach buffers at the new vertical split sizes and verify the blue overlay is gone.
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    let w1_after = c1.data.last_configure.clone();
+    let w2_after = c2.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        w1_after.width,
+        w1_after.height,
+        [255, 255, 255, 255],
+    );
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        w2_after.width,
+        w2_after.height,
+        [0, 255, 0, 255],
+    );
+
+    let img_after = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_after.pixel(100, 25),
+        [0, 255, 0],
+        1,
+        "top window pure green after drop release",
+    );
+    assert_rgb_near(
+        img_after.pixel(100, 75),
+        [255, 255, 255],
+        1,
+        "bottom window pure white with drop-preview cleared after release",
+    );
+}
+
+#[test]
+fn slice_selection_highlight_alpha_blend() {
     let mut renderer = create_offscreen_renderer();
 
     let mut config = Config::default();
@@ -1066,7 +1180,6 @@ fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
     config.general.smart_borders = false;
     config.theme.border_width = 0;
     config.theme.focused_border = Color::from_rgba(255, 0, 0, 255);
-    config.theme.preselect_color = Color::from_rgba(0, 0, 255, 0x80); // ~50% translucent blue
 
     let mut comp = HeadlessCompositor::new(config);
     // Wide 300x100 output so 3 mapped windows auto-tile horizontally into H([A, B, C]) at 100px each.
@@ -1143,30 +1256,6 @@ fn slice_selection_highlight_and_slice_preselect_overlay_alpha_blend() {
         [255, 255, 0],
         1,
         "C outside slice remains pure yellow",
-    );
-
-    // Preselect South on the slice [A, B] -> preselect overlay covers bottom half [0..200, 50..100).
-    comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: None,
-            target: None,
-        })
-        .unwrap();
-    let img_presel = render_output_to_rgba(&mut renderer, &mut comp, mid);
-    // Top half of slice (y=25) has only slice highlight; bottom half (y=75) has blue 50% preselect over it.
-    let top_b = img_presel.pixel(150, 25);
-    let bot_b = img_presel.pixel(150, 75);
-    assert!(
-        bot_b[2] > 100 && top_b[2] < 10,
-        "expected blue preselect overlay on bottom half of slice: top={top_b:?}, bot={bot_b:?}"
-    );
-    // C remains completely untouched by both slice highlight and slice preselect overlay.
-    assert_rgb_near(
-        img_presel.pixel(250, 75),
-        [255, 255, 0],
-        1,
-        "C outside slice preselect remains pure yellow",
     );
 }
 
@@ -2485,7 +2574,7 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
     cfg.theme.border_width = 2;
     cfg.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
     cfg.theme.unfocused_border = Color::from_rgba(0, 0, 255, 255);
-    cfg.theme.preselect_color = Color::from_rgba(255, 0, 0, 128);
+    cfg.theme.mark_border = Color::from_rgba(255, 0, 0, 255);
 
     let mut comp = HeadlessCompositor::new(cfg);
     let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
@@ -2515,14 +2604,10 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
         [80, 80, 80, 255],
     );
 
-    // Also activate a static preselect overlay so both window borders and monitor overlays are
-    // exercised simultaneously.
+    // Also activate a persistent Mark border overlay so both window borders and monitor overlays
+    // are exercised simultaneously.
     comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: None,
-            target: None,
-        })
+        .apply_core_action(CoreAction::ToggleMark)
         .unwrap();
 
     let mut renderer = create_offscreen_renderer();
@@ -2567,7 +2652,7 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
         "initial frame must produce damage"
     );
 
-    // Frame 2 (unchanged idle frame, age=1): cached borders + static preselect overlay -> ZERO damage!
+    // Frame 2 (unchanged idle frame, age=1): cached borders + static mark overlay -> ZERO damage!
     assert!(
         !render_frame(
             &mut renderer,
@@ -2576,7 +2661,7 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
             &mut damage_tracker,
             1
         ),
-        "unchanged idle frame with bordered windows and static preselect overlay must produce zero damage"
+        "unchanged idle frame with bordered windows and static mark overlay must produce zero damage"
     );
 
     // Changing focus flips border colors on both windows -> must immediately produce damage.
@@ -2608,13 +2693,9 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
         "idle frame after focus change must return to zero damage"
     );
 
-    // Changing the preselect overlay rect -> must immediately produce damage.
+    // Moving the mark overlay rect to the newly focused window -> must immediately produce damage.
     comp.state_mut()
-        .apply_core_action(CoreAction::Preselect {
-            direction: Direction::North,
-            ratio: None,
-            target: None,
-        })
+        .apply_core_action(CoreAction::ToggleMark)
         .unwrap();
     assert!(
         render_frame(
@@ -2624,7 +2705,7 @@ fn idle_frame_zero_damage_with_borders_and_overlays() {
             &mut damage_tracker,
             1
         ),
-        "changing preselect overlay rect must produce damage"
+        "moving mark overlay rect must produce damage"
     );
 
     // Next idle frame -> ZERO damage again.

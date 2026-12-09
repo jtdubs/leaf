@@ -42,7 +42,7 @@ pub use rules::{
     evaluate_compiled_rules,
 };
 pub use state::{ActionOutcome, State};
-pub use tree::{LeafContent, Node, NodeKind, Preselect, PreselectTarget, SplitChild};
+pub use tree::{LeafContent, Node, NodeKind, SplitChild, TiledTarget};
 pub use types::{
     AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,
     LayoutMode, LayoutSelection, Mark, MonitorTarget, RotationAngle, SplitAxis, SwapTarget,

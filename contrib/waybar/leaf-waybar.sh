@@ -6,7 +6,7 @@
 #
 # Emits empty `text` in `default` mode + `tiled` layout so the module stays hidden
 # (matching `sway/mode`), and displays a clean badge when in monocle layout or a
-# non-default keybinding mode (e.g. `preselect`, `leader`, `resize`).
+# non-default keybinding mode (e.g. `layout`, `visual`, `resize`).
 #
 # Dependencies: `leafctl` (in PATH or $LEAFCTL) and `jq`.
 

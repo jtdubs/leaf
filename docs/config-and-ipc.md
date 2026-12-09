@@ -30,13 +30,13 @@ general {
     default-floating-size width=960 height=640
 }
 
-// Minimalist borders, preselection & interaction-model indicators
+// Minimalist borders, drop-preview & interaction-model indicators
 theme {
     border-width 2
     focused-border "#28303D"
     focused-inactive-border "#161920"
     unfocused-border "#161920"
-    preselect-color "#4C566A80"
+    drop-preview-color "#4C566A80"
     mark-border "#EBCB8B"
     resize-edge-color "#BF616A"
     mode-layout-border "#88C0D0"
@@ -233,13 +233,6 @@ binds {
     Mod4+Alt+l { select-extend "east" }
     Mod4+Alt+Space { select-shrink }
 
-    // Preselection
-    Mod4+Ctrl+h { preselect "west" }
-    Mod4+Ctrl+j { preselect "south" }
-    Mod4+Ctrl+k { preselect "north" }
-    Mod4+Ctrl+l { preselect "east" }
-    Mod4+Ctrl+Space { preselect-cancel }
-
     // Workspaces (always bring into view on focused monitor)
     Mod4+1 { workspace "1" }
     Mod4+Shift+1 { move-to-workspace "1" }
@@ -318,8 +311,6 @@ leafctl node focus-urgent
 leafctl node collapse
 leafctl node select-extend <west|south|north|east>
 leafctl node select-shrink
-leafctl node preselect <west|south|north|east> [--ratio <0.05..0.95>]
-leafctl node preselect cancel
 leafctl node open-receptacle <west|south|north|east>
 leafctl node insert-receptacle
 leafctl node kill-receptacles

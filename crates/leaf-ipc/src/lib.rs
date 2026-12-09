@@ -14,10 +14,10 @@ pub use protocol::{
 };
 pub use snapshot::{
     FocusedSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
-    KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, MonitorSnapshot,
-    PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot,
-    TreeSplitChildSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot, snapshot_focused,
-    snapshot_monitors, snapshot_rules, snapshot_tree, snapshot_windows, snapshot_workspaces,
+    KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, MonitorSnapshot, RulesSnapshot,
+    TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot,
+    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules,
+    snapshot_tree, snapshot_windows, snapshot_workspaces,
 };
 
 /// Cargo package version (SemVer).
@@ -180,10 +180,8 @@ mod tests {
     #[test]
     fn shell_action_ndjson_roundtrip() {
         let actions = vec![
-            ShellAction::Core(CoreAction::Preselect {
+            ShellAction::Core(CoreAction::OpenReceptacle {
                 direction: Direction::East,
-                ratio: Some(0.4),
-                target: None,
             }),
             ShellAction::Spawn {
                 argv: vec!["alacritty".to_string()],
@@ -191,7 +189,7 @@ mod tests {
             ShellAction::ReloadConfig,
             ShellAction::Exit,
             ShellAction::EnterMode {
-                name: "preselect".to_string(),
+                name: "resize".to_string(),
             },
             ShellAction::LatchNormal,
             ShellAction::StepBackMode,
@@ -253,13 +251,13 @@ mod tests {
         assert_eq!(decoded, ipc_ev);
 
         let mode_ev = IpcEvent::ModeChanged {
-            mode: "preselect".to_string(),
+            mode: "resize".to_string(),
         };
         assert_eq!(mode_ev.kind(), EventKind::Mode);
         let mode_line = encode_line(&mode_ev).unwrap();
         assert_eq!(
             mode_line,
-            "{\"event\":\"mode_changed\",\"mode\":\"preselect\"}\n"
+            "{\"event\":\"mode_changed\",\"mode\":\"resize\"}\n"
         );
     }
 
@@ -441,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_tree_covers_receptacles_preselects_floating_monocle_and_slices() {
+    fn snapshot_tree_covers_receptacles_floating_monocle_and_slices() {
         let mut state = populated_state();
         // Add a third window so we can form a multi-child split and select a slice.
         let (w3, _) = state.on_window_pending(WindowMeta {
@@ -453,7 +451,7 @@ mod tests {
             .apply(CoreEvent::WindowActivated { window_id: w3 })
             .unwrap();
 
-        // Float one window, open a receptacle, and set a preselect on the receptacle.
+        // Float one window and open a receptacle.
         state
             .apply(CoreAction::ToggleFloating { target: None })
             .unwrap();
@@ -462,17 +460,9 @@ mod tests {
                 direction: Direction::East,
             })
             .unwrap();
-        state
-            .apply(CoreAction::Preselect {
-                direction: Direction::South,
-                ratio: Some(0.4),
-                target: None,
-            })
-            .unwrap();
 
         let snap = snapshot_tree(&state, Some("1")).expect("workspace 1 tree");
         assert_eq!(snap.floating.len(), 1);
-        assert!(snap.preselect.is_some());
         assert_eq!(snap.layout, LayoutMode::Tiled);
 
         fn has_receptacle(node: &TreeNodeSnapshot) -> bool {
@@ -495,7 +485,7 @@ mod tests {
         let monocle_snap = snapshot_tree(&state, Some("1")).unwrap();
         assert_eq!(monocle_snap.layout, LayoutMode::Monocle);
 
-        // Switch back to tiled, create a contiguous slice focus, and preselect the slice.
+        // Switch back to tiled and create a contiguous slice focus.
         state
             .apply(CoreAction::SetLayout {
                 selection: leaf_core::LayoutSelection::Tiled,
@@ -507,15 +497,8 @@ mod tests {
                 direction: Direction::West,
             })
             .unwrap();
-        state
-            .apply(CoreAction::Preselect {
-                direction: Direction::North,
-                ratio: None,
-                target: None,
-            })
-            .unwrap();
         let slice_snap = snapshot_tree(&state, Some("1")).unwrap();
-        assert!(slice_snap.preselect.is_some());
+        assert!(slice_snap.root.is_some());
     }
 
     #[test]

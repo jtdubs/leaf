@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::state::State;
-use crate::tree::{Preselect, PreselectTarget};
 use crate::types::{Direction, FocusTarget, LayoutMode, LayoutSelection, VisualAnchor};
 
 /// A workspace in the global pool, independent of any specific monitor.
@@ -21,7 +20,6 @@ pub struct Workspace {
     pub floating: Vec<WindowId>,
     pub layout: LayoutMode,
     pub fullscreen: Option<WindowId>,
-    pub preselect: Option<(PreselectTarget, Preselect)>,
     pub focused_target: Option<FocusTarget>,
     /// Sticky target depth for symmetric elevated tree navigation (`None` at leaf level).
     pub navigation_depth: Option<usize>,
@@ -66,7 +64,6 @@ impl State {
             floating: Vec::new(),
             layout: LayoutMode::Tiled,
             fullscreen: None,
-            preselect: None,
             focused_target: None,
             navigation_depth: None,
             visual_anchor: None,

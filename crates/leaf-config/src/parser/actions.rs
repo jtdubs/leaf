@@ -11,8 +11,8 @@ use crate::schema::{KeyChord, Keybind};
 use crate::validate::LocatedSpan;
 
 use super::{
-    ParseCtx, entry_as_bool, entry_as_f64, entry_as_i32, entry_as_str, expect_children,
-    expect_no_args, expect_single_str, parse_direction, parse_focus_direction, parse_string_args,
+    ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_no_args,
+    expect_single_str, parse_direction, parse_focus_direction, parse_string_args,
     positional_entries,
 };
 
@@ -129,7 +129,6 @@ fn parse_zero_arg_action(name: &str) -> Option<ShellAction> {
             direction: FocusDirection::Child,
         }),
         "select-shrink" => ShellAction::Core(CoreAction::SelectShrink),
-        "preselect-cancel" => ShellAction::Core(CoreAction::PreselectCancel),
         "insert-receptacle" => ShellAction::Core(CoreAction::InsertReceptacle),
         "kill-receptacles" => ShellAction::Core(CoreAction::KillReceptacles),
         "balance" => ShellAction::Core(CoreAction::Balance { target: None }),
@@ -324,58 +323,6 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
         "select-extend" => {
             let direction = expect_single_direction(node, "select-extend", ctx)?;
             Some(ShellAction::Core(CoreAction::SelectExtend { direction }))
-        }
-        "preselect" => {
-            let mut dir: Option<Direction> = None;
-            let mut ratio: Option<f32> = None;
-            for entry in node.entries() {
-                match entry.name().map(|n| n.value()) {
-                    None => {
-                        if dir.is_some() {
-                            ctx.error(
-                                "`preselect` accepts only one positional direction argument",
-                                "extra positional argument",
-                                entry.span(),
-                            );
-                        } else if let Some(s) = entry_as_str(entry, ctx) {
-                            match parse_direction(s) {
-                                Some(d) => dir = Some(d),
-                                None => ctx.error(
-                                    format!("unknown preselect direction '{s}'"),
-                                    "expected west, south, north, or east",
-                                    entry.span(),
-                                ),
-                            }
-                        }
-                    }
-                    Some("ratio") => {
-                        if let Some(r) = entry_as_f64(entry, ctx) {
-                            let r32 = r as f32;
-                            ratio = Some(r32);
-                            let loc = ctx.loc(entry.span());
-                            ctx.spans.preselect_ratios.push((r32, loc));
-                        }
-                    }
-                    Some(other) => ctx.error(
-                        format!("unknown property '{other}' on `preselect`"),
-                        "unknown property",
-                        entry.span(),
-                    ),
-                }
-            }
-            let Some(direction) = dir else {
-                ctx.error(
-                    "`preselect` requires a direction argument",
-                    "missing direction",
-                    node.span(),
-                );
-                return None;
-            };
-            Some(ShellAction::Core(CoreAction::Preselect {
-                direction,
-                ratio,
-                target: None,
-            }))
         }
         "swap" => {
             let (s, span) = expect_single_str(node, ctx)?;

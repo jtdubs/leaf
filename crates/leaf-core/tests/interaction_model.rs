@@ -5,7 +5,7 @@
 
 use leaf_core::{
     CoreAction, CoreConfig, CoreEvent, Direction, DropPlacement, FlipAxis, FocusDirection,
-    FocusTarget, NodeKind, NodeSelector, PreselectTarget, Rect, RotationAngle, SplitAxis, State,
+    FocusTarget, NodeKind, NodeSelector, Rect, RotationAngle, SplitAxis, State, TiledTarget,
     WindowId, WindowMeta,
 };
 
@@ -445,7 +445,7 @@ fn mark_repairs_when_marked_slice_shrinks_or_collapses() {
     state.apply(CoreAction::ToggleMark).unwrap();
     assert!(matches!(
         state.mark.map(|m| m.target),
-        Some(PreselectTarget::Slice {
+        Some(TiledTarget::Slice {
             start: 1,
             end: 3,
             ..
@@ -459,7 +459,7 @@ fn mark_repairs_when_marked_slice_shrinks_or_collapses() {
     let Some(mark) = state.mark else {
         panic!("mark should survive as C when B unmaps");
     };
-    let PreselectTarget::Node(c_nid) = mark.target else {
+    let TiledTarget::Node(c_nid) = mark.target else {
         panic!("expected mark to canonicalize to TiledNode(C), got {mark:?}");
     };
     assert_eq!(state.nodes[c_nid].window_id(), Some(c));
@@ -508,9 +508,9 @@ fn visual_anchor_cleared_on_slice_rotate_and_cross_workspace_subtree_move() {
 }
 
 #[test]
-fn cross_workspace_move_mark_clears_dangling_preselect_and_visual_anchor() {
-    // Build ws1 = H[ V[A, B], C ]. Arm Preselect on A, set VisualAnchor on V, mark V,
-    // then move V into a receptacle on ws2. Both ws1.preselect and ws1.visual_anchor must clear.
+fn cross_workspace_move_mark_clears_dangling_visual_anchor() {
+    // Build ws1 = H[ V[A, B], C ]. Set VisualAnchor on V, mark V,
+    // then move V into a receptacle on ws2. ws1.visual_anchor must clear.
     let (mut state, _mid) = setup_single_monitor();
     let ws1 = state.active_or_fallback_workspace();
     let a = spawn_active_window(&mut state, "A");
@@ -533,16 +533,6 @@ fn cross_workspace_move_mark_clears_dangling_preselect_and_visual_anchor() {
         })
         .unwrap();
     let _b = spawn_active_window(&mut state, "B");
-
-    // Arm preselect on B (inside V).
-    state
-        .apply(CoreAction::Preselect {
-            direction: Direction::East,
-            ratio: None,
-            target: None,
-        })
-        .unwrap();
-    assert!(state.workspaces[ws1].preselect.is_some());
 
     // Elevate to V and mark it, then step down to B and start Visual mode (anchor.parent = V).
     state
@@ -573,123 +563,8 @@ fn cross_workspace_move_mark_clears_dangling_preselect_and_visual_anchor() {
     state.apply(CoreAction::MoveMarkToFocused).unwrap();
 
     assert_eq!(state.mark, None);
-    assert_eq!(state.workspaces[ws1].preselect, None);
     assert_eq!(state.workspaces[ws1].visual_anchor, None);
     state.check_invariants().unwrap();
-}
-
-#[test]
-fn orthogonal_open_receptacle_repairs_slice_preselect_on_same_parent() {
-    let (mut state, mid, [a, b, c, d]) = setup_horizontal_strip_4();
-    let ws_id = state.monitors[mid].active_workspace;
-    let root = state.workspaces[ws_id].root.unwrap();
-
-    // Case 1: preselect on exact focused slice [B, C] (1..3), then orthogonal OpenReceptacle(South).
-    state
-        .apply(CoreAction::SetFocusTarget {
-            target: FocusTarget::TiledSlice {
-                parent: root,
-                start: 1,
-                end: 3,
-            },
-        })
-        .unwrap();
-    state
-        .apply(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: None,
-            target: None,
-        })
-        .unwrap();
-    assert!(matches!(
-        state.workspaces[ws_id].preselect,
-        Some((
-            PreselectTarget::Slice {
-                parent,
-                start: 1,
-                end: 3
-            },
-            _
-        )) if parent == root
-    ));
-
-    state
-        .apply(CoreAction::OpenReceptacle {
-            direction: Direction::South,
-        })
-        .unwrap();
-    state.check_invariants().unwrap();
-
-    // Preselect should now point to the inner horizontal split wrapping [B, C].
-    let (repaired_pt, _) = state.workspaces[ws_id]
-        .preselect
-        .expect("preselect should be repaired rather than dangling");
-    let PreselectTarget::Node(inner_split) = repaired_pt else {
-        panic!("expected repaired PreselectTarget::Node, got {repaired_pt:?}");
-    };
-    let NodeKind::Split { axis, children } = &state.nodes[inner_split].kind else {
-        panic!("expected inner Split node");
-    };
-    assert_eq!(*axis, SplitAxis::Horizontal);
-    assert_eq!(children.len(), 2);
-    assert_eq!(state.nodes[children[0].node].window_id(), Some(b));
-    assert_eq!(state.nodes[children[1].node].window_id(), Some(c));
-
-    // Case 2: disjoint slice preselect on same parent shifts cleanly when earlier slice is wrapped.
-    let (mut state2, mid2, [_a2, _b2, c2, d2]) = setup_horizontal_strip_4();
-    let ws2 = state2.monitors[mid2].active_workspace;
-    let root2 = state2.workspaces[ws2].root.unwrap();
-
-    state2
-        .apply(CoreAction::SetFocusTarget {
-            target: FocusTarget::TiledSlice {
-                parent: root2,
-                start: 2,
-                end: 4,
-            },
-        })
-        .unwrap();
-    state2
-        .apply(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: None,
-            target: None,
-        })
-        .unwrap();
-    state2
-        .apply(CoreAction::SetFocusTarget {
-            target: FocusTarget::TiledSlice {
-                parent: root2,
-                start: 0,
-                end: 2,
-            },
-        })
-        .unwrap();
-    state2
-        .apply(CoreAction::OpenReceptacle {
-            direction: Direction::South,
-        })
-        .unwrap();
-    state2.check_invariants().unwrap();
-
-    // root2 now has 3 children: [V[H[A, B], Rec], C, D]; preselect on [C, D] shifted to (1..3).
-    let (shifted_pt, _) = state2.workspaces[ws2]
-        .preselect
-        .expect("disjoint preselect slice should survive");
-    assert_eq!(
-        shifted_pt,
-        PreselectTarget::Slice {
-            parent: root2,
-            start: 1,
-            end: 3,
-        }
-    );
-    let NodeKind::Split { children, .. } = &state2.nodes[root2].kind else {
-        panic!("expected root2 Split");
-    };
-    assert_eq!(state2.nodes[children[1].node].window_id(), Some(c2));
-    assert_eq!(state2.nodes[children[2].node].window_id(), Some(d2));
-    let _ = (a, d);
 }
 
 #[test]
@@ -711,7 +586,7 @@ fn wrap_slice_into_split_repairs_mark_on_same_parent() {
     state.apply(CoreAction::ToggleMark).unwrap();
     assert_eq!(
         state.mark.map(|m| m.target),
-        Some(PreselectTarget::Slice {
+        Some(TiledTarget::Slice {
             parent: root,
             start: 2,
             end: 4,
@@ -739,7 +614,7 @@ fn wrap_slice_into_split_repairs_mark_on_same_parent() {
     // root now has 3 children: [V[A, B], C, D]; mark must have shifted to (1..3) covering [C, D].
     assert_eq!(
         state.mark.map(|m| m.target),
-        Some(PreselectTarget::Slice {
+        Some(TiledTarget::Slice {
             parent: root,
             start: 1,
             end: 3,

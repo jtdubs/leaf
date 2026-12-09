@@ -4,9 +4,9 @@
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, CoreIpcEvent, Direction,
     DropPlacement, Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection,
-    LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, PreselectTarget, Rect,
-    RotationAngle, RuleAction, RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget,
-    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
+    LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, Rect, RotationAngle, RuleAction,
+    RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle,
+    WindowMeta, WindowRule, WindowType, compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -116,24 +116,6 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
     assert!(!state.windows[w2].floating);
     assert_eq!(state.workspaces[ws_id].fullscreen, None);
 
-    // Preselect on internal Split works!
-    state
-        .apply_action(CoreAction::Preselect {
-            direction: Direction::South,
-            ratio: Some(0.3),
-            target: None,
-        })
-        .unwrap();
-    assert_eq!(
-        state.workspaces[ws_id]
-            .preselect
-            .map(|(t, p)| (t, p.direction)),
-        Some((PreselectTarget::Node(split_nid), Direction::South))
-    );
-    // Cancel preselect works regardless of focus.
-    state.apply_action(CoreAction::PreselectCancel).unwrap();
-    assert!(state.workspaces[ws_id].preselect.is_none());
-
     // Focus child steps toward most recent focus_history descendant (w2).
     state
         .apply_action(CoreAction::Focus {
@@ -149,18 +131,6 @@ fn dispatch_matrix_leaf_receptacle_split_floating() {
         .iter()
         .find_map(|(nid, n)| n.is_receptacle().then_some(nid))
         .expect("receptacle inserted");
-    state
-        .apply_action(CoreAction::Preselect {
-            direction: Direction::North,
-            ratio: None,
-            target: Some(NodeSelector::Node(rec_nid)),
-        })
-        .unwrap();
-    assert_eq!(
-        state.workspaces[ws_id].preselect.map(|(t, _)| t),
-        Some(PreselectTarget::Node(rec_nid))
-    );
-    state.apply_action(CoreAction::PreselectCancel).unwrap();
 
     // ToggleFloating / ToggleFullscreen on receptacle are no-ops.
     state
@@ -400,22 +370,13 @@ fn tree_ops_swap_cycle_guard_rotate_flip_balance_equalize_resize_reposition() {
         assert!((share - (1.0 / 3.0)).abs() < 1e-4 || (share - (2.0 / 3.0)).abs() < 1e-4);
     }
 
-    // Rotate 90 cancels preselect inside subtree.
-    state
-        .apply_action(CoreAction::Preselect {
-            direction: Direction::East,
-            ratio: Some(0.5),
-            target: Some(NodeSelector::Node(n1)),
-        })
-        .unwrap();
-    assert!(state.workspaces[ws_id].preselect.is_some());
+    // Rotate 90.
     state
         .apply_action(CoreAction::Rotate {
             angle: RotationAngle::Deg90,
             target: Some(NodeSelector::Node(root)),
         })
         .unwrap();
-    assert!(state.workspaces[ws_id].preselect.is_none());
 
     // Flip horizontal & vertical.
     state
@@ -571,7 +532,7 @@ fn layout_smart_gaps_smart_borders_dividers_and_tiny_workarea_clamping() {
 }
 
 #[test]
-fn nary_canonical_strip_slice_preselect_and_local_divider_drag() {
+fn nary_canonical_strip_slice_receptacle_and_local_divider_drag() {
     let mut state = State::new(CoreConfig {
         inner_gap: 0,
         outer_gap: 0,
@@ -634,7 +595,7 @@ fn nary_canonical_strip_slice_preselect_and_local_divider_drag() {
         Rect::new(600, 0, 300, 300)
     );
 
-    // 3. Slice preselection: select [A, B] via `select-extend east`, preselect `south`, map D
+    // 3. Slice receptacle: select [A, B] via `select-extend east`, open receptacle `south`, map D
     //    -> yields H([V([H([A, B]), D]), C]).
     state.apply_event(CoreEvent::PointerFocusWindow { window_id: wa });
     state
@@ -651,10 +612,8 @@ fn nary_canonical_strip_slice_preselect_and_local_divider_drag() {
         })
     );
     state
-        .apply_action(CoreAction::Preselect {
+        .apply_action(CoreAction::OpenReceptacle {
             direction: Direction::South,
-            ratio: None,
-            target: None,
         })
         .unwrap();
     let wd = map_active_window(&mut state, "D");
@@ -832,10 +791,8 @@ fn set_split_dividers_applies_both_atomically_and_rejects_partial_error() {
     let _w1 = map_active_window(&mut state, "w1");
     let _w2 = map_active_window(&mut state, "w2");
     state
-        .apply_action(CoreAction::Preselect {
+        .apply_action(CoreAction::OpenReceptacle {
             direction: Direction::South,
-            ratio: None,
-            target: None,
         })
         .unwrap();
     let _w3 = map_active_window(&mut state, "w3");
@@ -935,8 +892,8 @@ fn layout_generation_is_monotonic_across_all_layout_affecting_transitions() {
     let g3 = state.layout_generation();
     assert!(g3 > g2);
 
-    // No-op action (preselect cancel when no preselect is active) does not bump generation.
-    let outcome = state.apply_action(CoreAction::PreselectCancel).unwrap();
+    // No-op action (clear-mark when no mark is active) does not bump generation.
+    let outcome = state.apply_action(CoreAction::ClearMark).unwrap();
     assert!(outcome.effects.is_empty());
     assert!(!outcome.changed);
     assert_eq!(state.layout_generation(), g3);
@@ -2072,28 +2029,8 @@ fn explicit_action_outcome_changed_tracks_zero_effect_mutations_and_noops() {
     assert!(clear_empty.effects.is_empty());
     assert!(!clear_empty.changed);
 
-    // 0-monitor Preselect / PreselectCancel / ToggleMark / ClearMark / Visual / ResizeAutoEdge
+    // 0-monitor ToggleMark / ClearMark / Visual / ResizeAutoEdge
     // all emit 0 effects (no monitor to redraw) yet report changed == true.
-    let pre = headless
-        .apply_action(CoreAction::Preselect {
-            direction: Direction::East,
-            ratio: None,
-            target: None,
-        })
-        .unwrap();
-    assert!(pre.effects.is_empty());
-    assert!(pre.changed);
-
-    let cancel = headless.apply_action(CoreAction::PreselectCancel).unwrap();
-    assert!(cancel.effects.is_empty());
-    assert!(cancel.changed);
-    assert!(
-        !headless
-            .apply_action(CoreAction::PreselectCancel)
-            .unwrap()
-            .changed
-    );
-
     let mark_on = headless.apply_action(CoreAction::ToggleMark).unwrap();
     assert!(mark_on.effects.is_empty());
     assert!(mark_on.changed);

@@ -45,7 +45,7 @@ fn parses_all_top_level_blocks_and_options() {
             focused-border "#ff0000"
             focused-inactive-border "#00ff0080"
             unfocused-border "#0000ff"
-            preselect-color "#11223344"
+            drop-preview-color "#11223344"
             mark-border "#445566"
             resize-edge-color "#778899"
             mode-layout-border "#aabbcc"
@@ -252,7 +252,6 @@ fn parses_all_shell_action_bind_syntaxes() {
             Mod4+h { focus-parent; }
             Mod4+i { focus-child; }
             Mod4+j { select-shrink; }
-            Mod4+k { preselect-cancel; }
             Mod4+l { insert-receptacle; }
             Mod4+m { kill-receptacles; }
             Mod4+n { balance; }
@@ -278,8 +277,6 @@ fn parses_all_shell_action_bind_syntaxes() {
             Mod4+8 { focus-direction "north"; }
             Mod4+9 { focus "next"; }
             Mod4+0 { select-extend "east"; }
-            Mod4+Shift+a { preselect "south" ratio=0.4; }
-            Mod4+Shift+b { preselect "west"; }
             Mod4+Shift+c { swap "biggest"; }
             Mod4+Shift+d { swap "last"; }
             Mod4+Shift+e { swap "east"; }
@@ -415,9 +412,6 @@ fn rejects_unknown_nodes_properties_and_type_mismatches() {
             Mod4+d { set-layout "grid"; }
             Mod4+e { focus "diagonal"; }
             Mod4+f { focus-direction "up"; }
-            Mod4+g { preselect; }
-            Mod4+h { preselect "north" "south" bad=1; }
-            Mod4+i { preselect "bogus"; }
             Mod4+j { swap "nobody"; }
             Mod4+k { rotate 45; }
             Mod4+l { rotate; }
@@ -497,7 +491,6 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
         }
         binds {
             Mod4+a { enter-mode "missing-mode"; }
-            Mod4+b { preselect "east" ratio=0.99; }
             Mod4+c { spawn ""; }
             Mod4+d { workspace " "; }
             Mod4+e { move-to-workspace ""; }
@@ -533,7 +526,6 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
         "window-rule size must have positive dimensions",
         "duplicate keybinding 'h' in mode 'dup'",
         "enter-mode references unknown mode 'missing-mode'",
-        "preselect ratio",
         "spawn action requires a non-empty command",
         "workspace requires a non-empty argument",
         "move-to-workspace requires a non-empty argument",
@@ -572,17 +564,6 @@ fn standalone_validation_catches_programmatic_action_errors() {
                 repeat: false,
             },
             Keybind {
-                chord: KeyChord::parse("Mod4+c").unwrap(),
-                action: ShellAction::Core(CoreAction::Preselect {
-                    direction: Direction::East,
-                    ratio: Some(0.01),
-                    target: None,
-                }),
-                allow_when_locked: false,
-                allow_when_inhibited: false,
-                repeat: false,
-            },
-            Keybind {
                 chord: KeyChord::parse("Mod4+d").unwrap(),
                 action: ShellAction::Core(CoreAction::FocusWorkspace {
                     name: " ".to_string(),
@@ -615,7 +596,6 @@ fn standalone_validation_catches_programmatic_action_errors() {
     for needle in [
         "enter-mode references unknown mode 'ghost'",
         "spawn action requires a non-empty command",
-        "preselect ratio",
         "workspace requires a non-empty argument",
         "move-to-workspace requires a non-empty argument",
         "output-disable requires a non-empty argument",

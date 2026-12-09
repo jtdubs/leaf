@@ -35,7 +35,6 @@ pub enum OverlayKind {
     MarkBorder(BorderEdge),
     DropPreview,
     MarqueePreview,
-    Preselect,
     SelectedSplit,
     FocusedReceptacle,
 }

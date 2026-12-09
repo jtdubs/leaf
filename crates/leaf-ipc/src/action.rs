@@ -137,13 +137,6 @@ fn format_core_action(action: &CoreAction) -> String {
             format!("select-extend {}", format_direction(*direction))
         }
         CoreAction::SelectShrink => "select-shrink".to_string(),
-        CoreAction::Preselect {
-            direction, ratio, ..
-        } => match ratio {
-            Some(r) => format!("preselect {} {r:.2}", format_direction(*direction)),
-            None => format!("preselect {}", format_direction(*direction)),
-        },
-        CoreAction::PreselectCancel => "preselect-cancel".to_string(),
         CoreAction::InsertReceptacle => "insert-receptacle".to_string(),
         CoreAction::KillReceptacles => "kill-receptacles".to_string(),
         CoreAction::Swap { target, .. } => match target {

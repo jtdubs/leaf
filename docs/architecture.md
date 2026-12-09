@@ -4,7 +4,7 @@
 
 - **Fast iteration & high testability**: Keep all window-management state and geometry computation pure, deterministic, and independent of Wayland/Smithay.
 - **Strict crate boundaries & lightweight CLI**: Ship `leaf` (the Smithay compositor) alongside a tiny zero-Smithay `leafctl` binary (IPC + `validate`) so CLI calls and CI config validation never link EGL/DRM/libinput.
-- **Daily-driver pragmatism**: Target real hardware from day one (NVIDIA RTX 4070 Ti desktop + HiDPI fractional-scale laptop), keeping visuals minimal (solid borders, gaps, preselection overlays; no rounded corners/blur in initial milestones).
+- **Daily-driver pragmatism**: Target real hardware from day one (NVIDIA RTX 4070 Ti desktop + HiDPI fractional-scale laptop), keeping visuals minimal (solid borders, gaps, drop-preview overlays; no rounded corners/blur in initial milestones).
 - **Integrated XWayland**: Abstract window identity and metadata in `leaf-core` so native `xdg-shell` and `xwayland_shell_v1` windows share one unified tiling, rule, and focus pipeline.
 
 ---
@@ -110,7 +110,7 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
 - Minimalist visual stack:
   - Solid background color (plus `wlr-layer-shell` background layer for `swaybg`).
   - Solid-color window borders (focused / focused-inactive / unfocused), with `smart_borders` and `smart_gaps`.
-  - Translucent solid-color overlay for **preselection feedback** and selected internal-`Split` bounding-box highlighting.
+  - Translucent solid-color overlay for **drag-and-drop reposition previews** and selected internal-`Split` bounding-box highlighting.
   - No rounded corners, shadows, or blur in initial milestones.
 - **Exact Fractional Scaling Rules (`scale 1.5` on `eDP-1`, `scale 2` on 4K `DP-1`/`DP-2`)**:
   - Logical output size = `ceil(physical / scale)` (reporting `round(scale * 120)` via `wp_fractional_scale_v1` and clipping render output to physical mode bounds).
