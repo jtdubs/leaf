@@ -68,9 +68,13 @@ leafctl hud toggle
 leafctl hud toggle-window [--node <id> | --window <id>]
 
 leafctl monitor focus <west|south|north|east|next|prev|name>
+leafctl output create [--name <name>] [--mode <WxH[@Hz]>] [--scale <factor>] [--pos <X,Y>]
+leafctl output destroy <name>
 leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 ```
+
+> **Virtual Outputs:** `leafctl output create` attaches a runtime virtual display (auto-named `VIRTUAL-1`, `VIRTUAL-2`, ... unless `--name` is specified) and inherits omitted `--mode`/`--scale`/`--pos` settings from any matching `output-virtual "<name>"` block in `config.kdl`. Virtual outputs are marked `[virtual]` in `leafctl query monitors` (`"is_virtual": true` with `--json`) and can be detached cleanly with `leafctl output destroy <name>` without losing windows.
 
 ### Ephemeral One-Shot Rules
 

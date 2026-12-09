@@ -6,6 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [virtual-outputs-plan.md](virtual-outputs-plan.md) | Backlog (`P2 · L`): Virtual Outputs & Headless Backend | Planned (ready for `/orchestrate`) |
-
-
+| *(None — all active plans have landed)* | | |

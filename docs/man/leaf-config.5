@@ -396,6 +396,33 @@ can also be disabled globally with
 .B mirror \fI"<source\-connector>"\fR
 Mirror/clone another output onto this output with aspect\-ratio\-preserving letterboxing/pillarboxing.
 If the source disconnects or is disabled, the output falls back to an independent monitor.
+.SS output\-virtual "<name>"
+Configure a runtime virtual display created via
+.B leafctl output create
+or
+.B leaf \-\-backend headless
+(virtual outputs are never auto\-spawned by configuration).
+Supports
+.BR mode ,
+.BR position ,
+.BR scale ,
+.BR enabled ,
+and
+.BR transform .
+Names must be unique across
+.BR output\-port ,
+.BR output\-device ,
+and
+.BR output\-virtual .
+Hardware\-only directives
+.RB ( vrr ,
+.BR allow\-tearing ,
+.BR allow\-overlay\-scanout ,
+and
+.BR mirror )
+are rejected on
+.B output\-virtual
+blocks regardless of value.
 .SS workspace "<name>" output="<connector>"
 Declares an optional preferred output affinity hint for a workspace in the global workspace pool.
 Workspaces remain freely movable between monitors.

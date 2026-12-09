@@ -168,6 +168,15 @@ output-port "HDMI-A-1" {
     mirror "eDP-1"          // Mirror/clone eDP-1 (or an `output-device` friendly name)
 }
 
+// Runtime virtual outputs (created via `leafctl output create` or `--backend headless`;
+// never auto-spawned by config. Rejects hardware-only `vrr`, `allow-tearing`,
+// `allow-overlay-scanout`, and `mirror`.)
+output-virtual "VIRTUAL-1" {
+    mode "1920x1080@60"
+    scale 1.0
+    position x=3840 y=0
+}
+
 // Integrated XWayland (`enabled #false` skips launching Xwayland for pure-Wayland sessions;
 // `scale`: "auto", "integer", "none", or positive finite factor)
 xwayland {

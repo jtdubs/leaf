@@ -72,3 +72,45 @@ spawn-at-startup "gammastep" "-l" "37.7:-122.4"
 - Compositor keybinds and <kbd>Mod4</kbd> quasi-mode are automatically bypassed so all keys go directly to the client.
 - DRM VT switching (`Ctrl+Alt+F1..F12`) always remains available for recovery.
 - Locking the session (`ext-session-lock-v1`) always suspends inhibition until unlock.
+
+---
+
+## Virtual Displays & Headless Remote Desktop (`wayvnc` / Sunshine)
+
+`leaf` supports runtime virtual outputs across the DRM, `winit`, and standalone `--backend headless` backends, backed by a shared offscreen `GlesRenderer` pipeline with zero-copy DMA-BUF capture (`ext-image-copy-capture-v1`, `wlr-export-dmabuf-v1`) and SHM fallback (`zwlr_screencopy_manager_v1`).
+
+### Streaming a Virtual Display on a Desktop Session (Sunshine / Moonlight)
+
+Create a virtual display on demand alongside your physical monitors, configure it declaratively with `output-virtual`, and tear it down when finished:
+
+```kdl
+output-virtual "moonlight" {
+    mode "2560x1440@120"
+    scale 1.0
+}
+```
+
+```bash
+# Attach a virtual display (inherits mode/scale from `output-virtual "moonlight"`)
+leafctl output create --name moonlight
+
+# Inspect active monitors (virtual outputs show `[virtual]`)
+leafctl query monitors
+
+# Detach when streaming ends (windows remain safely on their workspace)
+leafctl output destroy moonlight
+```
+
+### Standalone Headless Session (`leaf --backend headless` + `wayvnc`)
+
+Run `leaf` without a TTY, DRM master, `libseat`, or host display server (e.g. on a remote workstation or server):
+
+```bash
+# Starts with 1 default `VIRTUAL-1` output (override with `--virtual-outputs <N>`, 0 allowed)
+leaf --backend headless
+```
+
+- **GPU acceleration:** Opens `/dev/dri/renderD128` (or the first available `/dev/dri/renderD*` node) via EGL/GBM (`GbmBufferFlags::RENDERING`) to advertise `zwp_linux_dmabuf_v1` and DMA-BUF capture constraints for hardware-accelerated clients and `wayvnc` / Sunshine.
+- **Automatic software fallback:** In containers or VMs without a GPU render node (or when `LEAF_HEADLESS_SOFTWARE=1` is set), `leaf` automatically falls back to `llvmpipe` software EGL with SHM capture.
+- **Remote input:** `wayvnc` injects keyboard and pointer events via `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1` (with automatic key/button release on disconnect).
+

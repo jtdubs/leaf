@@ -211,7 +211,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ## Backlog
 In-scope capabilities ready to be scoped into upcoming phases as they are defined. Tagged with `[Priority · Size]`.
 
-- [ ] **`[P2 · L]` Virtual Outputs & Headless Backend:** Runtime `leafctl output create/destroy` virtual displays (`VIRTUAL-*` / custom-named, configured via `output-virtual`) + standalone `--backend headless` with GPU render-node EGL/GBM (and `llvmpipe` fallback) for `wayvnc` / Sunshine / Moonlight streaming.
+*(No active backlog items — see Icebox below for deferred work.)*
 
 ---
 

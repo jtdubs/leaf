@@ -247,6 +247,20 @@ impl ImageCaptureManagerState {
         })
     }
 
+    /// Returns `true` if there is at least one queued `ext_image_copy_capture_frame_v1`
+    /// targeting either a toplevel window or an output not in `active_outputs`.
+    #[must_use]
+    pub fn has_pending_non_output_frames(&self, active_outputs: &[MonitorId]) -> bool {
+        self.pending_frames.iter().any(|p| {
+            p.session.alive()
+                && !p.frame.has_failed()
+                && match p.source {
+                    CaptureSourceKind::Toplevel(_) => true,
+                    CaptureSourceKind::Output(mid) => !active_outputs.contains(&mid),
+                }
+        })
+    }
+
     /// Number of currently active owned `ext_image_copy_capture_session_v1` sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
@@ -608,18 +622,47 @@ pub fn process_pending_image_captures(
     include_toplevels: bool,
     timestamp: Duration,
 ) {
+    process_pending_image_captures_matching(state, renderer, cursor_cache, timestamp, |source| {
+        match (monitor_filter, source) {
+            (None, _) => true,
+            (Some(mid), CaptureSourceKind::Output(src_mid)) => src_mid == mid,
+            (Some(_), CaptureSourceKind::Toplevel(_)) => include_toplevels,
+        }
+    });
+}
+
+/// Service pending `ext_image_copy_capture_frame_v1` requests targeting toplevel windows or
+/// outputs not in `active_outputs` (so destroyed/disabled outputs fail cleanly with `Stopped`)
+/// without bypassing refresh-rate pacing for outputs in `active_outputs`.
+pub fn process_pending_toplevel_and_inactive_output_captures(
+    state: &mut LeafState,
+    renderer: &mut GlesRenderer,
+    cursor_cache: &mut CursorThemeCache,
+    active_outputs: &[MonitorId],
+    timestamp: Duration,
+) {
+    process_pending_image_captures_matching(state, renderer, cursor_cache, timestamp, |source| {
+        match source {
+            CaptureSourceKind::Toplevel(_) => true,
+            CaptureSourceKind::Output(mid) => !active_outputs.contains(&mid),
+        }
+    });
+}
+
+fn process_pending_image_captures_matching(
+    state: &mut LeafState,
+    renderer: &mut GlesRenderer,
+    cursor_cache: &mut CursorThemeCache,
+    timestamp: Duration,
+    mut predicate: impl FnMut(CaptureSourceKind) -> bool,
+) {
     let mut matching = Vec::new();
     let mut remaining = Vec::new();
     for pending in state.image_capture_manager_state.pending_frames.drain(..) {
         if !pending.session.alive() || pending.frame.has_failed() {
             continue;
         }
-        let selected = match (monitor_filter, pending.source) {
-            (None, _) => true,
-            (Some(mid), CaptureSourceKind::Output(src_mid)) => src_mid == mid,
-            (Some(_), CaptureSourceKind::Toplevel(_)) => include_toplevels,
-        };
-        if selected {
+        if predicate(pending.source) {
             matching.push(pending);
         } else {
             remaining.push(pending);

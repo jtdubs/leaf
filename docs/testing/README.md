@@ -109,9 +109,16 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 
 ---
 
+## Virtual Outputs & Standalone Headless Backend (`crates/leaf/tests/virtual_outputs.rs`, `crates/leaf/tests/headless_backend.rs`)
+
+- **Automated Tier 2 tests (`just presubmit`)**:
+  - `crates/leaf/tests/virtual_outputs.rs`: Verifies `leafctl output create`/`destroy` IPC lifecycle, `output-virtual` config resolution/reload, `wlr-randr` custom modes/scales, offscreen pixel capture, and workspace preservation on detach.
+  - `crates/leaf/tests/headless_backend.rs`: Spawns the real `leaf --backend headless` binary (isolated `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`/`DISPLAY`/TTY, `LEAF_HEADLESS_SOFTWARE=1`) and verifies `VIRTUAL-1` creation, `zwlr_screencopy_manager_v1` pixel capture, `zwlr_virtual_pointer_v1` input delivery, runtime `OutputCreate`/`OutputDestroy` over IPC, `--virtual-outputs 0`, and clean `SIGTERM` exit.
+
+---
+
 ## Out of Scope (Not Yet Implemented / Explicit Non-Goals)
 
-- **Backlog**: Runtime virtual/headless outputs.
 - **Icebox (Deferred)**: HDR/color management (`wp_color_management_v1`), Wayland accessibility / AT-SPI, and upstream-Smithay-blocked items (true DRM `PAGE_FLIP_ASYNC` tearing submission — `wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR, tested in `DRM-06`; `zwp_tablet_pad_v2`; X11 `WM_WINDOW_ROLE` extraction; `ext_idle_notifier_v1` `new_with_filter`).
 - **Explicit Non-Goals**: Blur, drop shadows, rounded corners, window animations, compositor-forced opacity, minimize/maximize, cross-workspace sticky windows, focus wrap-around, multi-action macros.
 
