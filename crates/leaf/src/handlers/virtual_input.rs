@@ -85,8 +85,11 @@ pub fn restore_seat_keymap_if_virtual(state: &mut LeafState) {
     };
     if let Err(err) = keyboard.set_keymap_from_keymap_file(state, saved_keymap) {
         warn!("failed to restore saved seat keymap after virtual keyboard: {err}");
-        let kb_cfg = state.config.input.keyboard.clone();
-        let xkb_cfg = keybinds::xkb_config_from_keyboard(&kb_cfg);
+        let effective_kb = keybinds::effective_keyboard_config(
+            &state.config.input.keyboard,
+            state.locale1_xkb.as_ref(),
+        );
+        let xkb_cfg = keybinds::xkb_config_from_keyboard(&effective_kb);
         if let Err(fallback_err) = keyboard.set_xkb_config(state, xkb_cfg) {
             warn!("failed to restore fallback XKB config: {fallback_err}");
             return;

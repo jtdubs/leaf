@@ -1,17 +1,27 @@
 //! Feature-gated (`dbus`), non-blocking D-Bus integration backed by a single `async-io`
 //! background worker thread bridged to the compositor's `calloop` event loop.
 //!
-//! The worker owns one shared session-bus connection (`systemd1`, and future session services)
-//! and one shared system-bus connection (future `locale1` / `login1` services). If either bus
-//! is unreachable, the worker logs once and degrades gracefully to a no-op.
+//! The worker owns one shared session-bus connection (`systemd1`, `ScreenSaver`, and future
+//! session services) and one shared system-bus connection (`locale1`, and future `login1`
+//! services). If either bus is unreachable, the worker logs once and degrades gracefully to a
+//! no-op.
 
+pub mod locale;
+pub mod screensaver;
 #[cfg(feature = "dbus")]
 pub mod systemd;
 
+pub use locale::LocaleXkbDefaults;
+
 /// Asynchronous events emitted by the background D-Bus worker into the compositor's `calloop`
 /// event loop.
-#[derive(Debug)]
-pub enum DbusEvent {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbusEvent {
+    /// One-shot XKB keyboard defaults read from `org.freedesktop.locale1` on the system bus.
+    Locale1Xkb(LocaleXkbDefaults),
+    /// Aggregate `org.freedesktop.ScreenSaver` idle-inhibition state transitioned.
+    ScreenSaverInhibited(bool),
+}
 
 /// Commands sent non-blockingly from the compositor main thread to the background D-Bus worker.
 #[cfg(feature = "dbus")]
@@ -34,7 +44,7 @@ mod imp {
     #[cfg(test)]
     use zbus::connection::Builder as ConnectionBuilder;
 
-    use super::{DbusCommand, DbusEvent, systemd};
+    use super::{DbusCommand, DbusEvent, locale, screensaver, systemd};
     use crate::state::LeafState;
 
     /// Bounded capacity for fire-and-forget compositor -> D-Bus worker commands.
@@ -196,7 +206,7 @@ mod imp {
     async fn run_worker(
         targets: BusTargets,
         cmd_rx: Receiver<DbusCommand>,
-        _event_tx: CalloopSender<DbusEvent>,
+        event_tx: CalloopSender<DbusEvent>,
     ) {
         let (session_res, system_res) =
             future::zip(connect_bus(&targets.session), connect_bus(&targets.system)).await;
@@ -232,18 +242,48 @@ mod imp {
             return;
         }
 
-        while let Ok(cmd) = cmd_rx.recv().await {
-            match cmd {
-                DbusCommand::StartTransientScope { pid, app_name } => {
-                    if let Some(ref conn) = session {
-                        systemd::start_transient_scope(conn, pid, &app_name).await;
-                    } else {
-                        debug!(
-                            "skipping transient systemd scope for '{app_name}' (pid {pid}): session bus unavailable"
-                        );
+        let locale_init = async {
+            if let Some(ref conn) = system
+                && let Some(defaults) = locale::read_locale1_xkb(conn).await
+            {
+                let _ = event_tx.send(DbusEvent::Locale1Xkb(defaults));
+            }
+        };
+
+        let screensaver_init = async {
+            if let Some(ref conn) = session {
+                screensaver::setup_screensaver(conn, event_tx.clone()).await
+            } else {
+                None
+            }
+        };
+
+        let ((), screensaver_handle) = future::zip(locale_init, screensaver_init).await;
+
+        let cmd_loop = async {
+            while let Ok(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    DbusCommand::StartTransientScope { pid, app_name } => {
+                        if let Some(ref conn) = session {
+                            systemd::start_transient_scope(conn, pid, &app_name).await;
+                        } else {
+                            debug!(
+                                "skipping transient systemd scope for '{app_name}' (pid {pid}): session bus unavailable"
+                            );
+                        }
                     }
                 }
             }
+        };
+
+        if let Some((ss_state, ss_stream)) = screensaver_handle {
+            let ss_watcher = async {
+                screensaver::watch_name_owner_changes(ss_stream, ss_state, event_tx.clone()).await;
+                future::pending::<()>().await;
+            };
+            future::or(cmd_loop, ss_watcher).await;
+        } else {
+            cmd_loop.await;
         }
     }
 }
@@ -390,5 +430,101 @@ mod tests {
             drop_elapsed < Duration::from_secs(1),
             "DbusBridge::drop blocked for {drop_elapsed:?} on stalled handshake"
         );
+    }
+
+    #[test]
+    fn locale1_event_applies_fallback_and_reload_reverts_when_override_removed() {
+        use super::{DbusEvent, LocaleXkbDefaults};
+        use crate::config_reload;
+        use crate::input::keybinds;
+
+        let mut config = Config::default();
+        config.xwayland.enabled = false;
+        let mut comp = HeadlessCompositor::new(config);
+
+        // Deliver locale1 defaults (`de`) when KDL has no explicit layout.
+        comp.state_mut()
+            .handle_dbus_event(DbusEvent::Locale1Xkb(LocaleXkbDefaults {
+                layout: Some("de".to_string()),
+                model: None,
+                variant: None,
+                options: None,
+            }));
+        let snap = keybinds::snapshot_inputs(comp.state_mut());
+        assert!(
+            snap.keyboard
+                .active_layout_name
+                .to_ascii_lowercase()
+                .contains("german"),
+            "expected locale1 fallback layout 'German', got {:?}",
+            snap.keyboard.active_layout_name
+        );
+
+        // Reload with an explicit KDL layout (`us`) -> overrides locale1.
+        let mut override_cfg = Config::default();
+        override_cfg.xwayland.enabled = false;
+        override_cfg.input.keyboard.xkb_layout = Some("us".to_string());
+        config_reload::apply_config(comp.state_mut(), override_cfg)
+            .expect("reload with explicit us layout should succeed");
+        let snap = keybinds::snapshot_inputs(comp.state_mut());
+        assert!(
+            snap.keyboard
+                .active_layout_name
+                .to_ascii_lowercase()
+                .contains("english"),
+            "expected explicit KDL layout 'English', got {:?}",
+            snap.keyboard.active_layout_name
+        );
+
+        // Reload removing explicit KDL override -> reverts cleanly to locale1 (`de`).
+        let mut reverted_cfg = Config::default();
+        reverted_cfg.xwayland.enabled = false;
+        config_reload::apply_config(comp.state_mut(), reverted_cfg)
+            .expect("reload reverting to locale1 should succeed");
+        let snap = keybinds::snapshot_inputs(comp.state_mut());
+        assert!(
+            snap.keyboard
+                .active_layout_name
+                .to_ascii_lowercase()
+                .contains("german"),
+            "expected reverted locale1 layout 'German', got {:?}",
+            snap.keyboard.active_layout_name
+        );
+    }
+
+    #[test]
+    fn dbus_screensaver_inhibit_folds_into_idle_state_and_respects_session_lock() {
+        use super::DbusEvent;
+        use crate::state::SessionLockState;
+
+        let mut config = Config::default();
+        config.xwayland.enabled = false;
+        let mut comp = HeadlessCompositor::new(config);
+
+        assert!(!comp.state().dbus_screensaver_inhibited);
+        assert!(!comp.state().compute_idle_inhibited());
+
+        // D-Bus ScreenSaver inhibit activates idle inhibition while unlocked.
+        comp.state_mut()
+            .handle_dbus_event(DbusEvent::ScreenSaverInhibited(true));
+        assert!(comp.state().dbus_screensaver_inhibited);
+        assert!(comp.state().compute_idle_inhibited());
+
+        // Session lock must prevent D-Bus ScreenSaver inhibitors from blocking screen blanking.
+        comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+        comp.state_mut().update_idle_inhibit_state();
+        assert!(comp.state().dbus_screensaver_inhibited);
+        assert!(!comp.state().compute_idle_inhibited());
+
+        // Unlocking restores D-Bus ScreenSaver inhibition while the cookie is still held.
+        comp.state_mut().session_lock = SessionLockState::Unlocked;
+        comp.state_mut().update_idle_inhibit_state();
+        assert!(comp.state().compute_idle_inhibited());
+
+        // Releasing all D-Bus ScreenSaver inhibitors clears idle inhibition.
+        comp.state_mut()
+            .handle_dbus_event(DbusEvent::ScreenSaverInhibited(false));
+        assert!(!comp.state().dbus_screensaver_inhibited);
+        assert!(!comp.state().compute_idle_inhibited());
     }
 }

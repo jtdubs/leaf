@@ -183,10 +183,9 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
     //     Only reload the XKB keymap when XKB layout/variant/model/options actually changed.
     let old_kb = &state.config.input.keyboard;
     let new_kb = &new_config.input.keyboard;
-    let xkb_changed = old_kb.xkb_layout != new_kb.xkb_layout
-        || old_kb.xkb_variant != new_kb.xkb_variant
-        || old_kb.xkb_model != new_kb.xkb_model
-        || old_kb.xkb_options != new_kb.xkb_options;
+    let old_effective_kb = keybinds::effective_keyboard_config(old_kb, state.locale1_xkb.as_ref());
+    let new_effective_kb = keybinds::effective_keyboard_config(new_kb, state.locale1_xkb.as_ref());
+    let xkb_changed = !keybinds::xkb_fields_equal(&old_effective_kb, &new_effective_kb);
     let repeat_changed =
         old_kb.repeat_rate != new_kb.repeat_rate || old_kb.repeat_delay != new_kb.repeat_delay;
     let numlock_changed = old_kb.numlock != new_kb.numlock;
@@ -201,7 +200,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
         && let Some(keyboard) = state.seat.get_keyboard()
     {
         if xkb_changed {
-            let xkb_cfg = keybinds::xkb_config_from_keyboard(new_kb);
+            let xkb_cfg = keybinds::xkb_config_from_keyboard(&new_effective_kb);
             if let Err(err) = keyboard.set_xkb_config(state, xkb_cfg) {
                 let msg = format!("failed to apply reloaded XKB keymap: {err}");
                 warn!("{msg}");

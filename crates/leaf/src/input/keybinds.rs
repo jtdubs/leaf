@@ -22,6 +22,7 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::input_method::InputMethodSeat;
 use tracing::{debug, warn};
 
+use crate::dbus::LocaleXkbDefaults;
 use crate::handlers::{shortcuts_inhibit, virtual_input};
 use crate::input;
 use crate::state::LeafState;
@@ -286,6 +287,44 @@ enum KeybindDecision {
     CancelToDefault,
     /// Key was consumed (e.g. unmatched key in a persistent mode or suppressed release).
     Swallow,
+}
+
+/// Merge unset (`None`) XKB fields in `kb` against `org.freedesktop.locale1` defaults.
+///
+/// Explicit KDL values always win. To avoid pairing an explicit `xkb-layout` with an
+/// incompatible `locale1` variant (e.g. `us(nodeadkeys)`), `locale1.variant` is only
+/// inherited when `kb.xkb_layout` is unset or matches `locale1.layout`.
+#[must_use]
+pub fn effective_keyboard_config(
+    kb: &KeyboardConfig,
+    locale1: Option<&LocaleXkbDefaults>,
+) -> KeyboardConfig {
+    let Some(locale1) = locale1 else {
+        return kb.clone();
+    };
+    let inherit_variant = kb.xkb_layout.is_none() || kb.xkb_layout == locale1.layout;
+    KeyboardConfig {
+        xkb_layout: kb.xkb_layout.clone().or_else(|| locale1.layout.clone()),
+        xkb_variant: kb
+            .xkb_variant
+            .clone()
+            .or_else(|| inherit_variant.then(|| locale1.variant.clone()).flatten()),
+        xkb_model: kb.xkb_model.clone().or_else(|| locale1.model.clone()),
+        xkb_options: kb.xkb_options.clone().or_else(|| locale1.options.clone()),
+        numlock: kb.numlock,
+        repeat_delay: kb.repeat_delay,
+        repeat_rate: kb.repeat_rate,
+    }
+}
+
+/// Returns `true` when two [`KeyboardConfig`] values have identical XKB layout, variant, model,
+/// and options fields.
+#[must_use]
+pub fn xkb_fields_equal(a: &KeyboardConfig, b: &KeyboardConfig) -> bool {
+    a.xkb_layout == b.xkb_layout
+        && a.xkb_variant == b.xkb_variant
+        && a.xkb_model == b.xkb_model
+        && a.xkb_options == b.xkb_options
 }
 
 /// Build a Smithay [`XkbConfig`] from [`KeyboardConfig`].
@@ -1112,5 +1151,119 @@ fn arm_keybind_repeat(state: &mut LeafState, pending: PendingRepeat, action: She
         Err(err) => {
             warn!("failed to arm keybind repeat timer: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_locale1() -> LocaleXkbDefaults {
+        LocaleXkbDefaults {
+            layout: Some("de".to_string()),
+            model: Some("pc105".to_string()),
+            variant: Some("nodeadkeys".to_string()),
+            options: Some("ctrl:nocaps".to_string()),
+        }
+    }
+
+    #[test]
+    fn effective_keyboard_config_inherits_all_unset_fields_from_locale1() {
+        let kb = KeyboardConfig::default();
+        let locale1 = sample_locale1();
+
+        let effective = effective_keyboard_config(&kb, Some(&locale1));
+        assert_eq!(effective.xkb_layout.as_deref(), Some("de"));
+        assert_eq!(effective.xkb_model.as_deref(), Some("pc105"));
+        assert_eq!(effective.xkb_variant.as_deref(), Some("nodeadkeys"));
+        assert_eq!(effective.xkb_options.as_deref(), Some("ctrl:nocaps"));
+        assert_eq!(effective.numlock, kb.numlock);
+        assert_eq!(effective.repeat_delay, kb.repeat_delay);
+        assert_eq!(effective.repeat_rate, kb.repeat_rate);
+    }
+
+    #[test]
+    fn effective_keyboard_config_explicit_kdl_always_overrides_locale1() {
+        let kb = KeyboardConfig {
+            xkb_layout: Some("us".to_string()),
+            xkb_variant: Some("intl".to_string()),
+            xkb_model: Some("pc104".to_string()),
+            xkb_options: Some("compose:ralt".to_string()),
+            ..KeyboardConfig::default()
+        };
+        let locale1 = sample_locale1();
+
+        let effective = effective_keyboard_config(&kb, Some(&locale1));
+        assert_eq!(effective.xkb_layout.as_deref(), Some("us"));
+        assert_eq!(effective.xkb_variant.as_deref(), Some("intl"));
+        assert_eq!(effective.xkb_model.as_deref(), Some("pc104"));
+        assert_eq!(effective.xkb_options.as_deref(), Some("compose:ralt"));
+    }
+
+    #[test]
+    fn effective_keyboard_config_different_layout_does_not_inherit_locale1_variant() {
+        let kb = KeyboardConfig {
+            xkb_layout: Some("us".to_string()),
+            ..KeyboardConfig::default()
+        };
+        let locale1 = sample_locale1();
+
+        let effective = effective_keyboard_config(&kb, Some(&locale1));
+        assert_eq!(effective.xkb_layout.as_deref(), Some("us"));
+        assert_eq!(
+            effective.xkb_variant, None,
+            "must not pair explicit layout 'us' with locale1 variant 'nodeadkeys'"
+        );
+        assert_eq!(effective.xkb_model.as_deref(), Some("pc105"));
+        assert_eq!(effective.xkb_options.as_deref(), Some("ctrl:nocaps"));
+    }
+
+    #[test]
+    fn effective_keyboard_config_matching_layout_inherits_locale1_variant() {
+        let kb = KeyboardConfig {
+            xkb_layout: Some("de".to_string()),
+            ..KeyboardConfig::default()
+        };
+        let locale1 = sample_locale1();
+
+        let effective = effective_keyboard_config(&kb, Some(&locale1));
+        assert_eq!(effective.xkb_layout.as_deref(), Some("de"));
+        assert_eq!(effective.xkb_variant.as_deref(), Some("nodeadkeys"));
+        assert_eq!(effective.xkb_model.as_deref(), Some("pc105"));
+        assert_eq!(effective.xkb_options.as_deref(), Some("ctrl:nocaps"));
+    }
+
+    #[test]
+    fn effective_keyboard_config_without_locale1_preserves_original() {
+        let kb = KeyboardConfig {
+            xkb_layout: Some("fr".to_string()),
+            ..KeyboardConfig::default()
+        };
+        let effective = effective_keyboard_config(&kb, None);
+        assert!(xkb_fields_equal(&kb, &effective));
+    }
+
+    #[test]
+    fn effective_xkb_comparison_detects_revert_and_ignores_redundant_matching_override() {
+        let locale1 = sample_locale1();
+        let unset_kb = KeyboardConfig::default();
+        let matching_kb = KeyboardConfig {
+            xkb_layout: Some("de".to_string()),
+            ..KeyboardConfig::default()
+        };
+        let override_kb = KeyboardConfig {
+            xkb_layout: Some("us".to_string()),
+            ..KeyboardConfig::default()
+        };
+
+        let eff_unset = effective_keyboard_config(&unset_kb, Some(&locale1));
+        let eff_matching = effective_keyboard_config(&matching_kb, Some(&locale1));
+        let eff_override = effective_keyboard_config(&override_kb, Some(&locale1));
+
+        // Setting an explicit layout matching locale1 does not change effective XKB.
+        assert!(xkb_fields_equal(&eff_unset, &eff_matching));
+        // Overriding to a different layout changes effective XKB, and removing it reverts cleanly.
+        assert!(!xkb_fields_equal(&eff_unset, &eff_override));
+        assert!(!xkb_fields_equal(&eff_override, &eff_unset));
     }
 }

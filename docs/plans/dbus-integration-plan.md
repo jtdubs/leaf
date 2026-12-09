@@ -40,7 +40,7 @@
   - **Verification Tier:** Tier 2 (Headless & Nested Wayland)
   - **Suggested Worktree Name:** `.worktrees/dbus-bridge-systemd`
 
-- [ ] **Batch 2: `org.freedesktop.locale1` XKB Fallback & `org.freedesktop.ScreenSaver` Idle Inhibition**
+- [x] **Batch 2: `org.freedesktop.locale1` XKB Fallback & `org.freedesktop.ScreenSaver` Idle Inhibition**
   - **Scope & Primary Files:**
     - `crates/leaf/src/dbus/locale.rs`: one-shot startup read of `X11Layout`, `X11Model`, `X11Variant`, `X11Options` from `org.freedesktop.locale1` on the **system** bus (normalizing empty `""` strings to `None`), emitting `DbusEvent::Locale1Xkb(LocaleXkbDefaults)`.
     - `crates/leaf/src/input/keybinds.rs`, `crates/leaf/src/state/mod.rs`, `crates/leaf/src/config_reload.rs`, `crates/leaf/src/handlers/virtual_input.rs`: store `locale1_xkb: Option<LocaleXkbDefaults>` on `LeafState`; provide an effective-merge helper so unset `KeyboardConfig` fields inherit `locale1_xkb` (explicit KDL always wins; only inherit `locale1.variant` when `kb.xkb_layout.is_none()` or `kb.xkb_layout == locale1.layout` to avoid invalid cross-layout variant pairs); apply on initial arrival, on `leafctl reload` (comparing *effective* old vs new configs), and in `restore_seat_keymap_if_virtual()`.
