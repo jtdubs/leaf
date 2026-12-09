@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        A selection-first, modal Wayland BSP tiling compositor written in Rust on Smithay
 
@@ -85,6 +85,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Wed Dec 09 2026 jtdubs <jtdubs@gmail.com> - 0.3.0-1
+- Release 0.3.0: HUD orthogonal window collection, global Ring overlay (replacing scratchpad), first-class receptacles (removing preselection), canonical icon, libinput query inputs, and session/floating fixes.
+
 * Tue Dec 08 2026 jtdubs <jtdubs@gmail.com> - 0.2.0-1
 - Release 0.2.0: Phases 8-10 protocol/DRM/WM parity, IPC version & keybinds queries, XWayland fixes, and post-audit hardening.
 

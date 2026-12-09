@@ -949,7 +949,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leaf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "calloop",
  "clap",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "kdl",
  "leaf-core",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "regex",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "leaf-core",
  "serde",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "leafctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",

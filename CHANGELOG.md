@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Breaking Changes
+- **Ring Replaces Scratchpad**: Replaced the legacy scratchpad drawer with the global **Ring** overlay across `leaf-core`, `leaf-config`, `leaf-ipc`, and `leafctl` (`ring-*` actions, config rules/theme borders, and CLI subcommands replace `scratchpad-*`).
+- **Preselection Removed**: Removed preselection (`preselect-*` actions, config options, and CLI commands) in favor of first-class receptacles.
+
+### Added
+- **HUD Orthogonal Window Collection**: Added the HUD layer for persistent, monitor-local floating overlay windows across `leaf-core`, `leaf-ipc`, `leaf-config`, `leafctl`, and `leaf` (state machine & invariants, HUD query/rules/theme borders/default binds, `leafctl` commands, rendering, and cross-monitor dragging).
+- **Global Ring Overlay**: Added the Ring global overlay for cycling and toggling quick-access windows across workspaces, with Lesson 9 documentation and interactive slideshows.
+- **Input Device Inspection**: Added attached `libinput` device reporting to `leafctl query inputs`.
+- **Canonical Icon**: Added the canonical `leaf` icon across the compositor binary, desktop session entry, packaging manifests, README, and documentation.
+
+### Fixed
+- **Nested Sessions**: Isolated nested `winit` sessions from the host systemd/D-Bus session environment.
+- **Floating Geometry**: Synchronized floating window frame sizes with committed Wayland content geometry.
+- **Ring Urgency**: Cleared window urgency when activating an already-focused Ring window.
+- **Testing Docs**: Fixed the `automatic-scheme` config key and clarified `INPUT-07`/`INPUT-08` verification steps in `docs/testing/core.md`.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
