@@ -65,6 +65,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;
     state.config_source = config_source;
     state.udev_backend_active = true;
+    state.manages_user_session = true;
 
     // 1. Open `libseat` session and register crash-safe TTY teardown callback.
     let (mut session, session_notifier) = LibSeatSession::new()?;

@@ -25,7 +25,7 @@ use smithay::wayland::presentation::Refresh;
 use tracing::{debug, info, warn};
 
 use crate::backend;
-use crate::config_reload::{self, ConfigSource};
+use crate::config_reload::ConfigSource;
 use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::input;
 use crate::render;
@@ -260,7 +260,6 @@ pub fn run_winit(
         display.flush_clients()?;
     }
 
-    config_reload::stop_session_target();
     Ok(())
 }
 

@@ -163,7 +163,6 @@ fn main() -> ExitCode {
         SelectedBackend::Winit => {
             let nested_mod = cli.nested_mod.map(Modifier::from);
             let result = winit::run_winit(config, config_source, nested_mod);
-            config_reload::stop_session_target();
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {

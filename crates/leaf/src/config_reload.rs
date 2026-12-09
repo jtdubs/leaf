@@ -305,14 +305,20 @@ fn is_compositor_managed_env(key: &str) -> bool {
 
 /// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`,
 /// (when XWayland is active) `DISPLAY=:<n>`, and user-configured `environment { ... }` variables
-/// to the D-Bus and systemd user activation environments on non-headless startup (best-effort,
-/// non-blocking) so companion services like `hyprpolkitagent` and `xdg-desktop-portal-*` connect
-/// cleanly.
+/// to the D-Bus and systemd user activation environments on bare-metal (`udev`) startup
+/// (best-effort, non-blocking) so companion services like `hyprpolkitagent` and
+/// `xdg-desktop-portal-*` connect cleanly.
 ///
 /// Also unsets any `environment { KEY #null }` variables (and stale `DISPLAY` when XWayland is
 /// inactive and `DISPLAY` is unset in `leaf`'s own environment) via
 /// `systemctl --user unset-environment` and refreshes `xdg-desktop-portal.service`.
+///
+/// No-op in nested (`winit`) and headless instances (`!state.manages_user_session`) so they
+/// never clobber the host session's D-Bus/systemd environment or lifecycle targets.
 pub fn export_session_environment(state: &LeafState) {
+    if !state.manages_user_session {
+        return;
+    }
     let Some(ref wayland_display) = state.wayland_display else {
         return;
     };
@@ -452,7 +458,7 @@ pub fn export_session_environment(state: &LeafState) {
 /// Best-effort export of updated `environment { ... }` variables (and `systemctl --user
 /// unset-environment` for keys set to `#null` or removed from the previous config) after reload.
 fn export_reloaded_environment(state: &mut LeafState, old_env: &BTreeMap<String, Option<String>>) {
-    if state.wayland_display.is_none() {
+    if !state.manages_user_session || state.wayland_display.is_none() {
         return;
     }
 
@@ -626,7 +632,7 @@ fn run_systemctl_targets(verb: &str, targets: &[&str], wait_timeout: Option<Dura
 /// Best-effort export of updated `XCURSOR_THEME` and `XCURSOR_SIZE` to D-Bus/systemd after
 /// `leafctl reload` when `cursor` config changes.
 fn export_cursor_activation_environment(state: &mut LeafState) {
-    if state.wayland_display.is_none() {
+    if !state.manages_user_session || state.wayland_display.is_none() {
         return;
     }
     let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
@@ -724,5 +730,44 @@ fn format_config_error(err: &ConfigError) -> String {
             )
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn nested_session_does_not_export_systemd_environment_or_start_targets() {
+        let event_loop: EventLoop<'static, LeafState> = EventLoop::try_new().unwrap();
+        let display: Display<LeafState> = Display::new().unwrap();
+        let mut state = LeafState::new(display.handle(), event_loop.handle(), Config::default())
+            .expect("LeafState::new should succeed");
+
+        assert!(
+            !state.manages_user_session,
+            "LeafState::new must default manages_user_session to false"
+        );
+        state.wayland_display = Some("wayland-nested-test".to_string());
+        state
+            .config
+            .environment
+            .insert("LEAF_NESTED_TEST".to_string(), Some("1".to_string()));
+
+        export_session_environment(&state);
+        assert!(
+            !SESSION_SERVICES_STARTED.load(Ordering::Acquire),
+            "nested session must not mark systemd user session services started"
+        );
+
+        let old_env = BTreeMap::new();
+        export_reloaded_environment(&mut state, &old_env);
+        export_cursor_activation_environment(&mut state);
+        assert!(
+            state.pending_children.is_empty(),
+            "nested session must not spawn dbus-update-activation-environment or systemctl"
+        );
     }
 }

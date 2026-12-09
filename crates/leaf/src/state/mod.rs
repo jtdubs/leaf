@@ -568,6 +568,10 @@ pub struct LeafState {
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
     /// `test`/`apply` through `DrmManager` instead of mutating virtual outputs directly.
     pub udev_backend_active: bool,
+    /// Set to `true` only by the bare-metal `udev` backend that owns the user's graphical session.
+    /// Nested `winit` and headless instances leave this `false` so they never overwrite the host's
+    /// D-Bus / `systemd --user` activation environment or start/stop `leaf-session.target`.
+    pub manages_user_session: bool,
     /// Spawned child processes tracked for non-blocking `SIGCHLD` zombie reaping on `calloop`.
     pub pending_children: Vec<Child>,
     pub running: bool,
@@ -885,6 +889,7 @@ impl LeafState {
             touch_output_map: HashMap::new(),
             cursor_config_dirty: false,
             udev_backend_active: false,
+            manages_user_session: false,
             pending_children: Vec::new(),
             running: true,
         };
