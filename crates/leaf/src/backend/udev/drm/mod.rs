@@ -63,7 +63,10 @@ use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
 use crate::state::{LeafState, SessionLockState};
 
-pub use self::connector::{ConnectorContentTypeProp, ScannedConnector, drm_mode_to_connector_mode};
+pub use self::connector::{
+    ConnectorContentTypeProp, LeasableConnectorDiff, ScannedConnector, diff_leasable_connectors,
+    drm_mode_to_connector_mode, format_lease_connector_description, plan_lease_crtc_assignment,
+};
 
 use self::connector::{
     assign_crtcs_with_reserved, disambiguate_connectors, find_matching_drm_mode, scan_connectors,
@@ -743,7 +746,7 @@ impl DrmManager {
 
         for (&node, gpu) in &self.devices {
             for (name, conn) in &gpu.scanned_connectors {
-                if conn.modes.is_empty() {
+                if conn.non_desktop || conn.modes.is_empty() {
                     continue;
                 }
                 connector_owner.insert(name.clone(), node);
@@ -834,7 +837,9 @@ impl DrmManager {
                         .iter()
                         .filter_map(|name| gpu.scanned_connectors.get(name))
                         .collect();
-                    let reserved: HashSet<crtc::Handle> = gpu.surfaces.keys().copied().collect();
+                    let mut reserved: HashSet<crtc::Handle> =
+                        gpu.surfaces.keys().copied().collect();
+                    reserved.extend(state.leased_crtcs_for_node(*node));
                     if let Some(plan) = assign_crtcs_with_reserved(&conns, &reserved) {
                         planned_crtcs.extend(plan);
                     }
@@ -1070,9 +1075,12 @@ impl DrmManager {
             return;
         };
 
+        let mut reserved_crtcs: HashSet<crtc::Handle> = gpu.surfaces.keys().copied().collect();
+        reserved_crtcs.extend(state.leased_crtcs_for_node(node));
+
         let Some(crtc) = planned_crtc
-            .filter(|c| !gpu.surfaces.contains_key(c))
-            .or_else(|| select_free_crtc(&conn, &gpu.surfaces))
+            .filter(|c| !reserved_crtcs.contains(c))
+            .or_else(|| select_free_crtc(&conn, &reserved_crtcs))
         else {
             warn!("no free CRTC available for connector '{}'", resolved.name);
             return;

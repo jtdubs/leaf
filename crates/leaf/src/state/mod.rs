@@ -32,13 +32,14 @@ use leaf_core::{
 use leaf_ipc::{InputDeviceSnapshot, IpcEvent};
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
-use smithay::backend::drm::DrmDeviceFd;
+use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::desktop::{LayerSurface as DesktopLayerSurface, PopupManager};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
+use smithay::reexports::drm::control::crtc;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager;
@@ -1428,6 +1429,16 @@ impl LeafState {
                 }
             }
         }
+    }
+
+    /// Return the set of DRM CRTC handles currently occupied by active `wp_drm_lease_v1` leases
+    /// on `node`.
+    ///
+    /// This is the single source of truth queried by all desktop CRTC allocation paths so
+    /// desktop outputs never steal a CRTC belonging to an active VR/HMD lease.
+    #[must_use]
+    pub fn leased_crtcs_for_node(&self, _node: DrmNode) -> HashSet<crtc::Handle> {
+        HashSet::new()
     }
 
     /// Request a redraw for the monitor hosting `wid`, skipping the redraw when `wid` is

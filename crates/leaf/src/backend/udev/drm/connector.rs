@@ -11,7 +11,7 @@ use smithay::reexports::drm::control::{
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use tracing::{info, warn};
 
-use crate::backend::output_config::ConnectorMode;
+use crate::backend::output_config::{self, ConnectorMode};
 
 use super::edid::{self, EdidInfo};
 
@@ -65,16 +65,108 @@ pub struct ScannedConnector {
     pub vrr_capable: bool,
     /// Optional DRM connector `"content type"` enum property for `wp_content_type_v1`.
     pub content_type_prop: Option<ConnectorContentTypeProp>,
+    /// Whether the DRM connector advertises `"non-desktop"` (non-zero), marking it as a
+    /// VR headset / HMD excluded from desktop output management and eligible for DRM leasing.
+    pub non_desktop: bool,
 }
 
-/// Compute a valid distinct CRTC assignment for every connector in `conns` via backtracking.
+/// Result of diffing the currently advertised DRM lease connectors against a fresh scan.
+#[derive(Debug, Clone)]
+pub struct LeasableConnectorDiff {
+    /// Newly discovered `non-desktop` connectors not yet present in `advertised`, sorted by
+    /// connector name for deterministic advertisement order.
+    pub added: Vec<ScannedConnector>,
+    /// Previously advertised connector handles that are no longer connected as `non-desktop`,
+    /// sorted by raw handle value for determinism.
+    pub removed: Vec<connector::Handle>,
+}
+
+/// Format a human-readable `wp_drm_lease_connector_v1` description from EDID `make`/`model`,
+/// ignoring `"Unknown"` or empty metadata and falling back to `conn.name`.
+#[must_use]
+pub fn format_lease_connector_description(conn: &ScannedConnector) -> String {
+    let make = output_config::non_empty_metadata(&conn.physical_properties.make);
+    let model = output_config::non_empty_metadata(&conn.physical_properties.model);
+    match (make, model) {
+        (Some(make), Some(model)) => format!("{make} {model}"),
+        (Some(make), None) => make.to_string(),
+        (None, Some(model)) => model.to_string(),
+        (None, None) => conn.name.clone(),
+    }
+}
+
+/// Compute newly added `non-desktop` connectors and removed handles relative to the set of
+/// connector handles currently advertised via `wp_drm_lease_device_v1`.
+#[must_use]
+pub fn diff_leasable_connectors(
+    advertised: &HashSet<connector::Handle>,
+    scanned: &HashMap<String, ScannedConnector>,
+) -> LeasableConnectorDiff {
+    let mut current_non_desktop: HashSet<connector::Handle> = HashSet::new();
+    let mut added: Vec<ScannedConnector> = Vec::new();
+
+    for conn in scanned.values() {
+        if !conn.non_desktop {
+            continue;
+        }
+        current_non_desktop.insert(conn.handle);
+        if !advertised.contains(&conn.handle) {
+            added.push(conn.clone());
+        }
+    }
+    added.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut removed: Vec<connector::Handle> = advertised
+        .iter()
+        .copied()
+        .filter(|handle| !current_non_desktop.contains(handle))
+        .collect();
+    removed.sort_by_key(|handle| u32::from(*handle));
+
+    LeasableConnectorDiff { added, removed }
+}
+
+/// Plan a distinct free CRTC for every requested `non-desktop` connector via backtracking,
+/// avoiding CRTCs occupied by active desktop outputs or existing DRM leases.
 ///
-/// Returns `Some(plan)` mapping connector name to its assigned `crtc::Handle`, or `None` if no
-/// valid assignment exists.
-pub(super) fn can_assign_crtcs(
-    conns: &[&ScannedConnector],
-) -> Option<HashMap<String, crtc::Handle>> {
-    assign_crtcs_with_reserved(conns, &HashSet::new())
+/// Returns `None` if `requested` is empty, contains duplicate connector handles, references an
+/// unknown/disconnected/desktop connector, or has no satisfiable CRTC assignment.
+#[must_use]
+pub fn plan_lease_crtc_assignment(
+    requested: &[connector::Handle],
+    scanned: &HashMap<String, ScannedConnector>,
+    desktop_crtcs: &HashSet<crtc::Handle>,
+    leased_crtcs: &HashSet<crtc::Handle>,
+) -> Option<Vec<(connector::Handle, crtc::Handle)>> {
+    if requested.is_empty() {
+        return None;
+    }
+
+    let mut seen: HashSet<connector::Handle> = HashSet::with_capacity(requested.len());
+    let mut conns: Vec<&ScannedConnector> = Vec::with_capacity(requested.len());
+    for &handle in requested {
+        if !seen.insert(handle) {
+            return None;
+        }
+        let conn = scanned.values().find(|c| c.handle == handle)?;
+        if !conn.non_desktop {
+            return None;
+        }
+        conns.push(conn);
+    }
+
+    let mut reserved: HashSet<crtc::Handle> =
+        HashSet::with_capacity(desktop_crtcs.len() + leased_crtcs.len());
+    reserved.extend(desktop_crtcs.iter().copied());
+    reserved.extend(leased_crtcs.iter().copied());
+
+    let plan = assign_crtcs_with_reserved(&conns, &reserved)?;
+    let mut assignments = Vec::with_capacity(conns.len());
+    for conn in conns {
+        let crtc = *plan.get(&conn.name)?;
+        assignments.push((conn.handle, crtc));
+    }
+    Some(assignments)
 }
 
 /// Compute a valid distinct CRTC assignment for `conns` via backtracking while avoiding any CRTCs
@@ -162,17 +254,25 @@ pub(super) fn disambiguate_connectors(
     out
 }
 
-/// Read the DRM connector's `"EDID"` blob, `"vrr_capable"`, and `"content type"` properties.
+/// Parsed DRM connector properties read at scan time.
+#[derive(Default)]
+struct ConnectorProperties {
+    edid_info: Option<EdidInfo>,
+    vrr_capable: bool,
+    content_type_prop: Option<ConnectorContentTypeProp>,
+    non_desktop: bool,
+}
+
+/// Read the DRM connector's `"EDID"` blob, `"vrr_capable"`, `"content type"`, and
+/// `"non-desktop"` properties.
 fn read_connector_properties(
     drm: &DrmDevice,
     conn_handle: connector::Handle,
-) -> (Option<EdidInfo>, bool, Option<ConnectorContentTypeProp>) {
+) -> ConnectorProperties {
     let Ok(props) = drm.get_properties(conn_handle) else {
-        return (None, false, None);
+        return ConnectorProperties::default();
     };
-    let mut edid_info = None;
-    let mut vrr_capable = false;
-    let mut content_type_prop = None;
+    let mut parsed_props = ConnectorProperties::default();
     for (&prop_handle, &raw_value) in props
         .as_props_and_values()
         .0
@@ -185,11 +285,14 @@ fn read_connector_properties(
         match prop_info.name().to_str() {
             Ok("EDID") if raw_value != 0 => {
                 if let Ok(blob) = drm.get_property_blob(raw_value) {
-                    edid_info = edid::parse_edid(&blob);
+                    parsed_props.edid_info = edid::parse_edid(&blob);
                 }
             }
             Ok("vrr_capable") => {
-                vrr_capable = raw_value != 0;
+                parsed_props.vrr_capable = raw_value != 0;
+            }
+            Ok("non-desktop") => {
+                parsed_props.non_desktop = raw_value != 0;
             }
             Ok("content type") => {
                 if let property::ValueType::Enum(values) = prop_info.value_type() {
@@ -211,13 +314,13 @@ fn read_connector_properties(
                             _ => {}
                         }
                     }
-                    content_type_prop = Some(parsed);
+                    parsed_props.content_type_prop = Some(parsed);
                 }
             }
             _ => {}
         }
     }
-    (edid_info, vrr_capable, content_type_prop)
+    parsed_props
 }
 
 /// Scan all connectors on `drm` and return metadata for every physically connected output.
@@ -260,8 +363,12 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
             }
         }
 
-        let (edid_info, vrr_capable, content_type_prop) =
-            read_connector_properties(drm, conn_handle);
+        let ConnectorProperties {
+            edid_info,
+            vrr_capable,
+            content_type_prop,
+            non_desktop,
+        } = read_connector_properties(drm, conn_handle);
         let (make, model, serial_number) = match edid_info {
             Some(edid) => (
                 edid.make.unwrap_or_else(|| "Unknown".into()),
@@ -291,6 +398,7 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
                 possible_crtcs,
                 vrr_capable,
                 content_type_prop,
+                non_desktop,
             },
         );
     }
@@ -298,20 +406,22 @@ pub(super) fn scan_connectors(drm: &DrmDevice) -> HashMap<String, ScannedConnect
     result
 }
 
-/// Pick a free CRTC for `conn`, preferring the connector's current CRTC if available.
-pub(super) fn select_free_crtc<V>(
+/// Pick a free CRTC for `conn`, preferring the connector's current CRTC if available and not
+/// present in `reserved` (active desktop surfaces or leased CRTCs).
+pub(super) fn select_free_crtc(
     conn: &ScannedConnector,
-    active_surfaces: &HashMap<crtc::Handle, V>,
+    reserved: &HashSet<crtc::Handle>,
 ) -> Option<crtc::Handle> {
     if let Some(current) = conn.current_crtc
-        && !active_surfaces.contains_key(&current)
+        && conn.possible_crtcs.contains(&current)
+        && !reserved.contains(&current)
     {
         return Some(current);
     }
     conn.possible_crtcs
         .iter()
         .copied()
-        .find(|crtc| !active_surfaces.contains_key(crtc))
+        .find(|crtc| !reserved.contains(crtc))
 }
 
 /// Convert a DRM kernel [`DrmMode`] into a [`ConnectorMode`] with precise
@@ -432,24 +542,38 @@ mod tests {
             possible_crtcs: possible_crtcs.iter().copied().map(crtc_handle).collect(),
             vrr_capable: false,
             content_type_prop: None,
+            non_desktop: false,
         }
     }
 
+    fn make_non_desktop_connector(
+        id: u32,
+        name: &str,
+        current_crtc: Option<u32>,
+        possible_crtcs: &[u32],
+    ) -> ScannedConnector {
+        let mut conn = make_scanned_connector(id, name, current_crtc, possible_crtcs);
+        conn.non_desktop = true;
+        conn
+    }
+
     #[test]
-    fn can_assign_crtcs_backtracks_when_greedy_order_conflicts() {
+    fn assign_crtcs_with_reserved_backtracks_when_greedy_order_conflicts() {
         // Connector A prefers CRTC 1 (and can use 1 or 2).
         // Connector B can ONLY use CRTC 1.
         // Greedy assignment gives CRTC 1 to A and fails B; backtracking gives A=2, B=1.
         let conn_a = make_scanned_connector(1, "DP-1", Some(1), &[1, 2]);
         let conn_b = make_scanned_connector(2, "HDMI-A-1", None, &[1]);
+        let empty = HashSet::new();
 
-        let plan = can_assign_crtcs(&[&conn_a, &conn_b]).expect("backtracking must succeed");
+        let plan = assign_crtcs_with_reserved(&[&conn_a, &conn_b], &empty)
+            .expect("backtracking must succeed");
         assert_eq!(plan.get("DP-1"), Some(&crtc_handle(2)));
         assert_eq!(plan.get("HDMI-A-1"), Some(&crtc_handle(1)));
 
         // Three connectors sharing only two CRTCs is unsatisfiable.
         let conn_c = make_scanned_connector(3, "DP-2", None, &[1, 2]);
-        assert!(can_assign_crtcs(&[&conn_a, &conn_b, &conn_c]).is_none());
+        assert!(assign_crtcs_with_reserved(&[&conn_a, &conn_b, &conn_c], &empty).is_none());
     }
 
     #[test]
@@ -468,18 +592,18 @@ mod tests {
     fn select_free_crtc_prefers_current_then_falls_back() {
         let conn = make_scanned_connector(1, "DP-1", Some(2), &[1, 2, 3]);
 
-        // Empty active set -> chooses current_crtc (2).
-        let mut active: HashMap<crtc::Handle, ()> = HashMap::new();
-        assert_eq!(select_free_crtc(&conn, &active), Some(crtc_handle(2)));
+        // Empty reserved set -> chooses current_crtc (2).
+        let mut reserved: HashSet<crtc::Handle> = HashSet::new();
+        assert_eq!(select_free_crtc(&conn, &reserved), Some(crtc_handle(2)));
 
-        // When current_crtc (2) is busy -> falls back to first free possible_crtc (1).
-        active.insert(crtc_handle(2), ());
-        assert_eq!(select_free_crtc(&conn, &active), Some(crtc_handle(1)));
+        // When current_crtc (2) is busy (desktop or leased) -> falls back to first free possible_crtc (1).
+        reserved.insert(crtc_handle(2));
+        assert_eq!(select_free_crtc(&conn, &reserved), Some(crtc_handle(1)));
 
         // When all possible_crtcs are busy -> returns None.
-        active.insert(crtc_handle(1), ());
-        active.insert(crtc_handle(3), ());
-        assert_eq!(select_free_crtc(&conn, &active), None);
+        reserved.insert(crtc_handle(1));
+        reserved.insert(crtc_handle(3));
+        assert_eq!(select_free_crtc(&conn, &reserved), None);
     }
 
     #[test]
@@ -639,6 +763,207 @@ mod tests {
         assert_eq!(
             result["DP-2-card1"].physical_properties.model, "DP-2-card1",
             "fallback connector-name model must be disambiguated alongside connector name"
+        );
+    }
+
+    #[test]
+    fn non_desktop_connectors_partition_cleanly_from_desktop_outputs() {
+        let desktop = make_scanned_connector(1, "DP-1", Some(1), &[1, 2]);
+        let hmd = make_non_desktop_connector(2, "DP-2", None, &[1, 2]);
+
+        let mut scanned = HashMap::new();
+        scanned.insert(desktop.name.clone(), desktop);
+        scanned.insert(hmd.name.clone(), hmd);
+
+        let desktop_names: Vec<&str> = scanned
+            .values()
+            .filter(|c| !c.non_desktop)
+            .map(|c| c.name.as_str())
+            .collect();
+        let leasable_names: Vec<&str> = scanned
+            .values()
+            .filter(|c| c.non_desktop)
+            .map(|c| c.name.as_str())
+            .collect();
+
+        assert_eq!(desktop_names, vec!["DP-1"]);
+        assert_eq!(leasable_names, vec!["DP-2"]);
+    }
+
+    #[test]
+    fn format_lease_connector_description_handles_make_model_and_fallbacks() {
+        // Both make and model present.
+        let mut conn = make_non_desktop_connector(1, "DP-3", None, &[1]);
+        conn.physical_properties.make = "VLV".into();
+        conn.physical_properties.model = "Index HMD".into();
+        assert_eq!(format_lease_connector_description(&conn), "VLV Index HMD");
+
+        // Model only ("Unknown" make ignored).
+        conn.physical_properties.make = "Unknown".into();
+        conn.physical_properties.model = "Beyond".into();
+        assert_eq!(format_lease_connector_description(&conn), "Beyond");
+
+        // Make only (empty / "Unknown" model ignored).
+        conn.physical_properties.make = "HTC".into();
+        conn.physical_properties.model = "Unknown".into();
+        assert_eq!(format_lease_connector_description(&conn), "HTC");
+
+        conn.physical_properties.model = "   ".into();
+        assert_eq!(format_lease_connector_description(&conn), "HTC");
+
+        // Both "Unknown" or empty -> falls back to connector name.
+        conn.physical_properties.make = "Unknown".into();
+        conn.physical_properties.model = "Unknown".into();
+        assert_eq!(format_lease_connector_description(&conn), "DP-3");
+
+        conn.physical_properties.make = String::new();
+        conn.physical_properties.model = String::new();
+        assert_eq!(format_lease_connector_description(&conn), "DP-3");
+    }
+
+    #[test]
+    fn diff_leasable_connectors_tracks_adds_removes_unchanged_and_ignores_desktop() {
+        let mut scanned = HashMap::new();
+        scanned.insert(
+            "DP-1".into(),
+            make_scanned_connector(1, "DP-1", Some(1), &[1, 2]),
+        );
+        scanned.insert(
+            "DP-2".into(),
+            make_non_desktop_connector(2, "DP-2", None, &[1, 2]),
+        );
+        scanned.insert(
+            "HDMI-A-1".into(),
+            make_non_desktop_connector(3, "HDMI-A-1", None, &[2, 3]),
+        );
+
+        // Initial advertisement: DP-2 already advertised, handle 4 was unplugged, HDMI-A-1 is new.
+        // DP-1 is a desktop monitor and must be ignored.
+        let advertised: HashSet<connector::Handle> = [connector_handle(2), connector_handle(4)]
+            .into_iter()
+            .collect();
+
+        let diff = diff_leasable_connectors(&advertised, &scanned);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].handle, connector_handle(3));
+        assert_eq!(diff.added[0].name, "HDMI-A-1");
+        assert_eq!(diff.removed, vec![connector_handle(4)]);
+
+        // Unchanged state produces empty diff.
+        let advertised_all: HashSet<connector::Handle> = [connector_handle(2), connector_handle(3)]
+            .into_iter()
+            .collect();
+        let steady = diff_leasable_connectors(&advertised_all, &scanned);
+        assert!(steady.added.is_empty());
+        assert!(steady.removed.is_empty());
+
+        // If a previously advertised connector flips to desktop, it is reported as removed.
+        scanned.get_mut("DP-2").unwrap().non_desktop = false;
+        let flipped = diff_leasable_connectors(&advertised_all, &scanned);
+        assert!(flipped.added.is_empty());
+        assert_eq!(flipped.removed, vec![connector_handle(2)]);
+    }
+
+    #[test]
+    fn plan_lease_crtc_assignment_rejects_invalid_and_conflicting_requests() {
+        let mut scanned = HashMap::new();
+        scanned.insert(
+            "DP-1".into(),
+            make_scanned_connector(1, "DP-1", Some(1), &[1, 2]),
+        );
+        scanned.insert(
+            "DP-2".into(),
+            make_non_desktop_connector(2, "DP-2", Some(1), &[1, 2]),
+        );
+        scanned.insert(
+            "DP-3".into(),
+            make_non_desktop_connector(3, "DP-3", None, &[1]),
+        );
+
+        let empty: HashSet<crtc::Handle> = HashSet::new();
+
+        // Empty request rejected.
+        assert!(plan_lease_crtc_assignment(&[], &scanned, &empty, &empty).is_none());
+
+        // Duplicate connector handle rejected.
+        assert!(
+            plan_lease_crtc_assignment(
+                &[connector_handle(2), connector_handle(2)],
+                &scanned,
+                &empty,
+                &empty,
+            )
+            .is_none()
+        );
+
+        // Desktop connector rejected.
+        assert!(
+            plan_lease_crtc_assignment(&[connector_handle(1)], &scanned, &empty, &empty).is_none()
+        );
+
+        // Unknown / disconnected connector rejected.
+        assert!(
+            plan_lease_crtc_assignment(&[connector_handle(99)], &scanned, &empty, &empty).is_none()
+        );
+
+        // Conflict with active desktop CRTC rejected when no alternate CRTC exists.
+        let desktop_crtcs: HashSet<crtc::Handle> = [crtc_handle(1)].into_iter().collect();
+        assert!(
+            plan_lease_crtc_assignment(&[connector_handle(3)], &scanned, &desktop_crtcs, &empty)
+                .is_none()
+        );
+
+        // Conflict with already-leased CRTC rejected when all possible CRTCs are occupied.
+        let leased_crtcs: HashSet<crtc::Handle> = [crtc_handle(2)].into_iter().collect();
+        assert!(
+            plan_lease_crtc_assignment(
+                &[connector_handle(2)],
+                &scanned,
+                &desktop_crtcs,
+                &leased_crtcs,
+            )
+            .is_none()
+        );
+
+        // Single connector avoids desktop CRTC 1 and takes free CRTC 2.
+        let single =
+            plan_lease_crtc_assignment(&[connector_handle(2)], &scanned, &desktop_crtcs, &empty)
+                .expect("free CRTC 2 must be assigned");
+        assert_eq!(single, vec![(connector_handle(2), crtc_handle(2))]);
+    }
+
+    #[test]
+    fn plan_lease_crtc_assignment_backtracks_for_multi_connector_requests() {
+        // HMD-A prefers CRTC 1 (can use 1 or 2). HMD-B can ONLY use CRTC 1.
+        // Backtracking must assign HMD-A -> CRTC 2, HMD-B -> CRTC 1 while avoiding desktop CRTC 3
+        // and leased CRTC 4.
+        let mut scanned = HashMap::new();
+        scanned.insert(
+            "DP-2".into(),
+            make_non_desktop_connector(2, "DP-2", Some(1), &[1, 2, 3, 4]),
+        );
+        scanned.insert(
+            "DP-3".into(),
+            make_non_desktop_connector(3, "DP-3", None, &[1, 3, 4]),
+        );
+
+        let desktop_crtcs: HashSet<crtc::Handle> = [crtc_handle(3)].into_iter().collect();
+        let leased_crtcs: HashSet<crtc::Handle> = [crtc_handle(4)].into_iter().collect();
+
+        let plan = plan_lease_crtc_assignment(
+            &[connector_handle(2), connector_handle(3)],
+            &scanned,
+            &desktop_crtcs,
+            &leased_crtcs,
+        )
+        .expect("backtracking must find distinct CRTCs");
+
+        assert_eq!(
+            plan,
+            vec![
+                (connector_handle(2), crtc_handle(2)),
+                (connector_handle(3), crtc_handle(1)),
+            ]
         );
     }
 }

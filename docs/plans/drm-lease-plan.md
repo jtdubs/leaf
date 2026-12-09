@@ -36,7 +36,7 @@
 
 ## Batches
 
-- [ ] **Batch 1: `non-desktop` Connector Detection, Desktop/Output-Mgmt Exclusion & CRTC Reservation**
+- [x] **Batch 1: `non-desktop` Connector Detection, Desktop/Output-Mgmt Exclusion & CRTC Reservation**
   - **Scope & Primary Files:**
     - `crates/leaf/src/backend/udev/drm/connector.rs`:
       - Read the DRM `"non-desktop"` property in `read_connector_properties` into `ScannedConnector.non_desktop: bool`.

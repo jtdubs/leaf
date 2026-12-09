@@ -16,7 +16,7 @@ use crate::handlers::output_management::{self, OutputHeadState, PendingOutputCon
 use crate::state::LeafState;
 
 use super::DrmManager;
-use super::connector::{ScannedConnector, can_assign_crtcs, find_matching_drm_mode};
+use super::connector::{ScannedConnector, assign_crtcs_with_reserved, find_matching_drm_mode};
 
 impl DrmManager {
     /// Build the complete `zwlr_output_manager_v1` head table from all connected DRM connectors
@@ -40,7 +40,7 @@ impl DrmManager {
         let mut heads = BTreeMap::new();
         for gpu in self.devices.values() {
             for (name, conn) in &gpu.scanned_connectors {
-                if conn.modes.is_empty() {
+                if conn.non_desktop || conn.modes.is_empty() {
                     continue;
                 }
                 let modes: Vec<ConnectorMode> = conn.modes.iter().map(|(cm, _)| *cm).collect();
@@ -135,6 +135,7 @@ impl DrmManager {
             let found = self.devices.iter().find_map(|(&node, gpu)| {
                 gpu.scanned_connectors
                     .get(&head.name)
+                    .filter(|conn| !conn.non_desktop)
                     .map(|conn| (node, conn))
             });
             let Some((node, conn)) = found else {
@@ -164,8 +165,9 @@ impl DrmManager {
             requested_per_gpu.entry(node).or_default().push(conn);
         }
 
-        for conns in requested_per_gpu.values() {
-            if can_assign_crtcs(conns).is_none() {
+        for (&node, conns) in &requested_per_gpu {
+            let reserved = state.leased_crtcs_for_node(node);
+            if assign_crtcs_with_reserved(conns, &reserved).is_none() {
                 warn!("rejecting zwlr_output_configuration_v1: insufficient CRTCs");
                 req.config.failed();
                 return;
