@@ -37,7 +37,7 @@
   - **Verification Tier:** Tier 1 (Pure Host Logic)
   - **Suggested Worktree Name:** `.worktrees/virtual-output-schema-ipc`
 
-- [ ] **Batch 2: Offscreen Virtual Output Engine & Runtime `create`/`destroy` in DRM and `winit` Backends**
+- [x] **Batch 2: Offscreen Virtual Output Engine & Runtime `create`/`destroy` in DRM and `winit` Backends**
   - **Scope & Primary Files:**
     - `crates/leaf/src/state/outputs.rs`, `crates/leaf/src/ipc/server.rs`, `crates/leaf/src/backend/output_config.rs`:
       - `LeafState` owns the synchronous virtual output registry/metadata: validates collisions against `state.outputs`, `state.output_management_state.heads()`, and `state.config.outputs` `output-device` names; allocates `VIRTUAL-N`; registers `wl_output` / `zxdg_output_v1` / `leaf-core` `Monitor` (with `is_virtual: true`) immediately on `Request::OutputCreate` so IPC returns the `MonitorSnapshot` or error synchronously; rejects `Request::OutputDestroy` on non-virtual outputs with a clear error and detaches virtual outputs cleanly via `leaf-core`'s hotplug/detach path (`last_workspace_by_output`).

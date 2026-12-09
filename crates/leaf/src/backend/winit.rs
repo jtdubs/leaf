@@ -25,6 +25,7 @@ use smithay::wayland::presentation::Refresh;
 use tracing::{debug, info, warn};
 
 use crate::backend;
+use crate::backend::virtual_output::VirtualOutputManager;
 use crate::config_reload::ConfigSource;
 use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::input;
@@ -90,6 +91,7 @@ pub fn run_winit(
         .expect("winit output must exist");
     let mut damage_tracker = OutputDamageTracker::from_output(winit_output);
     let mut cursor_cache = CursorThemeCache::from_config(&state.config.cursor);
+    let mut virtual_outputs = VirtualOutputManager::new();
 
     event_loop
         .handle()
@@ -133,7 +135,10 @@ pub fn run_winit(
     let mut last_winit_cursor: Option<(bool, CursorIcon)> = None;
 
     while state.running {
-        let mut dispatch_timeout = if !state.redraw_requested.is_empty() {
+        let has_winit_redraw = state.redraw_requested.contains(&monitor_id);
+        let has_unarmed_virtual_redraw = !virtual_outputs.has_armed_timer()
+            && state.redraw_requested.iter().any(|&mid| mid != monitor_id);
+        let mut dispatch_timeout = if has_winit_redraw || has_unarmed_virtual_redraw {
             Some(Duration::from_millis(16))
         } else {
             None
@@ -149,6 +154,10 @@ pub fn run_winit(
         if render::commit_timer_timeout(&state) == Some(Duration::ZERO) {
             let now = state.clock.now().into();
             render::signal_expired_commit_timers(&mut state, now);
+        }
+        if state.output_config_dirty {
+            state.output_config_dirty = false;
+            state.reconcile_virtual_outputs();
         }
         state.flush_ipc_events();
         if state.cursor_config_dirty {
@@ -174,6 +183,7 @@ pub fn run_winit(
             }
         }
 
+        let elapsed = start_time.elapsed();
         let mut frame_damaged = false;
         if state.redraw_requested.remove(&monitor_id) {
             let layout = (!state.is_session_locked())
@@ -216,16 +226,22 @@ pub fn run_winit(
                     );
                 }
             }
-            render::send_output_frame_callbacks(
-                &state,
-                monitor_id,
-                layout.as_deref(),
-                start_time.elapsed(),
-            );
+            render::send_output_frame_callbacks(&state, monitor_id, layout.as_deref(), elapsed);
             let now = state.clock.now().into();
             render::signal_output_commit_barriers(&mut state, monitor_id, layout.as_deref(), now);
             state.flush_x11_coalesced_configures();
         }
+
+        // Drive any runtime virtual outputs on the shared `GlesRenderer` (without GBM allocator).
+        virtual_outputs.tick(
+            &mut state,
+            backend.renderer(),
+            &mut cursor_cache,
+            None,
+            &event_loop.handle(),
+            Instant::now(),
+            elapsed,
+        );
 
         if !state.pending_screencopies.is_empty() {
             screencopy::process_pending_screencopies(
@@ -233,7 +249,7 @@ pub fn run_winit(
                 backend.renderer(),
                 &mut cursor_cache,
                 monitor_id,
-                start_time.elapsed(),
+                elapsed,
                 frame_damaged,
             );
         }
@@ -245,7 +261,7 @@ pub fn run_winit(
                 &mut cursor_cache,
                 None,
                 true,
-                start_time.elapsed(),
+                elapsed,
             );
         }
 

@@ -236,6 +236,17 @@ impl ImageCaptureManagerState {
         !self.pending_frames.is_empty()
     }
 
+    /// Returns `true` if there is at least one queued `ext_image_copy_capture_frame_v1`
+    /// targeting `monitor_id`.
+    #[must_use]
+    pub fn has_pending_frames_for_output(&self, monitor_id: MonitorId) -> bool {
+        self.pending_frames.iter().any(|p| {
+            p.session.alive()
+                && !p.frame.has_failed()
+                && p.source == CaptureSourceKind::Output(monitor_id)
+        })
+    }
+
     /// Number of currently active owned `ext_image_copy_capture_session_v1` sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {

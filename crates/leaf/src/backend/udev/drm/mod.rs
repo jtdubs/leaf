@@ -59,6 +59,7 @@ use crate::backend::udev::surface::{
     DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
     RenderQueueOutcome, VBlankState, VBlankThrottle, VrrPolicy, compute_vblank_throttle_delay,
 };
+use crate::backend::virtual_output::VirtualOutputManager;
 use crate::handlers::{drm_lease, export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
 use crate::state::{LeafState, SessionLockState};
@@ -255,6 +256,7 @@ pub struct DrmManager {
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
     pub mirror_redraw_pending: HashSet<(DrmNode, crtc::Handle)>,
+    pub virtual_outputs: VirtualOutputManager,
     loop_handle: LoopHandle<'static, LeafState>,
     gpu_recovery: GpuResetRecoveryPolicy,
     last_session_lock: SessionLockTag,
@@ -280,6 +282,7 @@ impl DrmManager {
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
             mirror_redraw_pending: HashSet::new(),
+            virtual_outputs: VirtualOutputManager::new(),
             loop_handle,
             gpu_recovery: GpuResetRecoveryPolicy::default(),
             last_session_lock: SessionLockTag::Unlocked,
@@ -771,6 +774,7 @@ impl DrmManager {
                     )
                     .map(str::to_string),
                     modes: conn.modes.iter().map(|(cm, _)| *cm).collect(),
+                    is_virtual: false,
                 });
             }
         }
@@ -927,6 +931,10 @@ impl DrmManager {
                 }
             }
         }
+
+        // Reconcile runtime virtual outputs after physical outputs so auto-placement sees the
+        // updated physical output layout.
+        state.reconcile_virtual_outputs();
     }
 
     fn disable_output_by_name(&mut self, name: &str, state: &mut LeafState) {
@@ -1426,6 +1434,7 @@ impl DrmManager {
     /// Pause all DRM devices (called on `SessionEvent::PauseSession` during VT switch away).
     pub fn pause(&mut self, state: &mut LeafState) {
         state.drm_session_paused = true;
+        self.virtual_outputs.pause(&self.loop_handle);
         drm_lease::suspend_all_nodes(state);
         for gpu in self.devices.values_mut() {
             gpu.drm.pause();
@@ -1522,6 +1531,10 @@ impl DrmManager {
                     }
                 }
             }
+        }
+        self.virtual_outputs.resume();
+        for mid in state.active_virtual_monitor_ids() {
+            state.redraw_requested.insert(mid);
         }
     }
 
@@ -1765,7 +1778,17 @@ impl DrmManager {
         let mut interrupted_by_context_lost = false;
         if !state.redraw_requested.is_empty() {
             self.redraw_scratch.clear();
-            self.redraw_scratch.extend(state.redraw_requested.drain());
+            let core = &state.core;
+            state.redraw_requested.retain(|&mid| {
+                if core.monitors.get(mid).is_some_and(|m| m.is_virtual) {
+                    true
+                } else {
+                    if self.monitor_to_crtc.contains_key(&mid) {
+                        self.redraw_scratch.push(mid);
+                    }
+                    false
+                }
+            });
             for idx in 0..self.redraw_scratch.len() {
                 let mid = self.redraw_scratch[idx];
                 let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
@@ -1794,6 +1817,10 @@ impl DrmManager {
             self.redraw_scratch.clear();
         }
 
+        if !interrupted_by_context_lost {
+            self.flush_virtual_outputs(state, elapsed);
+        }
+
         if !interrupted_by_context_lost && !self.mirror_redraw_pending.is_empty() {
             self.mirror_redraw_scratch.clear();
             self.mirror_redraw_scratch
@@ -1820,6 +1847,37 @@ impl DrmManager {
                 }
             }
             self.mirror_redraw_scratch.clear();
+        }
+    }
+
+    /// Render any damaged or capture-requested runtime virtual outputs using the primary GPU's
+    /// `GlesRenderer` and `GbmAllocator`, marking damaged virtual monitors for `CopyWithDamage`.
+    fn flush_virtual_outputs(&mut self, state: &mut LeafState, elapsed: Duration) {
+        if state.virtual_outputs.is_empty()
+            && self.virtual_outputs.active_monitor_ids().next().is_none()
+        {
+            return;
+        }
+        let Some(primary_rn) = self.primary_render_node else {
+            return;
+        };
+        let mut allocator = self.allocator_for_render_node(primary_rn);
+        let Ok(mut renderer) = self.gpus.single_renderer(&primary_rn) else {
+            warn!("failed to acquire primary renderer for virtual outputs on {primary_rn}");
+            return;
+        };
+        let dmabuf_export = allocator.as_mut().map(|alloc| (alloc, primary_rn));
+        let tick_result = self.virtual_outputs.tick(
+            state,
+            renderer.as_mut(),
+            &mut self.cursor_cache,
+            dmabuf_export,
+            &self.loop_handle,
+            Instant::now(),
+            elapsed,
+        );
+        for mid in tick_result.damaged {
+            self.damaged_monitors.insert(mid);
         }
     }
 
@@ -2414,22 +2472,28 @@ impl DrmManager {
         self.damaged_monitors.clear();
     }
 
-    /// Return `true` if `monitor_id` is currently backed by an active, DPMS-On scanout CRTC.
+    /// Return `true` if `monitor_id` is currently backed by an active, DPMS-On scanout CRTC or an
+    /// active runtime virtual output.
     #[must_use]
     pub fn is_monitor_active(&self, monitor_id: MonitorId) -> bool {
+        if self.virtual_outputs.is_active(monitor_id) {
+            return true;
+        }
         self.monitor_to_crtc
             .get(&monitor_id)
             .and_then(|&(node, crtc)| self.devices.get(&node)?.surfaces.get(&crtc))
             .is_some_and(|s| s.dpms_on)
     }
 
-    /// Return the set of `MonitorId`s currently backed by an active, DPMS-On scanout CRTC.
+    /// Return the set of `MonitorId`s currently backed by an active, DPMS-On scanout CRTC or an
+    /// active runtime virtual output.
     ///
     /// DPMS-Off monitors are excluded so the ~60 Hz fallback frame timer continues delivering
     /// frame callbacks to their clients without stalling.
     #[must_use]
     pub fn active_monitor_ids(&self) -> HashSet<MonitorId> {
-        self.monitor_to_crtc
+        let mut active: HashSet<MonitorId> = self
+            .monitor_to_crtc
             .iter()
             .filter_map(|(&mid, &(node, crtc))| {
                 let dpms_on = self
@@ -2439,7 +2503,9 @@ impl DrmManager {
                     .is_some_and(|s| s.dpms_on);
                 dpms_on.then_some(mid)
             })
-            .collect()
+            .collect();
+        active.extend(self.virtual_outputs.active_monitor_ids());
+        active
     }
 }
 

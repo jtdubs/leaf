@@ -143,27 +143,35 @@ fn validate_configuration(
             }
             mode
         } else if let Some((w, h, refresh)) = changes.custom_mode {
-            let matched = if refresh == 0 {
-                head.modes
-                    .iter()
-                    .copied()
-                    .filter(|m| m.width == w && m.height == h)
-                    .max_by_key(|m| (m.refresh_mhz, m.preferred))
+            if state.is_virtual_output(name) {
+                let Some(mode) = output_config::custom_virtual_mode(w, h, refresh) else {
+                    return Err(ConfigValidationError::Failed);
+                };
+                mode
             } else {
-                head.modes
-                    .iter()
-                    .copied()
-                    .filter(|m| {
-                        m.width == w
-                            && m.height == h
-                            && (m.refresh_mhz - refresh).abs() <= CUSTOM_MODE_REFRESH_TOLERANCE_MHZ
-                    })
-                    .min_by_key(|m| (m.refresh_mhz - refresh).abs())
-            };
-            let Some(mode) = matched else {
-                return Err(ConfigValidationError::Failed);
-            };
-            mode
+                let matched = if refresh == 0 {
+                    head.modes
+                        .iter()
+                        .copied()
+                        .filter(|m| m.width == w && m.height == h)
+                        .max_by_key(|m| (m.refresh_mhz, m.preferred))
+                } else {
+                    head.modes
+                        .iter()
+                        .copied()
+                        .filter(|m| {
+                            m.width == w
+                                && m.height == h
+                                && (m.refresh_mhz - refresh).abs()
+                                    <= CUSTOM_MODE_REFRESH_TOLERANCE_MHZ
+                        })
+                        .min_by_key(|m| (m.refresh_mhz - refresh).abs())
+                };
+                let Some(mode) = matched else {
+                    return Err(ConfigValidationError::Failed);
+                };
+                mode
+            }
         } else {
             let Some(mode) = head
                 .current_mode
@@ -206,6 +214,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
     let prev_wlr_overrides = state.wlr_output_overrides.clone();
 
     for req in requests {
+        let is_virtual = state.is_virtual_output(&req.name);
         let vrr = match req.adaptive_sync {
             Some(true) => Some(VrrMode::On),
             Some(false) => Some(VrrMode::Off),
@@ -232,8 +241,13 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
 
         if !req.enabled {
             if let Some(mid) = existing_mid {
+                state.redraw_requested.remove(&mid);
                 // Remove wl_output + core monitor without deleting the head from output_management.
                 state.remove_output_keep_head(mid);
+            }
+            if let Some(rec) = state.virtual_outputs.get_mut(&req.name) {
+                rec.monitor_id = None;
+                rec.enabled = false;
             }
             if let Some(head) = new_heads.get_mut(&req.name) {
                 head.enabled = false;
@@ -258,7 +272,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
         let transform = req.transform.unwrap_or(Transform::Normal);
         let position = req.position.unwrap_or((0, 0));
 
-        if let Some(mid) = existing_mid {
+        let active_mid = if let Some(mid) = existing_mid {
             state.update_output_geometry_without_head_sync(
                 mid,
                 (mode.width, mode.height),
@@ -267,6 +281,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
                 position,
                 transform,
             );
+            mid
         } else {
             let props = new_heads
                 .get(&req.name)
@@ -276,7 +291,7 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
                     subpixel: Subpixel::Unknown,
                     make: "leaf".into(),
                     model: "virtual".into(),
-                    serial_number: "unknown".into(),
+                    serial_number: String::new(),
                 });
             state.add_output_without_head_sync(
                 req.name.clone(),
@@ -286,10 +301,28 @@ fn apply_configuration_non_udev(state: &mut LeafState, requests: &[RequestedHead
                 position,
                 transform,
                 props,
-            );
+                is_virtual,
+            )
+        };
+        state.redraw_requested.insert(active_mid);
+
+        if let Some(rec) = state.virtual_outputs.get_mut(&req.name) {
+            rec.monitor_id = Some(active_mid);
+            rec.enabled = true;
+            rec.mode = mode;
+            rec.scale = scale;
+            rec.transform = transform;
+            rec.position = position;
         }
 
         if let Some(head) = new_heads.get_mut(&req.name) {
+            if !head.modes.iter().any(|m| {
+                m.width == mode.width
+                    && m.height == mode.height
+                    && m.refresh_mhz == mode.refresh_mhz
+            }) {
+                head.modes.push(mode);
+            }
             head.enabled = true;
             head.current_mode = Some(mode);
             head.scale = scale;

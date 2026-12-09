@@ -97,11 +97,16 @@ impl DrmManager {
             }
         }
 
+        // Merge runtime virtual output heads so DRM hotplug/reload never wipes them.
+        for (name, head) in state.build_virtual_output_heads() {
+            heads.entry(name).or_insert(head);
+        }
+
         output_management::sync_heads(state, heads);
     }
 
     /// Validate and execute any queued `zwlr_output_configuration_v1` `test` or `apply` requests
-    /// atomically against live DRM connectors and CRTCs.
+    /// atomically against live DRM connectors, CRTCs, and runtime virtual outputs.
     pub fn process_pending_output_configs(&mut self, state: &mut LeafState) {
         if state.pending_output_configs.is_empty() {
             return;
@@ -121,8 +126,9 @@ impl DrmManager {
             return;
         }
 
-        // Validate every enabled head has a matching DRM mode, VRR capability (if requested),
-        // and a feasible CRTC assignment.
+        // Partition physical DRM heads from runtime virtual heads:
+        // - Physical heads require matching DRM connector modes, VRR capability, and feasible CRTCs.
+        // - Virtual heads accept any valid custom mode (`w > 0, h > 0, refresh > 0`) and reject VRR.
         let mut requested_per_gpu: HashMap<DrmNode, Vec<&ScannedConnector>> = HashMap::new();
         for head in &req.heads {
             if !head.enabled {
@@ -132,6 +138,17 @@ impl DrmManager {
                 req.config.failed();
                 return;
             };
+            if state.is_virtual_output(&head.name) {
+                if target_mode.width <= 0
+                    || target_mode.height <= 0
+                    || target_mode.refresh_mhz <= 0
+                    || head.adaptive_sync == Some(true)
+                {
+                    req.config.failed();
+                    return;
+                }
+                continue;
+            }
             let found = self.devices.iter().find_map(|(&node, gpu)| {
                 gpu.scanned_connectors
                     .get(&head.name)
@@ -205,9 +222,18 @@ impl DrmManager {
 
         self.reconcile_outputs_inner(state);
 
-        // Verify all requested enabled heads are actually active on a CRTC with the requested mode
-        // and VRR capability (if adaptive_sync was explicitly requested).
+        // Verify all requested enabled heads (physical CRTCs and virtual outputs) are active
+        // with their requested mode and VRR capability.
         let all_enabled_applied = req.heads.iter().filter(|h| h.enabled).all(|h| {
+            if let Some(vrec) = state.virtual_outputs.get(&h.name) {
+                return vrec.enabled
+                    && vrec.monitor_id.is_some()
+                    && h.mode.is_none_or(|m| {
+                        vrec.mode.width == m.width
+                            && vrec.mode.height == m.height
+                            && vrec.mode.refresh_mhz == m.refresh_mhz
+                    });
+            }
             self.devices.values().any(|gpu| {
                 gpu.surfaces.values().any(|s| {
                     s.connector_name == h.name

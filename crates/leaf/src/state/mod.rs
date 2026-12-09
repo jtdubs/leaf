@@ -7,7 +7,7 @@ mod layout_io;
 mod outputs;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
@@ -136,6 +136,7 @@ use crate::render::{SolidElementCache, geometry};
 pub use self::focus::{
     GrabbedPopup, KeyboardFocusTarget, PointerFocusTarget, ShellFocusArbiter, root_surface_of,
 };
+pub use self::outputs::VirtualOutputRecord;
 
 /// Active drag-and-drop icon surface and accumulated `wl_surface.offset` delta.
 #[derive(Debug, Clone)]
@@ -511,6 +512,10 @@ pub struct LeafState {
     // Output registry (`MonitorId <-> Output`)
     pub outputs: HashMap<MonitorId, Output>,
     pub output_globals: HashMap<MonitorId, GlobalId>,
+    /// Runtime virtual outputs created via `leafctl output create`, keyed by output name.
+    /// Entries persist across temporary disable/enable (`wlr-randr --off`, `output-disable`,
+    /// `output-virtual ... { enabled #false }`) until explicitly destroyed.
+    pub virtual_outputs: BTreeMap<String, VirtualOutputRecord>,
     pub output_enabled_overrides: HashMap<String, bool>,
     pub wlr_output_overrides: HashMap<String, RuntimeOutputOverride>,
     /// Runtime `leafctl output mirror` overrides (`output_name -> Some(source)` or `None` for off).
@@ -903,6 +908,7 @@ impl LeafState {
             window_suspended_state: HashMap::new(),
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
+            virtual_outputs: BTreeMap::new(),
             output_enabled_overrides: HashMap::new(),
             wlr_output_overrides: HashMap::new(),
             output_mirror_overrides: HashMap::new(),

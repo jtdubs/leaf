@@ -248,8 +248,19 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     while state.running {
         let (has_pending_redraws, context_lost_retry) = {
             let dm = drm_manager.borrow();
+            let has_non_virtual_redraws = state
+                .redraw_requested
+                .iter()
+                .any(|mid| !dm.virtual_outputs.is_active(*mid));
+            let has_unarmed_virtual_redraws = !dm.virtual_outputs.has_armed_timer()
+                && state
+                    .redraw_requested
+                    .iter()
+                    .any(|mid| dm.virtual_outputs.is_active(*mid));
             (
-                !state.redraw_requested.is_empty() || !dm.mirror_redraw_pending.is_empty(),
+                has_non_virtual_redraws
+                    || has_unarmed_virtual_redraws
+                    || !dm.mirror_redraw_pending.is_empty(),
                 dm.context_lost_retry_timeout(Instant::now()),
             )
         };

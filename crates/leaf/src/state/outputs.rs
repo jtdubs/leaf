@@ -1,28 +1,80 @@
 //! Output registration, removal, geometry reconciliation, DPMS power, and layer workarea sync.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use leaf_core::{CoreEvent, MonitorId, Rect, WindowId};
+use leaf_core::{CoreEvent, MonitorId, Point, Rect, WindowId};
+use leaf_ipc::{MonitorSnapshot, OutputModeSpec};
 use smithay::desktop::{self, LayerMap, PopupManager};
 use smithay::input::pointer::CursorImageStatus;
-use smithay::output::{Mode, Output, PhysicalProperties, Scale};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
+use smithay::reexports::wayland_protocols_wlr::output_management::v1::server::zwlr_output_head_v1::AdaptiveSyncState;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{self, SurfaceData, TraversalAction};
 use smithay::wayland::fractional_scale;
+use tracing::info;
 
-use crate::backend::output_config;
+use crate::backend::output_config::{self, ConnectorMode, DEFAULT_VIRTUAL_REFRESH_MHZ};
 use crate::handlers::export_dmabuf;
 use crate::handlers::gamma_control::GammaLut;
 use crate::handlers::image_capture;
-use crate::handlers::output_management;
+use crate::handlers::output_management::{self, OutputHeadState};
 use crate::handlers::output_power;
 use crate::handlers::screencopy;
 use crate::handlers::xwayland;
 use crate::input::pointer;
+use crate::render::geometry;
 use crate::state::{LeafState, SessionLockState, root_surface_of};
+
+/// Default mode (`1920x1080@60Hz`) for newly created virtual outputs when neither CLI flags
+/// nor a matching `output-virtual` KDL block specify a mode.
+const DEFAULT_VIRTUAL_MODE: ConnectorMode = ConnectorMode {
+    width: 1920,
+    height: 1080,
+    refresh_mhz: DEFAULT_VIRTUAL_REFRESH_MHZ,
+    preferred: true,
+};
+
+/// Persistent runtime metadata for a dynamically created virtual output (`leafctl output create`).
+///
+/// Retained even while the virtual output is temporarily disabled (e.g. via `wlr-randr --off`,
+/// `output-disable`, or `output-virtual ... { enabled #false }`) until explicitly destroyed via
+/// `leafctl output destroy`.
+#[derive(Debug, Clone)]
+pub struct VirtualOutputRecord {
+    pub name: String,
+    /// Fallback mode used when neither `wlr-randr` nor `config.kdl` specifies a mode.
+    pub default_mode: ConnectorMode,
+    /// Fallback scale used when neither `wlr-randr` nor `config.kdl` specifies a scale.
+    pub default_scale: f64,
+    /// Fallback position used when neither `wlr-randr` nor `config.kdl` specifies a position.
+    pub default_position: Option<(i32, i32)>,
+    /// Active [`MonitorId`] while enabled (`None` while disabled).
+    pub monitor_id: Option<MonitorId>,
+    /// Current or last-active mode.
+    pub mode: ConnectorMode,
+    /// Current or last-active logical scale.
+    pub scale: f64,
+    /// Current or last-active transform.
+    pub transform: Transform,
+    /// Current or last-active global logical position.
+    pub position: (i32, i32),
+    /// Whether this virtual output is currently enabled and attached to `leaf-core`.
+    pub enabled: bool,
+}
+
+#[must_use]
+pub(crate) fn virtual_physical_properties() -> PhysicalProperties {
+    PhysicalProperties {
+        size: (0, 0).into(),
+        subpixel: Subpixel::Unknown,
+        make: "leaf".into(),
+        model: "virtual".into(),
+        serial_number: String::new(),
+    }
+}
 
 impl LeafState {
     /// Publish or update the hardware CRTC gamma LUT size for `monitor_id`.
@@ -247,6 +299,7 @@ impl LeafState {
             position,
             transform,
             physical_properties.clone(),
+            false,
         );
         if !self.udev_backend_active {
             output_management::on_non_udev_output_added(
@@ -273,19 +326,24 @@ impl LeafState {
         position: (i32, i32),
         transform: Transform,
         physical_properties: PhysicalProperties,
+        is_virtual: bool,
     ) -> MonitorId {
         let make = output_config::non_empty_metadata(&physical_properties.make);
         let model = output_config::non_empty_metadata(&physical_properties.model);
         let serial = output_config::non_empty_metadata(&physical_properties.serial_number);
-        let device_name = leaf_config::resolve_output_config(
-            &self.config.outputs,
-            &name,
-            make,
-            model,
-            serial,
-            false,
-        )
-        .and_then(|cfg| cfg.device_name().map(str::to_string));
+        let device_name = if is_virtual {
+            None
+        } else {
+            leaf_config::resolve_output_config(
+                &self.config.outputs,
+                &name,
+                make,
+                model,
+                serial,
+                false,
+            )
+            .and_then(|cfg| cfg.device_name().map(str::to_string))
+        };
 
         let output = Output::new(name.clone(), physical_properties);
         let mode = Mode {
@@ -306,9 +364,12 @@ impl LeafState {
         let geometry = Rect::new(position.0, position.1, logical_w, logical_h);
 
         self.output_power_modes.insert(name.clone(), true);
-        let (monitor_id, effects) =
+        let (monitor_id, effects) = if is_virtual {
+            self.core.on_virtual_monitor_added(name, geometry, geometry)
+        } else {
             self.core
-                .on_monitor_added_with_device(name, device_name, geometry, geometry);
+                .on_monitor_added_with_device(name, device_name, geometry, geometry)
+        };
         self.outputs.insert(monitor_id, output);
         self.output_globals.insert(monitor_id, global_id);
         self.execute_effects(effects);
@@ -320,6 +381,486 @@ impl LeafState {
         xwayland::sync_xwayland_scale_and_dpi(self, false);
         xwayland::sync_xwayland_primary_output(self);
         monitor_id
+    }
+
+    /// Return `true` if `name` is registered as a runtime virtual output (enabled or disabled).
+    #[must_use]
+    pub fn is_virtual_output(&self, name: &str) -> bool {
+        self.virtual_outputs.contains_key(name)
+    }
+
+    /// Return `true` if `monitor_id` is currently an active runtime virtual output.
+    #[must_use]
+    pub fn is_virtual_monitor(&self, monitor_id: MonitorId) -> bool {
+        self.core
+            .monitors
+            .get(monitor_id)
+            .is_some_and(|m| m.is_virtual)
+    }
+
+    /// Return the [`MonitorId`]s of all currently enabled runtime virtual outputs.
+    #[must_use]
+    pub fn active_virtual_monitor_ids(&self) -> Vec<MonitorId> {
+        self.virtual_outputs
+            .values()
+            .filter_map(|rec| rec.monitor_id)
+            .collect()
+    }
+
+    /// Check whether `name` collides with any existing output (physical or virtual),
+    /// `zwlr_output_manager_v1` head (including disabled physical outputs), or configured
+    /// `output-device` friendly name.
+    #[must_use]
+    pub fn is_output_name_in_use(&self, name: &str) -> bool {
+        self.virtual_outputs.contains_key(name)
+            || self.outputs.values().any(|out| out.name() == name)
+            || self.output_management_state.heads().contains_key(name)
+            || self
+                .config
+                .outputs
+                .iter()
+                .any(|cfg| cfg.device_name() == Some(name))
+    }
+
+    /// Compute the default auto-placement X coordinate right of all currently active outputs
+    /// (`max(x + w)`, or `0` if no outputs are attached).
+    fn next_virtual_auto_position_x(&self) -> i32 {
+        self.core
+            .monitors
+            .values()
+            .map(|m| m.geometry.right())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Create and attach a runtime virtual output synchronously, returning its [`MonitorSnapshot`]
+    /// or a clear validation error.
+    pub fn create_virtual_output(
+        &mut self,
+        name: Option<String>,
+        mode: Option<OutputModeSpec>,
+        scale: Option<f64>,
+        position: Option<Point>,
+    ) -> Result<MonitorSnapshot, String> {
+        let resolved_name = match name {
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return Err("virtual output name must not be empty".to_string());
+                }
+                if self.virtual_outputs.contains_key(&raw)
+                    || self.outputs.values().any(|out| out.name() == raw)
+                    || self.output_management_state.heads().contains_key(&raw)
+                {
+                    return Err(format!("output '{raw}' already exists"));
+                }
+                if self
+                    .config
+                    .outputs
+                    .iter()
+                    .any(|cfg| cfg.device_name() == Some(raw.as_str()))
+                {
+                    return Err(format!(
+                        "output name '{raw}' collides with a configured output-device name"
+                    ));
+                }
+                raw
+            }
+            None => {
+                let mut idx: u32 = 1;
+                loop {
+                    let candidate = format!("VIRTUAL-{idx}");
+                    if !self.is_output_name_in_use(&candidate) {
+                        break candidate;
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+        };
+
+        let explicit_mode = match mode {
+            Some(spec) => {
+                if spec.width == 0 || spec.height == 0 {
+                    return Err(
+                        "virtual output mode width and height must be greater than 0".to_string(),
+                    );
+                }
+                let width = i32::try_from(spec.width)
+                    .map_err(|_| format!("virtual output width {} out of range", spec.width))?;
+                let height = i32::try_from(spec.height)
+                    .map_err(|_| format!("virtual output height {} out of range", spec.height))?;
+                let refresh_mhz = match spec.refresh_mhz {
+                    Some(0) => {
+                        return Err(
+                            "virtual output refresh rate must be greater than 0".to_string()
+                        );
+                    }
+                    Some(mhz) => i32::try_from(mhz)
+                        .map_err(|_| format!("virtual output refresh rate {mhz} out of range"))?,
+                    None => DEFAULT_VIRTUAL_REFRESH_MHZ,
+                };
+                Some(ConnectorMode {
+                    width,
+                    height,
+                    refresh_mhz,
+                    preferred: true,
+                })
+            }
+            None => None,
+        };
+
+        let explicit_scale = match scale {
+            Some(s) => {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(format!("invalid virtual output scale: {s}"));
+                }
+                Some(s)
+            }
+            None => None,
+        };
+
+        let explicit_position = position.map(|p| (p.x, p.y));
+
+        // Precedence on creation: explicit flags > matching `output-virtual "<name>"` KDL > defaults.
+        let cfg = leaf_config::resolve_virtual_output_config(&self.config.outputs, &resolved_name);
+        let cfg_mode = cfg.and_then(|c| c.mode).and_then(|m| {
+            let w = i32::try_from(m.width).ok()?;
+            let h = i32::try_from(m.height).ok()?;
+            let refresh = m.refresh_hz.map_or(DEFAULT_VIRTUAL_REFRESH_MHZ, |hz| {
+                (hz * 1000.0).round() as i32
+            });
+            output_config::custom_virtual_mode(w, h, refresh).map(|mut cm| {
+                cm.preferred = true;
+                cm
+            })
+        });
+
+        let resolved_mode = explicit_mode.or(cfg_mode).unwrap_or(DEFAULT_VIRTUAL_MODE);
+        let resolved_scale = geometry::sanitize_scale(
+            explicit_scale
+                .or_else(|| cfg.and_then(|c| c.scale))
+                .unwrap_or(1.0),
+        );
+        let resolved_transform = cfg.map_or(Transform::Normal, |c| {
+            output_config::to_smithay_transform(c.transform)
+        });
+        let resolved_position = explicit_position
+            .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)))
+            .unwrap_or_else(|| (self.next_virtual_auto_position_x(), 0));
+
+        let monitor_id = self.add_output_without_head_sync(
+            resolved_name.clone(),
+            (resolved_mode.width, resolved_mode.height),
+            resolved_mode.refresh_mhz,
+            resolved_scale,
+            resolved_position,
+            resolved_transform,
+            virtual_physical_properties(),
+            true,
+        );
+
+        let record = VirtualOutputRecord {
+            name: resolved_name.clone(),
+            default_mode: explicit_mode.unwrap_or(DEFAULT_VIRTUAL_MODE),
+            default_scale: explicit_scale.unwrap_or(1.0),
+            default_position: explicit_position,
+            monitor_id: Some(monitor_id),
+            mode: resolved_mode,
+            scale: resolved_scale,
+            transform: resolved_transform,
+            position: resolved_position,
+            enabled: true,
+        };
+        self.virtual_outputs.insert(resolved_name.clone(), record);
+        self.sync_virtual_output_heads();
+        self.redraw_requested.insert(monitor_id);
+
+        info!(
+            output = %resolved_name,
+            width = resolved_mode.width,
+            height = resolved_mode.height,
+            refresh_mhz = resolved_mode.refresh_mhz,
+            scale = resolved_scale,
+            pos_x = resolved_position.0,
+            pos_y = resolved_position.1,
+            "created runtime virtual output"
+        );
+
+        let mut snap = leaf_ipc::snapshot_monitors(&self.core)
+            .into_iter()
+            .find(|m| m.id == monitor_id)
+            .ok_or_else(|| format!("failed to snapshot virtual output '{resolved_name}'"))?;
+        snap.mirrors = self.mirrors_for_source(&snap.output_name);
+        if let Some(output) = self.outputs.get(&monitor_id) {
+            let props = output.physical_properties();
+            snap.make = output_config::non_empty_metadata(&props.make).map(str::to_string);
+            snap.model = output_config::non_empty_metadata(&props.model).map(str::to_string);
+            snap.serial =
+                output_config::non_empty_metadata(&props.serial_number).map(str::to_string);
+        }
+        Ok(snap)
+    }
+
+    /// Destroy a runtime virtual output by name, detaching it cleanly from `leaf-core`,
+    /// removing its `wl_output` global and `zwlr_output_head_v1`, and failing/cancelling any
+    /// pending capture requests.
+    pub fn destroy_virtual_output(&mut self, name: &str) -> Result<(), String> {
+        let Some(record) = self.virtual_outputs.remove(name) else {
+            let is_known_physical = self.outputs.values().any(|out| out.name() == name)
+                || self.output_management_state.heads().contains_key(name)
+                || self.core.monitor_by_name(name).is_some();
+            if is_known_physical {
+                return Err(format!("cannot destroy non-virtual output '{name}'"));
+            }
+            return Err(format!("unknown output '{name}'"));
+        };
+
+        self.wlr_output_overrides.remove(name);
+        self.output_enabled_overrides.remove(name);
+        if let Some(mid) = record.monitor_id {
+            self.redraw_requested.remove(&mid);
+            self.remove_output_keep_head(mid);
+        }
+        output_management::on_non_udev_output_removed(self, name);
+        info!(output = %name, "destroyed runtime virtual output");
+        Ok(())
+    }
+
+    /// Reconcile all registered virtual outputs against `config.outputs` (`output-virtual`),
+    /// `wlr_output_overrides`, and `output_enabled_overrides`.
+    ///
+    /// Called on live config reload (`output_config_dirty`) and from `DrmManager::reconcile_outputs_inner`.
+    pub fn reconcile_virtual_outputs(&mut self) {
+        if self.virtual_outputs.is_empty() {
+            return;
+        }
+
+        struct PendingVirtual {
+            name: String,
+            enabled: bool,
+            mode: ConnectorMode,
+            scale: f64,
+            transform: Transform,
+            explicit_position: Option<(i32, i32)>,
+            logical_size: (i32, i32),
+        }
+
+        let names: Vec<String> = self.virtual_outputs.keys().cloned().collect();
+        let mut pending = Vec::with_capacity(names.len());
+
+        for name in &names {
+            let Some(rec) = self.virtual_outputs.get(name) else {
+                continue;
+            };
+            let cfg = leaf_config::resolve_virtual_output_config(&self.config.outputs, name);
+            let wlr = self.wlr_output_overrides.get(name);
+
+            let enabled = self
+                .output_enabled_overrides
+                .get(name)
+                .copied()
+                .or_else(|| wlr.map(|o| o.enabled))
+                .unwrap_or_else(|| cfg.is_none_or(|c| c.enabled));
+
+            let wlr_mode = wlr
+                .and_then(|o| o.mode)
+                .and_then(|m| output_config::custom_virtual_mode(m.width, m.height, m.refresh_mhz));
+            let cfg_mode = cfg.and_then(|c| c.mode).and_then(|m| {
+                let w = i32::try_from(m.width).ok()?;
+                let h = i32::try_from(m.height).ok()?;
+                let refresh = m.refresh_hz.map_or(DEFAULT_VIRTUAL_REFRESH_MHZ, |hz| {
+                    (hz * 1000.0).round() as i32
+                });
+                output_config::custom_virtual_mode(w, h, refresh)
+            });
+            let mode = wlr_mode.or(cfg_mode).unwrap_or(rec.default_mode);
+            let scale = geometry::sanitize_scale(
+                wlr.and_then(|o| o.scale)
+                    .or_else(|| cfg.and_then(|c| c.scale))
+                    .unwrap_or(rec.default_scale),
+            );
+            let transform = wlr.and_then(|o| o.transform).unwrap_or_else(|| {
+                cfg.map_or(Transform::Normal, |c| {
+                    output_config::to_smithay_transform(c.transform)
+                })
+            });
+            let transformed_phys =
+                output_config::transformed_physical_size((mode.width, mode.height), transform);
+            let logical_size = geometry::logical_output_size(transformed_phys, scale);
+            let explicit_position = wlr
+                .and_then(|o| o.position)
+                .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)))
+                .or(rec.default_position);
+
+            pending.push(PendingVirtual {
+                name: name.clone(),
+                enabled,
+                mode,
+                scale,
+                transform,
+                explicit_position,
+                logical_size,
+            });
+        }
+
+        // Compute auto-position right edge from all active non-virtual monitors and explicitly
+        // positioned enabled virtual outputs.
+        let mut explicit_right_edge: Option<i32> = self
+            .core
+            .monitors
+            .values()
+            .filter(|m| !m.is_virtual)
+            .map(|m| m.geometry.right())
+            .max();
+        for item in &pending {
+            if item.enabled
+                && let Some((px, _)) = item.explicit_position
+            {
+                let right = px + item.logical_size.0;
+                explicit_right_edge = Some(match explicit_right_edge {
+                    Some(cur) => cur.max(right),
+                    None => right,
+                });
+            }
+        }
+        let mut next_x = explicit_right_edge.unwrap_or(0);
+
+        for item in pending {
+            let position = if !item.enabled {
+                item.explicit_position.unwrap_or((0, 0))
+            } else if let Some(pos) = item.explicit_position {
+                pos
+            } else {
+                let pos = (next_x, 0);
+                next_x += item.logical_size.0;
+                pos
+            };
+
+            let current_mid = self
+                .virtual_outputs
+                .get(&item.name)
+                .and_then(|r| r.monitor_id);
+
+            match (item.enabled, current_mid) {
+                (false, Some(mid)) => {
+                    self.redraw_requested.remove(&mid);
+                    self.remove_output_keep_head(mid);
+                    if let Some(rec) = self.virtual_outputs.get_mut(&item.name) {
+                        rec.monitor_id = None;
+                        rec.enabled = false;
+                        rec.mode = item.mode;
+                        rec.scale = item.scale;
+                        rec.transform = item.transform;
+                        rec.position = position;
+                    }
+                }
+                (false, None) => {
+                    if let Some(rec) = self.virtual_outputs.get_mut(&item.name) {
+                        rec.enabled = false;
+                        rec.mode = item.mode;
+                        rec.scale = item.scale;
+                        rec.transform = item.transform;
+                        rec.position = position;
+                    }
+                }
+                (true, Some(mid)) => {
+                    let changed = self.virtual_outputs.get(&item.name).is_some_and(|rec| {
+                        rec.mode.width != item.mode.width
+                            || rec.mode.height != item.mode.height
+                            || rec.mode.refresh_mhz != item.mode.refresh_mhz
+                            || (rec.scale - item.scale).abs() > 1e-6
+                            || rec.transform != item.transform
+                            || rec.position != position
+                    });
+                    if changed {
+                        self.update_output_geometry_without_head_sync(
+                            mid,
+                            (item.mode.width, item.mode.height),
+                            item.mode.refresh_mhz,
+                            item.scale,
+                            position,
+                            item.transform,
+                        );
+                        self.redraw_requested.insert(mid);
+                    }
+                    if let Some(rec) = self.virtual_outputs.get_mut(&item.name) {
+                        rec.enabled = true;
+                        rec.mode = item.mode;
+                        rec.scale = item.scale;
+                        rec.transform = item.transform;
+                        rec.position = position;
+                    }
+                }
+                (true, None) => {
+                    let mid = self.add_output_without_head_sync(
+                        item.name.clone(),
+                        (item.mode.width, item.mode.height),
+                        item.mode.refresh_mhz,
+                        item.scale,
+                        position,
+                        item.transform,
+                        virtual_physical_properties(),
+                        true,
+                    );
+                    self.redraw_requested.insert(mid);
+                    if let Some(rec) = self.virtual_outputs.get_mut(&item.name) {
+                        rec.monitor_id = Some(mid);
+                        rec.enabled = true;
+                        rec.mode = item.mode;
+                        rec.scale = item.scale;
+                        rec.transform = item.transform;
+                        rec.position = position;
+                    }
+                }
+            }
+        }
+
+        if !self.udev_backend_active {
+            self.sync_virtual_output_heads();
+        }
+    }
+
+    /// Build `zwlr_output_manager_v1` [`OutputHeadState`] entries for all registered virtual
+    /// outputs (both enabled and disabled).
+    #[must_use]
+    pub fn build_virtual_output_heads(&self) -> BTreeMap<String, OutputHeadState> {
+        let mut heads = BTreeMap::new();
+        for (name, rec) in &self.virtual_outputs {
+            let mut modes = vec![rec.default_mode];
+            if !modes.iter().any(|m| {
+                m.width == rec.mode.width
+                    && m.height == rec.mode.height
+                    && m.refresh_mhz == rec.mode.refresh_mhz
+            }) {
+                modes.push(rec.mode);
+            }
+            let current_mode = rec.enabled.then_some(rec.mode);
+            heads.insert(
+                name.clone(),
+                OutputHeadState::from_properties(
+                    name.clone(),
+                    virtual_physical_properties(),
+                    modes,
+                    rec.enabled,
+                    current_mode,
+                    rec.position,
+                    rec.transform,
+                    rec.scale,
+                    false,
+                    AdaptiveSyncState::Disabled,
+                ),
+            );
+        }
+        heads
+    }
+
+    /// Merge all registered virtual output heads into `self.output_management_state` and broadcast
+    /// incremental updates to bound `zwlr_output_manager_v1` clients.
+    pub fn sync_virtual_output_heads(&mut self) {
+        let mut heads = self.output_management_state.heads().clone();
+        for (name, head) in self.build_virtual_output_heads() {
+            heads.insert(name, head);
+        }
+        output_management::sync_heads(self, heads);
     }
 
     /// Disconnect a Wayland output (removing its `wl_output` global) and detach it from `leaf-core`.
@@ -338,6 +879,7 @@ impl LeafState {
     /// Remove a Wayland output and `leaf-core` monitor while leaving its `zwlr_output_head_v1`
     /// tracked (used when a head is disabled rather than physically unplugged).
     pub(crate) fn remove_output_keep_head(&mut self, monitor_id: MonitorId) -> bool {
+        self.redraw_requested.remove(&monitor_id);
         let removed_output = self.outputs.remove(&monitor_id);
         if let Some(global_id) = self.output_globals.remove(&monitor_id) {
             self.display_handle.remove_global::<Self>(global_id);

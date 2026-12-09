@@ -39,7 +39,7 @@ pub fn non_empty_metadata(value: &str) -> Option<&str> {
     (!trimmed.is_empty() && trimmed != "Unknown").then_some(trimmed)
 }
 
-/// A physically connected output and its advertised hardware modes + optional EDID metadata.
+/// A physically connected or runtime virtual output and its advertised modes + optional EDID metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredOutput {
     pub name: String,
@@ -47,6 +47,35 @@ pub struct DiscoveredOutput {
     pub model: Option<String>,
     pub serial: Option<String>,
     pub modes: Vec<ConnectorMode>,
+    pub is_virtual: bool,
+}
+
+/// Default refresh rate (mHz) for virtual outputs when a custom mode omits refresh (`0`).
+pub const DEFAULT_VIRTUAL_REFRESH_MHZ: i32 = 60_000;
+
+/// Validate and normalize an arbitrary custom mode for a virtual output.
+///
+/// Accepts any positive dimensions (`width > 0 && height > 0`) and non-negative refresh rate,
+/// defaulting `refresh_mhz == 0` to `60_000` mHz (60 Hz).
+#[must_use]
+pub const fn custom_virtual_mode(
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+) -> Option<ConnectorMode> {
+    if width <= 0 || height <= 0 || refresh_mhz < 0 {
+        return None;
+    }
+    Some(ConnectorMode {
+        width,
+        height,
+        refresh_mhz: if refresh_mhz == 0 {
+            DEFAULT_VIRTUAL_REFRESH_MHZ
+        } else {
+            refresh_mhz
+        },
+        preferred: false,
+    })
 }
 
 /// Fully resolved output configuration ready to be applied to a backend CRTC and `LeafState`.
@@ -261,33 +290,53 @@ pub fn reconcile_outputs(
             output.make.as_deref(),
             output.model.as_deref(),
             output.serial.as_deref(),
-            false,
+            output.is_virtual,
         );
         let device_name = cfg.and_then(|c| c.device_name().map(str::to_string));
         let wlr = wlr_overrides.get(&output.name);
 
-        let override_mode = wlr.and_then(|o| o.mode).and_then(|target| {
-            output
-                .modes
-                .iter()
-                .copied()
-                .find(|m| {
-                    m.width == target.width
-                        && m.height == target.height
-                        && m.refresh_mhz == target.refresh_mhz
-                })
-                .or_else(|| {
-                    output
-                        .modes
-                        .iter()
-                        .copied()
-                        .find(|m| m.width == target.width && m.height == target.height)
-                })
-        });
-        let Some(mode) =
-            override_mode.or_else(|| select_mode(&output.modes, cfg.and_then(|c| c.mode)))
-        else {
-            continue;
+        let mode = if output.is_virtual {
+            let wlr_mode = wlr
+                .and_then(|o| o.mode)
+                .and_then(|m| custom_virtual_mode(m.width, m.height, m.refresh_mhz));
+            let cfg_mode = cfg.and_then(|c| c.mode).and_then(|req| {
+                let w = i32::try_from(req.width).ok()?;
+                let h = i32::try_from(req.height).ok()?;
+                let refresh = req.refresh_hz.map_or(DEFAULT_VIRTUAL_REFRESH_MHZ, |hz| {
+                    (hz * 1000.0).round() as i32
+                });
+                custom_virtual_mode(w, h, refresh)
+            });
+            match wlr_mode
+                .or(cfg_mode)
+                .or_else(|| select_mode(&output.modes, None))
+            {
+                Some(m) => m,
+                None => continue,
+            }
+        } else {
+            let override_mode = wlr.and_then(|o| o.mode).and_then(|target| {
+                output
+                    .modes
+                    .iter()
+                    .copied()
+                    .find(|m| {
+                        m.width == target.width
+                            && m.height == target.height
+                            && m.refresh_mhz == target.refresh_mhz
+                    })
+                    .or_else(|| {
+                        output
+                            .modes
+                            .iter()
+                            .copied()
+                            .find(|m| m.width == target.width && m.height == target.height)
+                    })
+            });
+            match override_mode.or_else(|| select_mode(&output.modes, cfg.and_then(|c| c.mode))) {
+                Some(m) => m,
+                None => continue,
+            }
         };
 
         let enabled = device_name
@@ -310,15 +359,23 @@ pub fn reconcile_outputs(
         let explicit_position = wlr
             .and_then(|o| o.position)
             .or_else(|| cfg.and_then(|c| c.position).map(|p| (p.x, p.y)));
-        let raw_mirror = match device_name
-            .as_deref()
-            .and_then(|dev| mirror_overrides.get(dev))
-            .or_else(|| mirror_overrides.get(&output.name))
-        {
-            Some(overridden) => overridden.clone(),
-            None => cfg.and_then(|c| c.mirror.clone()),
+        let raw_mirror = if output.is_virtual {
+            None
+        } else {
+            match device_name
+                .as_deref()
+                .and_then(|dev| mirror_overrides.get(dev))
+                .or_else(|| mirror_overrides.get(&output.name))
+            {
+                Some(overridden) => overridden.clone(),
+                None => cfg.and_then(|c| c.mirror.clone()),
+            }
         };
-        let allow_overlay_scanout = cfg.and_then(|c| c.allow_overlay_scanout).unwrap_or(false);
+        let allow_overlay_scanout = if output.is_virtual {
+            false
+        } else {
+            cfg.and_then(|c| c.allow_overlay_scanout).unwrap_or(false)
+        };
 
         pending.push(PendingResolved {
             name: output.name.clone(),
@@ -609,6 +666,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "eDP-1".into(),
@@ -616,6 +674,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "DP-2".into(),
@@ -623,6 +682,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
+                is_virtual: false,
             },
         ];
 
@@ -668,6 +728,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "DP-1".into(),
@@ -675,6 +736,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(3840, 2160, 60_000, true)],
+                is_virtual: false,
             },
         ];
 
@@ -716,6 +778,7 @@ mod tests {
                     mode(3840, 2160, 60_000, true),
                     mode(2560, 1440, 144_000, false),
                 ],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "eDP-1".into(),
@@ -723,6 +786,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
+                is_virtual: false,
             },
         ];
 
@@ -803,6 +867,7 @@ mod tests {
                 mode(3840, 2160, 60_000, true),
                 mode(2560, 1440, 144_000, false),
             ],
+            is_virtual: false,
         }];
 
         // Initial state had an explicit `output "DP-1"` block with 1440p@144, scale 1.5, Rot90.
@@ -928,6 +993,7 @@ mod tests {
             model: None,
             serial: None,
             modes: vec![mode(2256, 1504, 60_000, true)],
+            is_virtual: false,
         };
         let hdmi_disc = DiscoveredOutput {
             name: "HDMI-A-1".into(),
@@ -935,6 +1001,7 @@ mod tests {
             model: None,
             serial: None,
             modes: vec![mode(1920, 1080, 60_000, true)],
+            is_virtual: false,
         };
         let dp2_disc = DiscoveredOutput {
             name: "DP-2".into(),
@@ -942,6 +1009,7 @@ mod tests {
             model: None,
             serial: None,
             modes: vec![mode(1920, 1080, 60_000, true)],
+            is_virtual: false,
         };
 
         let mut edp1_cfg = OutputConfig::new_port("eDP-1".into());
@@ -1052,6 +1120,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "B".into(),
@@ -1059,6 +1128,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "C".into(),
@@ -1066,6 +1136,7 @@ mod tests {
                 model: None,
                 serial: None,
                 modes: vec![mode(1920, 1080, 60_000, true)],
+                is_virtual: false,
             },
         ];
 
@@ -1136,6 +1207,7 @@ mod tests {
                 model: Some("LG TV SSCR2".into()),
                 serial: Some("0x01010101".into()),
                 modes: vec![mode(3840, 2160, 120_000, true)],
+                is_virtual: false,
             },
             DiscoveredOutput {
                 name: "eDP-1".into(),
@@ -1143,6 +1215,7 @@ mod tests {
                 model: Some("0x095F".into()),
                 serial: None,
                 modes: vec![mode(2256, 1504, 60_000, true)],
+                is_virtual: false,
             },
         ];
 
@@ -1207,5 +1280,71 @@ mod tests {
         );
         assert!(!resolved_disabled[0].enabled);
         assert_eq!(resolved_disabled[1].mirror_of, None);
+    }
+
+    #[test]
+    fn virtual_output_reconciliation_accepts_custom_modes_and_overrides() {
+        let discovered = vec![DiscoveredOutput {
+            name: "VIRTUAL-1".into(),
+            make: Some("leaf".into()),
+            model: Some("virtual".into()),
+            serial: None,
+            modes: vec![mode(1920, 1080, 60_000, true)],
+            is_virtual: true,
+        }];
+
+        // KDL `output-virtual` custom mode (not in advertised modes) is accepted directly.
+        let mut virt_cfg = OutputConfig::new_virtual("VIRTUAL-1".into());
+        virt_cfg.mode = Some(OutputMode::parse("2560x1440@120").unwrap());
+        virt_cfg.scale = Some(1.5);
+        virt_cfg.position = Some(Point::new(3840, 0));
+
+        // An `output-port` with the same name must NOT match a virtual output.
+        let mut port_cfg = OutputConfig::new_port("VIRTUAL-1".into());
+        port_cfg.scale = Some(3.0);
+
+        let resolved = reconcile_outputs(
+            &discovered,
+            &[port_cfg, virt_cfg.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].enabled);
+        assert_eq!(resolved[0].mode.width, 2560);
+        assert_eq!(resolved[0].mode.height, 1440);
+        assert_eq!(resolved[0].mode.refresh_mhz, 120_000);
+        assert!((resolved[0].scale - 1.5).abs() < 1e-6);
+        assert_eq!(resolved[0].position, (3840, 0));
+
+        // wlr-randr custom mode with refresh=0 defaults to 60_000 mHz and overrides KDL.
+        let mut wlr = HashMap::new();
+        wlr.insert(
+            "VIRTUAL-1".to_string(),
+            RuntimeOutputOverride {
+                enabled: true,
+                mode: Some(mode(1600, 900, 0, false)),
+                scale: Some(2.0),
+                transform: None,
+                position: Some((-1600, 0)),
+                vrr: None,
+            },
+        );
+        let resolved_wlr = reconcile_outputs(
+            &discovered,
+            &[virt_cfg],
+            &HashMap::new(),
+            &wlr,
+            &HashMap::new(),
+        );
+        assert_eq!(resolved_wlr[0].mode.width, 1600);
+        assert_eq!(resolved_wlr[0].mode.height, 900);
+        assert_eq!(
+            resolved_wlr[0].mode.refresh_mhz,
+            DEFAULT_VIRTUAL_REFRESH_MHZ
+        );
+        assert!((resolved_wlr[0].scale - 2.0).abs() < 1e-6);
+        assert_eq!(resolved_wlr[0].position, (-1600, 0));
     }
 }

@@ -857,9 +857,19 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
             Ok(()) => Response::ok_empty(),
             Err(err) => Response::err(err),
         },
-        Request::OutputCreate { .. } | Request::OutputDestroy { .. } => {
-            Response::err("virtual outputs are not yet implemented")
-        }
+        Request::OutputCreate {
+            name,
+            mode,
+            scale,
+            position,
+        } => match state.create_virtual_output(name, mode, scale, position) {
+            Ok(monitor) => Response::ok(ResponseData::Monitor(monitor)),
+            Err(err) => Response::err(err),
+        },
+        Request::OutputDestroy { name } => match state.destroy_virtual_output(&name) {
+            Ok(()) => Response::ok_empty(),
+            Err(err) => Response::err(err),
+        },
     };
 
     if let Some(server) = state.ipc_server.as_mut() {
