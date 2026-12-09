@@ -2503,3 +2503,146 @@ fn rejects_invalid_touch_output_map_to_output_and_scroll_button_lock() {
         "expected boolean errors for scroll-button-lock, got {errs:?}"
     );
 }
+
+#[test]
+fn parses_hud_general_theme_rules_and_keybinds() {
+    let kdl = r##"
+        general {
+            hud-show-on-add #false
+        }
+        theme {
+            hud-border "#112233"
+            hud-focused-border "#445566AA"
+        }
+        window-rule {
+            match title="^Picture-in-Picture$"
+            hud #true
+        }
+        window-rule {
+            match app-id="^notes$"
+            hud #false
+        }
+        window-rule {
+            match app-id="^dropdown$"
+            ring #true
+            hud #false
+        }
+        mode "layout" {
+            p { hud-toggle-window }
+            backslash { hud-toggle }
+        }
+    "##;
+
+    let cfg = parse_and_validate("hud.kdl", kdl).expect("valid HUD config should parse");
+    assert!(!cfg.general.hud_show_on_add);
+    assert!(!cfg.to_core_config().hud_show_on_add);
+    assert_eq!(
+        cfg.theme.hud_border,
+        Color::from_rgba(0x11, 0x22, 0x33, 0xFF)
+    );
+    assert_eq!(
+        cfg.theme.hud_focused_border,
+        Color::from_rgba(0x44, 0x55, 0x66, 0xAA)
+    );
+    assert_eq!(cfg.window_rules.len(), 3);
+    assert_eq!(cfg.window_rules[0].action.hud, Some(true));
+    assert_eq!(cfg.window_rules[1].action.hud, Some(false));
+    assert_eq!(cfg.window_rules[2].action.ring, Some(true));
+    assert_eq!(cfg.window_rules[2].action.hud, Some(false));
+
+    let layout = &cfg.modes["layout"];
+    assert!(layout.binds.iter().any(|b| {
+        b.chord.key == "p"
+            && b.chord.modifiers.is_empty()
+            && b.action == ShellAction::Core(CoreAction::HudToggleWindow { target: None })
+    }));
+    assert!(layout.binds.iter().any(|b| {
+        b.chord.key == "backslash"
+            && b.chord.modifiers.is_empty()
+            && b.action == ShellAction::Core(CoreAction::HudToggle)
+    }));
+
+    // Verify default config & fallback config defaults.
+    let defaults = Config::default();
+    assert!(defaults.general.hud_show_on_add);
+    assert!(defaults.to_core_config().hud_show_on_add);
+    assert_eq!(
+        defaults.theme.hud_border,
+        Color::from_rgba(0x5E, 0x81, 0xAC, 0xFF)
+    );
+    assert_eq!(
+        defaults.theme.hud_focused_border,
+        Color::from_rgba(0xA3, 0xBE, 0x8C, 0xFF)
+    );
+
+    let fallback = Config::fallback_default();
+    assert!(fallback.general.hud_show_on_add);
+    assert!(fallback.modes["layout"].binds.iter().any(|b| {
+        b.chord.key == "p"
+            && b.chord.modifiers.is_empty()
+            && b.action == ShellAction::Core(CoreAction::HudToggleWindow { target: None })
+    }));
+    assert!(fallback.modes["layout"].binds.iter().any(|b| {
+        b.chord.key == "backslash"
+            && b.chord.modifiers.is_empty()
+            && b.action == ShellAction::Core(CoreAction::HudToggle)
+    }));
+}
+
+#[test]
+fn rejects_invalid_hud_colors_and_ring_hud_rule_conflict() {
+    let errs = expect_validation_errors(
+        r##"
+        general {
+            hud-show-on-add "yes"
+        }
+        theme {
+            hud-border "not-a-color"
+            hud-focused-border "#123"
+        }
+        window-rule {
+            match app-id="^conflict$"
+            ring #true
+            hud #true
+        }
+        "##,
+    );
+    assert!(
+        errs.iter().any(|m| m.contains("expected boolean")),
+        "expected boolean error for hud-show-on-add, got {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .filter(|m| m.contains("invalid hex color"))
+            .count()
+            >= 2,
+        "expected invalid hex color errors for hud-border and hud-focused-border, got {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|m| m.contains("cannot set both `ring #true` and `hud #true`")),
+        "expected ring+hud mutual exclusion error, got {errs:?}"
+    );
+
+    // Standalone validation also rejects conflicting programmatic rules.
+    let mut cfg = Config::default();
+    cfg.window_rules.push(leaf_core::WindowRule {
+        matcher: leaf_core::RuleMatcher {
+            app_id: Some("conflict".to_string()),
+            ..Default::default()
+        },
+        action: leaf_core::RuleAction {
+            ring: Some(true),
+            hud: Some(true),
+            ..Default::default()
+        },
+        one_shot: false,
+    });
+    let standalone_errs = validate_config_standalone(&cfg).unwrap_err();
+    assert!(
+        standalone_errs
+            .iter()
+            .any(|m| m.contains("cannot set both `ring #true` and `hud #true`")),
+        "expected standalone ring+hud conflict error, got {standalone_errs:?}"
+    );
+}

@@ -241,6 +241,7 @@ fn e2e_tile_receptacle_split_swap_ipc_hotplug_and_atomic_reload() {
             workspace: None,
             floating_only: false,
             ring_only: false,
+            hud_only: false,
         }),
     );
     match q_win.data {

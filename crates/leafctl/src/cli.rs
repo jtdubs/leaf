@@ -38,6 +38,8 @@ pub enum Command {
     Workspace(WorkspaceArgs),
     /// Manage the global Ring overlay.
     Ring(RingArgs),
+    /// Manage the monitor-anchored HUD overlay.
+    Hud(HudArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
     /// Manage physical outputs (mirroring/cloning).
@@ -101,7 +103,12 @@ pub enum QueryCommand {
         /// Only include windows currently in the global Ring.
         #[arg(long)]
         ring: bool,
+        /// Only include windows currently pinned in the HUD.
+        #[arg(long)]
+        hud: bool,
     },
+    /// Show HUD visibility, focus, and pinned windows.
+    Hud,
     /// Inspect the BSP tree of a workspace (defaults to the active workspace).
     Tree {
         /// Workspace name to inspect.
@@ -269,6 +276,23 @@ pub enum RingCommand {
 }
 
 #[derive(Debug, Args)]
+pub struct HudArgs {
+    #[command(subcommand)]
+    pub command: HudCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HudCommand {
+    /// Toggle visibility of the monitor-anchored HUD overlay without stealing focus.
+    Toggle,
+    /// Pin or unpin the focused (or explicitly targeted) window in the HUD.
+    ToggleWindow {
+        #[command(flatten)]
+        target: TargetOverride,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct MonitorArgs {
     #[command(subcommand)]
     pub command: MonitorCommand,
@@ -365,8 +389,11 @@ pub struct RuleAddArgs {
     #[arg(long)]
     pub fullscreen: bool,
     /// Start the matched window directly in the global Ring.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "hud")]
     pub ring: bool,
+    /// Start the matched window directly in the monitor-anchored HUD.
+    #[arg(long, conflicts_with = "ring")]
+    pub hud: bool,
     /// Control whether the matched window receives focus (`true` or `false`).
     #[arg(long, value_name = "BOOL")]
     pub focus: Option<bool>,
@@ -723,11 +750,14 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
             workspace,
             floating,
             ring,
+            hud,
         } => Query::Windows {
             workspace,
             floating_only: floating,
             ring_only: ring,
+            hud_only: hud,
         },
+        QueryCommand::Hud => Query::Hud,
         QueryCommand::Tree { workspace } => Query::Tree { workspace },
         QueryCommand::Focused => Query::Focused,
         QueryCommand::Inputs => Query::Inputs,
@@ -885,6 +915,18 @@ pub fn request_from_ring(cmd: RingCommand) -> Request {
     Request::Action(ShellAction::Core(core))
 }
 
+/// Convert a [`HudCommand`] into a wire [`Request`].
+#[must_use]
+pub fn request_from_hud(cmd: HudCommand) -> Request {
+    let core = match cmd {
+        HudCommand::Toggle => CoreAction::HudToggle,
+        HudCommand::ToggleWindow { target } => CoreAction::HudToggleWindow {
+            target: target.to_selector(),
+        },
+    };
+    Request::Action(ShellAction::Core(core))
+}
+
 /// Convert a [`MonitorCommand`] into a wire [`Request`].
 #[must_use]
 pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
@@ -942,6 +984,9 @@ pub fn request_from_input(cmd: InputCommand) -> Result<Request, String> {
 /// Convert a [`RuleAddArgs`] into a validated [`WindowRule`].
 pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
     let _ = args.one_shot; // Runtime IPC rules are always ephemeral one-shot rules.
+    if args.ring && args.hud {
+        return Err("rule cannot set both --ring and --hud".to_string());
+    }
     let matcher = RuleMatcher {
         app_id: args.app_id,
         title: args.title,
@@ -965,7 +1010,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
             focus: args.focus,
             fullscreen: args.fullscreen.then_some(true),
             ring: args.ring.then_some(true),
-            hud: None,
+            hud: args.hud.then_some(true),
             size: args.size,
             floating_rect: args.floating_rect,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),

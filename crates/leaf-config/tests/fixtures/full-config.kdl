@@ -12,6 +12,7 @@ general {
     inner-gap 0
     outer-gap 0
     background "#161920"
+    hud-show-on-add #true
 }
 
 theme {
@@ -26,6 +27,8 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#4C566A"
+    hud-border "#5E81AC"
+    hud-focused-border "#A3BE8C"
 }
 
 cursor {
@@ -104,6 +107,11 @@ window-rule {
     ring #true
 }
 
+window-rule {
+    match title="^Picture-in-Picture$"
+    hud #true
+}
+
 // Passthrough ("default") bindings: locked-screen media, brightness, and screenshot keys.
 binds {
     XF86MonBrightnessDown allow-when-locked=#true { spawn "brightnessctl" "set" "5%-" }
@@ -167,6 +175,10 @@ mode "layout" {
     f { toggle-monocle }
     t { focus-layer-toggle }
     Shift+t { toggle-floating }
+
+    // The HUD (monitor-anchored floating overlay)
+    p         { hud-toggle-window }
+    backslash { hud-toggle }
 
     // Workspaces 1..10
     "1" { workspace "1" }

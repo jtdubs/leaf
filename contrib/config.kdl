@@ -28,6 +28,8 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#4C566A"
+    hud-border "#5E81AC"
+    hud-focused-border "#A3BE8C"
 }
 
 input {
@@ -144,6 +146,10 @@ mode "layout" {
     Shift+minus  { ring-toggle-window }
     bracketleft  { ring-prev }
     bracketright { ring-next }
+
+    // The HUD (monitor-anchored floating overlay)
+    p         { hud-toggle-window }
+    backslash { hud-toggle }
 
     // Workspaces 1..10
     "1" { workspace "1" }

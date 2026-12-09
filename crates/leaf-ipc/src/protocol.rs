@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::action::ShellAction;
 use crate::snapshot::{
-    self, FocusedSnapshot, InputsSnapshot, KeybindsSnapshot, MonitorSnapshot, RulesSnapshot,
-    TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    self, FocusedSnapshot, HudSnapshot, InputsSnapshot, KeybindsSnapshot, MonitorSnapshot,
+    RulesSnapshot, TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Errors produced when encoding or decoding NDJSON IPC frames.
@@ -33,7 +33,10 @@ pub enum Query {
         floating_only: bool,
         #[serde(default)]
         ring_only: bool,
+        #[serde(default)]
+        hud_only: bool,
     },
+    Hud,
     Tree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<String>,
@@ -109,6 +112,7 @@ pub enum ResponseData {
     Monitors(Vec<MonitorSnapshot>),
     Workspaces(Vec<WorkspaceSnapshot>),
     Windows(Vec<WindowSnapshot>),
+    Hud(HudSnapshot),
     Tree(TreeSnapshot),
     Focused(FocusedSnapshot),
     Rules(RulesSnapshot),
@@ -252,6 +256,7 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
             workspace,
             floating_only,
             ring_only,
+            hud_only,
         } => {
             if let Some(ws_name) = workspace
                 && state.workspace_by_name(ws_name).is_none()
@@ -263,8 +268,10 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
                 workspace.as_deref(),
                 *floating_only,
                 *ring_only,
+                *hud_only,
             )))
         }
+        Query::Hud => Response::ok(ResponseData::Hud(snapshot::snapshot_hud(state))),
         Query::Tree { workspace } => match snapshot::snapshot_tree(state, workspace.as_deref()) {
             Some(tree_snap) => Response::ok(ResponseData::Tree(tree_snap)),
             None => Response::err(format!(

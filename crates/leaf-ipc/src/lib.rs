@@ -13,11 +13,11 @@ pub use protocol::{
     encode_line, execute_query,
 };
 pub use snapshot::{
-    FocusedSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
+    FocusedSnapshot, HudSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
     KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, MonitorSnapshot, RulesSnapshot,
     TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot,
-    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules,
-    snapshot_tree, snapshot_windows, snapshot_workspaces,
+    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_hud, snapshot_monitors,
+    snapshot_rules, snapshot_tree, snapshot_windows, snapshot_workspaces,
 };
 
 /// Cargo package version (SemVer).
@@ -294,6 +294,7 @@ mod tests {
                 workspace: Some("1".to_string()),
                 floating_only: false,
                 ring_only: false,
+                hud_only: false,
             },
         );
         let Some(ResponseData::Windows(windows)) = win_resp.data else {
@@ -404,6 +405,7 @@ mod tests {
                 workspace: None,
                 floating_only: false,
                 ring_only: false,
+                hud_only: false,
             },
         );
         let Some(ResponseData::Windows(all_wins)) = all.data else {
@@ -417,6 +419,7 @@ mod tests {
                 workspace: Some("1".to_string()),
                 floating_only: true,
                 ring_only: false,
+                hud_only: false,
             },
         );
         let Some(ResponseData::Windows(float_wins)) = floating.data else {
@@ -431,11 +434,12 @@ mod tests {
                 workspace: Some("ghost-ws".to_string()),
                 floating_only: false,
                 ring_only: false,
+                hud_only: false,
             },
         );
         assert!(!unknown.is_ok());
         assert!(unknown.error.unwrap().contains("ghost-ws"));
-        assert!(snapshot_windows(&state, Some("ghost-ws"), false, false).is_empty());
+        assert!(snapshot_windows(&state, Some("ghost-ws"), false, false, false).is_empty());
     }
 
     #[test]
@@ -608,6 +612,7 @@ mod tests {
                 workspace: None,
                 floating_only: false,
                 ring_only: true,
+                hud_only: false,
             },
         );
         let Some(ResponseData::Windows(sp_wins)) = sp_resp.data else {
@@ -616,6 +621,8 @@ mod tests {
         assert_eq!(sp_wins.len(), 1);
         assert_eq!(sp_wins[0].id, focused);
         assert!(sp_wins[0].in_ring);
+        assert!(!sp_wins[0].in_hud);
+        assert_eq!(sp_wins[0].hud_output, None);
         assert_eq!(sp_wins[0].workspace_id, None);
         assert_eq!(sp_wins[0].workspace_name, None);
         assert!(!sp_wins[0].focused);
@@ -627,6 +634,7 @@ mod tests {
                 workspace: None,
                 floating_only: false,
                 ring_only: false,
+                hud_only: false,
             },
         );
         let Some(ResponseData::Windows(all_wins)) = all_resp.data else {
@@ -634,6 +642,103 @@ mod tests {
         };
         assert_eq!(all_wins.len(), 2);
         assert_eq!(all_wins.iter().filter(|w| w.in_ring).count(), 1);
+    }
+
+    #[test]
+    fn hud_snapshots_and_queries() {
+        let mut state = populated_state();
+        let focused = state.derived_focused_window().unwrap();
+
+        // Initially HUD is empty and hidden.
+        assert!(!Request::Query(Query::Hud).is_mutating());
+        let empty_hud = execute_query(&state, &Query::Hud);
+        let Some(ResponseData::Hud(snap)) = empty_hud.data else {
+            panic!("expected hud response");
+        };
+        assert!(!snap.visible);
+        assert_eq!(snap.focused_window, None);
+        assert!(snap.windows.is_empty());
+
+        // Pin the focused window to the HUD (auto-shows and keeps focus).
+        state
+            .apply(CoreAction::HudToggleWindow { target: None })
+            .unwrap();
+
+        let hud_resp = execute_query(&state, &Query::Hud);
+        let line = encode_line(&hud_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&line).unwrap(), hud_resp);
+        let Some(ResponseData::Hud(hud_snap)) = hud_resp.data else {
+            panic!("expected hud response");
+        };
+        assert!(hud_snap.visible);
+        assert_eq!(hud_snap.focused_window, Some(focused));
+        assert_eq!(hud_snap.windows.len(), 1);
+        assert_eq!(hud_snap.windows[0].id, focused);
+        assert!(hud_snap.windows[0].in_hud);
+        assert!(!hud_snap.windows[0].in_ring);
+        assert_eq!(hud_snap.windows[0].hud_output.as_deref(), Some("DP-1"));
+        assert_eq!(hud_snap.windows[0].workspace_id, None);
+        assert_eq!(hud_snap.windows[0].workspace_name, None);
+        assert!(hud_snap.windows[0].focused);
+        assert!(hud_snap.windows[0].rect.is_some());
+
+        // Focused snapshot reflects HUD focus.
+        let focused_resp = execute_query(&state, &Query::Focused);
+        let Some(ResponseData::Focused(focused_snap)) = focused_resp.data else {
+            panic!("expected focused response");
+        };
+        assert_eq!(focused_snap.window_id, Some(focused));
+        assert!(focused_snap.hud_focused);
+
+        // Query only HUD windows.
+        let hud_only_resp = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: None,
+                floating_only: false,
+                ring_only: false,
+                hud_only: true,
+            },
+        );
+        let Some(ResponseData::Windows(hud_only_wins)) = hud_only_resp.data else {
+            panic!("expected windows response");
+        };
+        assert_eq!(hud_only_wins.len(), 1);
+        assert_eq!(hud_only_wins[0].id, focused);
+        assert!(hud_only_wins[0].in_hud);
+
+        // Unfiltered Query::Windows includes both workspace and HUD windows.
+        let all_resp = execute_query(
+            &state,
+            &Query::Windows {
+                workspace: None,
+                floating_only: false,
+                ring_only: false,
+                hud_only: false,
+            },
+        );
+        let Some(ResponseData::Windows(all_wins)) = all_resp.data else {
+            panic!("expected windows response");
+        };
+        assert_eq!(all_wins.len(), 2);
+        assert_eq!(all_wins.iter().filter(|w| w.in_hud).count(), 1);
+
+        // Hide HUD -> rect becomes None and hud_focused becomes false.
+        state.apply(CoreAction::HudToggle).unwrap();
+        let hidden_resp = execute_query(&state, &Query::Hud);
+        let Some(ResponseData::Hud(hidden_snap)) = hidden_resp.data else {
+            panic!("expected hud response");
+        };
+        assert!(!hidden_snap.visible);
+        assert_eq!(hidden_snap.focused_window, None);
+        assert_eq!(hidden_snap.windows.len(), 1);
+        assert_eq!(hidden_snap.windows[0].rect, None);
+
+        let focused_after = execute_query(&state, &Query::Focused);
+        let Some(ResponseData::Focused(f_after)) = focused_after.data else {
+            panic!("expected focused response");
+        };
+        assert!(!f_after.hud_focused);
     }
 
     #[test]

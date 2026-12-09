@@ -1016,6 +1016,7 @@ fn ring_subcommands_and_urgency_query_formatting() {
             workspace: None,
             floating_only: false,
             ring_only: true,
+            hud_only: false,
         })
     );
     assert_eq!(
@@ -1316,4 +1317,117 @@ fn spawn_and_global_json_action_responses() {
             argv: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
         })
     );
+}
+
+#[test]
+fn hud_cli_commands_query_and_rule_add() {
+    let dir = temp_dir("hud-cli");
+    let _guard = TempDirGuard(dir.clone());
+    let socket = dir.join("leaf.sock");
+
+    let mut state = populated_state();
+    let focused = state.derived_focused_window().unwrap();
+    state
+        .apply(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+
+    let (recorded, handle) = spawn_mock_state_server(&socket, state, 8);
+
+    // 1. leafctl query hud (human)
+    let out = run_leafctl_with_socket(&socket, &["query", "hud"]);
+    assert!(
+        out.status.success(),
+        "query hud failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("HUD: visible"), "stdout: {stdout}");
+    assert!(stdout.contains("ws=hud"), "stdout: {stdout}");
+    assert!(stdout.contains("[hud]"), "stdout: {stdout}");
+    assert!(stdout.contains("output=DP-1"), "stdout: {stdout}");
+
+    // 2. leafctl query hud --json
+    let out = run_leafctl_with_socket(&socket, &["query", "hud", "--json"]);
+    assert!(out.status.success());
+    let hud_snap: leaf_ipc::HudSnapshot =
+        serde_json::from_slice(&out.stdout).expect("parse query hud JSON");
+    assert!(hud_snap.visible);
+    assert_eq!(hud_snap.focused_window, Some(focused));
+    assert_eq!(hud_snap.windows.len(), 1);
+    assert!(hud_snap.windows[0].in_hud);
+    assert_eq!(hud_snap.windows[0].hud_output.as_deref(), Some("DP-1"));
+
+    // 3. leafctl query windows --hud (human)
+    let out = run_leafctl_with_socket(&socket, &["query", "windows", "--hud"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ws=hud"), "stdout: {stdout}");
+    assert!(stdout.contains("[hud]"), "stdout: {stdout}");
+    assert!(!stdout.contains("ws=ring"), "stdout: {stdout}");
+
+    // 4. leafctl query focused (shows hud: focused)
+    let out = run_leafctl_with_socket(&socket, &["query", "focused"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hud:       focused"), "stdout: {stdout}");
+
+    // 5. leafctl hud toggle
+    let out = run_leafctl_with_socket(&socket, &["hud", "toggle"]);
+    assert!(out.status.success());
+
+    // 6. leafctl hud toggle-window
+    let out = run_leafctl_with_socket(&socket, &["hud", "toggle-window"]);
+    assert!(out.status.success());
+
+    // 7. leafctl hud toggle-window --window <id>
+    let win_id_str = focused.to_ffi().to_string();
+    let out = run_leafctl_with_socket(&socket, &["hud", "toggle-window", "--window", &win_id_str]);
+    assert!(out.status.success());
+
+    // 8. leafctl rule add --title "^PiP$" --hud
+    let out = run_leafctl_with_socket(&socket, &["rule", "add", "--title", "^PiP$", "--hud"]);
+    assert!(out.status.success());
+
+    // Client-side clap conflict check: --ring and --hud cannot be combined.
+    let conflict = run_leafctl_with_socket(
+        &socket,
+        &["rule", "add", "--app-id", "foo", "--ring", "--hud"],
+    );
+    assert!(!conflict.status.success());
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs[0], Request::Query(Query::Hud));
+    assert_eq!(reqs[1], Request::Query(Query::Hud));
+    assert_eq!(
+        reqs[2],
+        Request::Query(Query::Windows {
+            workspace: None,
+            floating_only: false,
+            ring_only: false,
+            hud_only: true,
+        })
+    );
+    assert_eq!(reqs[3], Request::Query(Query::Focused));
+    assert_eq!(
+        reqs[4],
+        Request::Action(ShellAction::Core(CoreAction::HudToggle))
+    );
+    assert_eq!(
+        reqs[5],
+        Request::Action(ShellAction::Core(CoreAction::HudToggleWindow {
+            target: None,
+        }))
+    );
+    assert_eq!(
+        reqs[6],
+        Request::Action(ShellAction::Core(CoreAction::HudToggleWindow {
+            target: Some(leaf_core::NodeSelector::Window(focused)),
+        }))
+    );
+    assert!(matches!(
+        &reqs[7],
+        Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule }))
+            if rule.action.hud == Some(true) && rule.action.ring.is_none()
+    ));
 }

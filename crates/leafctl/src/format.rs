@@ -7,9 +7,9 @@ use leaf_core::{
     WindowType,
 };
 use leaf_ipc::{
-    FocusedSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, MonitorSnapshot, ResponseData,
-    RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, VersionSnapshot,
-    WindowSnapshot, WorkspaceSnapshot,
+    FocusedSnapshot, HudSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, MonitorSnapshot,
+    ResponseData, RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot,
+    VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Format a query [`ResponseData`] payload as either pretty JSON or human-readable text.
@@ -19,6 +19,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
             ResponseData::Monitors(v) => serde_json::to_string_pretty(v),
             ResponseData::Workspaces(v) => serde_json::to_string_pretty(v),
             ResponseData::Windows(v) => serde_json::to_string_pretty(v),
+            ResponseData::Hud(v) => serde_json::to_string_pretty(v),
             ResponseData::Tree(v) => serde_json::to_string_pretty(v),
             ResponseData::Focused(v) => serde_json::to_string_pretty(v),
             ResponseData::Rules(v) => serde_json::to_string_pretty(v),
@@ -33,6 +34,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
         ResponseData::Monitors(monitors) => format_monitors(monitors),
         ResponseData::Workspaces(workspaces) => format_workspaces(workspaces),
         ResponseData::Windows(windows) => format_windows(windows),
+        ResponseData::Hud(hud) => format_hud(hud),
         ResponseData::Tree(tree) => format_tree(tree),
         ResponseData::Focused(focused) => format_focused(focused),
         ResponseData::Rules(rules) => format_rules(rules),
@@ -147,7 +149,10 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
         }
         let marker = if win.focused { '*' } else { ' ' };
         let layer = if win.floating { "floating" } else { "tiled" };
-        let ws_name = win.workspace_name.as_deref().unwrap_or("ring");
+        let ws_name =
+            win.workspace_name
+                .as_deref()
+                .unwrap_or(if win.in_hud { "hud" } else { "ring" });
         let app_id = win.meta.app_id.as_deref().unwrap_or("-");
         let title = win.meta.title.as_deref().unwrap_or("");
         let _ = write!(
@@ -157,6 +162,12 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
         );
         if win.in_ring {
             out.push_str(" [ring]");
+        }
+        if win.in_hud {
+            out.push_str(" [hud]");
+            if let Some(ref output) = win.hud_output {
+                let _ = write!(out, " output={output}");
+            }
         }
         if win.urgent {
             out.push_str(" [urgent]");
@@ -174,6 +185,24 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
         if !title.is_empty() {
             let _ = write!(out, " \"{title}\"");
         }
+    }
+    out
+}
+
+fn format_hud(hud: &HudSnapshot) -> String {
+    let visibility = if hud.visible { "visible" } else { "hidden" };
+    let focused = hud
+        .focused_window
+        .map_or_else(|| "none".to_string(), |id| id.to_ffi().to_string());
+    let mut out = format!(
+        "HUD: {visibility} (focused={focused}, windows={})",
+        hud.windows.len()
+    );
+    if hud.windows.is_empty() {
+        out.push_str("\n  (empty)");
+    } else {
+        out.push('\n');
+        out.push_str(&format_windows(&hud.windows));
     }
     out
 }
@@ -322,6 +351,9 @@ fn format_focused(focused: &FocusedSnapshot) -> String {
     let mut out = format!(
         "monitor:   {monitor}\nworkspace: {workspace}\ntarget:    {target}\nwindow:    {window}"
     );
+    if focused.hud_focused {
+        out.push_str("\nhud:       focused");
+    }
     if let Some(mark) = focused.mark {
         let mark_str = match mark.target {
             TiledTarget::Node(id) => {
@@ -558,6 +590,9 @@ fn format_rule(rule: &WindowRule) -> String {
     if let Some(v) = rule.action.ring {
         action_parts.push(format!("ring={v}"));
     }
+    if let Some(v) = rule.action.hud {
+        action_parts.push(format!("hud={v}"));
+    }
     if let Some(ws) = &rule.action.workspace {
         action_parts.push(format!("workspace={ws}"));
     }
@@ -658,7 +693,9 @@ mod tests {
                 workspace: None,
                 floating_only: false,
                 ring_only: false,
+                hud_only: false,
             },
+            Query::Hud,
             Query::Tree { workspace: None },
             Query::Focused,
             Query::Rules,

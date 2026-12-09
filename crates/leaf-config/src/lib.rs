@@ -170,7 +170,7 @@ mod tests {
 
         // Static window rules
         let rules = cfg.static_window_rules();
-        assert_eq!(rules.len(), 3);
+        assert_eq!(rules.len(), 4);
         assert!(!rules[0].one_shot);
         assert_eq!(
             rules[0].matcher.app_id.as_deref(),
@@ -179,6 +179,7 @@ mod tests {
         assert_eq!(rules[0].action.floating, Some(true));
         assert_eq!(rules[1].matcher.window_type, Some(WindowType::Dialog));
         assert_eq!(rules[2].action.ring, Some(true));
+        assert_eq!(rules[3].action.hud, Some(true));
 
         // Quasi-mode config
         assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
@@ -245,6 +246,16 @@ mod tests {
         assert!(layout_mode.binds.iter().any(|b| {
             b.chord.key == "F11"
                 && b.action == ShellAction::Core(CoreAction::ToggleFullscreen { target: None })
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "p"
+                && b.chord.modifiers.is_empty()
+                && b.action == ShellAction::Core(CoreAction::HudToggleWindow { target: None })
+        }));
+        assert!(layout_mode.binds.iter().any(|b| {
+            b.chord.key == "backslash"
+                && b.chord.modifiers.is_empty()
+                && b.action == ShellAction::Core(CoreAction::HudToggle)
         }));
 
         let visual_mode = cfg.modes.get("visual").unwrap();

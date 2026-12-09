@@ -245,6 +245,7 @@ pub struct WindowRuleSpans {
     pub size: Option<LocatedSpan>,
     pub floating_rect: Option<LocatedSpan>,
     pub border: Option<LocatedSpan>,
+    pub hud: Option<LocatedSpan>,
 }
 
 impl WindowRuleSpans {
@@ -261,6 +262,7 @@ impl WindowRuleSpans {
             size: None,
             floating_rect: None,
             border: None,
+            hud: None,
         }
     }
 }
@@ -790,6 +792,14 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 "must be >= 0",
                 rule_spans.and_then(|s| s.border).unwrap_or(node_span),
                 None,
+            ));
+        }
+        if rule.action.ring == Some(true) && rule.action.hud == Some(true) {
+            issues.push(ValidationIssue::new(
+                "window-rule cannot set both `ring #true` and `hud #true`",
+                "conflicting collection directives",
+                rule_spans.and_then(|s| s.hud).unwrap_or(node_span),
+                Some("choose either `ring #true` or `hud #true`, not both".to_string()),
             ));
         }
     }

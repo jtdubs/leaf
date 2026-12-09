@@ -60,8 +60,20 @@ pub struct WindowSnapshot {
     pub focused: bool,
     pub urgent: bool,
     pub in_ring: bool,
+    #[serde(default)]
+    pub in_hud: bool,
+    #[serde(default)]
+    pub hud_output: Option<String>,
     pub rect: Option<Rect>,
     pub meta: WindowMeta,
+}
+
+/// Snapshot of the monitor-anchored HUD orthogonal window collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudSnapshot {
+    pub visible: bool,
+    pub focused_window: Option<WindowId>,
+    pub windows: Vec<WindowSnapshot>,
 }
 
 /// A weighted child inside an N-ary [`TreeNodeKindSnapshot::Split`].
@@ -118,6 +130,8 @@ pub struct FocusedSnapshot {
     pub workspace_name: Option<String>,
     pub target: Option<FocusTarget>,
     pub window_id: Option<WindowId>,
+    #[serde(default)]
+    pub hud_focused: bool,
     pub mark: Option<Mark>,
     pub navigation_depth: Option<usize>,
     pub resize_edge: Option<Direction>,
@@ -290,14 +304,19 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
 }
 
 /// Build a snapshot of managed windows, optionally filtered by workspace name, floating status,
-/// and/or Ring membership.
+/// Ring membership, and/or HUD membership.
 #[must_use]
 pub fn snapshot_windows(
     state: &State,
     workspace: Option<&str>,
     floating_only: bool,
     ring_only: bool,
+    hud_only: bool,
 ) -> Vec<WindowSnapshot> {
+    if ring_only && hud_only {
+        return Vec::new();
+    }
+
     let target_ws_id = match workspace {
         Some(name) => match state.workspace_by_name(name) {
             Some(id) => Some(id),
@@ -314,6 +333,19 @@ pub fn snapshot_windows(
             .ring
             .iter()
             .filter_map(|&wid| build_ring_window_snapshot(state, wid))
+            .collect();
+    }
+
+    if hud_only {
+        if target_ws_id.is_some() {
+            return Vec::new();
+        }
+        let focused_window = state.derived_focused_window();
+        let window_rects = compute_window_rects(state);
+        return state
+            .hud
+            .iter()
+            .filter_map(|&wid| build_hud_window_snapshot(state, wid, focused_window, &window_rects))
             .collect();
     }
 
@@ -381,9 +413,32 @@ pub fn snapshot_windows(
                 out.push(snap);
             }
         }
+        for &wid in &state.hud {
+            if let Some(snap) = build_hud_window_snapshot(state, wid, focused_window, &window_rects)
+            {
+                out.push(snap);
+            }
+        }
     }
 
     out
+}
+
+/// Build a snapshot of the HUD visibility, focus, and pinned windows in z-order.
+#[must_use]
+pub fn snapshot_hud(state: &State) -> HudSnapshot {
+    let focused_window = state.derived_focused_window();
+    let window_rects = compute_window_rects(state);
+    let windows = state
+        .hud
+        .iter()
+        .filter_map(|&wid| build_hud_window_snapshot(state, wid, focused_window, &window_rects))
+        .collect();
+    HudSnapshot {
+        visible: state.hud_visible,
+        focused_window: state.hud_focused,
+        windows,
+    }
 }
 
 /// Build a recursive tree snapshot for the named workspace (or the currently active workspace).
@@ -472,6 +527,7 @@ pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
     let workspace_name = workspace.map(|ws| ws.name.clone());
     let target = workspace.and_then(|ws| ws.focused_target);
     let window_id = state.derived_focused_window();
+    let hud_focused = window_id.is_some_and(|wid| state.hud_focused == Some(wid));
     let navigation_depth = workspace.and_then(|ws| ws.navigation_depth);
     let resize_edge = workspace.and_then(|ws| ws.resize_edge);
     let visual_active = workspace.is_some_and(|ws| ws.visual_anchor.is_some());
@@ -483,6 +539,7 @@ pub fn snapshot_focused(state: &State) -> FocusedSnapshot {
         workspace_name,
         target,
         window_id,
+        hud_focused,
         mark: state.mark,
         navigation_depth,
         resize_edge,
@@ -550,6 +607,8 @@ fn build_window_snapshot(
         focused: focused_window == Some(wid),
         urgent: win.urgent,
         in_ring: false,
+        in_hud: false,
+        hud_output: None,
         rect: window_rects.get(&wid).copied(),
         meta: win.meta.clone(),
     })
@@ -578,7 +637,34 @@ fn build_ring_window_snapshot(state: &State, wid: WindowId) -> Option<WindowSnap
         focused: state.derived_focused_window() == Some(wid),
         urgent: win.urgent,
         in_ring: true,
+        in_hud: false,
+        hud_output: None,
         rect,
+        meta: win.meta.clone(),
+    })
+}
+
+fn build_hud_window_snapshot(
+    state: &State,
+    wid: WindowId,
+    focused_window: Option<WindowId>,
+    window_rects: &HashMap<WindowId, Rect>,
+) -> Option<WindowSnapshot> {
+    let win = state.windows.get(wid)?;
+    Some(WindowSnapshot {
+        id: wid,
+        workspace_id: None,
+        workspace_name: None,
+        node_id: None,
+        lifecycle: win.lifecycle,
+        floating: true,
+        fullscreen: false,
+        focused: focused_window == Some(wid),
+        urgent: win.urgent,
+        in_ring: false,
+        in_hud: true,
+        hud_output: win.hud_output.clone(),
+        rect: window_rects.get(&wid).copied(),
         meta: win.meta.clone(),
     })
 }

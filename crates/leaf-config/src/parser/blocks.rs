@@ -148,6 +148,11 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
                     general.ring_show_on_add = v;
                 }
             }
+            "hud-show-on-add" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.hud_show_on_add = v;
+                }
+            }
             other => {
                 ctx.error(
                     format!("unknown option '{other}' in `general` block"),
@@ -184,6 +189,8 @@ pub(super) fn parse_theme(node: &KdlNode, theme: &mut ThemeConfig, ctx: &mut Par
             "mode-resize-border" => &mut theme.mode_resize_border,
             "mode-unfocused-border" => &mut theme.mode_unfocused_border,
             "urgent-border" => &mut theme.urgent_border,
+            "hud-border" => &mut theme.hud_border,
+            "hud-focused-border" => &mut theme.hud_focused_border,
             other => {
                 ctx.error(
                     format!("unknown option '{other}' in `theme` block"),
@@ -1240,6 +1247,12 @@ pub(super) fn parse_window_rule(
                 "ring" => {
                     if let Some(v) = expect_single_bool(child, ctx) {
                         action.ring = Some(v);
+                    }
+                }
+                "hud" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        action.hud = Some(v);
+                        spans.hud = Some(ctx.loc(child.span()));
                     }
                 }
                 "workspace" => {

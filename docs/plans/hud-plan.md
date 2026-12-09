@@ -77,7 +77,7 @@ Introduce the **HUD** (Heads-Up Display) as `leaf`'s third and final orthogonal 
   - **Verification Tier**: Tier 1: Host
   - **Suggested Worktree Name**: `.worktrees/hud-core`
 
-- [ ] **Batch 2: `leaf-ipc`, `leaf-config` & `leafctl` — Protocol, KDL Schema, Theme, Default Keybinds & CLI**
+- [x] **Batch 2: `leaf-ipc`, `leaf-config` & `leafctl` — Protocol, KDL Schema, Theme, Default Keybinds & CLI**
   - **Scope & Primary Files**:
     - `crates/leaf-ipc/src/snapshot.rs`, `crates/leaf-ipc/src/protocol.rs`, `crates/leaf-ipc/src/lib.rs`:
       - Add `in_hud: bool` and `hud_output: Option<String>` to `WindowSnapshot` (and include HUD windows in `snapshot_windows` unfiltered results; optionally support `hud_only: bool` on `Query::Windows`, updating `crates/leaf/tests/e2e_phase1.rs` if added).

@@ -184,6 +184,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let req = cli::request_from_ring(args.command);
             execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
+        Command::Hud(args) => {
+            let req = cli::request_from_hud(args.command);
+            execute_action_request(cli.socket.as_deref(), &req, cli.json)
+        }
         Command::Monitor(args) => {
             let req = cli::request_from_monitor(args.command);
             execute_action_request(cli.socket.as_deref(), &req, cli.json)

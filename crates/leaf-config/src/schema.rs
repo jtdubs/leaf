@@ -244,6 +244,8 @@ pub struct GeneralConfig {
     pub default_floating_size: Size,
     /// Whether adding a window to a hidden Ring automatically shows the Ring.
     pub ring_show_on_add: bool,
+    /// Whether pinning a window to a hidden HUD automatically shows the HUD.
+    pub hud_show_on_add: bool,
 }
 
 impl Default for GeneralConfig {
@@ -262,6 +264,7 @@ impl Default for GeneralConfig {
             background: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
             default_floating_size: Size::new(800, 600),
             ring_show_on_add: false,
+            hud_show_on_add: true,
         }
     }
 }
@@ -290,6 +293,10 @@ pub struct ThemeConfig {
     pub mode_unfocused_border: Color,
     /// Border color for unfocused windows with an active urgency hint.
     pub urgent_border: Color,
+    /// Border color for unfocused windows pinned to the HUD.
+    pub hud_border: Color,
+    /// Border color for the focused window pinned to the HUD.
+    pub hud_focused_border: Color,
 }
 
 impl Default for ThemeConfig {
@@ -307,6 +314,8 @@ impl Default for ThemeConfig {
             mode_resize_border: Color::from_rgba(0xD0, 0x87, 0x70, 0xFF),
             mode_unfocused_border: Color::from_rgba(0x4C, 0x56, 0x6A, 0xFF),
             urgent_border: Color::from_rgba(0xBF, 0x61, 0x6A, 0xFF),
+            hud_border: Color::from_rgba(0x5E, 0x81, 0xAC, 0xFF),
+            hud_focused_border: Color::from_rgba(0xA3, 0xBE, 0x8C, 0xFF),
         }
     }
 }
@@ -1091,7 +1100,7 @@ impl Config {
             smart_borders: self.general.smart_borders,
             default_floating_size: self.general.default_floating_size,
             ring_show_on_add: self.general.ring_show_on_add,
-            hud_show_on_add: true,
+            hud_show_on_add: self.general.hud_show_on_add,
         }
     }
 
@@ -1134,6 +1143,8 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#4C566A"
+    hud-border "#5E81AC"
+    hud-focused-border "#A3BE8C"
 }
 
 input {
@@ -1208,6 +1219,9 @@ mode "layout" {
     Shift+minus  { ring-toggle-window }
     bracketleft  { ring-prev }
     bracketright { ring-next }
+
+    p         { hud-toggle-window }
+    backslash { hud-toggle }
 
     "1" { workspace "1" }
     Shift+1 { move-to-workspace "1" }

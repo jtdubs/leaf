@@ -150,6 +150,8 @@ fn parse_zero_arg_action(name: &str) -> Option<ShellAction> {
         "ring-toggle-window" => ShellAction::Core(CoreAction::RingToggleWindow { target: None }),
         "ring-prev" => ShellAction::Core(CoreAction::RingPrev),
         "ring-next" => ShellAction::Core(CoreAction::RingNext),
+        "hud-toggle" => ShellAction::Core(CoreAction::HudToggle),
+        "hud-toggle-window" => ShellAction::Core(CoreAction::HudToggleWindow { target: None }),
         "workspace-next" | "focus-workspace-next" => {
             ShellAction::Core(CoreAction::FocusWorkspaceNext)
         }
