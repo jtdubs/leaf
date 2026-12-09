@@ -105,7 +105,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::output_config::RuntimeOutputOverride;
 use crate::config_reload::ConfigSource;
-use crate::dbus::{DbusBridge, DbusEvent, LocaleXkbDefaults};
+use crate::dbus::{DbusBridge, DbusEvent, LidStateReason, LocaleXkbDefaults, login1};
 use crate::handlers::export_dmabuf::{ExportDmabufManagerState, PendingExportDmabuf};
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
@@ -120,6 +120,7 @@ use crate::handlers::toplevel_drag::{self, ToplevelDragManagerState};
 use crate::handlers::virtual_input::{VirtualKeyboardState, VirtualPointerState};
 use crate::handlers::xdg_shell;
 use crate::handlers::xwayland::{self, XWaylandStatus};
+use crate::input;
 use crate::input::gestures::GestureState;
 use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
@@ -589,8 +590,8 @@ pub struct LeafState {
     /// Nested `winit` and headless instances leave this `false` so they never overwrite the host's
     /// D-Bus / `systemd --user` activation environment or start/stop `leaf-session.target`.
     pub manages_user_session: bool,
-    /// Background D-Bus worker bridge (`systemd1`, `locale1`, `ScreenSaver`, and future desktop
-    /// integrations). Initialized to `None` in [`LeafState::new`] and only started in
+    /// Background D-Bus worker bridge (`systemd1`, `locale1`, `ScreenSaver`, `login1`, and future
+    /// desktop integrations). Initialized to `None` in [`LeafState::new`] and only started in
     /// `backend::start_session_services()` when `manages_user_session` is `true`, keeping nested
     /// `winit` and headless tests isolated from the host D-Bus.
     pub dbus: Option<DbusBridge>,
@@ -600,6 +601,10 @@ pub struct LeafState {
     /// `true` while at least one active D-Bus `org.freedesktop.ScreenSaver` inhibit cookie is
     /// held by a connected client (folded into `update_idle_inhibit_state()` when unlocked).
     pub dbus_screensaver_inhibited: bool,
+    /// Last known laptop lid state (`Some(true)` = closed, `Some(false)` = open, `None` = unknown),
+    /// updated by live `libinput` `Switch::Lid` events and reconciled against
+    /// `org.freedesktop.login1` on startup and post-suspend resume.
+    pub last_known_lid_closed: Option<bool>,
     /// Spawned child processes tracked for non-blocking `SIGCHLD` zombie reaping on `calloop`.
     pub pending_children: Vec<Child>,
     pub running: bool,
@@ -929,6 +934,7 @@ impl LeafState {
             dbus: None,
             locale1_xkb: None,
             dbus_screensaver_inhibited: false,
+            last_known_lid_closed: None,
             pending_children: Vec::new(),
             running: true,
         };
@@ -983,6 +989,24 @@ impl LeafState {
                     debug!("D-Bus ScreenSaver idle inhibition changed: {inhibited}");
                     self.dbus_screensaver_inhibited = inhibited;
                     self.update_idle_inhibit_state();
+                }
+            }
+            DbusEvent::Login1LidState { closed, reason } => {
+                if let Some(dispatch_closed) = login1::reconcile_login1_lid_state(
+                    &mut self.last_known_lid_closed,
+                    closed,
+                    reason,
+                ) {
+                    let source = match reason {
+                        LidStateReason::Startup => "login1 startup",
+                        LidStateReason::Resume => "login1 resume",
+                    };
+                    input::dispatch_lid_binding(self, dispatch_closed, source);
+                } else {
+                    debug!(
+                        "login1 lid state (closed={closed}, reason={reason:?}) reconciled as no-op (last_known={:?})",
+                        self.last_known_lid_closed
+                    );
                 }
             }
         }

@@ -436,25 +436,35 @@ pub fn spawn_command_in_dir(
     }
 }
 
-/// Handle a hardware switch toggle (e.g. laptop lid close/open) by dispatching configured
-/// `switches` actions through [`dispatch_shell_action`].
+/// Dispatch the configured `switches.lid_close` (`closed == true`) or `switches.lid_open`
+/// (`closed == false`) action through [`dispatch_shell_action`].
+pub fn dispatch_lid_binding(state: &mut LeafState, closed: bool, source: &str) {
+    let action = if closed {
+        state.config.switches.lid_close.clone()
+    } else {
+        state.config.switches.lid_open.clone()
+    };
+
+    if let Some(action) = action {
+        let label = if closed { "closed" } else { "open" };
+        info!("lid switch {label} ({source}): dispatching {action:?}");
+        if let Err(err) = dispatch_shell_action(state, action) {
+            warn!("lid switch action failed: {err}");
+        }
+    }
+}
+
+/// Handle a hardware switch toggle (e.g. laptop lid close/open) by recording live lid state
+/// and dispatching configured `switches` actions through [`dispatch_lid_binding`].
 pub fn handle_switch_toggle(state: &mut LeafState, switch: Switch, switch_state: SwitchState) {
     state.notify_idle_activity();
     if switch != Switch::Lid {
         return;
     }
 
-    let action = match switch_state {
-        SwitchState::On => state.config.switches.lid_close.clone(),
-        SwitchState::Off => state.config.switches.lid_open.clone(),
-    };
-
-    if let Some(action) = action {
-        info!("lid switch {:?}: dispatching {:?}", switch_state, action);
-        if let Err(err) = dispatch_shell_action(state, action) {
-            warn!("lid switch action failed: {err}");
-        }
-    }
+    let closed = matches!(switch_state, SwitchState::On);
+    state.last_known_lid_closed = Some(closed);
+    dispatch_lid_binding(state, closed, "libinput");
 }
 
 /// Dispatch any Smithay backend [`InputEvent`] into the unified keyboard, pointer, & switch pipeline.

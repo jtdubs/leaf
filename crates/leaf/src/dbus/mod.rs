@@ -1,17 +1,20 @@
 //! Feature-gated (`dbus`), non-blocking D-Bus integration backed by a single `async-io`
 //! background worker thread bridged to the compositor's `calloop` event loop.
 //!
-//! The worker owns one shared session-bus connection (`systemd1`, `ScreenSaver`, and future
-//! session services) and one shared system-bus connection (`locale1`, and future `login1`
-//! services). If either bus is unreachable, the worker logs once and degrades gracefully to a
-//! no-op.
+//! The worker owns one shared session-bus connection (`systemd1` transient `.scope` isolation,
+//! `org.freedesktop.ScreenSaver` idle inhibition, and future session services) and one shared
+//! system-bus connection (`org.freedesktop.locale1` XKB fallback, `org.freedesktop.login1`
+//! lid/suspend reconciliation, and future system services). If either bus is unreachable, the
+//! worker logs once and degrades gracefully to a no-op.
 
 pub mod locale;
+pub mod login1;
 pub mod screensaver;
 #[cfg(feature = "dbus")]
 pub mod systemd;
 
 pub use locale::LocaleXkbDefaults;
+pub use login1::LidStateReason;
 
 /// Asynchronous events emitted by the background D-Bus worker into the compositor's `calloop`
 /// event loop.
@@ -21,6 +24,12 @@ pub enum DbusEvent {
     Locale1Xkb(LocaleXkbDefaults),
     /// Aggregate `org.freedesktop.ScreenSaver` idle-inhibition state transitioned.
     ScreenSaverInhibited(bool),
+    /// Laptop lid state queried from `org.freedesktop.login1.Manager.LidClosed` on startup or
+    /// after system resume (`PrepareForSleep(false)`).
+    Login1LidState {
+        closed: bool,
+        reason: LidStateReason,
+    },
 }
 
 /// Commands sent non-blockingly from the compositor main thread to the background D-Bus worker.
@@ -44,7 +53,7 @@ mod imp {
     #[cfg(test)]
     use zbus::connection::Builder as ConnectionBuilder;
 
-    use super::{DbusCommand, DbusEvent, locale, screensaver, systemd};
+    use super::{DbusCommand, DbusEvent, locale, login1, screensaver, systemd};
     use crate::state::LeafState;
 
     /// Bounded capacity for fire-and-forget compositor -> D-Bus worker commands.
@@ -250,6 +259,14 @@ mod imp {
             }
         };
 
+        let login1_init = async {
+            if let Some(ref conn) = system {
+                login1::setup_login1(conn, &event_tx).await
+            } else {
+                None
+            }
+        };
+
         let screensaver_init = async {
             if let Some(ref conn) = session {
                 screensaver::setup_screensaver(conn, event_tx.clone()).await
@@ -258,7 +275,8 @@ mod imp {
             }
         };
 
-        let ((), screensaver_handle) = future::zip(locale_init, screensaver_init).await;
+        let (((), login1_handle), screensaver_handle) =
+            future::zip(future::zip(locale_init, login1_init), screensaver_init).await;
 
         let cmd_loop = async {
             while let Ok(cmd) = cmd_rx.recv().await {
@@ -276,15 +294,21 @@ mod imp {
             }
         };
 
-        if let Some((ss_state, ss_stream)) = screensaver_handle {
-            let ss_watcher = async {
+        let ss_watcher = async {
+            if let Some((ss_state, ss_stream)) = screensaver_handle {
                 screensaver::watch_name_owner_changes(ss_stream, ss_state, event_tx.clone()).await;
-                future::pending::<()>().await;
-            };
-            future::or(cmd_loop, ss_watcher).await;
-        } else {
-            cmd_loop.await;
-        }
+            }
+            future::pending::<()>().await;
+        };
+
+        let login1_watcher = async {
+            if let Some((login1_proxy, sleep_stream)) = login1_handle {
+                login1::watch_prepare_for_sleep(login1_proxy, sleep_stream, event_tx.clone()).await;
+            }
+            future::pending::<()>().await;
+        };
+
+        future::or(cmd_loop, future::or(ss_watcher, login1_watcher)).await;
     }
 }
 
@@ -526,5 +550,136 @@ mod tests {
             .handle_dbus_event(DbusEvent::ScreenSaverInhibited(false));
         assert!(!comp.state().dbus_screensaver_inhibited);
         assert!(!comp.state().compute_idle_inhibited());
+    }
+
+    #[test]
+    fn login1_lid_reconciliation_dispatches_and_suppresses_via_leaf_state() {
+        use leaf_ipc::ShellAction;
+        use smithay::backend::input::{Switch, SwitchState};
+
+        use super::{DbusEvent, LidStateReason};
+        use crate::input;
+
+        let mut config = Config::default();
+        config.xwayland.enabled = false;
+        config.switches.lid_close = Some(ShellAction::OutputDisable {
+            name: "eDP-1".to_string(),
+        });
+        config.switches.lid_open = Some(ShellAction::OutputEnable {
+            name: "eDP-1".to_string(),
+        });
+
+        // 1. Open-lid / desktop startup: records Some(false) without dispatching lid_open.
+        let mut comp_open = HeadlessCompositor::new(config.clone());
+        assert_eq!(comp_open.state().last_known_lid_closed, None);
+        comp_open
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: false,
+                reason: LidStateReason::Startup,
+            });
+        assert_eq!(comp_open.state().last_known_lid_closed, Some(false));
+        assert!(
+            !comp_open
+                .state()
+                .output_enabled_overrides
+                .contains_key("eDP-1"),
+            "Startup(false) must never spuriously dispatch lid_open"
+        );
+
+        // Resume with lid closed transitions false -> true and dispatches lid_close.
+        comp_open
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: true,
+                reason: LidStateReason::Resume,
+            });
+        assert_eq!(comp_open.state().last_known_lid_closed, Some(true));
+        assert_eq!(
+            comp_open.state().output_enabled_overrides.get("eDP-1"),
+            Some(&false)
+        );
+
+        // Duplicate Resume(true) is a no-op.
+        comp_open.state_mut().output_enabled_overrides.clear();
+        comp_open
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: true,
+                reason: LidStateReason::Resume,
+            });
+        assert!(
+            !comp_open
+                .state()
+                .output_enabled_overrides
+                .contains_key("eDP-1"),
+            "duplicate Resume(true) must not re-dispatch lid_close"
+        );
+
+        // Resume with lid open transitions true -> false and dispatches lid_open.
+        comp_open
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: false,
+                reason: LidStateReason::Resume,
+            });
+        assert_eq!(comp_open.state().last_known_lid_closed, Some(false));
+        assert_eq!(
+            comp_open.state().output_enabled_overrides.get("eDP-1"),
+            Some(&true)
+        );
+
+        // 2. Docked closed-lid startup: dispatches lid_close immediately.
+        let mut comp_closed = HeadlessCompositor::new(config.clone());
+        comp_closed
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: true,
+                reason: LidStateReason::Startup,
+            });
+        assert_eq!(comp_closed.state().last_known_lid_closed, Some(true));
+        assert_eq!(
+            comp_closed.state().output_enabled_overrides.get("eDP-1"),
+            Some(&false)
+        );
+
+        // 3. Live libinput toggle takes precedence over late login1 Startup events.
+        let mut comp_live = HeadlessCompositor::new(config);
+        input::handle_switch_toggle(comp_live.state_mut(), Switch::Lid, SwitchState::On);
+        assert_eq!(comp_live.state().last_known_lid_closed, Some(true));
+        assert_eq!(
+            comp_live.state().output_enabled_overrides.get("eDP-1"),
+            Some(&false)
+        );
+
+        comp_live.state_mut().output_enabled_overrides.clear();
+        comp_live
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: true,
+                reason: LidStateReason::Startup,
+            });
+        assert!(
+            !comp_live
+                .state()
+                .output_enabled_overrides
+                .contains_key("eDP-1"),
+            "late Startup(true) must not duplicate live libinput lid_close"
+        );
+
+        comp_live
+            .state_mut()
+            .handle_dbus_event(DbusEvent::Login1LidState {
+                closed: false,
+                reason: LidStateReason::Startup,
+            });
+        assert_eq!(comp_live.state().last_known_lid_closed, Some(true));
+        assert!(
+            !comp_live
+                .state()
+                .output_enabled_overrides
+                .contains_key("eDP-1"),
+            "late Startup(false) must not clobber live libinput state or dispatch lid_open"
+        );
     }
 }

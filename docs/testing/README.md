@@ -96,9 +96,20 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 
 ---
 
+## D-Bus Desktop Integration (`crates/leaf/src/dbus/`)
+
+- **Automated unit & state-machine tests (`just presubmit`)**: Cover systemd transient `.scope` unit-name sanitization (`dbus/systemd.rs`), `locale1` XKB fallback precedence and reload reversion (`dbus/locale.rs`, `dbus/mod.rs`), `org.freedesktop.ScreenSaver` cookie lifecycle, `NameOwnerChanged` disconnect cleanup, and session-lock suppression (`dbus/screensaver.rs`, `dbus/mod.rs`), `org.freedesktop.login1` startup/live-toggle/resume lid reconciliation (`dbus/login1.rs`, `dbus/mod.rs`), and graceful no-bus degradation / clean worker shutdown (`dbus/mod.rs`), plus `--no-default-features` compilation checks.
+- **Tier 3 bare-metal smoke checks** (requires a live `udev` session with `manages_user_session = true`):
+  - **Transient `.scope` isolation**: Launch an app via keybind / `leafctl spawn` and verify `systemd-cgls --user-unit app.slice` lists `app-leaf-<name>-<pid>.scope`.
+  - **`locale1` XKB fallback**: Omit `input { keyboard { xkb-layout ... } }` in `config.kdl` and verify `leafctl query inputs` inherits the `localectl` system layout.
+  - **`ScreenSaver` idle inhibition**: Verify Steam / Electron / `dbus-send` `org.freedesktop.ScreenSaver.Inhibit` suppresses idle blanking while unlocked, releases on `UnInhibit` or client exit, and never blocks screen blanking while locked.
+  - **`login1` lid reconciliation**: Boot a docked laptop with the lid closed (verifies `switches.lid_close` runs on startup without waiting for a live `libinput` toggle), and toggle the lid while suspended then resume (verifies `PrepareForSleep(false)` reconciles `LidClosed` without duplicate dispatches).
+
+---
+
 ## Out of Scope (Not Yet Implemented / Explicit Non-Goals)
 
-- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs, toplevel tagging (`xdg_toplevel_tag_v1`), D-Bus desktop integration (`zbus`: `ScreenSaver`, `login1`, `locale1`, systemd transient scopes).
+- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs, toplevel tagging (`xdg_toplevel_tag_v1`).
 - **Icebox (Deferred)**: HDR/color management (`wp_color_management_v1`), Wayland accessibility / AT-SPI, and upstream-Smithay-blocked items (true DRM `PAGE_FLIP_ASYNC` tearing submission — `wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR, tested in `DRM-06`; `zwp_tablet_pad_v2`; X11 `WM_WINDOW_ROLE` extraction; `ext_idle_notifier_v1` `new_with_filter`).
 - **Explicit Non-Goals**: Blur, drop shadows, rounded corners, window animations, compositor-forced opacity, minimize/maximize, cross-workspace sticky windows, focus wrap-around, multi-action macros.
 

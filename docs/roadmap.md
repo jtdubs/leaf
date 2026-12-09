@@ -211,7 +211,6 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ## Backlog
 In-scope capabilities ready to be scoped into upcoming phases as they are defined. Tagged with `[Priority · Size]`.
 
-- [ ] **`[P1 · M]` D-Bus Desktop Integration (`zbus`):** Introduce an optional/background `zbus` D-Bus bridge into `calloop` to support `org.freedesktop.ScreenSaver` idle inhibition (Steam, SDL games, Electron media apps), `org.freedesktop.login1` `LidClosed` + `PrepareForSleep` synchronization (booting docked with lid closed and preventing lid-state drift across suspend), `org.freedesktop.locale1` system XKB fallback, and `systemd1` transient `.scope` isolation for spawned apps (`systemd-oomd` protection).
 - [ ] **`[P2 · S]` Toplevel Tagging (`xdg_toplevel_tag_v1`):** Wire pinned Smithay's `XdgToplevelTagManager` into `WindowMeta.tag`, expose `tag` matching in KDL `window-rule` blocks, and surface tags in `leafctl` window queries.
 - [ ] **`[P2 · M]` VR DRM Leasing (`wp_drm_lease_v1`):** Lease `non-desktop` DRM connectors to VR runtimes (SteamVR, Monado) so wired VR headsets and games work when launched from `leaf` *(available in pinned Smithay `DrmLeaseState`)*.
 - [ ] **`[P2 · L]` Virtual Outputs & Headless Backend:** Runtime `leafctl output create/destroy` virtual displays (`VIRTUAL-*` / custom-named, configured via `output-virtual`) + standalone `--backend headless` with GPU render-node EGL/GBM (and `llvmpipe` fallback) for `wayvnc` / Sunshine / Moonlight streaming.
