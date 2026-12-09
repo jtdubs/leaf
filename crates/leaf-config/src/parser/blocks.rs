@@ -143,6 +143,11 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
                     ctx.spans.default_floating_size = Some(ctx.loc(child.span()));
                 }
             }
+            "ring-show-on-add" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.ring_show_on_add = v;
+                }
+            }
             other => {
                 ctx.error(
                     format!("unknown option '{other}' in `general` block"),
@@ -1232,9 +1237,9 @@ pub(super) fn parse_window_rule(
                         action.focus = Some(v);
                     }
                 }
-                "scratchpad" => {
+                "ring" => {
                     if let Some(v) = expect_single_bool(child, ctx) {
-                        action.scratchpad = Some(v);
+                        action.ring = Some(v);
                     }
                 }
                 "workspace" => {

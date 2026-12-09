@@ -938,7 +938,12 @@ fn push_output_elements<R>(
     let monitor_workarea = monitor.workarea;
     let ws_id = monitor.active_workspace;
     let is_focused_monitor = state.core.focused_monitor == Some(monitor_id);
-    let ws_focused_window = state.core.derived_focused_window_in_workspace(ws_id);
+    let ws_focused_window =
+        if state.core.ring_focused && state.core.ring_monitor == Some(monitor_id) {
+            state.core.active_ring_window()
+        } else {
+            state.core.derived_focused_window_in_workspace(ws_id)
+        };
     let ws_focused_target = state
         .core
         .workspaces

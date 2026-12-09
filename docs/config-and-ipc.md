@@ -191,7 +191,7 @@ window-rule {
 
 window-rule {
     match app-id="^dropdown-term$"
-    scratchpad #true
+    ring #true
 }
 
 window-rule {
@@ -214,11 +214,12 @@ binds {
     Mod4+Shift+c { reload-config }
     Mod4+Space   { switch-xkb-layout "next" } // "next", "prev", or 0-based index
 
-    // Scratchpad & output mirroring
-    Mod4+Shift+minus { scratchpad-move }
-    Mod4+minus       { scratchpad-toggle }
-    Mod4+Ctrl+minus  { scratchpad-show }
-    Mod4+Shift+m     { output-mirror "HDMI-A-1" "eDP-1" } // or "off"
+    // The Ring & output mirroring
+    Mod4+minus        { ring-toggle }
+    Mod4+Shift+minus  { ring-toggle-window }
+    Mod4+bracketleft  { ring-prev }
+    Mod4+bracketright { ring-next }
+    Mod4+Shift+m      { output-mirror "HDMI-A-1" "eDP-1" } // or "off"
 
     // Spatial & tree navigation
     Mod4+h { focus-direction "west" }
@@ -288,7 +289,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed; mutating commands (`node`, `workspace`, `scratchpad`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed; mutating commands (`node`, `workspace`, `ring`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default (silent exit 0 for actions); global `--json` flag outputs machine-readable JSON for queries, subscriptions, and action responses (`{"ok":true,"changed":...}`).
@@ -297,7 +298,7 @@ Modern, readable subcommands via `clap`. Human-readable output by default (silen
 # State interrogation
 leafctl query monitors [--json]
 leafctl query workspaces [--json]
-leafctl query windows [--workspace <name>] [--floating] [--scratchpad] [--json]
+leafctl query windows [--workspace <name>] [--floating] [--ring] [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
@@ -326,22 +327,23 @@ leafctl node close
 leafctl node toggle-floating
 leafctl node toggle-fullscreen
 
-# Workspaces, scratchpad, monitors, outputs & input
+# Workspaces, Ring, monitors, outputs & input
 leafctl workspace focus <name>
 leafctl workspace next
 leafctl workspace prev
 leafctl workspace move-to-output <west|south|north|east|next|prev|<name>>
 leafctl workspace send-window <name>
 leafctl workspace layout <tiled|monocle|toggle>
-leafctl scratchpad move [--node <id> | --window <id>]
-leafctl scratchpad toggle
-leafctl scratchpad show [--index <n>]
+leafctl ring toggle
+leafctl ring toggle-window [--node <id> | --window <id>]
+leafctl ring prev
+leafctl ring next
 leafctl monitor focus <west|south|north|east|next|prev|name>
 leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--scratchpad] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--ring] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 

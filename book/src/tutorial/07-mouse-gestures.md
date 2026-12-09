@@ -41,4 +41,4 @@ gestures {
 }
 ```
 
-Next, let’s wrap up the tutorial with **Workspaces, Monitors & Scratchpad**.
+Next, let’s wrap up the tutorial with **Workspaces, Monitors & The Ring**.

@@ -139,6 +139,12 @@ mode "layout" {
     t { focus-layer-toggle }
     Shift+t { toggle-floating }
 
+    // The Ring (global circular overlay)
+    minus        { ring-toggle }
+    Shift+minus  { ring-toggle-window }
+    bracketleft  { ring-prev }
+    bracketright { ring-next }
+
     // Workspaces 1..10
     "1" { workspace "1" }
     Shift+1 { move-to-workspace "1" }

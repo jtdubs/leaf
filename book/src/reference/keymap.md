@@ -26,6 +26,9 @@ Active while holding <kbd>Mod4</kbd> (Quasi-Layout), or modifier-free after <kbd
 | | <kbd>f</kbd> | Toggle Monocle layout on workspace |
 | | <kbd>F11</kbd> | Toggle compositor fullscreen (bare <kbd>F11</kbd> in Passthrough goes to the app) |
 | | <kbd>t</kbd> / <kbd>T</kbd> | Toggle focus between tiled & floating / toggle floating on window |
+| **The Ring** | <kbd>-</kbd> | Toggle Ring visibility (hide on focused monitor, or show/summon here) |
+| | <kbd>_</kbd> (<kbd>Shift</kbd>+<kbd>-</kbd>) | Toggle focused window's membership in the Ring |
+| | <kbd>[</kbd> / <kbd>]</kbd> | Rotate Ring backward / forward (auto-shows Ring) |
 | **Workspaces** | <kbd>1</kbd>.. <kbd>9</kbd>, <kbd>0</kbd> | Focus workspace `1`..`10` (swaps if viewed on another monitor) |
 | | <kbd>Shift</kbd>+<kbd>1</kbd>.. <kbd>9</kbd>, <kbd>Shift</kbd>+<kbd>0</kbd> | Move focused window to workspace `1`..`10` |
 | **Launch & Session** | <kbd>Return</kbd> | Spawn terminal (`alacritty`) |

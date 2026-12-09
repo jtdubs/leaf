@@ -495,6 +495,7 @@ fn layout_smart_gaps_smart_borders_dividers_and_tiny_workarea_clamping() {
         smart_gaps: true,
         smart_borders: true,
         default_floating_size: Size::new(400, 300),
+        ..CoreConfig::default()
     });
     let (mid, _) = state.on_monitor_added(
         "DP-1".to_string(),
@@ -921,37 +922,40 @@ fn layout_generation_is_monotonic_across_all_layout_affecting_transitions() {
 }
 
 #[test]
-fn scratchpad_move_toggle_cycle_fullscreen_exit_and_adhoc_ws_pruning() {
+fn ring_toggle_rotate_eject_fullscreen_exit_and_adhoc_ws_pruning() {
     let mut state = State::new(CoreConfig::default());
-    state.on_monitor_added(
+    let (mid, _) = state.on_monitor_added(
         "DP-1".to_string(),
         Rect::new(0, 0, 1920, 1080),
         Rect::new(0, 0, 1920, 1040),
     );
 
-    // Create two windows on ad-hoc workspace "scratch-src".
+    // Create two windows on ad-hoc workspace "ring-src".
     state
         .apply(CoreAction::FocusWorkspace {
-            name: "scratch-src".to_string(),
+            name: "ring-src".to_string(),
         })
         .unwrap();
     let w1 = map_active_window(&mut state, "term-1");
     let w2 = map_active_window(&mut state, "term-2");
 
-    // Fullscreen w2, then move it to scratchpad -> exits fullscreen and hides in scratchpad.
+    // Fullscreen w2, then add it to the Ring -> exits fullscreen and hides in the Ring (default ring_show_on_add = false).
     state
         .apply(CoreAction::ToggleFullscreen { target: None })
         .unwrap();
-    let src_ws = state.workspace_by_name("scratch-src").unwrap();
+    let src_ws = state.workspace_by_name("ring-src").unwrap();
     assert_eq!(state.workspaces[src_ws].fullscreen, Some(w2));
 
     let eff = state
-        .apply(CoreAction::ScratchpadMove { target: None })
+        .apply(CoreAction::RingToggleWindow { target: None })
         .unwrap();
     assert_eq!(state.workspaces[src_ws].fullscreen, None);
     assert_eq!(state.windows[w2].workspace, None);
-    assert!(state.windows[w2].scratchpad_tagged);
-    assert_eq!(state.scratchpad, vec![w2]);
+    assert!(state.windows[w2].floating);
+    assert_eq!(state.ring, vec![w2]);
+    assert_eq!(state.ring_index, 0);
+    assert_eq!(state.ring_monitor, None);
+    assert!(!state.ring_focused);
     assert!(eff.iter().any(|e| matches!(
         e,
         Effect::ConfigureWindow {
@@ -963,82 +967,108 @@ fn scratchpad_move_toggle_cycle_fullscreen_exit_and_adhoc_ws_pruning() {
     )));
     assert_eq!(state.derived_focused_window(), Some(w1));
 
-    // Move w1 into scratchpad as well -> ad-hoc workspace "scratch-src" is now empty.
+    // Add w1 into the Ring as well -> inserted after ring_index (0) -> [w2, w1], ring_index = 1.
     state
-        .apply(CoreAction::ScratchpadMove { target: None })
+        .apply(CoreAction::RingToggleWindow { target: None })
         .unwrap();
-    assert_eq!(state.scratchpad, vec![w2, w1]);
+    assert_eq!(state.ring, vec![w2, w1]);
+    assert_eq!(state.ring_index, 1);
     assert_eq!(state.windows[w1].workspace, None);
     assert_eq!(state.derived_focused_window(), None);
 
-    // Switch away to workspace "1" -> empty ad-hoc workspace "scratch-src" is pruned cleanly
-    // while both windows remain in scratchpad with workspace == None (no dangling WorkspaceId!).
+    // Switch away to workspace "1" -> empty ad-hoc workspace "ring-src" is pruned cleanly
+    // while both windows remain in the Ring with workspace == None (no dangling WorkspaceId!).
     state
         .apply(CoreAction::FocusWorkspace {
             name: "1".to_string(),
         })
         .unwrap();
-    assert!(state.workspace_by_name("scratch-src").is_none());
-    assert_eq!(state.scratchpad, vec![w2, w1]);
+    assert!(state.workspace_by_name("ring-src").is_none());
+    assert_eq!(state.ring, vec![w2, w1]);
     state.check_invariants().unwrap();
 
-    // ScratchpadToggle shows w2 (FIFO front) onto workspace "1" as centered floating and focused.
-    let ws1 = state.workspace_by_name("1").unwrap();
-    state.apply(CoreAction::ScratchpadToggle).unwrap();
-    assert_eq!(state.windows[w2].workspace, Some(ws1));
-    assert!(state.windows[w2].floating);
-    assert!(state.windows[w2].scratchpad_tagged);
-    assert_eq!(state.derived_focused_window(), Some(w2));
-    assert_eq!(state.scratchpad, vec![w1]);
-    // Centered within workarea (1920x1040).
-    let r = state.windows[w2].floating_rect;
+    // RingToggle shows active Ring window (w1 at index 1) on monitor `mid` as centered floating and focused.
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, Some(mid));
+    assert!(state.ring_focused);
+    assert_eq!(state.active_ring_window(), Some(w1));
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert_eq!(state.windows[w1].workspace, None);
+    let r = state.windows[w1].floating_rect;
     assert!(r.x >= 0 && r.y >= 0 && r.x + r.width <= 1920 && r.y + r.height <= 1040);
 
-    // ScratchpadToggle while w2 is focused hides w2 to the back of scratchpad -> [w1, w2].
-    state.apply(CoreAction::ScratchpadToggle).unwrap();
-    assert_eq!(state.windows[w2].workspace, None);
-    assert_eq!(state.scratchpad, vec![w1, w2]);
-
-    // Next ScratchpadToggle cycles to w1!
-    state.apply(CoreAction::ScratchpadToggle).unwrap();
-    assert_eq!(state.windows[w1].workspace, Some(ws1));
-    assert_eq!(state.derived_focused_window(), Some(w1));
-    assert_eq!(state.scratchpad, vec![w2]);
-
-    // ScratchpadShow with explicit index 0 pops w2 onto ws1 as well.
+    // Orthogonal to workspaces: switching to workspace "2" keeps the Ring visible and focused!
     state
-        .apply(CoreAction::ScratchpadShow { index: Some(0) })
-        .unwrap();
-    assert_eq!(state.windows[w2].workspace, Some(ws1));
-    assert_eq!(state.derived_focused_window(), Some(w2));
-    assert!(state.scratchpad.is_empty());
-
-    // Move w2 back to scratchpad and unmap it while hidden -> cleanly removed without corrupting focus.
-    state
-        .apply(CoreAction::ScratchpadMove {
-            target: Some(NodeSelector::Window(w2)),
+        .apply(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
         })
         .unwrap();
-    assert_eq!(state.scratchpad, vec![w2]);
+    assert_eq!(state.ring_monitor, Some(mid));
+    assert!(state.ring_focused);
     assert_eq!(state.derived_focused_window(), Some(w1));
 
-    state.apply_event(CoreEvent::WindowUnmapped { window_id: w2 });
-    assert!(!state.windows.contains_key(w2));
-    assert!(state.scratchpad.is_empty());
+    // RingNext wraps forward from index 1 -> index 0 (w2), keeping Ring visible and focused.
+    state.apply(CoreAction::RingNext).unwrap();
+    assert_eq!(state.ring_index, 0);
+    assert_eq!(state.active_ring_window(), Some(w2));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // RingPrev wraps backward from index 0 -> index 1 (w1).
+    state.apply(CoreAction::RingPrev).unwrap();
+    assert_eq!(state.ring_index, 1);
+    assert_eq!(state.active_ring_window(), Some(w1));
     assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // RingToggle on the same monitor hides the Ring without losing its members or index.
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, None);
+    assert!(!state.ring_focused);
+    assert_eq!(state.ring, vec![w2, w1]);
+    assert_eq!(state.ring_index, 1);
+
+    // RingNext while hidden rotates (1 -> 0 = w2) AND auto-shows the Ring!
+    state.apply(CoreAction::RingNext).unwrap();
+    assert_eq!(state.ring_monitor, Some(mid));
+    assert!(state.ring_focused);
+    assert_eq!(state.active_ring_window(), Some(w2));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // RingToggleWindow while w2 is focused ejects w2 back into the active workspace ("2") as tiled.
+    let ws2 = state.workspace_by_name("2").unwrap();
+    state
+        .apply(CoreAction::RingToggleWindow { target: None })
+        .unwrap();
+    assert_eq!(state.windows[w2].workspace, Some(ws2));
+    assert!(!state.windows[w2].floating);
+    assert_eq!(state.ring, vec![w1]);
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Unmapping a Ring window while hidden cleans it up without corrupting focus.
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, None);
+    state.apply_event(CoreEvent::WindowUnmapped { window_id: w1 });
+    assert!(!state.windows.contains_key(w1));
+    assert!(state.ring.is_empty());
+    assert_eq!(state.derived_focused_window(), Some(w2));
     state.check_invariants().unwrap();
 }
 
 #[test]
-fn scratchpad_window_rule_starts_hidden_in_drawer_and_toggles_cleanly() {
+fn ring_window_rule_show_on_add_and_multi_monitor_summon() {
     let mut state = State::new(CoreConfig::default());
-    state.on_monitor_added(
+    let (m1, _) = state.on_monitor_added(
         "DP-1".to_string(),
         Rect::new(0, 0, 1920, 1080),
         Rect::new(0, 0, 1920, 1080),
     );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
     let main_win = map_active_window(&mut state, "editor");
 
+    // Static window rule `ring #true` starts hidden in the Ring (default ring_show_on_add = false).
     state.apply_event(CoreEvent::ConfigUpdated {
         config: CoreConfig::default(),
         static_rules: vec![WindowRule {
@@ -1047,20 +1077,20 @@ fn scratchpad_window_rule_starts_hidden_in_drawer_and_toggles_cleanly() {
                 ..Default::default()
             },
             action: RuleAction {
-                scratchpad: Some(true),
+                ring: Some(true),
                 ..Default::default()
             },
             one_shot: false,
         }],
     });
 
-    let (sp_win, pending_eff) = state.on_window_pending(WindowMeta {
+    let (ring_win, pending_eff) = state.on_window_pending(WindowMeta {
         app_id: Some("dropdown-term".to_string()),
         ..Default::default()
     });
-    assert_eq!(state.windows[sp_win].workspace, None);
-    assert!(state.windows[sp_win].scratchpad_tagged);
-    assert_eq!(state.scratchpad, vec![sp_win]);
+    assert_eq!(state.windows[ring_win].workspace, None);
+    assert!(state.is_in_ring(ring_win));
+    assert_eq!(state.ring_monitor, None);
     assert!(pending_eff.iter().any(|e| matches!(
         e,
         Effect::ConfigureWindow {
@@ -1068,22 +1098,102 @@ fn scratchpad_window_rule_starts_hidden_in_drawer_and_toggles_cleanly() {
             tiled: false,
             activated: false,
             ..
-        } if *id == sp_win
+        } if *id == ring_win
     )));
 
-    // First buffer commit activates the window while keeping it hidden in scratchpad.
-    state.apply_event(CoreEvent::WindowActivated { window_id: sp_win });
-    assert!(state.windows[sp_win].is_active());
-    assert_eq!(state.windows[sp_win].workspace, None);
+    // First buffer commit activates the window while keeping it hidden in the Ring.
+    state.apply_event(CoreEvent::WindowActivated {
+        window_id: ring_win,
+    });
+    assert!(state.windows[ring_win].is_active());
+    assert_eq!(state.windows[ring_win].workspace, None);
     assert_eq!(state.derived_focused_window(), Some(main_win));
 
-    // Toggling scratchpad brings it onto workspace "1" and focuses it.
-    state.apply(CoreAction::ScratchpadToggle).unwrap();
-    assert_eq!(
-        state.windows[sp_win].workspace,
-        state.workspace_by_name("1")
+    // Toggle Ring on m1 -> visible and focused on m1.
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, Some(m1));
+    assert!(state.ring_focused);
+    assert_eq!(state.derived_focused_window(), Some(ring_win));
+
+    // Focus m2 and press RingToggle -> emits deactivate configure for Ring on m1, then summons Ring to m2!
+    let focus_m2_eff = state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m2));
+    assert_eq!(state.ring_monitor, Some(m1));
+    assert!(!state.ring_focused);
+    assert!(focus_m2_eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            activated: false,
+            ..
+        } if *id == ring_win
+    )));
+
+    // Fullscreen main_win on m1, focus m1, and toggle Ring -> renders above fullscreen without clearing ws.fullscreen.
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".into()),
+        })
+        .unwrap();
+    let ws1 = state.monitors[m1].active_workspace;
+    // Focus main_win and fullscreen it.
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(main_win)),
+        })
+        .unwrap();
+    assert_eq!(state.workspaces[ws1].fullscreen, Some(main_win));
+    // Hide Ring then re-show Ring over fullscreen main_win -> ws.fullscreen stays Some(main_win).
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, None);
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, Some(m1));
+    assert!(state.ring_focused);
+    assert_eq!(state.workspaces[ws1].fullscreen, Some(main_win));
+    assert_eq!(state.derived_focused_window(), Some(ring_win));
+    let layout_fs = compute_layout(&state, m1).unwrap();
+    assert!(
+        layout_fs
+            .floating
+            .iter()
+            .any(|fl| fl.window_id == ring_win && fl.above_fullscreen)
     );
-    assert_eq!(state.derived_focused_window(), Some(sp_win));
+
+    // Focus m2 and summon Ring onto m2.
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, Some(m2));
+    assert!(state.ring_focused);
+    assert_eq!(state.derived_focused_window(), Some(ring_win));
+
+    // Hide the Ring, enable `ring_show_on_add = true`, and add a tiled window -> auto-shows & focuses it.
+    state.apply(CoreAction::RingToggle).unwrap();
+    assert_eq!(state.ring_monitor, None);
+
+    let mut cfg = state.config.clone();
+    cfg.ring_show_on_add = true;
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: cfg,
+        static_rules: vec![],
+    });
+    let extra = map_active_window(&mut state, "extra");
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(extra)),
+        })
+        .unwrap();
+    assert_eq!(state.ring_monitor, Some(m2));
+    assert!(state.ring_focused);
+    assert_eq!(state.active_ring_window(), Some(extra));
+    assert_eq!(state.derived_focused_window(), Some(extra));
     state.check_invariants().unwrap();
 }
 
@@ -1316,18 +1426,18 @@ fn pointer_focus_window_is_noop_when_already_focused() {
 }
 
 #[test]
-fn close_explicit_window_selector_works_on_hidden_scratchpad_window() {
+fn close_explicit_window_selector_works_on_hidden_ring_window() {
     let (mut state, _mid) = setup_single_monitor();
     let _w1 = map_active_window(&mut state, "w1");
     let w2 = map_active_window(&mut state, "w2");
 
     state
-        .apply(CoreAction::ScratchpadMove {
+        .apply(CoreAction::RingToggleWindow {
             target: Some(NodeSelector::Window(w2)),
         })
         .unwrap();
     assert_eq!(state.windows[w2].workspace, None);
-    assert_eq!(state.scratchpad, vec![w2]);
+    assert_eq!(state.ring, vec![w2]);
 
     let eff = state
         .apply(CoreAction::Close {
@@ -1336,7 +1446,7 @@ fn close_explicit_window_selector_works_on_hidden_scratchpad_window() {
         .unwrap();
     assert!(
         eff.contains(&Effect::CloseWindow { id: w2 }),
-        "explicit Close must emit CloseWindow for hidden scratchpad window"
+        "explicit Close must emit CloseWindow for hidden Ring window"
     );
     state.check_invariants().unwrap();
 }
@@ -1464,7 +1574,7 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
     // Keep ws1 alive when switching away by placing a window on it.
     let w_ws1 = map_active_window(&mut state, "ws1-anchor");
 
-    // Configure rules: explicit workspace rule for "chat" -> "3", scratchpad rule for "dropdown".
+    // Configure rules: explicit workspace rule for "chat" -> "3", ring rule for "dropdown".
     state.apply_event(CoreEvent::ConfigUpdated {
         config: CoreConfig::default(),
         static_rules: vec![
@@ -1485,7 +1595,7 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
                     ..Default::default()
                 },
                 action: RuleAction {
-                    scratchpad: Some(true),
+                    ring: Some(true),
                     ..Default::default()
                 },
                 one_shot: false,
@@ -1515,7 +1625,7 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
     );
     assert_eq!(state.windows[w_hinted].workspace, Some(ws1));
     assert!(!state.windows[w_hinted].explicit_workspace_rule);
-    assert!(!state.windows[w_hinted].scratchpad_tagged);
+    assert!(!state.is_in_ring(w_hinted));
     state.apply_event(CoreEvent::WindowActivated {
         window_id: w_hinted,
     });
@@ -1534,9 +1644,9 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
     let ws3 = state.workspace_by_name("3").unwrap();
     assert_eq!(state.windows[w_rule_ws].workspace, Some(ws3));
     assert!(state.windows[w_rule_ws].explicit_workspace_rule);
-    assert!(!state.windows[w_rule_ws].scratchpad_tagged);
+    assert!(!state.is_in_ring(w_rule_ws));
 
-    // 3. Explicit window-rule `scratchpad #true` overrides preferred_workspace.
+    // 3. Explicit window-rule `ring #true` overrides preferred_workspace.
     let (w_rule_sp, _) = state.on_window_pending_in_workspace(
         WindowMeta {
             app_id: Some("dropdown".to_string()),
@@ -1545,9 +1655,8 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
         Some(ws1),
     );
     assert_eq!(state.windows[w_rule_sp].workspace, None);
-    assert!(state.windows[w_rule_sp].scratchpad_tagged);
     assert!(!state.windows[w_rule_sp].explicit_workspace_rule);
-    assert!(state.scratchpad.contains(&w_rule_sp));
+    assert!(state.is_in_ring(w_rule_sp));
 
     // 4. Stale/removed preferred_workspace safely falls back to active_or_fallback_workspace().
     state
@@ -1580,7 +1689,7 @@ fn pending_preferred_workspace_precedence_and_explicit_workspace_rule() {
 }
 
 #[test]
-fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_scratchpad_and_clears() {
+fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_ring_and_clears() {
     let mut state = State::new(CoreConfig::default());
     let (m1, _) = state.on_monitor_added(
         "DP-1".into(),
@@ -1598,7 +1707,7 @@ fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_scratchpad_and
     let noop_eff = state.apply(CoreAction::FocusUrgent).unwrap();
     assert!(noop_eff.is_empty());
 
-    // Map w1 on ws1 (m1), w2 on ws2 (m2), w3 on unviewed ws3, w_sp in scratchpad, and w_pending (Pending).
+    // Map w1 on ws1 (m1), w2 on ws2 (m2), w3 on unviewed ws3, w_ring in Ring, and w_pending (Pending).
     let w1 = map_active_window(&mut state, "w1");
     state
         .apply(CoreAction::FocusMonitor {
@@ -1615,14 +1724,14 @@ fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_scratchpad_and
         .apply(CoreAction::FocusWorkspace { name: "2".into() })
         .unwrap();
 
-    // Scratchpad window.
-    let w_sp = map_active_window(&mut state, "w_sp");
+    // Ring window.
+    let w_ring = map_active_window(&mut state, "w_ring");
     state
-        .apply(CoreAction::ScratchpadMove {
-            target: Some(NodeSelector::Window(w_sp)),
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(w_ring)),
         })
         .unwrap();
-    assert!(state.scratchpad.contains(&w_sp));
+    assert!(state.is_in_ring(w_ring));
 
     // Focus back on m1/w1.
     state
@@ -1649,22 +1758,24 @@ fn focus_urgent_picks_most_recent_active_ignores_pending_surfaces_scratchpad_and
     );
     assert_eq!(state.derived_focused_window(), Some(w1));
 
-    // Mark w2 urgent (seq 2), then w3 urgent (seq 3), then w_sp urgent (seq 4).
-    for wid in [w2, w3, w_sp] {
+    // Mark w2 urgent (seq 2), then w3 urgent (seq 3), then w_ring urgent (seq 4).
+    for wid in [w2, w3, w_ring] {
         state.apply_event(CoreEvent::WindowUrgencyChanged {
             window_id: wid,
             urgent: true,
         });
     }
     assert!(state.windows[w2].urgent_seq < state.windows[w3].urgent_seq);
-    assert!(state.windows[w3].urgent_seq < state.windows[w_sp].urgent_seq);
+    assert!(state.windows[w3].urgent_seq < state.windows[w_ring].urgent_seq);
 
-    // 1st FocusUrgent: picks w_sp (highest urgent_seq), surfaces it from scratchpad and clears urgency.
+    // 1st FocusUrgent: picks w_ring (highest urgent_seq), reveals it in the Ring on m1 and clears urgency.
     state.apply(CoreAction::FocusUrgent).unwrap();
-    assert_eq!(state.derived_focused_window(), Some(w_sp));
-    assert!(!state.scratchpad.contains(&w_sp));
-    assert!(!state.windows[w_sp].urgent);
-    assert_eq!(state.windows[w_sp].urgent_seq, None);
+    assert_eq!(state.derived_focused_window(), Some(w_ring));
+    assert!(state.is_in_ring(w_ring));
+    assert_eq!(state.ring_monitor, Some(m1));
+    assert!(state.ring_focused);
+    assert!(!state.windows[w_ring].urgent);
+    assert_eq!(state.windows[w_ring].urgent_seq, None);
 
     // 2nd FocusUrgent: picks w3 (unviewed ws3), brings ws3 onto focused monitor (m1), clears urgency.
     state.apply(CoreAction::FocusUrgent).unwrap();
@@ -2107,19 +2218,10 @@ fn explicit_action_outcome_changed_tracks_zero_effect_mutations_and_noops() {
             .changed
     );
 
-    // ScratchpadShow / ScratchpadToggle when scratchpad is empty -> changed == false.
-    assert!(
-        !state
-            .apply_action(CoreAction::ScratchpadShow { index: None })
-            .unwrap()
-            .changed
-    );
-    assert!(
-        !state
-            .apply_action(CoreAction::ScratchpadToggle)
-            .unwrap()
-            .changed
-    );
+    // RingToggle / RingPrev / RingNext when Ring is empty -> changed == false.
+    assert!(!state.apply_action(CoreAction::RingToggle).unwrap().changed);
+    assert!(!state.apply_action(CoreAction::RingPrev).unwrap().changed);
+    assert!(!state.apply_action(CoreAction::RingNext).unwrap().changed);
 
     // Floating resize clamped at min_size bound -> changed == false.
     assert!(
@@ -2404,7 +2506,7 @@ fn floating_reorder_handles_all_modes_and_ignores_invalid_targets() {
 }
 
 #[test]
-fn ws_floating_stays_partitioned_across_spawn_move_scratchpad_and_refocus() {
+fn ws_floating_stays_partitioned_across_spawn_move_ring_and_refocus() {
     use leaf_core::FloatingReorder;
 
     let mut state = State::default();
@@ -2466,21 +2568,20 @@ fn ws_floating_stays_partitioned_across_spawn_move_scratchpad_and_refocus() {
         vec![reg2, reg1, moved_reg, above_win]
     );
 
-    // 4. Showing a regular floating window from scratchpad onto ws1 keeps `above_win` on top.
+    // 4. Moving `reg2` to the Ring keeps ws1's floating stack partitioned, and toggling the Ring
+    // visible renders `reg2` as the top overlay layer in compute_layout.
     state
         .apply_action(CoreAction::FocusWorkspace { name: "1".into() })
         .unwrap();
     state
-        .apply_action(CoreAction::ScratchpadMove {
+        .apply_action(CoreAction::RingToggleWindow {
             target: Some(NodeSelector::Window(reg2)),
         })
         .unwrap();
-    state
-        .apply_action(CoreAction::ScratchpadShow { index: None })
-        .unwrap();
+    state.apply_action(CoreAction::RingToggle).unwrap();
     assert_eq!(
         state.workspaces[ws1].floating,
-        vec![reg1, moved_reg, reg2, above_win]
+        vec![reg1, moved_reg, above_win]
     );
     let layout_order: Vec<_> = compute_layout(&state, mid)
         .unwrap()
@@ -2488,7 +2589,7 @@ fn ws_floating_stays_partitioned_across_spawn_move_scratchpad_and_refocus() {
         .into_iter()
         .map(|fl| fl.window_id)
         .collect();
-    assert_eq!(layout_order, vec![reg1, moved_reg, reg2, above_win]);
+    assert_eq!(layout_order, vec![reg1, moved_reg, above_win, reg2]);
     state.check_invariants().unwrap();
 }
 

@@ -46,9 +46,9 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 - **`TILE-07` — Fullscreen & Transient Dialog Sublayer**
   - **Steps**: Fullscreen `firefox` (`toggle-fullscreen`), then open a modal/transient dialog (e.g., `Ctrl+O` Open File or `Ctrl+P` Print). Verify dialog visibility and input focus. Exit fullscreen.
   - **Pass Criteria**: Fullscreen covers the status bar (full output geometry); transient dialog renders *above* the fullscreen window and receives input; exiting fullscreen restores the bar and tiled geometry.
-- **`TILE-08` — Scratchpad Drawer**
-  - **Steps**: Send a terminal window to the scratchpad (`leafctl scratchpad move`), switch to another workspace, run `leafctl scratchpad toggle` (twice), send a second window to the scratchpad, and test `leafctl scratchpad show --index 1`.
-  - **Pass Criteria**: Hidden scratchpad windows persist across workspace switches, are queryable via `leafctl query windows --scratchpad`, and toggle cleanly as floating overlays.
+- **`TILE-08` — The Ring (Global Circular Overlay)**
+  - **Steps**: Add a terminal window to the Ring (`leafctl ring toggle-window`), switch to another workspace, run `leafctl ring toggle`, verify it stays visible across another workspace switch, add a second window, and rotate with `leafctl ring next` / `leafctl ring prev`.
+  - **Pass Criteria**: Ring windows persist across workspace switches, are queryable via `leafctl query windows --ring`, rotate bidirectionally, and toggle cleanly as a floating overlay.
 - **`TILE-09` — Workspaces & Focus History**
   - **Steps**: Switch across workspaces `1`, `2`, `3` (`focus`, `next`, `prev`), send a window to workspace `2` (`workspace send-window`), test `node focus-mru` between recent windows, and trigger an urgent window on workspace `3` then run `node focus-urgent`.
   - **Pass Criteria**: Active workspace swaps cleanly; status bar updates immediately; `focus-mru` and `focus-urgent` jump accurately (including cross-workspace jump for urgent windows).

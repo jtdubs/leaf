@@ -101,17 +101,15 @@ pub fn has_occluded_or_unviewed_windows(
         let Some(win) = state.core.windows.get(wid) else {
             continue;
         };
-        let Some(ws_id) = win.workspace else {
+        let Some(mid) = state.core.monitor_for_window(wid) else {
             return true;
         };
-        let active_mon = state
-            .core
-            .monitors
-            .iter()
-            .find(|&(mid, m)| m.active_workspace == ws_id && is_monitor_active(mid));
-        if active_mon.is_none() {
+        if !is_monitor_active(mid) {
             return true;
         }
+        let Some(ws_id) = win.workspace else {
+            continue;
+        };
         let Some(ws) = state.core.workspaces.get(ws_id) else {
             continue;
         };

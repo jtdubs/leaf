@@ -278,9 +278,7 @@ pub(super) fn try_start_mod_drag(
     };
     let is_floating = win.floating;
     let start_floating_rect = win.floating_rect;
-    let Some(ws_id) = win.workspace else {
-        return false;
-    };
+    let ws_id = win.workspace;
 
     if is_floating {
         if button == BTN_LEFT {
@@ -339,6 +337,9 @@ pub(super) fn try_start_mod_drag(
     }
 
     // Tiled window: find its leaf node in the layout.
+    let Some(ws_id) = ws_id else {
+        return false;
+    };
     let Some(layout) = state.cached_layout(monitor_id) else {
         return false;
     };
@@ -834,11 +835,14 @@ pub fn cancel_grab_if_invalidated(state: &mut LeafState) {
         Some(
             PointerGrab::MoveFloating { window_id, .. }
             | PointerGrab::ResizeFloating { window_id, .. },
-        ) => !state
-            .core
-            .windows
-            .get(*window_id)
-            .is_some_and(|w| w.floating && w.workspace.is_some()),
+        ) => {
+            !state
+                .core
+                .windows
+                .get(*window_id)
+                .is_some_and(|w| w.floating)
+                || state.core.monitor_for_window(*window_id).is_none()
+        }
         Some(PointerGrab::RepositionTiled { source_node_id, .. }) => {
             !state.core.nodes.contains_key(*source_node_id)
         }

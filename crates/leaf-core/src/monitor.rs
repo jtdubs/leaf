@@ -109,6 +109,12 @@ impl State {
         if self.focused_monitor == Some(monitor_id) {
             self.focused_monitor = self.monitors.keys().next();
         }
+        if self.ring_monitor == Some(monitor_id) {
+            self.ring_monitor = None;
+            self.ring_focused = false;
+        } else if self.focused_monitor != self.ring_monitor {
+            self.ring_focused = false;
+        }
 
         Some(monitor)
     }
@@ -171,6 +177,9 @@ impl State {
             && target_mid != current
         {
             self.focused_monitor = Some(target_mid);
+            if self.ring_monitor != Some(target_mid) {
+                self.ring_focused = false;
+            }
             return true;
         }
         false

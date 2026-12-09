@@ -223,6 +223,9 @@ pub struct CoreConfig {
     pub smart_gaps: bool,
     pub smart_borders: bool,
     pub default_floating_size: Size,
+    /// Whether adding a window to a hidden Ring automatically shows the Ring.
+    #[serde(default)]
+    pub ring_show_on_add: bool,
 }
 
 impl Default for CoreConfig {
@@ -235,6 +238,7 @@ impl Default for CoreConfig {
             smart_gaps: true,
             smart_borders: true,
             default_floating_size: Size::new(800, 600),
+            ring_show_on_add: false,
         }
     }
 }

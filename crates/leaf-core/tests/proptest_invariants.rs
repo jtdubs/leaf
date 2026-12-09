@@ -126,7 +126,7 @@ enum Op {
         floating: Option<bool>,
         fullscreen: Option<bool>,
         focus: Option<bool>,
-        scratchpad: Option<bool>,
+        ring: Option<bool>,
         ws_idx: Option<u8>,
         target_receptacle_idx: Option<usize>,
         floating_rect: Option<(i32, i32, i32, i32)>,
@@ -156,13 +156,12 @@ enum Op {
         w: i32,
         h: i32,
     },
-    ScratchpadMove {
+    RingToggle,
+    RingToggleWindow {
         target: TargetChoice,
     },
-    ScratchpadToggle,
-    ScratchpadShow {
-        index: Option<usize>,
-    },
+    RingPrev,
+    RingNext,
     WindowUrgencyChanged {
         idx: usize,
         urgent: bool,
@@ -319,7 +318,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
                     floating,
                     fullscreen,
                     focus,
-                    scratchpad,
+                    ring,
                     ws_idx,
                     target_receptacle_idx,
                     floating_rect,
@@ -328,7 +327,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
                         floating,
                         fullscreen,
                         focus,
-                        scratchpad,
+                        ring,
                         ws_idx,
                         target_receptacle_idx,
                         floating_rect,
@@ -353,9 +352,10 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => Just(Op::ResizeExit),
         2 => (0i32..1600, 0i32..900, 10i32..800, 10i32..600)
             .prop_map(|(x, y, w, h)| Op::SelectMarquee { x, y, w, h }),
-        3 => arb_target_choice().prop_map(|target| Op::ScratchpadMove { target }),
-        3 => Just(Op::ScratchpadToggle),
-        2 => option::of(0usize..6).prop_map(|index| Op::ScratchpadShow { index }),
+        3 => Just(Op::RingToggle),
+        3 => arb_target_choice().prop_map(|target| Op::RingToggleWindow { target }),
+        2 => Just(Op::RingPrev),
+        2 => Just(Op::RingNext),
         4 => (0usize..12, any::<bool>()).prop_map(|(idx, urgent)| Op::WindowUrgencyChanged { idx, urgent }),
         2 => (0usize..12, 0u8..4, 0u8..4)
             .prop_map(|(idx, app_idx, title_idx)| Op::WindowMetaUpdated { idx, app_idx, title_idx }),
@@ -648,7 +648,7 @@ fn apply_op(state: &mut State, op: Op) {
             floating,
             fullscreen,
             focus,
-            scratchpad,
+            ring,
             ws_idx,
             target_receptacle_idx,
             floating_rect,
@@ -674,7 +674,7 @@ fn apply_op(state: &mut State, op: Op) {
                         floating,
                         fullscreen,
                         focus,
-                        scratchpad,
+                        ring,
                         workspace: ws_idx.map(ws_name),
                         target_receptacle,
                         floating_rect: floating_rect.map(|(x, y, w, h)| Rect::new(x, y, w, h)),
@@ -751,16 +751,19 @@ fn apply_op(state: &mut State, op: Op) {
                 let _ = state.apply_action(CoreAction::SetFocusTarget { target });
             }
         }
-        Op::ScratchpadMove { target } => {
-            let _ = state.apply_action(CoreAction::ScratchpadMove {
+        Op::RingToggle => {
+            let _ = state.apply_action(CoreAction::RingToggle);
+        }
+        Op::RingToggleWindow { target } => {
+            let _ = state.apply_action(CoreAction::RingToggleWindow {
                 target: resolve_choice(target, &node_ids, &window_ids),
             });
         }
-        Op::ScratchpadToggle => {
-            let _ = state.apply_action(CoreAction::ScratchpadToggle);
+        Op::RingPrev => {
+            let _ = state.apply_action(CoreAction::RingPrev);
         }
-        Op::ScratchpadShow { index } => {
-            let _ = state.apply_action(CoreAction::ScratchpadShow { index });
+        Op::RingNext => {
+            let _ = state.apply_action(CoreAction::RingNext);
         }
         Op::WindowUrgencyChanged { idx, urgent } => {
             if !window_ids.is_empty() {

@@ -255,8 +255,7 @@ pub fn on_drag_ended(state: &mut LeafState) {
     // If the dragged toplevel is still mapped, ensure its host monitor redraws cleanly.
     if let Some(surface_id) = detached_surface_id
         && let Some(&win_id) = state.surface_to_window.get(&surface_id)
-        && let Some(ws_id) = state.core.windows.get(win_id).and_then(|w| w.workspace)
-        && let Some(mid) = state.core.monitor_for_workspace(ws_id)
+        && let Some(mid) = state.core.monitor_for_window(win_id)
     {
         state.redraw_requested.insert(mid);
     }

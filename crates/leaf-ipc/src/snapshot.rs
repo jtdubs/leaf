@@ -59,7 +59,7 @@ pub struct WindowSnapshot {
     pub fullscreen: bool,
     pub focused: bool,
     pub urgent: bool,
-    pub in_scratchpad: bool,
+    pub in_ring: bool,
     pub rect: Option<Rect>,
     pub meta: WindowMeta,
 }
@@ -290,13 +290,13 @@ pub fn snapshot_workspaces(state: &State) -> Vec<WorkspaceSnapshot> {
 }
 
 /// Build a snapshot of managed windows, optionally filtered by workspace name, floating status,
-/// and/or scratchpad membership.
+/// and/or Ring membership.
 #[must_use]
 pub fn snapshot_windows(
     state: &State,
     workspace: Option<&str>,
     floating_only: bool,
-    scratchpad_only: bool,
+    ring_only: bool,
 ) -> Vec<WindowSnapshot> {
     let target_ws_id = match workspace {
         Some(name) => match state.workspace_by_name(name) {
@@ -306,14 +306,14 @@ pub fn snapshot_windows(
         None => None,
     };
 
-    if scratchpad_only {
+    if ring_only {
         if target_ws_id.is_some() {
             return Vec::new();
         }
         return state
-            .scratchpad
+            .ring
             .iter()
-            .filter_map(|&wid| build_scratchpad_window_snapshot(state, wid))
+            .filter_map(|&wid| build_ring_window_snapshot(state, wid))
             .collect();
     }
 
@@ -376,8 +376,8 @@ pub fn snapshot_windows(
     }
 
     if target_ws_id.is_none() {
-        for &wid in &state.scratchpad {
-            if let Some(snap) = build_scratchpad_window_snapshot(state, wid) {
+        for &wid in &state.ring {
+            if let Some(snap) = build_ring_window_snapshot(state, wid) {
                 out.push(snap);
             }
         }
@@ -549,26 +549,36 @@ fn build_window_snapshot(
         fullscreen: ws_fullscreen == Some(wid),
         focused: focused_window == Some(wid),
         urgent: win.urgent,
-        in_scratchpad: false,
+        in_ring: false,
         rect: window_rects.get(&wid).copied(),
         meta: win.meta.clone(),
     })
 }
 
-fn build_scratchpad_window_snapshot(state: &State, wid: WindowId) -> Option<WindowSnapshot> {
+fn build_ring_window_snapshot(state: &State, wid: WindowId) -> Option<WindowSnapshot> {
     let win = state.windows.get(wid)?;
+    let rect = state
+        .ring_monitor
+        .filter(|_| state.active_ring_window() == Some(wid))
+        .and_then(|mid| layout::compute_layout(state, mid))
+        .and_then(|l| {
+            l.floating
+                .into_iter()
+                .find(|f| f.window_id == wid)
+                .map(|f| f.frame_rect)
+        });
     Some(WindowSnapshot {
         id: wid,
         workspace_id: None,
         workspace_name: None,
         node_id: None,
         lifecycle: win.lifecycle,
-        floating: win.floating,
+        floating: true,
         fullscreen: false,
-        focused: false,
+        focused: state.derived_focused_window() == Some(wid),
         urgent: win.urgent,
-        in_scratchpad: true,
-        rect: None,
+        in_ring: true,
+        rect,
         meta: win.meta.clone(),
     })
 }

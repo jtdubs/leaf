@@ -92,8 +92,8 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 ## Config, IPC & Packaging
 
 - Declarative KDL config (`~/.config/leaf/config.kdl`) with `include` directives, `environment`, `spawn-on-reload`, atomic reload with `miette` diagnostics, and safe built-in fallback config.
-- Scratchpad drawer & urgency hints (`urgent-border`, `focus-urgent`).
-- Zero-Smithay `leafctl` CLI/IPC (`query`, `node`, `workspace`, `scratchpad`, `monitor`, `output mirror`, `input`, `rule`, `layout save/restore`, `spawn`, `subscribe`, `validate`, `completions`, `man`).
+- Global Ring overlay (`ring-toggle`, `ring-toggle-window`, `ring-prev`, `ring-next`) & urgency hints (`urgent-border`, `focus-urgent`).
+- Zero-Smithay `leafctl` CLI/IPC (`query`, `node`, `workspace`, `ring`, `monitor`, `output mirror`, `input`, `rule`, `layout save/restore`, `spawn`, `subscribe`, `validate`, `completions`, `man`).
 - Man pages (`leaf(1)`, `leafctl(1)`, `leaf-config(5)`), `leaf-portals.conf`, and `leaf-session.target`.
 - Packaging for Debian/Ubuntu (`.deb`), Arch Linux (AUR `PKGBUILD`), Nix (`flake.nix`), and Fedora (Copr `leaf.spec`).
 

@@ -223,7 +223,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ## Explicit Non-Goals
 
 - **Visual eye candy (backdrop blur, rounded corners, drop shadows, window animations, compositor-forced window opacity):** `leaf` intentionally prioritizes instant, minimalist, zero-distraction tiling in the spirit of `bspwm` and `sway` (clients that want transparency already use native ARGB alpha or `wp_alpha_modifier_v1`).
-- **Minimized/maximized window states & sticky windows:** `leaf`'s spatial model uses canonical alternating N-ary tiling, monocle, floating, and the scratchpad rather than minimize/maximize or cross-workspace sticky layers.
+- **Minimized/maximized window states & sticky windows:** `leaf`'s spatial model uses canonical alternating N-ary tiling, monocle, floating, and the global Ring overlay rather than minimize/maximize or per-window sticky layers.
 - **Spatial wrap-around & implicit workspace toggling (`focus-wrapping`, `workspace-auto-back-and-forth`):** Navigation and workspace selection are explicit and deterministic — pressing `2` goes to `2`, and pressing left at an edge does not teleport to the opposite edge.
 - **Macro / multi-action keybinds & KDL templating (`$set` variables):** Keybindings intentionally map one trigger to one verb in `leaf`'s noun/verb vocabulary, and `config.kdl` stays strictly standard KDL (complex sequences belong in external scripts driving `leafctl`, and modularity uses `include`).
 - **Runtime config mutation via `leafctl`:** `config.kdl` + atomic `leafctl reload` is the sole source of truth for configuration; `leafctl` is for queries, window/workspace actions, and subscriptions.

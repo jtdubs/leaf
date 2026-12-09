@@ -71,6 +71,9 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
 | | `F11` | Toggle fullscreen | Force-toggles compositor fullscreen in Layout/Quasi-Layout; bare `F11` in Passthrough goes to the app |
 | | `f` | Toggle monocle | Toggles current workspace between `Tiled` and `Monocle` |
 | | `t` / `T` | Layer toggle / toggle floating | `t` switches focus between tiled and floating layers; `T` toggles floating on focused window |
+| **The Ring** | `-` | Toggle Ring visibility | Hides the Ring if visible on the focused monitor, or shows/summons it to the focused monitor |
+| | `_` (`Shift+-`) | Toggle Ring membership | Adds focused window to the Ring (after active slot), or ejects a Ring window back into the active workspace |
+| | `[` / `]` | Rotate Ring prev / next | Rotates backward/forward through the Ring and ensures it is visible and focused |
 | **Workspaces** | `1..9` | Focus workspace | Brings workspace onto focused monitor (swapping if viewed elsewhere) |
 | | `Shift+1..9` | Send to workspace | Moves focused selection to target workspace |
 | **Launch** | `Return` | Spawn terminal | New window lands directly in focused receptacle if one is selected |

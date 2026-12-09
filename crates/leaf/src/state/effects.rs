@@ -33,7 +33,10 @@ impl LeafState {
         );
         let may_hide_window = matches!(
             action,
-            CoreAction::ScratchpadMove { .. } | CoreAction::ScratchpadToggle
+            CoreAction::RingToggle
+                | CoreAction::RingToggleWindow { .. }
+                | CoreAction::RingPrev
+                | CoreAction::RingNext
         );
         let outcome = self.core.apply_action(action)?;
         if may_remove_receptacle {
@@ -282,12 +285,7 @@ impl LeafState {
             return;
         };
 
-        let host_monitor = self
-            .core
-            .windows
-            .get(id)
-            .and_then(|w| w.workspace)
-            .and_then(|ws| self.core.monitor_for_workspace(ws));
+        let host_monitor = self.core.monitor_for_window(id);
         let bounds = host_monitor
             .and_then(|mid| self.core.monitors.get(mid))
             .map(|m| m.workarea.clamp_min_one());

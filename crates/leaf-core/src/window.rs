@@ -22,12 +22,10 @@ pub enum WindowLifecycle {
 pub struct Window {
     pub id: WindowId,
     pub meta: WindowMeta,
-    /// Owning workspace when placed on a workspace, or `None` while hidden in `State.scratchpad`.
+    /// Owning workspace when placed on a workspace, or `None` while in `State.ring`.
     pub workspace: Option<WorkspaceId>,
     pub lifecycle: WindowLifecycle,
     pub floating: bool,
-    /// True once moved to or spawned in the scratchpad drawer so toggling while focused hides it back.
-    pub scratchpad_tagged: bool,
     /// True when a `window-rule` explicitly assigned this window to a `workspace` at Stage 1.
     pub explicit_workspace_rule: bool,
     /// True when the window has an active urgency hint (always `false` on the derived focused window).

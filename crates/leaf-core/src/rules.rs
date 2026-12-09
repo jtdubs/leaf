@@ -86,7 +86,7 @@ pub struct RuleAction {
     pub focus: Option<bool>,
     pub fullscreen: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratchpad: Option<bool>,
+    pub ring: Option<bool>,
     pub size: Option<Size>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_rect: Option<Rect>,
@@ -112,8 +112,8 @@ impl RuleAction {
         if self.fullscreen.is_none() {
             self.fullscreen = other.fullscreen;
         }
-        if self.scratchpad.is_none() {
-            self.scratchpad = other.scratchpad;
+        if self.ring.is_none() {
+            self.ring = other.ring;
         }
         if self.size.is_none() {
             self.size = other.size;

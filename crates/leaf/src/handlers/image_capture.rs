@@ -946,9 +946,7 @@ fn compute_constraints_for_kind(
 }
 
 fn monitor_for_window(state: &LeafState, window_id: WindowId) -> Option<MonitorId> {
-    let win = state.core.windows.get(window_id)?;
-    let ws_id = win.workspace?;
-    state.core.monitor_for_workspace(ws_id)
+    state.core.monitor_for_window(window_id)
 }
 
 /// Resolve `(physical_size, scale)` for capturing a mapped toplevel window.

@@ -804,9 +804,7 @@ pub fn push_cursor_elements<R>(
 /// behind monocle/fullscreen.
 #[must_use]
 pub fn visible_window_content_rect(state: &LeafState, window_id: WindowId) -> Option<Rect> {
-    let win = state.core.windows.get(window_id)?;
-    let ws_id = win.workspace?;
-    let mid = state.core.monitor_for_workspace(ws_id)?;
+    let mid = state.core.monitor_for_window(window_id)?;
     let layout = state.cached_layout(mid)?;
 
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {

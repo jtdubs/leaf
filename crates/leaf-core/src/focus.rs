@@ -13,13 +13,19 @@ use crate::tree::{
 use crate::types::{Direction, FocusDirection, FocusTarget, LayoutMode, VisualAnchor};
 
 impl State {
-    /// Derive the active concrete window for Wayland keyboard focus from
-    /// `focused_monitor -> active_workspace -> focused_target`.
+    /// Derive the active concrete window for Wayland keyboard focus from the Ring
+    /// (when `ring_focused` on `focused_monitor`) or `focused_monitor -> active_workspace -> focused_target`.
     /// Returns `None` if no monitor is focused, the workspace is empty, a receptacle is focused,
     /// or the derived window is still `Pending` (has not yet committed its first buffer).
     #[must_use]
     pub fn derived_focused_window(&self) -> Option<WindowId> {
         let mon_id = self.focused_monitor?;
+        if self.ring_focused
+            && self.ring_monitor == Some(mon_id)
+            && let Some(ring_wid) = self.active_ring_window()
+        {
+            return self.active_window_or_none(ring_wid);
+        }
         let ws_id = self.monitors.get(mon_id)?.active_workspace;
         self.derived_focused_window_in_workspace(ws_id)
     }

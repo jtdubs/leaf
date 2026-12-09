@@ -178,7 +178,7 @@ mod tests {
         );
         assert_eq!(rules[0].action.floating, Some(true));
         assert_eq!(rules[1].matcher.window_type, Some(WindowType::Dialog));
-        assert_eq!(rules[2].action.scratchpad, Some(true));
+        assert_eq!(rules[2].action.ring, Some(true));
 
         // Quasi-mode config
         assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));

@@ -276,13 +276,7 @@ impl LeafState {
         }
 
         if let Some(&wid) = self.surface_to_window.get(&root.id()) {
-            let Some(win) = self.core.windows.get(wid) else {
-                return false;
-            };
-            let Some(ws_id) = win.workspace else {
-                return false;
-            };
-            let Some(mid) = self.core.monitor_for_workspace(ws_id) else {
+            let Some(mid) = self.core.monitor_for_window(wid) else {
                 return false;
             };
             if !self.is_monitor_powered_on(mid) {
@@ -457,8 +451,7 @@ impl LeafState {
     /// using consistent `fullscreen > monocle > floating > tiled` precedence.
     #[must_use]
     pub fn window_content_rect(&self, win_id: WindowId) -> Option<(MonitorId, Rect)> {
-        let win = self.core.windows.get(win_id)?;
-        let mid = self.core.monitor_for_workspace(win.workspace?)?;
+        let mid = self.core.monitor_for_window(win_id)?;
         let layout = self.cached_layout(mid)?;
 
         if let Some((fs_wid, fs_rect)) = layout.fullscreen
@@ -491,8 +484,7 @@ impl LeafState {
                 let monitor = self.core.monitors.get(mid)?;
                 return Some((monitor.geometry, content_rect));
             }
-            let win = self.core.windows.get(win_id)?;
-            let mid = self.core.monitor_for_workspace(win.workspace?)?;
+            let mid = self.core.monitor_for_window(win_id)?;
             let monitor = self.core.monitors.get(mid)?;
             return Some((monitor.geometry, monitor.workarea));
         }

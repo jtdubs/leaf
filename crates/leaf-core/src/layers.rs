@@ -2,7 +2,7 @@
 
 use crate::action::FloatingReorder;
 use crate::geometry::{self, Rect};
-use crate::id::{WindowId, WorkspaceId};
+use crate::id::{MonitorId, WindowId, WorkspaceId};
 use crate::state::State;
 use crate::types::{Direction, FocusTarget};
 
@@ -156,7 +156,7 @@ impl State {
     /// Reorder a floating window within its workspace's floating stack while preserving
     /// uniqueness, membership, and `always_above` partitioning.
     ///
-    /// No-op (`false`) for unknown, tiled, fullscreen, or scratchpad windows, self-targets,
+    /// No-op (`false`) for unknown, tiled, fullscreen, or Ring windows, self-targets,
     /// cross-workspace/non-floating siblings, or when the effective stacking order is unchanged.
     pub(crate) fn reorder_floating_window(
         &mut self,
@@ -300,17 +300,16 @@ impl State {
         Rect::new(x, y, w, h)
     }
 
-    /// Compute a workspace-local floating rect for a scratchpad window shown onto `ws_id`:
+    /// Compute a monitor-workarea-local floating rect for a Ring window:
     /// preserves the window's saved floating size (when valid) while clamping and centering
     /// within the hosting monitor's `workarea`.
     #[must_use]
-    pub(crate) fn centered_scratchpad_rect_for_workspace(
+    pub(crate) fn centered_ring_rect_for_monitor(
         &self,
-        ws_id: WorkspaceId,
+        monitor_id: Option<MonitorId>,
         wid: WindowId,
     ) -> Rect {
-        let workarea = self
-            .monitor_for_workspace(ws_id)
+        let workarea = monitor_id
             .and_then(|mid| self.monitors.get(mid))
             .map_or(Rect::new(0, 0, 1920, 1080), |m| m.workarea);
         let (pref_w, pref_h) = self

@@ -37,8 +37,14 @@ pub struct State {
     pub windows: SlotMap<WindowId, Window>,
     /// O(1) reverse index from tiled `WindowId` to its `NodeKind::Leaf(LeafContent::Window)` node.
     pub window_nodes: SecondaryMap<WindowId, NodeId>,
-    /// Ordered FIFO drawer of hidden scratchpad windows (`win.workspace == None`).
-    pub scratchpad: Vec<WindowId>,
+    /// Ordered circular Ring of global overlay windows (`win.workspace == None`).
+    pub ring: Vec<WindowId>,
+    /// Active cursor index in `self.ring` (`0` when empty, `< self.ring.len()` when non-empty).
+    pub ring_index: usize,
+    /// Monitor currently displaying the active Ring window (`None` when hidden).
+    pub ring_monitor: Option<MonitorId>,
+    /// Whether keyboard focus is currently on the visible active Ring window.
+    pub ring_focused: bool,
     pub focused_monitor: Option<MonitorId>,
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
     /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
@@ -75,7 +81,10 @@ impl State {
             nodes: SlotMap::with_key(),
             windows: SlotMap::with_key(),
             window_nodes: SecondaryMap::new(),
-            scratchpad: Vec::new(),
+            ring: Vec::new(),
+            ring_index: 0,
+            ring_monitor: None,
+            ring_focused: false,
             focused_monitor: None,
             last_workspace_by_output: HashMap::new(),
             mark: None,
@@ -89,6 +98,40 @@ impl State {
         };
         state.create_workspace("1".to_string(), true, None);
         state
+    }
+
+    /// Return the currently selected window in the Ring, if the Ring is non-empty.
+    #[must_use]
+    pub fn active_ring_window(&self) -> Option<WindowId> {
+        self.ring.get(self.ring_index).copied()
+    }
+
+    /// Return the active Ring window if the Ring is currently visible on `monitor_id`.
+    #[must_use]
+    pub fn visible_ring_window_on(&self, monitor_id: MonitorId) -> Option<WindowId> {
+        (self.ring_monitor == Some(monitor_id))
+            .then(|| self.active_ring_window())
+            .flatten()
+    }
+
+    /// Return `true` if `wid` is currently a member of the global Ring.
+    #[must_use]
+    pub fn is_in_ring(&self, wid: WindowId) -> bool {
+        self.ring.contains(&wid)
+    }
+
+    /// Return the monitor currently hosting `wid`, whether via its workspace or as the currently
+    /// visible active Ring window.
+    #[must_use]
+    pub fn monitor_for_window(&self, wid: WindowId) -> Option<MonitorId> {
+        let win = self.windows.get(wid)?;
+        if let Some(ws_id) = win.workspace {
+            self.monitor_for_workspace(ws_id)
+        } else if self.active_ring_window() == Some(wid) {
+            self.ring_monitor
+        } else {
+            None
+        }
     }
 
     /// Resolve a window's effective border width in logical pixels, honoring any per-window
@@ -107,7 +150,7 @@ impl State {
         self.resolve_window_border(wid, self.config.border_width)
     }
 
-    /// Returns `true` if any non-scratchpad window on `ws_id` currently has `urgent == true`.
+    /// Returns `true` if any non-Ring window on `ws_id` currently has `urgent == true`.
     #[must_use]
     pub fn workspace_has_urgent(&self, ws_id: WorkspaceId) -> bool {
         self.windows
@@ -231,7 +274,7 @@ impl State {
 
     /// Stage 1 of the two-stage `xdg_toplevel` lifecycle: register a `Pending` window,
     /// evaluate window rules once, place it into its target workspace (or directly into
-    /// `self.scratchpad` when matched by a `scratchpad #true` rule), and emit its initial
+    /// `self.ring` when matched by a `ring #true` rule), and emit its initial
     /// `ConfigureWindow` without stealing focus.
     pub fn on_window_pending(&mut self, meta: WindowMeta) -> (WindowId, Vec<Effect>) {
         self.on_window_pending_in_workspace(meta, None)
@@ -240,7 +283,7 @@ impl State {
     /// Stage 1 of the two-stage `xdg_toplevel` lifecycle with an optional startup-notification
     /// workspace hint.
     ///
-    /// Explicit `window-rule` `scratchpad #true` and `workspace` directives always take
+    /// Explicit `window-rule` `ring #true` and `workspace` directives always take
     /// precedence over `preferred_workspace`. If `preferred_workspace` refers to a removed
     /// workspace, placement falls back to [`Self::active_or_fallback_workspace`].
     pub fn on_window_pending_in_workspace(
@@ -256,12 +299,12 @@ impl State {
             &self.compiled_static_rules,
         );
 
-        let start_in_scratchpad = resolved.scratchpad == Some(true);
+        let start_in_ring = resolved.ring == Some(true);
         let explicit_workspace_rule = resolved.workspace.is_some();
         let focus_on_activate = resolved.focus.unwrap_or(true);
         let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
 
-        if start_in_scratchpad {
+        if start_in_ring {
             let ref_ws = self.active_or_fallback_workspace();
             let win_id = self.windows.insert_with_key(|id| Window {
                 id,
@@ -269,7 +312,6 @@ impl State {
                 workspace: None,
                 lifecycle: WindowLifecycle::Pending,
                 floating: true,
-                scratchpad_tagged: true,
                 explicit_workspace_rule,
                 urgent: false,
                 urgent_seq: None,
@@ -291,7 +333,7 @@ impl State {
             if let Some(win) = self.windows.get_mut(win_id) {
                 win.floating_rect = float_rect;
             }
-            self.scratchpad.push(win_id);
+            self.ring.push(win_id);
 
             let effects = vec![Effect::ConfigureWindow {
                 id: win_id,
@@ -323,7 +365,6 @@ impl State {
             workspace: Some(target_ws),
             lifecycle: WindowLifecycle::Pending,
             floating: is_floating,
-            scratchpad_tagged: false,
             explicit_workspace_rule,
             urgent: false,
             urgent_seq: None,
@@ -390,7 +431,20 @@ impl State {
             }
             CoreEvent::MonitorRemoved { monitor_id } => {
                 let prev_mon = self.focused_monitor;
+                let was_ring_mon = self.ring_monitor == Some(monitor_id);
+                let prev_ring_wid = was_ring_mon.then(|| self.active_ring_window()).flatten();
                 if self.remove_monitor(monitor_id).is_some() {
+                    if let Some(rwid) = prev_ring_wid
+                        && let Some(rwin) = self.windows.get(rwid)
+                    {
+                        effects.push(Effect::ConfigureWindow {
+                            id: rwid,
+                            rect: rwin.floating_rect.clamp_min_one(),
+                            tiled: false,
+                            fullscreen: false,
+                            activated: false,
+                        });
+                    }
                     if prev_mon != self.focused_monitor
                         && let Some(new_mon) = self.focused_monitor
                         && let Some(new_ws) = self.monitors.get(new_mon).map(|m| m.active_workspace)
@@ -415,6 +469,11 @@ impl State {
                 if self.update_monitor_geometry(monitor_id, geometry, workarea) {
                     let ws_id = self.monitors[monitor_id].active_workspace;
                     self.emit_workspace_configures(ws_id, &mut effects);
+                    if self.ring_monitor == Some(monitor_id)
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, monitor_id, &mut effects);
+                    }
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
                         monitor_id,
                     }));
@@ -440,7 +499,16 @@ impl State {
                 );
 
                 let Some(ws_id) = ws_opt else {
-                    // Window is hidden in the scratchpad drawer; remain hidden until toggled.
+                    // Window belongs to the global Ring. If it is the currently visible active
+                    // Ring window, configure it and redraw its hosting monitor.
+                    if let Some(rmid) = self.ring_monitor
+                        && self.active_ring_window() == Some(window_id)
+                    {
+                        self.emit_ring_configure(window_id, rmid, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                         window_id,
                     }));
@@ -502,8 +570,29 @@ impl State {
                     }));
                     effects.push(self.focus_changed_event());
                 } else {
-                    self.scratchpad.retain(|&id| id != window_id);
+                    let prev_ring_mon = self.ring_monitor;
+                    let was_active = self.active_ring_window() == Some(window_id);
+                    self.remove_from_ring(window_id);
                     self.window_nodes.remove(window_id);
+                    if let Some(rmid) = prev_ring_mon {
+                        if let Some(next_wid) = self.active_ring_window()
+                            && was_active
+                            && self.ring_monitor == Some(rmid)
+                        {
+                            let rect = self.centered_ring_rect_for_monitor(Some(rmid), next_wid);
+                            if let Some(w) = self.windows.get_mut(next_wid) {
+                                w.floating_rect = rect;
+                            }
+                            self.emit_ring_configure(next_wid, rmid, &mut effects);
+                        } else if self.ring_monitor.is_none()
+                            && let Some(ws_id) = self.monitors.get(rmid).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(ws_id, &mut effects);
+                        }
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                         window_id,
                     }));
@@ -654,20 +743,64 @@ impl State {
                         && let Some(mid) = self.monitor_for_workspace(ws_id)
                     {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    } else if ws_opt.is_none()
+                        && self.active_ring_window() == Some(window_id)
+                        && let Some(rmid) = self.ring_monitor
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
                     }
                 }
             }
             CoreEvent::PointerFocusWindow { window_id } => {
-                let Some(ws_id) = self.windows.get(window_id).and_then(|w| w.workspace) else {
+                let Some(ws_opt) = self.windows.get(window_id).map(|w| w.workspace) else {
+                    return effects;
+                };
+                let Some(ws_id) = ws_opt else {
+                    // Pointer focused a Ring window.
+                    if self.active_ring_window() == Some(window_id)
+                        && let Some(rmid) = self.ring_monitor
+                    {
+                        let prev_mon = self.focused_monitor;
+                        let was_focused = self.ring_focused && prev_mon == Some(rmid);
+                        self.focused_monitor = Some(rmid);
+                        self.ring_focused = true;
+                        if !was_focused {
+                            if prev_mon != Some(rmid)
+                                && let Some(prev) = prev_mon
+                                && let Some(prev_ws) =
+                                    self.monitors.get(prev).map(|m| m.active_workspace)
+                            {
+                                self.emit_workspace_configures(prev_ws, &mut effects);
+                                effects.push(Effect::RequestRedraw { monitor_id: prev });
+                            }
+                            if let Some(ws_id) = self.monitors.get(rmid).map(|m| m.active_workspace)
+                            {
+                                self.emit_workspace_configures(ws_id, &mut effects);
+                            }
+                            self.emit_ring_configure(window_id, rmid, &mut effects);
+                            effects.push(Effect::ReevaluateFocus);
+                            effects.push(self.focus_changed_event());
+                            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                        }
+                    }
                     return effects;
                 };
                 let prev_mon = self.focused_monitor;
+                let was_ring_focused = self.ring_focused;
+                self.ring_focused = false;
                 if let Some(mid) = self.monitor_for_workspace(ws_id) {
                     self.focused_monitor = Some(mid);
                 }
                 let monitor_changed = prev_mon != self.focused_monitor;
                 let window_focused = self.focus_window_in_workspace(ws_id, window_id);
-                if monitor_changed || window_focused {
+                if was_ring_focused || monitor_changed || window_focused {
+                    if was_ring_focused
+                        && let Some(rmid) = self.ring_monitor
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
                     if monitor_changed
                         && let Some(prev) = prev_mon
                         && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
@@ -697,6 +830,11 @@ impl State {
                     .collect();
                 for (mid, ws_id) in viewed {
                     self.emit_workspace_configures(ws_id, &mut effects);
+                    if self.ring_monitor == Some(mid)
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, mid, &mut effects);
+                    }
                     effects.push(Effect::RequestRedraw { monitor_id: mid });
                 }
             }
@@ -729,8 +867,19 @@ impl State {
         match action {
             CoreAction::Focus { direction } => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.navigate_focus(ws_id, direction) {
+                let was_ring_focused = self.ring_focused;
+                if was_ring_focused {
+                    self.ring_focused = false;
+                }
+                if self.navigate_focus(ws_id, direction) || was_ring_focused {
                     changed = true;
+                    if was_ring_focused
+                        && let Some(rmid) = self.ring_monitor
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
@@ -870,7 +1019,18 @@ impl State {
                 delta_px,
                 target,
             } => {
-                if let Some((ws_id, ft)) = self.resolve_target(target)? {
+                if target.is_none()
+                    && self.ring_focused
+                    && let Some(rwid) = self.active_ring_window()
+                {
+                    if self.resize_floating_edge(rwid, direction, delta_px) {
+                        changed = true;
+                        if let Some(rmid) = self.ring_monitor {
+                            self.emit_ring_configure(rwid, rmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                        }
+                    }
+                } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     let resized = match ft {
                         FocusTarget::TiledNode(nid) => self.resize_tiled_edge(
                             ws_id,
@@ -939,12 +1099,16 @@ impl State {
                     .get(window_id)
                     .map(|w| w.workspace)
                     .ok_or(CoreError::UnknownWindow(window_id))?;
-                if let Some(ws_id) = ws_opt
-                    && self.move_floating_window(window_id, dx, dy)
-                {
+                if self.move_floating_window(window_id, dx, dy) {
                     changed = true;
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    if let Some(ws_id) = ws_opt {
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    } else if self.active_ring_window() == Some(window_id)
+                        && let Some(rmid) = self.ring_monitor
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
                     }
                 }
             }
@@ -954,13 +1118,18 @@ impl State {
                     .get(window_id)
                     .map(|w| w.workspace)
                     .ok_or(CoreError::UnknownWindow(window_id))?;
-                if let Some(ws_id) = ws_opt
-                    && self.set_floating_rect(window_id, rect)
-                {
+                if self.set_floating_rect(window_id, rect) {
                     changed = true;
-                    self.emit_workspace_configures(ws_id, &mut effects);
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    if let Some(ws_id) = ws_opt {
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    } else if self.active_ring_window() == Some(window_id)
+                        && let Some(rmid) = self.ring_monitor
+                    {
+                        self.emit_ring_configure(window_id, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
                     }
                 }
             }
@@ -971,6 +1140,12 @@ impl State {
                     }
                     changed = true;
                     effects.push(Effect::CloseWindow { id: wid });
+                } else if target.is_none()
+                    && self.ring_focused
+                    && let Some(rwid) = self.active_ring_window()
+                {
+                    changed = true;
+                    effects.push(Effect::CloseWindow { id: rwid });
                 } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     match ft {
                         FocusTarget::Floating(wid) => {
@@ -1130,8 +1305,17 @@ impl State {
             }
             CoreAction::FocusMonitor { target } => {
                 let prev_mon = self.focused_monitor;
+                let was_ring_focused = self.ring_focused;
                 if self.focus_monitor(&target) {
                     changed = true;
+                    if was_ring_focused
+                        && !self.ring_focused
+                        && let Some(rmid) = self.ring_monitor
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if prev_mon != self.focused_monitor {
@@ -1395,22 +1579,17 @@ impl State {
                     }
                 }
             }
-            CoreAction::ScratchpadMove { target } => {
-                if let Some((_, wid)) = self.resolve_concrete_window(target)? {
-                    changed = self.move_window_to_scratchpad(wid, &mut effects);
-                }
+            CoreAction::RingToggle => {
+                changed = self.toggle_ring(&mut effects);
             }
-            CoreAction::ScratchpadToggle => {
-                if let Some((_, wid)) = self.resolve_concrete_window(None)?
-                    && self.windows.get(wid).is_some_and(|w| w.scratchpad_tagged)
-                {
-                    changed = self.move_window_to_scratchpad(wid, &mut effects);
-                } else {
-                    changed = self.show_scratchpad_window(0, &mut effects);
-                }
+            CoreAction::RingToggleWindow { target } => {
+                changed = self.toggle_window_in_ring(target, &mut effects)?;
             }
-            CoreAction::ScratchpadShow { index } => {
-                changed = self.show_scratchpad_window(index.unwrap_or(0), &mut effects);
+            CoreAction::RingPrev => {
+                changed = self.rotate_ring(false, &mut effects);
+            }
+            CoreAction::RingNext => {
+                changed = self.rotate_ring(true, &mut effects);
             }
         }
         let prev_effect_len = effects.len();
@@ -1425,9 +1604,228 @@ impl State {
         Ok(ActionOutcome { effects, changed })
     }
 
-    /// Detach `wid` from its current workspace and hide it in `self.scratchpad`.
-    /// Returns `true` if the window was moved to the scratchpad.
-    fn move_window_to_scratchpad(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
+    /// Emit a `ConfigureWindow` effect for a visible Ring window on `monitor_id`.
+    fn emit_ring_configure(&self, wid: WindowId, monitor_id: MonitorId, effects: &mut Vec<Effect>) {
+        let Some(win) = self.windows.get(wid) else {
+            return;
+        };
+        let Some(monitor) = self.monitors.get(monitor_id) else {
+            return;
+        };
+        let workarea = monitor.workarea.clamp_min_one();
+        let border = self.effective_floating_border_width(wid);
+        let local = Rect::new(
+            win.floating_rect
+                .x
+                .clamp(0, (workarea.width - win.floating_rect.width).max(0)),
+            win.floating_rect
+                .y
+                .clamp(0, (workarea.height - win.floating_rect.height).max(0)),
+            win.floating_rect.width.clamp(1, workarea.width.max(1)),
+            win.floating_rect.height.clamp(1, workarea.height.max(1)),
+        );
+        let frame_rect = Rect::new(
+            workarea.x + local.x,
+            workarea.y + local.y,
+            local.width,
+            local.height,
+        )
+        .clamp_min_one();
+        let content_rect = frame_rect.inset_clamped(border);
+        let activated = self.derived_focused_window() == Some(wid);
+        effects.push(Effect::ConfigureWindow {
+            id: wid,
+            rect: content_rect,
+            tiled: false,
+            fullscreen: false,
+            activated,
+        });
+    }
+
+    /// Remove `wid` from `self.ring` and repair `ring_index`, `ring_monitor`, and `ring_focused`.
+    fn remove_from_ring(&mut self, wid: WindowId) {
+        let Some(idx) = self.ring.iter().position(|&id| id == wid) else {
+            return;
+        };
+        self.ring.remove(idx);
+        if self.ring.is_empty() {
+            self.ring_index = 0;
+            self.ring_monitor = None;
+            self.ring_focused = false;
+        } else if idx < self.ring_index {
+            self.ring_index -= 1;
+        } else if self.ring_index >= self.ring.len() {
+            self.ring_index = 0;
+        }
+    }
+
+    /// Toggle visibility of the global Ring overlay on `focused_monitor`
+    /// (or summon it to `focused_monitor` if currently displayed on another monitor).
+    fn toggle_ring(&mut self, effects: &mut Vec<Effect>) -> bool {
+        let Some(mon_id) = self.focused_monitor else {
+            return false;
+        };
+        let Some(active_wid) = self.active_ring_window() else {
+            return false;
+        };
+
+        if self.ring_monitor == Some(mon_id) {
+            // Hide the Ring on this monitor.
+            self.ring_monitor = None;
+            self.ring_focused = false;
+            if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
+                self.emit_workspace_configures(ws_id, effects);
+            }
+            if let Some(win) = self.windows.get(active_wid) {
+                effects.push(Effect::ConfigureWindow {
+                    id: active_wid,
+                    rect: win.floating_rect.clamp_min_one(),
+                    tiled: false,
+                    fullscreen: false,
+                    activated: false,
+                });
+            }
+            effects.push(Effect::ReevaluateFocus);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                window_id: active_wid,
+            }));
+            effects.push(self.focus_changed_event());
+            effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+            return true;
+        }
+
+        // Show (or summon from another monitor) onto `mon_id`.
+        let prev_mon = self.ring_monitor;
+        self.ring_monitor = Some(mon_id);
+        self.ring_focused = true;
+        if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
+            self.emit_workspace_configures(ws_id, effects);
+        }
+        let centered = self.centered_ring_rect_for_monitor(Some(mon_id), active_wid);
+        if let Some(win) = self.windows.get_mut(active_wid) {
+            win.floating_rect = centered;
+        }
+        self.emit_ring_configure(active_wid, mon_id, effects);
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: active_wid,
+        }));
+        effects.push(self.focus_changed_event());
+        if let Some(prev) = prev_mon
+            && prev != mon_id
+        {
+            effects.push(Effect::RequestRedraw { monitor_id: prev });
+        }
+        effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        true
+    }
+
+    /// Rotate the Ring forward (`forward == true`) or backward (`forward == false`) and ensure
+    /// it is visible and focused on `focused_monitor`.
+    fn rotate_ring(&mut self, forward: bool, effects: &mut Vec<Effect>) -> bool {
+        let Some(mon_id) = self.focused_monitor else {
+            return false;
+        };
+        let len = self.ring.len();
+        if len == 0 {
+            return false;
+        }
+        let prev_mon = self.ring_monitor;
+        let prev_wid = self.active_ring_window();
+        let was_focused = self.ring_focused;
+
+        let next_idx = if forward {
+            (self.ring_index + 1) % len
+        } else {
+            (self.ring_index + len - 1) % len
+        };
+        if next_idx == self.ring_index && prev_mon == Some(mon_id) && was_focused {
+            return false;
+        }
+        self.ring_index = next_idx;
+        self.ring_monitor = Some(mon_id);
+        self.ring_focused = true;
+
+        if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
+            self.emit_workspace_configures(ws_id, effects);
+        }
+        if let Some(old_wid) = prev_wid
+            && Some(old_wid) != self.active_ring_window()
+            && let Some(old_win) = self.windows.get(old_wid)
+        {
+            effects.push(Effect::ConfigureWindow {
+                id: old_wid,
+                rect: old_win.floating_rect.clamp_min_one(),
+                tiled: false,
+                fullscreen: false,
+                activated: false,
+            });
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                window_id: old_wid,
+            }));
+        }
+        if let Some(new_wid) = self.active_ring_window() {
+            let centered = self.centered_ring_rect_for_monitor(Some(mon_id), new_wid);
+            if let Some(win) = self.windows.get_mut(new_wid) {
+                win.floating_rect = centered;
+            }
+            self.emit_ring_configure(new_wid, mon_id, effects);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                window_id: new_wid,
+            }));
+        }
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(self.focus_changed_event());
+        if let Some(prev) = prev_mon
+            && prev != mon_id
+        {
+            effects.push(Effect::RequestRedraw { monitor_id: prev });
+        }
+        effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        true
+    }
+
+    /// Toggle membership of the target (or focused) window in the global Ring:
+    /// - If already in `self.ring`, ejects it back into the active workspace's tiled tree.
+    /// - Otherwise, detaches it from its workspace and inserts it into `self.ring` right after
+    ///   `self.ring_index`, keeping an already-visible Ring visible (or auto-showing if
+    ///   `self.config.ring_show_on_add` is enabled).
+    fn toggle_window_in_ring(
+        &mut self,
+        target: Option<NodeSelector>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool, CoreError> {
+        let wid = match target {
+            Some(NodeSelector::Window(w)) => {
+                if !self.windows.contains_key(w) {
+                    return Err(CoreError::UnknownWindow(w));
+                }
+                w
+            }
+            Some(NodeSelector::Node(nid)) => {
+                let node = self.nodes.get(nid).ok_or(CoreError::UnknownNode(nid))?;
+                let Some(w) = node.window_id() else {
+                    return Ok(false);
+                };
+                w
+            }
+            None => {
+                let Some(w) = self.derived_focused_window() else {
+                    return Ok(false);
+                };
+                w
+            }
+        };
+
+        if self.is_in_ring(wid) {
+            return Ok(self.eject_window_from_ring(wid, effects));
+        }
+        Ok(self.add_window_to_ring(wid, effects))
+    }
+
+    /// Detach `wid` from its workspace and insert it into `self.ring` immediately after
+    /// `self.ring_index`.
+    fn add_window_to_ring(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
         let Some((src_ws, was_floating)) = self
             .windows
             .get(wid)
@@ -1448,20 +1846,85 @@ impl State {
             self.remove_tiled_leaf(src_ws, nid);
         }
 
+        let prev_active_ring = self.active_ring_window();
+        let prev_ring_mon = self.ring_monitor;
+
         let rect = if let Some(win) = self.windows.get_mut(wid) {
             if was_floating {
                 win.last_floating_rect = Some(win.floating_rect);
             }
             win.workspace = None;
             win.floating = true;
-            win.scratchpad_tagged = true;
             win.floating_rect.clamp_min_one()
         } else {
             return false;
         };
 
-        self.scratchpad.push(wid);
+        if self.ring.is_empty() {
+            self.ring.push(wid);
+            self.ring_index = 0;
+        } else {
+            let insert_pos = (self.ring_index + 1).min(self.ring.len());
+            self.ring.insert(insert_pos, wid);
+            self.ring_index = insert_pos;
+        }
+
         self.gc_workspace_if_eligible(src_ws);
+
+        // Visibility policy:
+        // - If the Ring was already visible, keep it visible (on focused_monitor if any) and focus
+        //   the newly added window.
+        // - If the Ring was hidden, auto-show only when `config.ring_show_on_add` is true.
+        let show_mon = if prev_ring_mon.is_some() {
+            self.focused_monitor.or(prev_ring_mon)
+        } else if self.config.ring_show_on_add {
+            self.focused_monitor
+        } else {
+            None
+        };
+
+        if let Some(mon_id) = show_mon {
+            self.ring_monitor = Some(mon_id);
+            self.ring_focused = self.focused_monitor == Some(mon_id);
+            if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace)
+                && ws_id != src_ws
+            {
+                self.emit_workspace_configures(ws_id, effects);
+            }
+            let centered = self.centered_ring_rect_for_monitor(Some(mon_id), wid);
+            if let Some(win) = self.windows.get_mut(wid) {
+                win.floating_rect = centered;
+            }
+            if let Some(old_wid) = prev_active_ring
+                && old_wid != wid
+                && let Some(old_win) = self.windows.get(old_wid)
+            {
+                effects.push(Effect::ConfigureWindow {
+                    id: old_wid,
+                    rect: old_win.floating_rect.clamp_min_one(),
+                    tiled: false,
+                    fullscreen: false,
+                    activated: false,
+                });
+            }
+            self.emit_ring_configure(wid, mon_id, effects);
+            if let Some(prev) = prev_ring_mon
+                && prev != mon_id
+            {
+                effects.push(Effect::RequestRedraw { monitor_id: prev });
+            }
+            effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        } else {
+            self.ring_monitor = None;
+            self.ring_focused = false;
+            effects.push(Effect::ConfigureWindow {
+                id: wid,
+                rect,
+                tiled: false,
+                fullscreen: false,
+                activated: false,
+            });
+        }
 
         if self.workspaces.contains_key(src_ws) {
             self.emit_workspace_configures(src_ws, effects);
@@ -1472,13 +1935,6 @@ impl State {
                 effects.push(Effect::RequestRedraw { monitor_id: mid });
             }
         }
-        effects.push(Effect::ConfigureWindow {
-            id: wid,
-            rect,
-            tiled: false,
-            fullscreen: false,
-            activated: false,
-        });
         effects.push(Effect::ReevaluateFocus);
         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
             window_id: wid,
@@ -1487,30 +1943,40 @@ impl State {
         true
     }
 
-    /// Pop the scratchpad window at `index` onto the active workspace as a centered floating window
-    /// and focus it. Returns `true` if a scratchpad window was surfaced.
-    fn show_scratchpad_window(&mut self, index: usize, effects: &mut Vec<Effect>) -> bool {
-        if index >= self.scratchpad.len() {
+    /// Remove `wid` from `self.ring` and insert it as a tiled window into the active workspace,
+    /// focusing it.
+    fn eject_window_from_ring(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
+        if !self.is_in_ring(wid) {
             return false;
         }
-        let wid = self.scratchpad.remove(index);
-        let ws_id = self.active_or_fallback_workspace();
-        let centered_rect = self.centered_scratchpad_rect_for_workspace(ws_id, wid);
+        let prev_ring_mon = self.ring_monitor;
+        self.remove_from_ring(wid);
+        self.ring_focused = false;
 
+        let ws_id = self.active_or_fallback_workspace();
         if let Some(win) = self.windows.get_mut(wid) {
+            win.last_floating_rect = Some(win.floating_rect);
             win.workspace = Some(ws_id);
-            win.floating = true;
-            win.scratchpad_tagged = true;
-            win.floating_rect = centered_rect;
+            win.floating = false;
         } else {
             return false;
         }
 
-        if let Some(ws) = self.workspaces.get_mut(ws_id) {
-            ws.floating.push(wid);
-        }
-        self.partition_floating_by_above(ws_id);
+        let _nid = self.insert_window_into_tree(ws_id, wid, None);
         self.focus_window_in_workspace(ws_id, wid);
+
+        if let Some(rmid) = prev_ring_mon {
+            if let Some(next_rwid) = self.active_ring_window()
+                && self.ring_monitor == Some(rmid)
+            {
+                let centered = self.centered_ring_rect_for_monitor(Some(rmid), next_rwid);
+                if let Some(w) = self.windows.get_mut(next_rwid) {
+                    w.floating_rect = centered;
+                }
+                self.emit_ring_configure(next_rwid, rmid, effects);
+            }
+            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+        }
 
         self.emit_workspace_configures(ws_id, effects);
         effects.push(Effect::ReevaluateFocus);
@@ -1527,8 +1993,65 @@ impl State {
         true
     }
 
+    /// Select `wid` inside `self.ring` and surface + focus the Ring on `focused_monitor`.
+    /// Used by Wayland/X11 activation protocols (`xdg_activation_v1`, `foreign-toplevel`,
+    /// `_NET_ACTIVE_WINDOW`) and `focus-urgent`. Returns emitted effects (empty if `wid` is not
+    /// in the Ring).
+    pub fn activate_ring_window(&mut self, target_wid: WindowId) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let Some(idx) = self.ring.iter().position(|&id| id == target_wid) else {
+            return effects;
+        };
+        let prev_mon = self.ring_monitor;
+        let prev_wid = self.active_ring_window();
+        self.ring_index = idx;
+        if let Some(mon_id) = self.focused_monitor {
+            self.ring_monitor = Some(mon_id);
+            self.ring_focused = true;
+            if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
+                self.emit_workspace_configures(ws_id, &mut effects);
+            }
+            if let Some(old_wid) = prev_wid
+                && old_wid != target_wid
+                && let Some(old_win) = self.windows.get(old_wid)
+            {
+                effects.push(Effect::ConfigureWindow {
+                    id: old_wid,
+                    rect: old_win.floating_rect.clamp_min_one(),
+                    tiled: false,
+                    fullscreen: false,
+                    activated: false,
+                });
+            }
+            let centered = self.centered_ring_rect_for_monitor(Some(mon_id), target_wid);
+            if let Some(win) = self.windows.get_mut(target_wid) {
+                win.floating_rect = centered;
+            }
+            self.emit_ring_configure(target_wid, mon_id, &mut effects);
+            effects.push(Effect::ReevaluateFocus);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                window_id: target_wid,
+            }));
+            effects.push(self.focus_changed_event());
+            if let Some(prev) = prev_mon
+                && prev != mon_id
+            {
+                effects.push(Effect::RequestRedraw { monitor_id: prev });
+            }
+            effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        } else {
+            self.clear_urgency_on_window(target_wid, &mut effects);
+        }
+        self.clear_urgency_on_derived_focused(&mut effects);
+        if !effects.is_empty() {
+            self.bump_layout_generation();
+        }
+        self.assert_invariants();
+        effects
+    }
+
     /// Focus the most recently urgent `Active` window across all workspaces, monitors, and the
-    /// scratchpad drawer. Returns `false` when no active urgent window exists.
+    /// global Ring. Returns `false` when no active urgent window exists.
     fn focus_most_recent_urgent(&mut self, effects: &mut Vec<Effect>) -> bool {
         let Some(target_wid) = self
             .windows
@@ -1541,16 +2064,24 @@ impl State {
         };
 
         let Some(target_ws) = self.windows.get(target_wid).and_then(|w| w.workspace) else {
-            // Urgent window is hidden in the scratchpad drawer -> surface and focus it.
-            if let Some(idx) = self.scratchpad.iter().position(|&id| id == target_wid) {
-                let surfaced = self.show_scratchpad_window(idx, effects);
-                if self.focused_monitor.is_none() {
-                    self.clear_urgency_on_window(target_wid, effects);
-                }
-                return surfaced;
+            // Urgent window is in the Ring -> select it and surface the Ring on focused_monitor.
+            if !self.is_in_ring(target_wid) {
+                return false;
             }
-            return false;
+            let ring_effects = self.activate_ring_window(target_wid);
+            effects.extend(ring_effects);
+            return true;
         };
+
+        let was_ring_focused = self.ring_focused;
+        self.ring_focused = false;
+        if was_ring_focused
+            && let Some(rmid) = self.ring_monitor
+            && let Some(rwid) = self.active_ring_window()
+        {
+            self.emit_ring_configure(rwid, rmid, effects);
+            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+        }
 
         if let Some(target_mon) = self.monitor_for_workspace(target_ws) {
             let prev_mon = self.focused_monitor;

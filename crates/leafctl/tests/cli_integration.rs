@@ -949,8 +949,8 @@ fn validate_succeeds_on_contrib_default_config() {
 }
 
 #[test]
-fn scratchpad_subcommands_and_urgency_query_formatting() {
-    let dir = temp_dir("scratchpad-urgency");
+fn ring_subcommands_and_urgency_query_formatting() {
+    let dir = temp_dir("ring-urgency");
     let _guard = TempDirGuard(dir.clone());
     let socket = dir.join("leaf.sock");
 
@@ -958,8 +958,7 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
     let all_ids: Vec<_> = state.windows.keys().collect();
     let focused = state.derived_focused_window().unwrap();
     let other = all_ids.into_iter().find(|&id| id != focused).unwrap();
-    // Mark `other` urgent, and move `focused` to scratchpad? Wait: if we move `focused`, `other` gets focus.
-    // Instead, add a 3rd window so `focused` is window 3, `other` stays unfocused & urgent, and window 1 goes to scratchpad.
+    // Add a 3rd window so `focused` is window 3, `other` stays unfocused & urgent, and window 1 goes to the Ring.
     let (w3, _) = state.on_window_pending(WindowMeta {
         app_id: Some("notes".to_string()),
         title: Some("Notes".to_string()),
@@ -969,7 +968,7 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
         .apply(CoreEvent::WindowActivated { window_id: w3 })
         .unwrap();
     state
-        .apply(CoreAction::ScratchpadMove {
+        .apply(CoreAction::RingToggleWindow {
             target: Some(NodeSelector::Window(focused)),
         })
         .unwrap();
@@ -980,12 +979,12 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
 
     let (recorded, handle) = spawn_mock_state_server(&socket, state, 7);
 
-    // 1. leafctl query windows --scratchpad (human)
-    let out = run_leafctl_with_socket(&socket, &["query", "windows", "--scratchpad"]);
+    // 1. leafctl query windows --ring (human)
+    let out = run_leafctl_with_socket(&socket, &["query", "windows", "--ring"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("ws=scratchpad"), "stdout: {stdout}");
-    assert!(stdout.contains("[scratchpad]"), "stdout: {stdout}");
+    assert!(stdout.contains("ws=ring"), "stdout: {stdout}");
+    assert!(stdout.contains("[ring]"), "stdout: {stdout}");
 
     // 2. leafctl query windows (shows [urgent] on urgent window)
     let out = run_leafctl_with_socket(&socket, &["query", "windows"]);
@@ -999,14 +998,14 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[urgent]"), "stdout: {stdout}");
 
-    // 4. leafctl scratchpad move / toggle / show / show --index 1
-    let out = run_leafctl_with_socket(&socket, &["scratchpad", "move"]);
+    // 4. leafctl ring toggle / toggle-window / prev / next
+    let out = run_leafctl_with_socket(&socket, &["ring", "toggle"]);
     assert!(out.status.success());
-    let out = run_leafctl_with_socket(&socket, &["scratchpad", "toggle"]);
+    let out = run_leafctl_with_socket(&socket, &["ring", "toggle-window"]);
     assert!(out.status.success());
-    let out = run_leafctl_with_socket(&socket, &["scratchpad", "show"]);
+    let out = run_leafctl_with_socket(&socket, &["ring", "prev"]);
     assert!(out.status.success());
-    let out = run_leafctl_with_socket(&socket, &["scratchpad", "show", "--index", "1"]);
+    let out = run_leafctl_with_socket(&socket, &["ring", "next"]);
     assert!(out.status.success());
 
     handle.join().expect("mock server finished");
@@ -1016,30 +1015,26 @@ fn scratchpad_subcommands_and_urgency_query_formatting() {
         Request::Query(Query::Windows {
             workspace: None,
             floating_only: false,
-            scratchpad_only: true,
+            ring_only: true,
         })
     );
     assert_eq!(
         reqs[3],
-        Request::Action(ShellAction::Core(CoreAction::ScratchpadMove {
+        Request::Action(ShellAction::Core(CoreAction::RingToggle))
+    );
+    assert_eq!(
+        reqs[4],
+        Request::Action(ShellAction::Core(CoreAction::RingToggleWindow {
             target: None
         }))
     );
     assert_eq!(
-        reqs[4],
-        Request::Action(ShellAction::Core(CoreAction::ScratchpadToggle))
-    );
-    assert_eq!(
         reqs[5],
-        Request::Action(ShellAction::Core(CoreAction::ScratchpadShow {
-            index: None
-        }))
+        Request::Action(ShellAction::Core(CoreAction::RingPrev))
     );
     assert_eq!(
         reqs[6],
-        Request::Action(ShellAction::Core(CoreAction::ScratchpadShow {
-            index: Some(1)
-        }))
+        Request::Action(ShellAction::Core(CoreAction::RingNext))
     );
 }
 

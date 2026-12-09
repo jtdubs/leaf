@@ -218,11 +218,9 @@ fn format_core_action(action: &CoreAction) -> String {
         ),
         CoreAction::ResizeExit => "resize-exit".to_string(),
         CoreAction::SetFocusTarget { .. } => "set-focus-target".to_string(),
-        CoreAction::ScratchpadMove { .. } => "scratchpad-move".to_string(),
-        CoreAction::ScratchpadToggle => "scratchpad-toggle".to_string(),
-        CoreAction::ScratchpadShow { index } => match index {
-            Some(i) => format!("scratchpad-show {i}"),
-            None => "scratchpad-show".to_string(),
-        },
+        CoreAction::RingToggle => "ring-toggle".to_string(),
+        CoreAction::RingToggleWindow { .. } => "ring-toggle-window".to_string(),
+        CoreAction::RingPrev => "ring-prev".to_string(),
+        CoreAction::RingNext => "ring-next".to_string(),
     }
 }

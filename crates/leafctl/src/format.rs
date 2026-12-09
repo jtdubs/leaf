@@ -147,7 +147,7 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
         }
         let marker = if win.focused { '*' } else { ' ' };
         let layer = if win.floating { "floating" } else { "tiled" };
-        let ws_name = win.workspace_name.as_deref().unwrap_or("scratchpad");
+        let ws_name = win.workspace_name.as_deref().unwrap_or("ring");
         let app_id = win.meta.app_id.as_deref().unwrap_or("-");
         let title = win.meta.title.as_deref().unwrap_or("");
         let _ = write!(
@@ -155,8 +155,8 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
             "{marker} id={} ws={ws_name} [{layer}]",
             win.id.to_ffi(),
         );
-        if win.in_scratchpad {
-            out.push_str(" [scratchpad]");
+        if win.in_ring {
+            out.push_str(" [ring]");
         }
         if win.urgent {
             out.push_str(" [urgent]");
@@ -555,8 +555,8 @@ fn format_rule(rule: &WindowRule) -> String {
     if let Some(v) = rule.action.focus {
         action_parts.push(format!("focus={v}"));
     }
-    if let Some(v) = rule.action.scratchpad {
-        action_parts.push(format!("scratchpad={v}"));
+    if let Some(v) = rule.action.ring {
+        action_parts.push(format!("ring={v}"));
     }
     if let Some(ws) = &rule.action.workspace {
         action_parts.push(format!("workspace={ws}"));
@@ -657,7 +657,7 @@ mod tests {
             Query::Windows {
                 workspace: None,
                 floating_only: false,
-                scratchpad_only: false,
+                ring_only: false,
             },
             Query::Tree { workspace: None },
             Query::Focused,

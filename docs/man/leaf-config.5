@@ -116,6 +116,11 @@ Named mode entered while
 is held (default:
 .BR "layout" ).
 .TP
+.B ring\-show\-on\-add \fI#true|#false\fR
+When adding a window to the global Ring while the Ring is hidden, automatically show and focus the Ring on the focused monitor (default:
+.BR #false ).
+When the Ring is already visible, adding a window always keeps it visible and focuses the newly added window.
+.TP
 .B automatic\-scheme \fI"longest\-side"|"spiral"\fR
 Automatic split direction heuristic for new tiled windows (default:
 .BR "longest\-side" ).
@@ -454,7 +459,7 @@ Rule directives:
 .B floating \fI#true|#false\fR,
 .B fullscreen \fI#true|#false\fR,
 .B workspace \fI"<name>"\fR,
-.B scratchpad \fI#true|#false\fR,
+.B ring \fI#true|#false\fR,
 .B size width=\fI<px>\fB height=\fI<px>\fR,
 .B floating\-rect x=\fI<px>\fB y=\fI<px>\fB width=\fI<px>\fB height=\fI<px>\fR,
 .B border \fI"none"|"pixel" <px>\fR,
@@ -554,7 +559,7 @@ blocks:
 .BR resize\-auto\-edge ,
 .BR resize\-exit .
 .TP
-.B Window, Layout, Workspace & Scratchpad
+.B Window, Layout, Workspace & Ring
 .BR close\-window ,
 .BR toggle\-fullscreen ,
 .BR toggle\-floating ,
@@ -565,9 +570,10 @@ blocks:
 .BR "move\-workspace\-to\-output \"west\"|\"south\"|\"north\"|\"east\"|\"next\"|\"prev\"|\"<name>\"" ,
 .BR workspace\-next ,
 .BR workspace\-prev ,
-.BR scratchpad\-move ,
-.BR scratchpad\-toggle ,
-.BR "scratchpad\-show [<index>]" .
+.BR ring\-toggle ,
+.BR ring\-toggle\-window ,
+.BR ring\-prev ,
+.BR ring\-next .
 .SH EXAMPLES
 .EX
 general {

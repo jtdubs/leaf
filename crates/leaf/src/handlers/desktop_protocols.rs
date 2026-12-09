@@ -109,7 +109,7 @@ pub(crate) fn consume_startup_activation_token(
     Some(ws_id)
 }
 
-/// Switch workspace (or pop from scratchpad) and focus an already-mapped window for a verified
+/// Switch workspace (or reveal in the Ring) and focus an already-mapped window for a verified
 /// client-to-client `xdg_activation_v1` request.
 pub(crate) fn activate_mapped_window_focus(state: &mut LeafState, window_id: WindowId) {
     if let Some(ws_id) = state.core.windows.get(window_id).and_then(|w| w.workspace) {
@@ -126,10 +126,11 @@ pub(crate) fn activate_mapped_window_focus(state: &mut LeafState, window_id: Win
         state.focus_arbiter.on_demand_layer_surface = None;
         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
         state.reevaluate_focus();
-    } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == window_id) {
+    } else if state.core.is_in_ring(window_id) {
         state.dismiss_popup_grabs_without_reevaluate();
         state.focus_arbiter.on_demand_layer_surface = None;
-        let _ = state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+        let effects = state.core.activate_ring_window(window_id);
+        state.execute_effects(effects);
         state.reevaluate_focus();
     }
 }
@@ -269,7 +270,7 @@ impl XdgActivationHandler for LeafState {
             let Some(win) = self.core.windows.get(window_id) else {
                 return;
             };
-            if !win.scratchpad_tagged
+            if !self.core.is_in_ring(window_id)
                 && !win.explicit_workspace_rule
                 && win.workspace != Some(target_ws)
                 && let Some(ws_name) = self.core.workspaces.get(target_ws).map(|w| w.name.clone())

@@ -180,7 +180,7 @@ Additional tree operation rules:
 
 ---
 
-## 4. Layers: Tiled, Monocle, Floating, Fullscreen
+## 4. Layers: Tiled, Monocle, Floating, Fullscreen & The Ring
 
 Rendering and input hit-testing follow a strict layer stack per monitor (bottom to top) when the session is unlocked (`SessionLockState::Unlocked`):
 
@@ -196,7 +196,14 @@ Rendering and input hit-testing follow a strict layer stack per monitor (bottom 
    - Covers the entire monitor `geometry` (above `waybar`).
    - **Focus-change policy**: Focusing any other non-transient window on the same workspace (via map, `focus`, or click) automatically **exits fullscreen** so a focused window is never hidden behind a fullscreen surface.
    - **Fullscreen-transient sublayer**: Floating dialogs whose `transient_for == Some(fullscreen_wid)` render *above* the fullscreen window without exiting fullscreen.
-6. **Overlay `wlr-layer-shell`** (`tofi`) & **`xdg_popup`s** (above their parent's layer).
+6. **The Ring (Global Circular Overlay)**:
+   - A global circular list of floating utility windows (`ring: Vec<WindowId>`, `ring_index: usize`, `ring_monitor: Option<MonitorId>`, `ring_focused: bool`) that is **orthogonal to workspaces**.
+   - At most **one** Ring window (`ring[ring_index]`) is visible at a time, centered on `ring_monitor` above both tiled/floating layers and workspace fullscreen windows (`above_fullscreen: true`).
+   - Switching workspaces on `ring_monitor` preserves the Ring's visibility and focus state.
+   - **Multi-monitor summon**: Pressing `ring-toggle` while focused on `ring_monitor` hides the Ring; focusing another monitor and pressing `ring-toggle` (or `ring-prev` / `ring-next`) summons the Ring to that monitor. Disconnecting `ring_monitor` hides the Ring without losing its members.
+   - **Membership (`ring-toggle-window`)**: Adding a workspace window detaches it from its workspace and inserts it immediately after `ring_index` (advancing `ring_index` to it). If the Ring is already visible, it stays visible and focuses the newly added window; if hidden, it auto-shows only when `general { ring-show-on-add #true }` (default `#false`). Toggling a Ring member ejects it back into the active workspace as a tiled window and focuses it.
+   - **Rotation (`ring-prev` / `ring-next`)**: Rotates `ring_index` backward or forward (wrapping) and ensures the Ring is visible and focused on the focused monitor.
+7. **Overlay `wlr-layer-shell`** (`tofi`) & **`xdg_popup`s** (above their parent's layer).
 
 *(Session lock via `ext-session-lock-v1` is handled above this stack by the Smithay shell; see [docs/architecture.md](architecture.md#4-shell-focus-arbiter--session-lock-security).)*
 
@@ -207,19 +214,23 @@ Rendering and input hit-testing follow a strict layer stack per monitor (bottom 
 Rules are evaluated **once** at initial window placement (on `xdg_toplevel` initial empty commit):
 - **One-shot rules** (from `leafctl rule add --one-shot ...`): evaluated first and consumed upon first match.
 - **Static rules** (from KDL config): matched against `app_id`, `title`, `class`, `instance`, `role`, `window_type`, `is_xwayland`.
-- **Supported actions**: `floating true|false`, `workspace <name>`, `focus true|false`, `fullscreen true|false`, `size <w> <h>`, `target-receptacle <node_id>` (ignored gracefully if that receptacle no longer exists).
+- **Supported actions**: `floating true|false`, `workspace <name>`, `ring true|false`, `focus true|false`, `fullscreen true|false`, `size <w> <h>`, `floating-rect <x> <y> <w> <h>`, `border <none|px>`, `inhibit-idle <policy>`, `target-receptacle <node_id>` (ignored gracefully if that receptacle no longer exists).
 
 ---
 
 ## 6. Core Invariants (Property-Tested)
 
-`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/receptacle/slice-select/swap/reposition/resize/rotate/workspace-switch/monitor-hotplug operations:
+`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/receptacle/slice-select/swap/reposition/resize/rotate/ring/workspace-switch/monitor-hotplug operations:
 1. **Canonical N-ary tree validity**: Every `NodeId` reachable from a workspace `root` exists in `nodes`, has a consistent `parent` pointer, forms an acyclic tree, and no unreachable orphan nodes remain in `nodes`. Every `Split` has `children.len() >= 2`, strictly alternating `axis` (no child `Split` has `child.axis == parent.axis`), and all `weight` values finite and `> 0.0`.
-2. **Window exclusivity**: Every `WindowId` in `windows` appears in *exactly one* place (either one tiled leaf or one workspace's `floating` list), never both and never in two workspaces.
+2. **Window exclusivity**: Every `WindowId` in `windows` appears in *exactly one* place (one tiled leaf, one workspace's `floating` list, or the global `ring`), never in two places simultaneously.
 3. **Exact partition**: In `Tiled` mode with zero gaps, the union of all leaf rects (windows + receptacles) equals `monitor.workarea` with zero overlap, and every emitted configure rect has `width >= 1 && height >= 1`.
 4. **Viewport & workspace-order bijection**: No two active monitors reference the same `WorkspaceId`; `workspace_order` is a bijection with `workspaces.keys()`; every `WorkspaceId` in `last_workspace_by_output` exists in `workspaces`.
-5. **Referential workspace integrity**: For every workspace `ws`:
-   - `ws.focused_target`: `TiledNode(nid)` is reachable from `ws.root`; `TiledSlice { parent, start, end }` references a reachable `Split` with `start < end`, `end <= parent.children.len()`, and `2 <= end - start < parent.children.len()`; `Floating(wid)` is in `ws.floating`; `Some` iff `ws.root.is_some() || !ws.floating.is_empty()`.
-   - `ws.fullscreen`: if `Some(wid)`, `wid` belongs to `ws` (tiled or floating).
-   - `ws.focus_history`: deduplicated, every `wid` belongs to `ws`, and every entry has `WindowLifecycle::Active`.
+5. **Referential workspace & Ring integrity**:
+   - For every workspace `ws`:
+     - `ws.focused_target`: `TiledNode(nid)` is reachable from `ws.root`; `TiledSlice { parent, start, end }` references a reachable `Split` with `start < end`, `end <= parent.children.len()`, and `2 <= end - start < parent.children.len()`; `Floating(wid)` is in `ws.floating`; `Some` iff `ws.root.is_some() || !ws.floating.is_empty()`.
+     - `ws.fullscreen`: if `Some(wid)`, `wid` belongs to `ws` (tiled or floating).
+     - `ws.focus_history`: deduplicated, every `wid` belongs to `ws`, and every entry has `WindowLifecycle::Active`.
+   - For the global Ring:
+     - When `ring.is_empty()`: `ring_index == 0`, `ring_monitor == None`, and `ring_focused == false`.
+     - When `!ring.is_empty()`: `ring_index < ring.len()`, every member has `workspace == None && floating == true`, `ring_monitor` (if `Some`) exists in `monitors`, and `ring_focused` implies `ring_monitor.is_some()`.
 6. **Monitor focus**: `focused_monitor` is `Some` iff `monitors` is non-empty.

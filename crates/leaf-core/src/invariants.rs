@@ -82,7 +82,7 @@ impl State {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum WindowLocation {
             Workspace { ws_id: WorkspaceId, floating: bool },
-            Scratchpad,
+            Ring,
         }
 
         // Invariant 1 & 2: Canonical N-ary tree validity and window exclusivity.
@@ -90,20 +90,55 @@ impl State {
         let mut window_locations: HashMap<WindowId, WindowLocation> = HashMap::new();
         let mut tiled_window_nodes: HashMap<WindowId, NodeId> = HashMap::new();
 
-        for &wid in &self.scratchpad {
+        for &wid in &self.ring {
             if !self.windows.contains_key(wid) {
                 return Err(format!(
-                    "Invariant 2 violated: scratchpad references unknown window {wid:?}"
+                    "Invariant 2 violated: ring references unknown window {wid:?}"
                 ));
             }
-            if window_locations
-                .insert(wid, WindowLocation::Scratchpad)
-                .is_some()
-            {
+            if window_locations.insert(wid, WindowLocation::Ring).is_some() {
                 return Err(format!(
-                    "Invariant 2 violated: duplicate window {wid:?} in scratchpad"
+                    "Invariant 2 violated: duplicate window {wid:?} in ring"
                 ));
             }
+        }
+        if self.ring.is_empty() {
+            if self.ring_index != 0 {
+                return Err(format!(
+                    "Ring invariant violated: ring_index {} non-zero on empty ring",
+                    self.ring_index
+                ));
+            }
+            if self.ring_monitor.is_some() {
+                return Err(format!(
+                    "Ring invariant violated: ring_monitor {:?} set on empty ring",
+                    self.ring_monitor
+                ));
+            }
+            if self.ring_focused {
+                return Err("Ring invariant violated: ring_focused set on empty ring".to_string());
+            }
+        } else if self.ring_index >= self.ring.len() {
+            return Err(format!(
+                "Ring invariant violated: ring_index {} out of bounds (len={})",
+                self.ring_index,
+                self.ring.len()
+            ));
+        }
+        if let Some(rmid) = self.ring_monitor
+            && !self.monitors.contains_key(rmid)
+        {
+            return Err(format!(
+                "Ring invariant violated: ring_monitor {rmid:?} does not exist"
+            ));
+        }
+        if self.ring_focused
+            && (self.ring_monitor.is_none() || self.ring_monitor != self.focused_monitor)
+        {
+            return Err(format!(
+                "Ring invariant violated: ring_focused true with ring_monitor={:?}, focused_monitor={:?}",
+                self.ring_monitor, self.focused_monitor
+            ));
         }
 
         for (ws_id, ws) in &self.workspaces {
@@ -364,10 +399,10 @@ impl State {
             let loc = *window_locations
                 .get(&wid)
                 .ok_or_else(|| format!("Invariant 2 violated: window {wid:?} unplaced"))?;
-            let in_scratchpad = self.scratchpad.contains(&wid);
-            if win.workspace.is_none() != in_scratchpad {
+            let in_ring = self.ring.contains(&wid);
+            if win.workspace.is_none() != in_ring {
                 return Err(format!(
-                    "Invariant 2 violated: window {wid:?} workspace.is_none() ({}) != scratchpad.contains ({in_scratchpad})",
+                    "Invariant 2 violated: window {wid:?} workspace.is_none() ({}) != ring.contains ({in_ring})",
                     win.workspace.is_none()
                 ));
             }
@@ -383,10 +418,10 @@ impl State {
                         ));
                     }
                 }
-                WindowLocation::Scratchpad => {
+                WindowLocation::Ring => {
                     if win.workspace.is_some() {
                         return Err(format!(
-                            "Invariant 2 violated: scratchpad window {wid:?} has non-None workspace {:?}",
+                            "Invariant 2 violated: ring window {wid:?} has non-None workspace {:?}",
                             win.workspace
                         ));
                     }
@@ -471,6 +506,9 @@ impl State {
                         "Invariant 4 violated: floating window {:?} has non-positive content_rect {:?}",
                         fl.window_id, fl.content_rect
                     ));
+                }
+                if self.is_in_ring(fl.window_id) {
+                    continue;
                 }
                 let is_above = self
                     .windows

@@ -1208,73 +1208,70 @@ fn rejects_invalid_libinput_and_switch_xkb_layout_values() {
 }
 
 #[test]
-fn parses_scratchpad_actions_window_rule_and_urgent_border() {
+fn parses_ring_actions_window_rule_and_urgent_border() {
     let default_cfg = parse_and_validate("<default>", "").unwrap();
     assert_eq!(
         default_cfg.theme.urgent_border,
         Color::from_rgba(0xBF, 0x61, 0x6A, 0xFF)
     );
+    assert!(!default_cfg.general.ring_show_on_add);
 
     let kdl = r##"
+        general {
+            ring-show-on-add #true
+        }
         theme {
             urgent-border "#FF5555"
         }
         window-rule {
             match app-id="^dropdown$"
-            scratchpad #true
+            ring #true
         }
         binds {
-            Mod4+Shift+minus { scratchpad-move }
-            Mod4+minus { scratchpad-toggle }
-            Mod4+Control+minus { scratchpad-show }
-            Mod4+Alt+1 { scratchpad-show 1 }
+            Mod4+minus { ring-toggle }
+            Mod4+Shift+minus { ring-toggle-window }
+            Mod4+bracketleft { ring-prev }
+            Mod4+bracketright { ring-next }
         }
     "##;
 
     let cfg = parse_and_validate("<test>", kdl).unwrap();
+    assert!(cfg.general.ring_show_on_add);
+    assert!(cfg.to_core_config().ring_show_on_add);
     assert_eq!(
         cfg.theme.urgent_border,
         Color::from_rgba(0xFF, 0x55, 0x55, 0xFF)
     );
     assert_eq!(cfg.window_rules.len(), 1);
-    assert_eq!(cfg.window_rules[0].action.scratchpad, Some(true));
+    assert_eq!(cfg.window_rules[0].action.ring, Some(true));
 
     let binds = &cfg.modes["default"].binds;
     assert_eq!(binds.len(), 4);
-    assert_eq!(
-        binds[0].action,
-        ShellAction::Core(CoreAction::ScratchpadMove { target: None })
-    );
+    assert_eq!(binds[0].action, ShellAction::Core(CoreAction::RingToggle));
     assert_eq!(
         binds[1].action,
-        ShellAction::Core(CoreAction::ScratchpadToggle)
+        ShellAction::Core(CoreAction::RingToggleWindow { target: None })
     );
-    assert_eq!(
-        binds[2].action,
-        ShellAction::Core(CoreAction::ScratchpadShow { index: None })
-    );
-    assert_eq!(
-        binds[3].action,
-        ShellAction::Core(CoreAction::ScratchpadShow { index: Some(1) })
-    );
+    assert_eq!(binds[2].action, ShellAction::Core(CoreAction::RingPrev));
+    assert_eq!(binds[3].action, ShellAction::Core(CoreAction::RingNext));
 
     let err_msgs = expect_validation_errors(
         r#"
         binds {
-            Mod4+a { scratchpad-show -1 }
-            Mod4+b { scratchpad-show 0 1 }
+            Mod4+a { ring-toggle 1 }
+            Mod4+b { ring-prev 0 }
         }
         "#,
     );
     assert!(
         err_msgs
             .iter()
-            .any(|m| m.contains("invalid scratchpad-show index"))
+            .any(|m| m.contains("`ring-toggle` does not accept arguments"))
     );
     assert!(
         err_msgs
             .iter()
-            .any(|m| m.contains("`scratchpad-show` expects at most 1 optional index argument"))
+            .any(|m| m.contains("`ring-prev` does not accept arguments"))
     );
 }
 

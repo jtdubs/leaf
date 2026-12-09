@@ -687,12 +687,7 @@ impl XWaylandShellHandler for LeafState {
             self.surface_to_window.retain(|_, &mut w| w != win_id);
             self.surface_to_window.insert(wl_surface.id(), win_id);
 
-            let host_monitor = self
-                .core
-                .windows
-                .get(win_id)
-                .and_then(|w| w.workspace)
-                .and_then(|ws| self.core.monitor_for_workspace(ws));
+            let host_monitor = self.core.monitor_for_window(win_id);
             self.sync_surface_output(&wl_surface, host_monitor);
             self.reevaluate_focus();
 
@@ -910,10 +905,7 @@ impl XwmHandler for LeafState {
                         });
                     let workarea = self
                         .core
-                        .windows
-                        .get(win_id)
-                        .and_then(|win| win.workspace)
-                        .and_then(|ws| self.core.monitor_for_workspace(ws))
+                        .monitor_for_window(win_id)
                         .and_then(|mid| self.core.monitors.get(mid))
                         .map(|m| m.workarea);
                     let border = self.core.effective_floating_border_width(win_id);
@@ -1431,10 +1423,11 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
         state.reevaluate_focus();
         true
-    } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == win_id) {
+    } else if state.core.is_in_ring(win_id) {
         state.focus_arbiter.on_demand_layer_surface = None;
         state.dismiss_popup_grabs_without_reevaluate();
-        let _ = state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+        let effects = state.core.activate_ring_window(win_id);
+        state.execute_effects(effects);
         state.reevaluate_focus();
         true
     } else {
@@ -1446,7 +1439,7 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
 ///
 /// Consumes a matching live startup token from both `startup_activation_tokens` and
 /// `xdg_activation_state`, moving the window to its originating workspace unless an explicit
-/// `window-rule` `workspace` or `scratchpad` directive takes precedence (or the session is locked).
+/// `window-rule` `workspace` or `ring` directive takes precedence (or the session is locked).
 pub(crate) fn apply_x11_startup_id_to_mapped_window(
     state: &mut LeafState,
     win_id: WindowId,
@@ -1463,7 +1456,7 @@ pub(crate) fn apply_x11_startup_id_to_mapped_window(
     let Some(win) = state.core.windows.get(win_id) else {
         return false;
     };
-    if !win.scratchpad_tagged
+    if !state.core.is_in_ring(win_id)
         && !win.explicit_workspace_rule
         && win.workspace != Some(target_ws)
         && let Some(ws_name) = state.core.workspaces.get(target_ws).map(|w| w.name.clone())
@@ -1733,21 +1726,25 @@ mod tests {
             "activating X11 window on unviewed workspace must switch to its workspace"
         );
 
-        // Hide `w1` in scratchpad, switch to workspace "2", then activate `xid` -> pops onto "2".
+        // Hide `w1` in the Ring, switch to workspace "2", then activate `xid` -> reveals on "2".
         comp.state_mut()
-            .apply_core_action(CoreAction::ScratchpadMove { target: None })
+            .apply_core_action(CoreAction::RingToggleWindow { target: None })
             .unwrap();
-        assert!(comp.state().core.scratchpad.contains(&w1));
+        assert!(comp.state().core.is_in_ring(w1));
+        assert!(comp.state().core.ring_monitor.is_none());
         comp.state_mut()
             .apply_core_action(CoreAction::FocusWorkspace {
                 name: "2".to_string(),
             })
             .unwrap();
         assert!(activate_x11_window_by_xid(comp.state_mut(), xid));
-        assert!(comp.state().core.scratchpad.is_empty());
+        assert!(comp.state().core.is_in_ring(w1));
+        assert_eq!(
+            comp.state().core.ring_monitor,
+            comp.state().core.focused_monitor
+        );
         assert_eq!(comp.state().core.derived_focused_window(), Some(w1));
-        let ws_now = comp.state().core.windows[w1].workspace.unwrap();
-        assert_eq!(comp.state().core.workspaces[ws_now].name, "2");
+        assert!(comp.state().core.windows[w1].workspace.is_none());
     }
 
     #[test]
@@ -2006,7 +2003,7 @@ mod tests {
         );
 
         // Late `_NET_STARTUP_ID` property update moves a mapped window to its originating workspace
-        // unless blocked by session lock or explicit `window-rule` `workspace`/`scratchpad`.
+        // unless blocked by session lock or explicit `window-rule` `workspace`/`ring`.
         let tok_late = desktop_protocols::mint_startup_activation_token(comp.state_mut()).unwrap();
         // tok_late is bound to ws2; switch back to ws1 and map a window there.
         comp.state_mut()

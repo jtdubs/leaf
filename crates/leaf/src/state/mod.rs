@@ -1315,13 +1315,12 @@ impl LeafState {
         let Some(win) = self.core.windows.get(wid) else {
             return;
         };
-        let Some(ws_id) = win.workspace else {
+        let Some(mid) = self.core.monitor_for_window(wid) else {
             return;
         };
-        let Some(mid) = self.core.monitor_for_workspace(ws_id) else {
-            return;
-        };
-        if let Some(ws) = self.core.workspaces.get(ws_id) {
+        if let Some(ws_id) = win.workspace
+            && let Some(ws) = self.core.workspaces.get(ws_id)
+        {
             if let Some(fs_wid) = ws.fullscreen {
                 let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
                 if wid != fs_wid && !above_fs {

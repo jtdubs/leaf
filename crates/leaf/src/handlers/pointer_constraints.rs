@@ -535,8 +535,7 @@ fn is_constraint_focus_eligible(state: &LeafState, surface: &WlSurface, root: &W
 /// single `cached_layout` pass.
 fn visible_window_content_rect(state: &LeafState, root: &WlSurface) -> Option<(WindowId, Rect)> {
     let &win_id = state.surface_to_window.get(&root.id())?;
-    let win = state.core.windows.get(win_id)?;
-    let mid = state.core.monitor_for_workspace(win.workspace?)?;
+    let mid = state.core.monitor_for_window(win_id)?;
     let layout = state.cached_layout(mid)?;
 
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {

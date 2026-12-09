@@ -36,8 +36,8 @@ pub enum Command {
     Node(NodeArgs),
     /// Manage workspaces and layouts.
     Workspace(WorkspaceArgs),
-    /// Manage the hidden scratchpad drawer.
-    Scratchpad(ScratchpadArgs),
+    /// Manage the global Ring overlay.
+    Ring(RingArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
     /// Manage physical outputs (mirroring/cloning).
@@ -98,9 +98,9 @@ pub enum QueryCommand {
         /// Only include floating windows.
         #[arg(long)]
         floating: bool,
-        /// Only include windows currently hidden in the scratchpad drawer.
+        /// Only include windows currently in the global Ring.
         #[arg(long)]
-        scratchpad: bool,
+        ring: bool,
     },
     /// Inspect the BSP tree of a workspace (defaults to the active workspace).
     Tree {
@@ -248,26 +248,24 @@ pub enum WorkspaceCommand {
 }
 
 #[derive(Debug, Args)]
-pub struct ScratchpadArgs {
+pub struct RingArgs {
     #[command(subcommand)]
-    pub command: ScratchpadCommand,
+    pub command: RingCommand,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ScratchpadCommand {
-    /// Move the focused (or explicitly targeted) window into the hidden scratchpad drawer.
-    Move {
+pub enum RingCommand {
+    /// Toggle the global Ring overlay (hide if visible on the focused monitor, or show/summon it here).
+    Toggle,
+    /// Toggle the focused (or explicitly targeted) window's membership in the Ring.
+    ToggleWindow {
         #[command(flatten)]
         target: TargetOverride,
     },
-    /// Hide the focused scratchpad window back into the drawer, or show the next scratchpad window.
-    Toggle,
-    /// Show the next scratchpad window (or the one at `--index`) on the focused workspace.
-    Show {
-        /// Optional 0-based index into the scratchpad drawer.
-        #[arg(long, value_name = "INDEX")]
-        index: Option<usize>,
-    },
+    /// Rotate backward through the Ring and ensure it is visible and focused.
+    Prev,
+    /// Rotate forward through the Ring and ensure it is visible and focused.
+    Next,
 }
 
 #[derive(Debug, Args)]
@@ -366,9 +364,9 @@ pub struct RuleAddArgs {
     /// Fullscreen the matched window.
     #[arg(long)]
     pub fullscreen: bool,
-    /// Start the matched window directly in the hidden scratchpad drawer.
+    /// Start the matched window directly in the global Ring.
     #[arg(long)]
-    pub scratchpad: bool,
+    pub ring: bool,
     /// Control whether the matched window receives focus (`true` or `false`).
     #[arg(long, value_name = "BOOL")]
     pub focus: Option<bool>,
@@ -724,11 +722,11 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
         QueryCommand::Windows {
             workspace,
             floating,
-            scratchpad,
+            ring,
         } => Query::Windows {
             workspace,
             floating_only: floating,
-            scratchpad_only: scratchpad,
+            ring_only: ring,
         },
         QueryCommand::Tree { workspace } => Query::Tree { workspace },
         QueryCommand::Focused => Query::Focused,
@@ -873,15 +871,16 @@ pub fn request_from_workspace(cmd: WorkspaceCommand) -> Request {
     Request::Action(ShellAction::Core(core))
 }
 
-/// Convert a [`ScratchpadCommand`] into a wire [`Request`].
+/// Convert a [`RingCommand`] into a wire [`Request`].
 #[must_use]
-pub fn request_from_scratchpad(cmd: ScratchpadCommand) -> Request {
+pub fn request_from_ring(cmd: RingCommand) -> Request {
     let core = match cmd {
-        ScratchpadCommand::Move { target } => CoreAction::ScratchpadMove {
+        RingCommand::Toggle => CoreAction::RingToggle,
+        RingCommand::ToggleWindow { target } => CoreAction::RingToggleWindow {
             target: target.to_selector(),
         },
-        ScratchpadCommand::Toggle => CoreAction::ScratchpadToggle,
-        ScratchpadCommand::Show { index } => CoreAction::ScratchpadShow { index },
+        RingCommand::Prev => CoreAction::RingPrev,
+        RingCommand::Next => CoreAction::RingNext,
     };
     Request::Action(ShellAction::Core(core))
 }
@@ -965,7 +964,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
             workspace: args.workspace,
             focus: args.focus,
             fullscreen: args.fullscreen.then_some(true),
-            scratchpad: args.scratchpad.then_some(true),
+            ring: args.ring.then_some(true),
             size: args.size,
             floating_rect: args.floating_rect,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),

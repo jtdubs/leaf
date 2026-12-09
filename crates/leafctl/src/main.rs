@@ -180,8 +180,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let req = cli::request_from_workspace(args.command);
             execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
-        Command::Scratchpad(args) => {
-            let req = cli::request_from_scratchpad(args.command);
+        Command::Ring(args) => {
+            let req = cli::request_from_ring(args.command);
             execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Monitor(args) => {

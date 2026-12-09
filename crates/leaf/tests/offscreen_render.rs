@@ -3663,7 +3663,7 @@ fn urgent_border_color_renders_on_unfocused_window_and_clears_on_focus() {
 }
 
 #[test]
-fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
+fn ring_hidden_window_absent_until_toggled_and_persists_across_workspace_switch() {
     let mut renderer = create_offscreen_renderer();
 
     let mut config = Config::default();
@@ -3672,6 +3672,7 @@ fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
     config.general.outer_gap = 0;
     config.general.smart_gaps = false;
     config.general.smart_borders = false;
+    config.general.default_floating_size = leaf_core::Size::new(100, 50);
     config.theme.border_width = 0;
 
     let mut comp = HeadlessCompositor::new(config);
@@ -3685,9 +3686,9 @@ fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
     c1.roundtrip(&mut comp);
     c2.roundtrip(&mut comp);
 
-    // Move focused w2 into scratchpad: w1 expands to full 200x100, w2 disappears completely.
+    // Move focused w2 into the Ring (default ring_show_on_add = false): w1 expands to 200x100, w2 disappears.
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .apply_core_action(CoreAction::RingToggleWindow { target: None })
         .unwrap();
     c1.roundtrip(&mut comp);
     c2.roundtrip(&mut comp);
@@ -3705,18 +3706,18 @@ fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
         img_hidden.pixel(100, 50),
         [0, 0, 255],
         2,
-        "center pixel must show underlying window while scratchpad window is hidden",
+        "center pixel must show underlying window while Ring is hidden",
     );
     assert_rgb_near(
         img_hidden.pixel(180, 50),
         [0, 0, 255],
         2,
-        "right pixel must show underlying window while scratchpad window is hidden",
+        "right pixel must show underlying window while Ring is hidden",
     );
 
-    // Toggle scratchpad back onto the active workspace: yellow floating window appears centered.
+    // Toggle Ring visible: yellow floating window appears centered over blue workspace "1".
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadToggle)
+        .apply_core_action(CoreAction::RingToggle)
         .unwrap();
     c2.roundtrip(&mut comp);
     let w2_cfg = c2.data.last_configure.clone();
@@ -3733,19 +3734,107 @@ fn scratchpad_hidden_window_absent_from_output_until_toggled_back() {
         img_shown.pixel(100, 50),
         [255, 255, 0],
         2,
-        "center pixel must show yellow scratchpad window after toggle",
+        "center pixel must show yellow Ring window after toggle",
     );
 
-    // Toggle scratchpad again: yellow window hides and blue window covers the output again.
+    // Switch to empty workspace "2": Ring stays visible as an orthogonal overlay (yellow centered over black bg).
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadToggle)
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    let img_ws2 = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_ws2.pixel(100, 50),
+        [255, 255, 0],
+        2,
+        "center pixel must keep showing yellow Ring window after workspace switch",
+    );
+    assert_rgb_near(
+        img_ws2.pixel(2, 2),
+        [0, 0, 0],
+        2,
+        "corner pixel must show empty workspace 2 background behind Ring overlay",
+    );
+
+    // Switch back to workspace "1" and toggle Ring hidden: blue window covers the output again.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::RingToggle)
         .unwrap();
     let img_rehidden = render_output_to_rgba(&mut renderer, &mut comp, mid);
     assert_rgb_near(
         img_rehidden.pixel(100, 50),
         [0, 0, 255],
         2,
-        "center pixel must return to blue window after hiding scratchpad again",
+        "center pixel must return to blue window after hiding Ring again",
+    );
+
+    // Fullscreen w1 on workspace "1", then toggle Ring visible: Ring must render ABOVE fullscreen w1
+    // without clearing fullscreen, and with focused_border color on the Ring frame.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let ws1 = comp.state().core.monitors[mid].active_workspace;
+    assert!(comp.state().core.workspaces[ws1].fullscreen.is_some());
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::RingToggle)
+        .unwrap();
+    assert!(
+        comp.state().core.workspaces[ws1].fullscreen.is_some(),
+        "toggling Ring visible must preserve underlying workspace fullscreen"
+    );
+    let img_above_fs = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_above_fs.pixel(100, 50),
+        [255, 255, 0],
+        2,
+        "center pixel must render yellow Ring window above fullscreen window",
+    );
+    assert_rgb_near(
+        img_above_fs.pixel(2, 2),
+        [0, 0, 255],
+        2,
+        "corner pixel must keep rendering blue fullscreen window behind Ring",
+    );
+
+    // Enable borders and verify the focused Ring window gets focused_border (green) while
+    // unfocused w1 gets unfocused_border (red).
+    let fs_wid = comp.state().core.workspaces[ws1].fullscreen.unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(leaf_core::NodeSelector::Window(fs_wid)),
+        })
+        .unwrap();
+    comp.state_mut().config.theme.border_width = 4;
+    comp.state_mut().config.theme.focused_border = Color::from_rgba(0, 255, 0, 255);
+    comp.state_mut().config.theme.unfocused_border = Color::from_rgba(255, 0, 0, 255);
+    let mut core_cfg = comp.state().core.config.clone();
+    core_cfg.border_width = 4;
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::ConfigUpdated {
+            config: core_cfg,
+            static_rules: vec![],
+        });
+    let img_borders = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    // Ring window is centered 100x50 at (50, 25) -> top border pixel (100, 26) must be green (focused).
+    assert_rgb_near(
+        img_borders.pixel(100, 26),
+        [0, 255, 0],
+        2,
+        "focused Ring window must render focused_border",
+    );
+    // Underlying tiled w1 covers (0, 0, 200, 100) -> top-left border pixel (1, 1) must be red (unfocused).
+    assert_rgb_near(
+        img_borders.pixel(1, 1),
+        [255, 0, 0],
+        2,
+        "underlying workspace window must render unfocused_border while Ring is focused",
     );
 }
 

@@ -148,10 +148,8 @@ fn collect_toplevel_snapshots(state: &LeafState) -> HashMap<WindowId, ToplevelSn
         let fullscreen = ws.is_some_and(|w| w.fullscreen == Some(win_id));
         let maximized =
             !fullscreen && !win.floating && ws.is_some_and(|w| w.layout == LayoutMode::Monocle);
-        let minimized = win.workspace.is_none();
-        let output = win
-            .workspace
-            .and_then(|ws_id| state.core.monitor_for_workspace(ws_id));
+        let output = state.core.monitor_for_window(win_id);
+        let minimized = win.workspace.is_none() && output.is_none();
         snapshots.insert(
             win_id,
             ToplevelSnapshot {
@@ -488,10 +486,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                             state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
                     }
                     state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
-                } else if let Some(idx) = state.core.scratchpad.iter().position(|&id| id == win_id)
-                {
-                    let _ =
-                        state.apply_core_action(CoreAction::ScratchpadShow { index: Some(idx) });
+                } else if state.core.is_in_ring(win_id) {
+                    let effects = state.core.activate_ring_window(win_id);
+                    state.execute_effects(effects);
                 } else {
                     return;
                 }

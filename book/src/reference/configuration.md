@@ -186,7 +186,7 @@ window-rule {
 
 window-rule {
     match app-id="^dropdown-term$"
-    scratchpad #true
+    ring #true
 }
 
 window-rule {

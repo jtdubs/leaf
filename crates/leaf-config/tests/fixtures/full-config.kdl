@@ -101,7 +101,7 @@ window-rule {
 
 window-rule {
     match app-id="^dropdown-term$"
-    scratchpad #true
+    ring #true
 }
 
 // Passthrough ("default") bindings: locked-screen media, brightness, and screenshot keys.

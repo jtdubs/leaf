@@ -293,7 +293,7 @@ mod tests {
             &Query::Windows {
                 workspace: Some("1".to_string()),
                 floating_only: false,
-                scratchpad_only: false,
+                ring_only: false,
             },
         );
         let Some(ResponseData::Windows(windows)) = win_resp.data else {
@@ -403,7 +403,7 @@ mod tests {
             &Query::Windows {
                 workspace: None,
                 floating_only: false,
-                scratchpad_only: false,
+                ring_only: false,
             },
         );
         let Some(ResponseData::Windows(all_wins)) = all.data else {
@@ -416,7 +416,7 @@ mod tests {
             &Query::Windows {
                 workspace: Some("1".to_string()),
                 floating_only: true,
-                scratchpad_only: false,
+                ring_only: false,
             },
         );
         let Some(ResponseData::Windows(float_wins)) = floating.data else {
@@ -430,7 +430,7 @@ mod tests {
             &Query::Windows {
                 workspace: Some("ghost-ws".to_string()),
                 floating_only: false,
-                scratchpad_only: false,
+                ring_only: false,
             },
         );
         assert!(!unknown.is_ok());
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn scratchpad_and_urgency_snapshots_and_queries() {
+    fn ring_and_urgency_snapshots_and_queries() {
         let mut state = populated_state();
         let all_ids: Vec<_> = state.windows.keys().collect();
         let focused = state.derived_focused_window().unwrap();
@@ -590,9 +590,9 @@ mod tests {
         };
         assert!(workspaces[0].urgent);
 
-        // Move the focused window into scratchpad.
+        // Move the focused window into the Ring.
         state
-            .apply(CoreAction::ScratchpadMove { target: None })
+            .apply(CoreAction::RingToggleWindow { target: None })
             .unwrap();
         // Now `other` became focused, so its urgency auto-cleared!
         let ws_resp = execute_query(&state, &Query::Workspaces);
@@ -601,13 +601,13 @@ mod tests {
         };
         assert!(!workspaces[0].urgent);
 
-        // Query only scratchpad windows.
+        // Query only Ring windows.
         let sp_resp = execute_query(
             &state,
             &Query::Windows {
                 workspace: None,
                 floating_only: false,
-                scratchpad_only: true,
+                ring_only: true,
             },
         );
         let Some(ResponseData::Windows(sp_wins)) = sp_resp.data else {
@@ -615,25 +615,25 @@ mod tests {
         };
         assert_eq!(sp_wins.len(), 1);
         assert_eq!(sp_wins[0].id, focused);
-        assert!(sp_wins[0].in_scratchpad);
+        assert!(sp_wins[0].in_ring);
         assert_eq!(sp_wins[0].workspace_id, None);
         assert_eq!(sp_wins[0].workspace_name, None);
         assert!(!sp_wins[0].focused);
 
-        // Query all windows includes both workspace and scratchpad windows.
+        // Query all windows includes both workspace and Ring windows.
         let all_resp = execute_query(
             &state,
             &Query::Windows {
                 workspace: None,
                 floating_only: false,
-                scratchpad_only: false,
+                ring_only: false,
             },
         );
         let Some(ResponseData::Windows(all_wins)) = all_resp.data else {
             panic!("expected windows");
         };
         assert_eq!(all_wins.len(), 2);
-        assert_eq!(all_wins.iter().filter(|w| w.in_scratchpad).count(), 1);
+        assert_eq!(all_wins.iter().filter(|w| w.in_ring).count(), 1);
     }
 
     #[test]

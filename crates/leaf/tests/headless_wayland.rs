@@ -8730,7 +8730,7 @@ fn dnd_session_lock_cancels_active_grab_clears_icon_and_blocks_new_drag() {
 }
 
 #[test]
-fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
+fn ring_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
     let mut comp = HeadlessCompositor::new(Config::default());
     comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
 
@@ -8798,13 +8798,13 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
     client_b.roundtrip(&mut comp);
     assert!(
         !comp.state().focus_arbiter.popup_grab_stack.is_empty(),
-        "popup grab must be active before moving window to scratchpad"
+        "popup grab must be active before moving window to the Ring"
     );
 
-    // 1. Move B into scratchpad: dismisses popup grab, unsets Activated, excludes from hit-test & focus,
+    // 1. Move B into the Ring: dismisses popup grab, unsets Activated, excludes from hit-test & focus,
     //    and reports output_leave + Minimized in zwlr_foreign_toplevel_management_v1.
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .apply_core_action(CoreAction::RingToggleWindow { target: None })
         .unwrap();
     client_a.roundtrip(&mut comp);
     client_b.roundtrip(&mut comp);
@@ -8812,10 +8812,11 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
 
     assert!(
         client_b.data.popup_done_count >= 1,
-        "moving window to scratchpad must dismiss active popup grab with popup_done"
+        "moving window to the Ring must dismiss active popup grab with popup_done"
     );
     assert!(comp.state().core.windows[wid_b].workspace.is_none());
-    assert!(comp.state().core.scratchpad.contains(&wid_b));
+    assert!(comp.state().core.is_in_ring(wid_b));
+    assert!(comp.state().core.ring_monitor.is_none());
     assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
     assert_eq!(client_a.data.keyboard_focus.as_ref(), Some(&surf_a));
     assert!(
@@ -8824,15 +8825,15 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
             .last_toplevel_configure
             .states
             .contains(&xdg_toplevel::State::Activated),
-        "scratchpad-hidden window must not retain xdg_toplevel Activated state"
+        "Ring-hidden window must not retain xdg_toplevel Activated state"
     );
 
-    // Hit-test across the output must never hit the hidden scratchpad window.
+    // Hit-test across the output must never hit the hidden Ring window.
     let hit = pointer::hit_test(comp.state(), Point::from((b_cx, b_cy))).unwrap();
     assert_eq!(
         hit.window_id,
         Some(wid_a),
-        "hidden scratchpad window must be excluded from pointer hit-testing"
+        "hidden Ring window must be excluded from pointer hit-testing"
     );
 
     let b_foreign = bar
@@ -8843,19 +8844,19 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
         .expect("bar must track app.b");
     assert!(
         b_foreign.outputs.is_empty() && b_foreign.output_leave_count >= 1,
-        "scratchpad-hidden window must leave outputs in foreign-toplevel"
+        "Ring-hidden window must leave outputs in foreign-toplevel"
     );
     assert!(
         b_foreign.states.contains(&WlrForeignState::Minimized),
-        "scratchpad-hidden window must advertise Minimized state"
+        "Ring-hidden window must advertise Minimized state"
     );
     assert!(
         !b_foreign.states.contains(&WlrForeignState::Activated),
-        "scratchpad-hidden window must not advertise Activated state"
+        "Ring-hidden window must not advertise Activated state"
     );
 
     // 2. Switch to workspace "2" and activate B via zwlr_foreign_toplevel_handle_v1.activate:
-    //    pops B out of scratchpad onto workspace "2" and focuses it.
+    //    reveals B in the Ring on the focused monitor and focuses it.
     comp.state_mut()
         .apply_core_action(CoreAction::FocusWorkspace {
             name: "2".to_string(),
@@ -8876,11 +8877,14 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
     bar.roundtrip(&mut comp);
     client_b.roundtrip(&mut comp);
 
-    assert!(comp.state().core.scratchpad.is_empty());
+    assert!(comp.state().core.is_in_ring(wid_b));
+    assert_eq!(
+        comp.state().core.ring_monitor,
+        comp.state().core.focused_monitor
+    );
     assert_eq!(comp.state().core.derived_focused_window(), Some(wid_b));
     assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
-    let b_ws = comp.state().core.windows[wid_b].workspace.unwrap();
-    assert_eq!(comp.state().core.workspaces[b_ws].name, "2");
+    assert!(comp.state().core.windows[wid_b].workspace.is_none());
 
     let b_foreign_shown = bar
         .data
@@ -8890,22 +8894,22 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
         .unwrap();
     assert!(
         !b_foreign_shown.outputs.is_empty(),
-        "shown scratchpad window must re-enter output in foreign-toplevel"
+        "visible Ring window must re-enter output in foreign-toplevel"
     );
     assert!(
         !b_foreign_shown.states.contains(&WlrForeignState::Minimized),
-        "shown scratchpad window must clear Minimized state"
+        "visible Ring window must clear Minimized state"
     );
     assert!(
         b_foreign_shown.states.contains(&WlrForeignState::Activated),
-        "shown scratchpad window must advertise Activated state"
+        "visible Ring window must advertise Activated state"
     );
 
-    // 3. Hide B back into scratchpad, then pop it back via verified xdg_activation_v1 from workspace "1".
+    // 3. Hide the Ring, then reveal B again via verified xdg_activation_v1 from workspace "1".
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadToggle)
+        .apply_core_action(CoreAction::RingToggle)
         .unwrap();
-    assert!(comp.state().core.scratchpad.contains(&wid_b));
+    assert!(comp.state().core.ring_monitor.is_none());
     comp.state_mut()
         .apply_core_action(CoreAction::FocusWorkspace {
             name: "1".to_string(),
@@ -8925,15 +8929,20 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
     client_b.roundtrip(&mut comp);
     client_a.roundtrip(&mut comp);
 
-    assert!(comp.state().core.scratchpad.is_empty());
+    assert!(comp.state().core.is_in_ring(wid_b));
+    assert_eq!(
+        comp.state().core.ring_monitor,
+        comp.state().core.focused_monitor
+    );
     assert_eq!(comp.state().core.derived_focused_window(), Some(wid_b));
     assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
 
-    // 4. Hide B back into scratchpad and close/destroy it while hidden -> cleanly removed everywhere.
+    // 4. Hide the Ring and close/destroy B while hidden -> cleanly removed everywhere.
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadToggle)
+        .apply_core_action(CoreAction::RingToggle)
         .unwrap();
-    assert!(comp.state().core.scratchpad.contains(&wid_b));
+    assert!(comp.state().core.ring_monitor.is_none());
+    assert!(comp.state().core.is_in_ring(wid_b));
 
     dec_b.destroy();
     tl_b.destroy();
@@ -8942,7 +8951,7 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
     client_b.roundtrip(&mut comp);
     bar.roundtrip(&mut comp);
 
-    assert!(comp.state().core.scratchpad.is_empty());
+    assert!(comp.state().core.ring.is_empty());
     assert!(!comp.state().core.windows.contains_key(wid_b));
     assert!(!comp.state().mapped_windows.contains_key(&wid_b));
     assert!(!comp.state().surface_to_window.values().any(|&w| w == wid_b));
@@ -8954,7 +8963,7 @@ fn scratchpad_shell_lifecycle_foreign_toplevel_and_close_while_hidden() {
         .unwrap();
     assert!(
         b_foreign_closed.closed,
-        "destroying a hidden scratchpad window must emit foreign-toplevel closed"
+        "destroying a hidden Ring window must emit foreign-toplevel closed"
     );
 }
 
@@ -10096,7 +10105,7 @@ fn ext_workspace_destroy_tombstone_prevents_reannouncement() {
 }
 
 #[test]
-fn xdg_shell_fullscreen_noop_scratchpad_and_locked_always_configure() {
+fn xdg_shell_fullscreen_noop_ring_and_locked_always_configure() {
     let mut comp = HeadlessCompositor::new(Config::default());
     comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
 
@@ -10165,18 +10174,18 @@ fn xdg_shell_fullscreen_noop_scratchpad_and_locked_always_configure() {
         "locked set_fullscreen must still send xdg_surface.configure"
     );
 
-    // 5. Hidden scratchpad window `set_fullscreen` (returns Err in core) must still configure.
+    // 5. Hidden Ring window `set_fullscreen` (returns Err in core) must still configure.
     comp.state_mut().session_lock = SessionLockState::Unlocked;
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .apply_core_action(CoreAction::RingToggleWindow { target: None })
         .unwrap();
-    assert!(comp.state().core.scratchpad.contains(&wid));
+    assert!(comp.state().core.is_in_ring(wid));
     let before = client.data.toplevel_configures.len();
     tl.set_fullscreen(None);
     client.roundtrip(&mut comp);
     assert!(
         client.data.toplevel_configures.len() > before,
-        "rejected set_fullscreen on hidden scratchpad window must still send xdg_surface.configure"
+        "rejected set_fullscreen on hidden Ring window must still send xdg_surface.configure"
     );
 }
 
@@ -10409,14 +10418,14 @@ fn xdg_toplevel_v6_suspended_across_visibility_transitions_without_duplicate_con
         "exiting fullscreen must clear Suspended on win A"
     );
 
-    // 4. Scratchpad -> hidden window becomes Suspended; toggling scratchpad clears Suspended.
+    // 4. Ring -> hidden window becomes Suspended; toggling Ring visible clears Suspended.
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadMove { target: None })
+        .apply_core_action(CoreAction::RingToggleWindow { target: None })
         .unwrap();
     client_b.roundtrip(&mut comp);
     assert!(
         is_suspended(&client_b),
-        "window moved to scratchpad must be Suspended"
+        "window hidden in the Ring must be Suspended"
     );
 
     let b_cfg_count = client_b.data.toplevel_configures.len();
@@ -10425,16 +10434,16 @@ fn xdg_toplevel_v6_suspended_across_visibility_transitions_without_duplicate_con
     assert_eq!(
         client_b.data.toplevel_configures.len(),
         b_cfg_count,
-        "repeated scratchpad reconcile must not emit duplicate configure"
+        "repeated Ring reconcile must not emit duplicate configure"
     );
 
     comp.state_mut()
-        .apply_core_action(CoreAction::ScratchpadToggle)
+        .apply_core_action(CoreAction::RingToggle)
         .unwrap();
     client_b.roundtrip(&mut comp);
     assert!(
         !is_suspended(&client_b),
-        "window shown from scratchpad must clear Suspended"
+        "visible Ring window must clear Suspended"
     );
 
     // 5. DPMS Off / On -> all windows on DP-1 become Suspended when Off, clear when On.
@@ -10931,7 +10940,7 @@ fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanu
                     ..Default::default()
                 },
                 action: RuleAction {
-                    scratchpad: Some(true),
+                    ring: Some(true),
                     ..Default::default()
                 },
                 one_shot: false,
@@ -11139,7 +11148,7 @@ fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanu
         "post-map startup token must not override explicit_workspace_rule"
     );
 
-    // 5. Explicit window-rule `scratchpad #true` takes precedence over startup token (pre-commit
+    // 5. Explicit window-rule `ring #true` takes precedence over startup token (pre-commit
     //    and post-map).
     let tok_rule_sp_pre = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
     let (rsp_wl, _rsp_xdg, _rsp_tl) = create_uncommitted_toplevel(&mut client, "ruled-sp");
@@ -11155,7 +11164,7 @@ fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanu
         .expect("ruled-sp must exist")
         .id;
     assert_eq!(comp.state().core.windows[rsp_win_id].workspace, None);
-    assert!(comp.state().core.windows[rsp_win_id].scratchpad_tagged);
+    assert!(comp.state().core.is_in_ring(rsp_win_id));
 
     let tok_rule_sp_post = seed_startup_token(&mut comp, ws1, Duration::from_secs(1));
     act.activate(tok_rule_sp_post, &rsp_wl);
@@ -11163,7 +11172,7 @@ fn xdg_activation_pre_commit_and_post_map_startup_placement_rules_ttl_and_cleanu
     assert_eq!(
         comp.state().core.windows[rsp_win_id].workspace,
         None,
-        "post-map startup token must not pull scratchpad-tagged window out of scratchpad"
+        "post-map startup token must not pull Ring window out of the Ring"
     );
 
     // 6. `toplevel_destroyed` cleans up queued pre-commit activations without leaking.

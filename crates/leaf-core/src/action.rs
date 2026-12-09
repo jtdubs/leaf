@@ -162,16 +162,19 @@ pub enum CoreAction {
     SetFocusTarget {
         target: FocusTarget,
     },
-    /// Move the target window (or focused window) into the hidden scratchpad drawer.
-    ScratchpadMove {
+    /// Toggle visibility of the global Ring overlay on the focused monitor
+    /// (or summon it to the focused monitor if currently shown on another monitor).
+    RingToggle,
+    /// Toggle membership of the target (or focused) window in the global Ring:
+    /// adds non-ring windows to the ring, or ejects a ring window back into the
+    /// active workspace's tiled tree.
+    RingToggleWindow {
         target: Option<NodeSelector>,
     },
-    /// Hide the focused scratchpad-tagged window back into the scratchpad, or show the next scratchpad window.
-    ScratchpadToggle,
-    /// Show the scratchpad window at `index` (or the next scratchpad window if `None`) on the focused workspace.
-    ScratchpadShow {
-        index: Option<usize>,
-    },
+    /// Rotate the Ring backward and ensure it is visible on the focused monitor.
+    RingPrev,
+    /// Rotate the Ring forward and ensure it is visible on the focused monitor.
+    RingNext,
 }
 
 /// Protocol-agnostic stacking reorder directive for a floating window within its workspace.

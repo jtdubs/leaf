@@ -242,6 +242,8 @@ pub struct GeneralConfig {
     pub outer_gap: i32,
     pub background: Color,
     pub default_floating_size: Size,
+    /// Whether adding a window to a hidden Ring automatically shows the Ring.
+    pub ring_show_on_add: bool,
 }
 
 impl Default for GeneralConfig {
@@ -259,6 +261,7 @@ impl Default for GeneralConfig {
             outer_gap: 0,
             background: Color::from_rgba(0x16, 0x19, 0x20, 0xFF),
             default_floating_size: Size::new(800, 600),
+            ring_show_on_add: false,
         }
     }
 }
@@ -1087,6 +1090,7 @@ impl Config {
             smart_gaps: self.general.smart_gaps,
             smart_borders: self.general.smart_borders,
             default_floating_size: self.general.default_floating_size,
+            ring_show_on_add: self.general.ring_show_on_add,
         }
     }
 
@@ -1198,6 +1202,11 @@ mode "layout" {
     f { toggle-monocle }
     t { focus-layer-toggle }
     Shift+t { toggle-floating }
+
+    minus        { ring-toggle }
+    Shift+minus  { ring-toggle-window }
+    bracketleft  { ring-prev }
+    bracketright { ring-next }
 
     "1" { workspace "1" }
     Shift+1 { move-to-workspace "1" }

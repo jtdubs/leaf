@@ -1,4 +1,4 @@
-# 8. Workspaces, Monitors & Scratchpad
+# 8. Workspaces, Monitors & The Ring
 
 ## Monitors as Viewports
 
@@ -38,26 +38,36 @@ Every workspace maintains an independent floating layer on top of the tiled tree
 
 ---
 
-## Scratchpad Drawer
+## The Ring
 
-`leaf` includes a global **scratchpad** drawer for windows you want to summon and hide from any workspace (like a dropdown terminal, notes app, or music player).
+`leaf` includes a global **Ring** — a circular overlay of floating utility windows (like a dropdown terminal, notes app, calculator, or music player) that is completely **orthogonal to workspaces**.
 
-You can bind scratchpad actions in `config.kdl`:
+- At most **one** Ring window is visible at a time, centered on its monitor above both tiled/floating windows and fullscreen apps.
+- Switching workspaces leaves the Ring's visibility and focus intact so you can reference a Ring window across any workspace.
+- On multi-monitor setups, focusing another monitor and pressing <kbd>Mod4</kbd>+<kbd>-</kbd> summons the Ring to that monitor; pressing <kbd>Mod4</kbd>+<kbd>-</kbd> again on the same monitor hides it.
+
+### Default Ring Bindings
+
+| Keys (in Layout / Quasi-Layout) | Action |
+| :--- | :--- |
+| <kbd>-</kbd> (`minus`) | **Toggle Ring visibility** (hide if visible on focused monitor, or show/summon it here) |
+| <kbd>_</kbd> (`Shift+minus`) | **Toggle Ring membership** (add focused window to the Ring, or eject a Ring window back into the active workspace) |
+| <kbd>[</kbd> / <kbd>]</kbd> | **Rotate Ring backward / forward** (automatically shows and focuses the Ring if hidden) |
+
+By default, adding a window while the Ring is hidden stashes it quietly (`ring-show-on-add #false`); adding a window while the Ring is already visible keeps the Ring open and focuses the newly added window. You can opt into auto-showing on add in `general`:
 
 ```kdl
-mode "layout" {
-    Shift+minus { scratchpad-move }     // Send focused window to scratchpad
-    minus       { scratchpad-toggle }   // Toggle top scratchpad window on current workspace
-    Ctrl+minus  { scratchpad-show }     // Cycle / show next scratchpad window
+general {
+    ring-show-on-add #true
 }
 ```
 
-Or route an app straight to the scratchpad on launch with a `window-rule`:
+Or route an app straight into the Ring on launch with a `window-rule`:
 
 ```kdl
 window-rule {
     match app-id="^dropdown-term$"
-    scratchpad #true
+    ring #true
 }
 ```
 
@@ -69,6 +79,7 @@ That’s the entire `leaf` interaction model:
 - **Hold <kbd>Mod4</kbd>** for fast chords; **<kbd>Mod4</kbd>+<kbd>Esc</kbd>** to latch hands-free.
 - **<kbd>i</kbd>/<kbd>a</kbd>/<kbd>O</kbd>/<kbd>o</kbd>** for receptacles, **<kbd>u</kbd>/<kbd>d</kbd>** for tree depth, **<kbd>v</kbd>** for Visual slices.
 - **<kbd>Space</kbd>** for persistent Mark, **<kbd>s</kbd>/<kbd>m</kbd>/<kbd>/</kbd>/<kbd>=</kbd>** for structural surgery.
+- **<kbd>-</kbd>/<kbd>_</kbd>/<kbd>[</kbd>/<kbd>]</kbd>** for the global Ring overlay.
 - **<kbd>z</kbd>** for edge-based Resize, and the exact same vocabulary on the mouse.
 
 From here, check out the [Default Keymap Cheat Sheet](../reference/keymap.md), customize your [Configuration](../reference/configuration.md), or explore [Hardware & Desktop Guides](../guides/hardware.md).
