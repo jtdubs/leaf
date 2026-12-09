@@ -95,6 +95,7 @@ install:
     $SUDO install -Dm755 target/release/leaf "${DESTDIR}${PREFIX}/bin/leaf"
     $SUDO install -Dm755 target/release/leafctl "${DESTDIR}${PREFIX}/bin/leafctl"
     $SUDO install -Dm644 contrib/leaf.desktop "${DESTDIR}/usr/share/wayland-sessions/leaf.desktop"
+    $SUDO install -Dm644 assets/leaf.svg "${DESTDIR}/usr/share/icons/hicolor/scalable/apps/leaf.svg"
     $SUDO install -Dm644 contrib/leaf-portals.conf "${DESTDIR}/usr/share/xdg-desktop-portal/leaf-portals.conf"
     $SUDO install -Dm644 contrib/systemd/leaf-session.target "${DESTDIR}/usr/lib/systemd/user/leaf-session.target"
     $SUDO install -Dm644 contrib/config.kdl "${DESTDIR}/etc/leaf/config.kdl"

@@ -1,12 +1,16 @@
-# leaf
+<div align="center">
+  <img src="assets/leaf.svg" alt="leaf logo" width="128" height="128" />
+  <h1>leaf</h1>
+  <p><strong>A Wayland tiling compositor inspired by <code>bspwm</code> and Vim.</strong></p>
 
-[![CI](https://github.com/jtdubs/leaf/actions/workflows/ci.yml/badge.svg)](https://github.com/jtdubs/leaf/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-81A1C1.svg)](https://jtdubs.github.io/leaf/)
-[![License: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/jtdubs/leaf)](https://github.com/jtdubs/leaf/releases)
-[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](Cargo.toml)
-
-**A Wayland tiling compositor inspired by `bspwm` and Vim.**
+  <p>
+    <a href="https://github.com/jtdubs/leaf/actions/workflows/ci.yml"><img src="https://github.com/jtdubs/leaf/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://jtdubs.github.io/leaf/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-81A1C1.svg" alt="Docs" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT--0-blue.svg" alt="License: MIT-0" /></a>
+    <a href="https://github.com/jtdubs/leaf/releases"><img src="https://img.shields.io/github/v/release/jtdubs/leaf" alt="Release" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-orange.svg" alt="Rust 1.100+" /></a>
+  </p>
+</div>
 
 Hold `Mod4` for quick everyday chords, or latch into a modifier-free Layout mode to select windows and groups, open slots, and rearrange your workspace with a handful of single-key commands—configured declaratively in [KDL](https://kdl.dev/).
 

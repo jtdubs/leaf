@@ -1,6 +1,10 @@
-# Welcome to `leaf`
-
-**`leaf` is a Wayland tiling compositor inspired by `bspwm` and Vim.**
+<div class="leaf-hero">
+  <img src="assets/leaf.svg" alt="leaf logo" width="84" height="84" />
+  <div>
+    <h1>Welcome to <code>leaf</code></h1>
+    <p><strong><code>leaf</code> is a Wayland tiling compositor inspired by <code>bspwm</code> and Vim.</strong></p>
+  </div>
+</div>
 
 Hold <kbd>Mod4</kbd> for quick everyday chords, or latch into a modifier-free Layout mode to select windows and groups, open slots, and rearrange your workspace with a handful of single-key commands—configured declaratively in [KDL](https://kdl.dev/).
 

@@ -54,6 +54,7 @@ install -Dm755 target/release/leaf %{buildroot}%{_bindir}/leaf
 install -Dm755 target/release/leafctl %{buildroot}%{_bindir}/leafctl
 
 install -Dm644 contrib/leaf.desktop %{buildroot}%{_datadir}/wayland-sessions/leaf.desktop
+install -Dm644 assets/leaf.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/leaf.svg
 install -Dm644 contrib/leaf-portals.conf %{buildroot}%{_datadir}/xdg-desktop-portal/leaf-portals.conf
 install -Dm644 contrib/systemd/leaf-session.target %{buildroot}%{_userunitdir}/leaf-session.target
 install -Dm644 contrib/config.kdl %{buildroot}%{_sysconfdir}/leaf/config.kdl
@@ -73,6 +74,7 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_bindir}/leaf
 %{_bindir}/leafctl
 %{_datadir}/wayland-sessions/leaf.desktop
+%{_datadir}/icons/hicolor/scalable/apps/leaf.svg
 %{_datadir}/xdg-desktop-portal/leaf-portals.conf
 %{_userunitdir}/leaf-session.target
 %{_datadir}/bash-completion/completions/leafctl

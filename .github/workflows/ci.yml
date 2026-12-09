@@ -125,6 +125,7 @@ jobs:
             "./usr/bin/leaf" \
             "./usr/bin/leafctl" \
             "./usr/share/wayland-sessions/leaf.desktop" \
+            "./usr/share/icons/hicolor/scalable/apps/leaf.svg" \
             "./usr/share/xdg-desktop-portal/leaf-portals.conf" \
             "./usr/lib/systemd/user/leaf-session.target" \
             "./etc/leaf/config.kdl" \

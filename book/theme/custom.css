@@ -223,3 +223,40 @@ kbd {
 .callout p:last-child {
     margin-bottom: 0;
 }
+
+/* Brand mark in mdBook top bar and landing hero */
+.menu-title {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+}
+
+.menu-title::before {
+    content: "";
+    display: inline-block;
+    width: 1.15em;
+    height: 1.15em;
+    background: url("../favicon.svg") center / contain no-repeat;
+    flex-shrink: 0;
+}
+
+.leaf-hero {
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    margin: 0.5rem 0 1.5rem;
+}
+
+.leaf-hero img {
+    flex-shrink: 0;
+}
+
+.leaf-hero h1 {
+    margin: 0 0 0.35rem;
+}
+
+.leaf-hero p {
+    margin: 0;
+}
+

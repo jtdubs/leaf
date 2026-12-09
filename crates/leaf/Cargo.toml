@@ -52,6 +52,7 @@ assets = [
     ["target/release/leaf", "usr/bin/leaf", "755"],
     ["target/release/leafctl", "usr/bin/leafctl", "755"],
     ["../../contrib/leaf.desktop", "usr/share/wayland-sessions/leaf.desktop", "644"],
+    ["../../assets/leaf.svg", "usr/share/icons/hicolor/scalable/apps/leaf.svg", "644"],
     ["../../contrib/leaf-portals.conf", "usr/share/xdg-desktop-portal/leaf-portals.conf", "644"],
     ["../../contrib/systemd/leaf-session.target", "usr/lib/systemd/user/leaf-session.target", "644"],
     ["../../contrib/config.kdl", "etc/leaf/config.kdl", "644"],

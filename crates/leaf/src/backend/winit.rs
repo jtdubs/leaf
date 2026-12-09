@@ -18,6 +18,7 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::LogicalSize;
+use smithay::reexports::winit::icon::{Icon, RgbaIcon};
 use smithay::reexports::winit::window::{Window as WinitWindow, WindowAttributes};
 use smithay::utils::Transform;
 use smithay::wayland::presentation::Refresh;
@@ -51,6 +52,7 @@ pub fn run_winit(
     let attrs = WindowAttributes::default()
         .with_title(format!("leaf ({socket_name})"))
         .with_surface_size(LogicalSize::new(1280.0, 800.0))
+        .with_window_icon(build_window_icon())
         .with_visible(true);
     let (mut backend, winit_event_loop) = winit::init_from_attributes::<GlesRenderer>(attrs)?;
 
@@ -280,4 +282,108 @@ fn sync_winit_cursor(
         window.set_cursor(desired.1.into());
     }
     *last = Some(desired);
+}
+
+/// Build the embedded `leaf` window icon for nested `winit` sessions.
+fn build_window_icon() -> Option<Icon> {
+    const ICON_SIZE: u32 = 64;
+    RgbaIcon::new(rasterize_leaf_icon(ICON_SIZE), ICON_SIZE, ICON_SIZE)
+        .ok()
+        .map(Icon::from)
+}
+
+/// Rasterize the canonical `assets/leaf.svg` 4-pane tiled leaf mark into a
+/// `size × size` RGBA8 buffer using 4×4 supersampling.
+fn rasterize_leaf_icon(size: u32) -> Vec<u8> {
+    const SLATE: [f32; 3] = [0x43 as f32, 0x4C as f32, 0x5E as f32];
+    const SAGE: [f32; 3] = [0xA3 as f32, 0xBE as f32, 0x8C as f32];
+    const SAMPLES: u32 = 4;
+
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let inv_size = 128.0 / size as f32;
+    let inv_samples = 1.0 / (SAMPLES * SAMPLES) as f32;
+
+    for py in 0..size {
+        for px in 0..size {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+
+            for sy in 0..SAMPLES {
+                let y = (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * inv_size;
+                for sx in 0..SAMPLES {
+                    let x = (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * inv_size;
+                    let color = if (78.0..=120.0).contains(&x) && (8.0..=50.0).contains(&y) {
+                        Some(SAGE)
+                    } else if (8.0..=68.0).contains(&x) && (78.0..=120.0).contains(&y) {
+                        Some(SLATE)
+                    } else if (8.0..=68.0).contains(&x) && (8.0..=68.0).contains(&y) {
+                        if x < 50.0 && y < 50.0 {
+                            let dx = x - 50.0;
+                            let dy = y - 50.0;
+                            (dx * dx + dy * dy <= 42.0 * 42.0).then_some(SLATE)
+                        } else {
+                            Some(SLATE)
+                        }
+                    } else if (78.0..=120.0).contains(&x) && (60.0..=120.0).contains(&y) {
+                        if x > 78.0 && y > 78.0 {
+                            let dx = x - 78.0;
+                            let dy = y - 78.0;
+                            (dx * dx + dy * dy <= 42.0 * 42.0).then_some(SLATE)
+                        } else {
+                            Some(SLATE)
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(rgb) = color {
+                        r += rgb[0];
+                        g += rgb[1];
+                        b += rgb[2];
+                        a += 1.0;
+                    }
+                }
+            }
+
+            let idx = ((py * size + px) * 4) as usize;
+            if a > 0.0 {
+                let coverage = a * inv_samples;
+                rgba[idx] = (r / a).round() as u8;
+                rgba[idx + 1] = (g / a).round() as u8;
+                rgba[idx + 2] = (b / a).round() as u8;
+                rgba[idx + 3] = (coverage * 255.0).round() as u8;
+            }
+        }
+    }
+
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_window_icon_rasterizes_canonical_panes() {
+        assert!(build_window_icon().is_some());
+
+        let rgba = rasterize_leaf_icon(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 64 + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Outer top-left corner is outside the rounded leaf arc (transparent).
+        assert_eq!(pixel(4, 4)[3], 0);
+        // Top-right pane center (~(99, 29) in 128-space -> (49, 14) in 64-space) is sage green.
+        assert_eq!(pixel(49, 14), [0xA3, 0xBE, 0x8C, 0xFF]);
+        // Bottom-left pane center (~(38, 99) -> (19, 49)) is slate.
+        assert_eq!(pixel(19, 49), [0x43, 0x4C, 0x5E, 0xFF]);
+        // Vertical gutter (~x=73 -> 36) is transparent.
+        assert_eq!(pixel(36, 32)[3], 0);
+    }
 }

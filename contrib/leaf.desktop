@@ -2,5 +2,6 @@
 Name=leaf
 Comment=BSP Wayland tiling compositor
 Exec=leaf
+Icon=leaf
 Type=Application
 DesktopNames=leaf

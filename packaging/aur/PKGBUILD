@@ -62,6 +62,7 @@ package() {
     install -Dm755 target/release/leafctl "${pkgdir}/usr/bin/leafctl"
 
     install -Dm644 contrib/leaf.desktop "${pkgdir}/usr/share/wayland-sessions/leaf.desktop"
+    install -Dm644 assets/leaf.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/leaf.svg"
     install -Dm644 contrib/leaf-portals.conf "${pkgdir}/usr/share/xdg-desktop-portal/leaf-portals.conf"
     install -Dm644 contrib/systemd/leaf-session.target "${pkgdir}/usr/lib/systemd/user/leaf-session.target"
     install -Dm644 contrib/config.kdl "${pkgdir}/etc/leaf/config.kdl"

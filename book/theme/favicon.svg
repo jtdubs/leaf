@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="leaf logo">
+  <!-- Top-left pane (60x60, rounded top-left corner r=42) -->
+  <path d="M 50 8 H 68 V 68 H 8 V 50 A 42 42 0 0 1 50 8 Z" fill="#434C5E"/>
+  <!-- Bottom-left pane (60x42, sharp corners) -->
+  <rect x="8" y="78" width="60" height="42" fill="#434C5E"/>
+  <!-- Top-right focused leaf pane (42x42, sage green) -->
+  <rect x="78" y="8" width="42" height="42" fill="#A3BE8C"/>
+  <!-- Bottom-right pane (42x60, rounded bottom-right corner r=42) -->
+  <path d="M 78 60 H 120 V 78 A 42 42 0 0 1 78 120 H 78 Z" fill="#434C5E"/>
+</svg>

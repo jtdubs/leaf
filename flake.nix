@@ -48,6 +48,8 @@
           postInstall = ''
             install -Dm644 contrib/leaf.desktop \
               "$out/share/wayland-sessions/leaf.desktop"
+            install -Dm644 assets/leaf.svg \
+              "$out/share/icons/hicolor/scalable/apps/leaf.svg"
             install -Dm644 contrib/leaf-portals.conf \
               "$out/share/xdg-desktop-portal/leaf-portals.conf"
             install -Dm644 contrib/systemd/leaf-session.target \
