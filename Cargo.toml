@@ -18,10 +18,13 @@ repository = "https://github.com/jtdubs/leaf"
 homepage = "https://jtdubs.github.io/leaf/"
 
 [workspace.dependencies]
+async-channel = "2"
+async-io = "2"
 calloop = { version = "0.14", features = ["signals"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 clap_mangen = "0.3"
+futures-lite = "2"
 input = { version = "0.10", default-features = false, features = ["libinput_1_21"] }
 kdl = "6"
 leaf-core = { path = "crates/leaf-core" }
@@ -58,3 +61,4 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = "0.14"
 xcursor = "0.3"
+zbus = { version = "5", default-features = false, features = ["async-io"] }

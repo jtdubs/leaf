@@ -24,7 +24,7 @@
 
 ## Batches
 
-- [ ] **Batch 1: Feature-Gated `zbus` Worker Bridge & `systemd1` Transient `.scope` Isolation**
+- [x] **Batch 1: Feature-Gated `zbus` Worker Bridge & `systemd1` Transient `.scope` Isolation**
   - **Scope & Primary Files:**
     - `Cargo.toml`, `crates/leaf/Cargo.toml`: add `zbus = { version = "5", default-features = false, features = ["async-io"] }` and minimal async glue (`async-io` / `futures-lite` if needed); add `[features] default = ["dbus"]` and `dbus = ["dep:zbus", ...]`.
     - `crates/leaf/src/dbus/mod.rs`: `DbusBridge` handle, `DbusCommand` / `DbusEvent` enums, `calloop::channel` registration, dedicated `async-io` background thread owning shared session + system `zbus::Connection`s, graceful no-bus degradation, clean shutdown on drop, and zero-overhead `#[cfg(not(feature = "dbus"))]` stub.

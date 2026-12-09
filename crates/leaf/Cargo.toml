@@ -11,10 +11,17 @@ readme = "../../README.md"
 publish = false
 description = "A Wayland BSP tiling compositor written in Rust on top of Smithay"
 
+[features]
+default = ["dbus"]
+dbus = ["dep:async-channel", "dep:async-io", "dep:futures-lite", "dep:zbus"]
+
 [dependencies]
+async-channel = { workspace = true, optional = true }
+async-io = { workspace = true, optional = true }
 calloop.workspace = true
 clap.workspace = true
 clap_mangen.workspace = true
+futures-lite = { workspace = true, optional = true }
 input.workspace = true
 leaf-config.workspace = true
 leaf-core.workspace = true
@@ -26,6 +33,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 x11rb.workspace = true
 xcursor.workspace = true
+zbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 wayland-client.workspace = true

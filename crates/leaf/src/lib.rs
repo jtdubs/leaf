@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod config_reload;
+pub mod dbus;
 pub mod handlers;
 pub mod input;
 pub mod ipc;

@@ -105,6 +105,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::output_config::RuntimeOutputOverride;
 use crate::config_reload::ConfigSource;
+use crate::dbus::{DbusBridge, DbusEvent};
 use crate::handlers::export_dmabuf::{ExportDmabufManagerState, PendingExportDmabuf};
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
@@ -588,6 +589,11 @@ pub struct LeafState {
     /// Nested `winit` and headless instances leave this `false` so they never overwrite the host's
     /// D-Bus / `systemd --user` activation environment or start/stop `leaf-session.target`.
     pub manages_user_session: bool,
+    /// Background D-Bus worker bridge (`systemd1`, and future desktop integrations).
+    /// Initialized to `None` in [`LeafState::new`] and only started in
+    /// `backend::start_session_services()` when `manages_user_session` is `true`, keeping nested
+    /// `winit` and headless tests isolated from the host D-Bus.
+    pub dbus: Option<DbusBridge>,
     /// Spawned child processes tracked for non-blocking `SIGCHLD` zombie reaping on `calloop`.
     pub pending_children: Vec<Child>,
     pub running: bool,
@@ -914,11 +920,17 @@ impl LeafState {
             cursor_config_dirty: false,
             udev_backend_active: false,
             manages_user_session: false,
+            dbus: None,
             pending_children: Vec::new(),
             running: true,
         };
         state.arm_cursor_inactivity_timer();
         Ok(state)
+    }
+
+    /// Handle an asynchronous event delivered from the background D-Bus worker.
+    pub fn handle_dbus_event(&mut self, event: DbusEvent) {
+        match event {}
     }
 
     /// Record an input event serial delivered to `client` for validating subsequent

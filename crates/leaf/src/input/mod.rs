@@ -418,7 +418,11 @@ pub fn spawn_command_in_dir(
 
     match cmd.spawn() {
         Ok(child) => {
-            info!("spawned '{program}' (pid {})", child.id());
+            let pid = child.id();
+            info!("spawned '{program}' (pid {pid})");
+            if let Some(ref dbus) = state.dbus {
+                dbus.start_transient_scope(pid, program);
+            }
             state.track_spawned_child(child);
             Ok(())
         }

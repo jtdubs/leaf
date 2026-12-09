@@ -18,6 +18,7 @@ use smithay::wayland::socket::ListeningSocketSource;
 use tracing::{debug, info, warn};
 
 use crate::config_reload;
+use crate::dbus::DbusBridge;
 use crate::ipc;
 use crate::state::{ClientState, LeafState};
 
@@ -115,5 +116,8 @@ pub(crate) fn start_session_services(state: &mut LeafState) {
         );
     }
     config_reload::export_session_environment(state);
+    if state.manages_user_session && state.dbus.is_none() {
+        state.dbus = Some(DbusBridge::start(&state.loop_handle));
+    }
     config_reload::run_startup_commands(state);
 }
