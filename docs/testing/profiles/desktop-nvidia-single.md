@@ -1,6 +1,6 @@
 # Hardware Profile: Desktop — Single-GPU NVIDIA + Single High-Refresh VRR Ultrawide
 
-This hardware profile pairs with [../core.md](../core.md) to form a complete 50-case validation pass for a single-GPU NVIDIA desktop workstation driving a single high-refresh VRR ultrawide display.
+This hardware profile pairs with [../core.md](../core.md) to form a complete 51-case validation pass for a single-GPU NVIDIA desktop workstation driving a single high-refresh VRR ultrawide display.
 
 ---
 
@@ -19,28 +19,29 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
 | **Session Stack** | GDM (`gdm-wayland-session`) → `leaf`, `Xwayland :0` (rootless), `pipewire` + `wireplumber`, `xdg-desktop-portal` + `xdg-desktop-portal-gtk` |
 
 ### Scope Boundary for This Profile
-- **Covered here + [../core.md](../core.md)**: Single-GPU NVIDIA DRM/KMS, explicit sync (`wp_linux_drm_syncobj_manager_v1`), 120 Hz pacing, VRR (`48–255 Hz`), hardware cursor & fallback, opt-in overlay plane scanout, tearing-control safe fallback, single-output fractional scaling/modes/transforms, DPMS, gamma LUT, and all 41 core compositor cases.
+- **Covered here + [../core.md](../core.md)**: Single-GPU NVIDIA DRM/KMS, explicit sync (`wp_linux_drm_syncobj_manager_v1`), 120 Hz pacing, VRR (`48–255 Hz`), hardware cursor & fallback, opt-in overlay plane scanout, tearing-control safe fallback, single-output fractional scaling/modes/transforms, DPMS, gamma LUT, and all 42 core compositor cases.
 - **Deferred to the Laptop + Multi-Monitor Profile**: Multi-monitor topology (`FocusMonitor`, `MoveWorkspaceToOutput`, monitor-to-workspace swap-on-conflict, hotplug/unplug & `last_workspace_by_output`, cross-monitor `warp-cursor`, mixed-DPI/mixed-refresh), output mirroring (`output mirror`), multi-GPU/PRIME/DisplayLink docks, touchpad & multi-finger gestures (`zwp_pointer_gestures_v1`), trackpoint, lid switch, touchscreen (`wl_touch`), and graphics tablet (`zwp_tablet_manager_v2`).
 
 ---
 
 ## 2. Suite B — NVIDIA, DRM/KMS, Scaling & Single-Output Display (`DRM`)
 
-- **`DRM-01` — Explicit Sync (`wp_linux_drm_syncobj_manager_v1`) & DMABUF v4**
-  - **Steps**: Verify `wp_linux_drm_syncobj_manager_v1` and `zwp_linux_dmabuf_v1` are advertised (`wayland-info` or `$XDG_RUNTIME_DIR/leaf.log`). Open hardware-accelerated Wayland clients (`firefox`, `google-chrome`, `mpv --gpu-context=wayland`, `alacritty`) simultaneously and rapidly scroll/resize/drag them.
-  - **Pass Criteria**: Zero out-of-order frames, zero flickering/jittering textures, zero black/corrupt tiles on NVIDIA `595.x`.
-- **`DRM-02` — 120 Hz Frame Pacing (`wp_presentation`, `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1`)**
-  - **Steps**: Play 60 fps / 120 fps video in `mpv` and run a smooth scroll/animation test in `firefox` (e.g., `testufo.com` or high-FPS WebGL) at `2560x1080@120Hz`.
-  - **Pass Criteria**: Smooth 120 Hz cadence with no dropped-frame stutters; continuous pointer motion does not starve client frame callbacks.
+- **`DRM-01` — Explicit Sync (`wp_linux_drm_syncobj_manager_v1`), DMABUF v4 & NVIDIA VRAM Profile**
+  - **Steps**: Verify `wp_linux_drm_syncobj_manager_v1` and `zwp_linux_dmabuf_v1` are advertised (`wayland-info` or `$XDG_RUNTIME_DIR/leaf.log`) and `/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json` is installed. Open hardware-accelerated Wayland clients (`firefox`, `google-chrome`, `mpv --gpu-context=wayland`, `alacritty`) simultaneously and rapidly scroll/resize/open/close them while watching `leaf` VRAM in `nvtop` or `nvidia-smi`.
+  - **Pass Criteria**: Zero out-of-order frames, zero flickering/jittering textures, zero black/corrupt tiles on NVIDIA `595.x`; `leaf` VRAM stays bounded (~100–200 MiB) instead of ballooning to 1 GiB+.
+- **`DRM-02` — 120 Hz Frame Pacing & High-Priority EGL Context (`wp_presentation`, `wp_fifo_manager_v1`, `wp_commit_timing_manager_v1`)**
+  - **Steps**: Play 60 fps / 120 fps video in `mpv` and run a smooth scroll/animation test in `firefox` (e.g., `testufo.com` or heavy 3D WebGL / GPU compute load) at `2560x1080@120Hz` while moving the cursor and switching focus.
+  - **Pass Criteria**: Smooth 120 Hz cadence with no dropped-frame stutters; compositor and cursor remain responsive under heavy GPU load (`ContextPriority::High`); continuous pointer motion does not starve client frame callbacks.
 - **`DRM-03` — VRR / Adaptive Sync (`48–255 Hz` on `HDMI-A-1`)**
   - **Steps**:
     1. Configure `output-port "HDMI-A-1" { vrr "on" }` → `leafctl reload`. Check monitor OSD refresh-rate counter while idle vs running `mpv` / `vkcube`.
     2. Switch to `vrr "on-demand"` → `leafctl reload`. Verify VRR stays off on desktop/terminals and engages when fullscreening a video/game client (`mpv --fs`, `vkcube` fullscreen, or a client setting `wp_content_type_manager_v1`).
-    3. Toggle `adaptive_sync` via `wlr-randr --output HDMI-A-1 --adaptive-sync enabled|disabled`.
+    3. Optionally enable `general { skip-cursor-only-updates-during-vrr #true }` → `leafctl reload` and move the cursor over a steady VRR scene to verify reduced cursor-induced refresh spikes/flicker (then revert).
+    4. Toggle `adaptive_sync` via `wlr-randr --output HDMI-A-1 --adaptive-sync enabled|disabled`.
   - **Pass Criteria**: Monitor VRR engages and disengages cleanly without blanking lockups or flicker; `leaf.log` reports no DRM atomic commit failures.
 - **`DRM-04` — Hardware Cursor Plane & Software Fallback**
   - **Steps**: Move the Logitech G502 X rapidly across `HDMI-A-1` over idle and busy windows; trigger cursor shape changes (text I-beam, resize arrows, pointer hand, custom app cursor in `firefox`).
-  - **Pass Criteria**: Low-latency, tear-free cursor movement on the hardware cursor plane; no clipping, trails, or invisible cursor under fractional scaling or output transforms.
+  - **Pass Criteria**: Low-latency, tear-free cursor movement on the hardware cursor plane; no clipping, trails, or invisible cursor under fractional scaling or output transforms; custom cursors using `wl_surface.offset` keep accurate click hotspots.
 - **`DRM-05` — Opt-In Hardware Overlay Plane Scanout**
   - **Steps**: Enable `output-port "HDMI-A-1" { allow-overlay-scanout #true }` → `leafctl reload`. Play hardware-decoded video in both **windowed** and **fullscreen** `mpv` / `firefox`. Repeatedly trigger and dismiss an overlay (`fuzzel` or `mako` notification) over the video. Optionally verify `LEAF_NO_OVERLAY_SCANOUT=1` kill-switch behavior on restart.
   - **Pass Criteria**: Windowed and fullscreen video play cleanly with no color corruption, black frames, or stutter; overlays trigger smooth fallback to GL composition without flicker; `$XDG_RUNTIME_DIR/leaf.log` shows no spurious overlay-scanout disable latch caused by primary-plane fallback.
@@ -56,9 +57,9 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
 - **`DRM-08` — DPMS Output Power & Occluded 1 Hz Fallback Timer**
   - **Steps**: Trigger DPMS off via `wlopm --off HDMI-A-1` (or `swayidle` timeout) both while a terminal/video is running and on an empty workspace with only `waybar` or `swaylock` active; wait 5 seconds, then wake via input or `wlopm --on HDMI-A-1`. Also switch away from a workspace running `mpv` or `firefox` and verify it does not stall/disconnect while occluded.
   - **Pass Criteria**: Monitor enters standby and wakes cleanly without modeset hang; hidden/DPMS-off clients (including lock and layer surfaces when zero windows are mapped) continue receiving 1 Hz fallback frame/commit callbacks without freezing or protocol timeout.
-- **`DRM-09` — Gamma LUT Control (`zwlr_gamma_control_manager_v1`)**
-  - **Steps**: Run `wlsunset -T 4500 -t 4500` (or `gammastep -O 4500`). Verify warm color shift. Launch a second instance simultaneously (should be rejected as single-controller-per-output). Kill the first instance (`Ctrl+C`).
-  - **Pass Criteria**: Smooth color temperature shift on `HDMI-A-1`; second client cleanly denied; killing the controller restores the identity gamma ramp immediately.
+- **`DRM-09` — Atomic Gamma LUT Control (`zwlr_gamma_control_manager_v1`)**
+  - **Steps**: Run `wlsunset -T 4500 -t 4500` (or `gammastep -O 4500`). Verify warm color shift. Launch a second instance simultaneously (should be rejected as single-controller-per-output). Kill the first instance (`Ctrl+C`), and verify fresh `leaf` startup also resets any stale gamma LUT from a prior session.
+  - **Pass Criteria**: Smooth color temperature shift on `HDMI-A-1` (preferring atomic `GAMMA_LUT` property blobs with legacy fallback); second client cleanly denied; killing the controller or starting a fresh session restores the linear identity gamma ramp immediately.
 
 ---
 
@@ -68,9 +69,9 @@ This hardware profile pairs with [../core.md](../core.md) to form a complete 50-
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **A. Baseline & Session (`BASE`)** | `core.md` | 4 | | | | |
 | **B. NVIDIA / DRM / Display (`DRM`)** | *This profile* | 9 | | | | |
-| **C. Tiling & Workspaces (`TILE`)** | `core.md` | 10 | | | | |
+| **C. Tiling & Workspaces (`TILE`)** | `core.md` | 11 | | | | |
 | **D. Interaction & Input (`INPUT`)** | `core.md` | 10 | | | | |
 | **E. Desktop Shell & Capture (`SHELL`)** | `core.md` | 9 | | | | |
 | **F. XWayland (`XWL`)** | `core.md` | 5 | | | | |
 | **G. Config & IPC (`CFG`)** | `core.md` | 3 | | | | |
-| **Total** | | **50** | | | | |
+| **Total** | | **51** | | | | |

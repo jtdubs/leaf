@@ -11,15 +11,15 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 - **`BASE-01` — Automated Tier 1 & Tier 2 Presubmit**
   - **Steps**: Run `just presubmit` in a clean worktree (verifying `leaf-core` proptests, `leaf-config`, `leaf-ipc`, headless Wayland integration tests, and offscreen `GlesRenderer` pixel-assertion tests).
   - **Pass Criteria**: Zero warnings/errors from `cargo fmt --check`, `clippy`, and `cargo test`.
-- **`BASE-02` — Display Manager Login, Environment & Systemd Target Activation**
-  - **Steps**: Log in to `leaf` via the display manager (e.g., GDM) or TTY. Check `env`, `systemctl --user status leaf-session.target`, `leafctl query monitors`, and (if `wayland-info` is installed) `wayland-info | grep ^interface:`.
-  - **Pass Criteria**: `XDG_CURRENT_DESKTOP=leaf`, `WAYLAND_DISPLAY`, and `DISPLAY=:0` are exported to systemd/D-Bus; active outputs report expected geometry; desktop daemons (`waybar`, `mako`, `xdg-desktop-portal`) are running; `$XDG_RUNTIME_DIR/leaf.log` has no error-level entries.
+- **`BASE-02` — Display Manager Login, Environment, Process Limits & Systemd Target Activation**
+  - **Steps**: Log in to `leaf` via the display manager (e.g., GDM) or TTY. Check `env`, `systemctl --user status leaf-session.target`, `leafctl query monitors`, `cat /proc/$(pidof leaf)/limits | grep 'Max open files'` vs a spawned terminal's `ulimit -n`, and (if `wayland-info` is installed) `wayland-info | grep ^interface:`.
+  - **Pass Criteria**: `XDG_CURRENT_DESKTOP=leaf`, `WAYLAND_DISPLAY`, and `DISPLAY=:0` are exported to systemd/D-Bus; `leaf` runs with raised soft `RLIMIT_NOFILE` equal to its hard limit while spawned child terminals inherit the original soft limit; active outputs report expected geometry; desktop daemons (`waybar`, `mako`, `xdg-desktop-portal`) are running; `$XDG_RUNTIME_DIR/leaf.log` has no error-level entries.
 - **`BASE-03` — VT Switching & Session Pause/Resume**
-  - **Steps**: Press `Ctrl+Alt+F3` to switch to TTY3 (optionally while holding a mouse button or mid-drag), wait 3 seconds, then switch back to the active `leaf` VT.
-  - **Pass Criteria**: Clean DRM drop on leave and immediate atomic modeset restore on return; keyboard and mouse resume without stuck keys, stuck buttons, or accidental DnD drops; active gamma LUT (if any) re-applies; no black screen, freeze, or `ContextLost` backoff CPU spin in `$XDG_RUNTIME_DIR/leaf.log`.
+  - **Steps**: Press `Ctrl+Alt+F3` to switch to TTY3 (optionally while holding a mouse button, mid-drag, or after switching from an HDR session such as Gamescope/KDE), wait 3 seconds, then switch back to the active `leaf` VT.
+  - **Pass Criteria**: Clean DRM drop on leave and immediate atomic modeset restore on return (`reset_buffer_ages` prevents dropped/stale frames after transient `EBUSY`); `HDR_OUTPUT_METADATA` and `Colorspace` reset cleanly to SDR default (no washed-out colors); keyboard and mouse resume without stuck keys, stuck buttons, or accidental DnD drops; active gamma LUT (if any) re-applies; no black screen, freeze, or `ContextLost` backoff CPU spin in `$XDG_RUNTIME_DIR/leaf.log`.
 - **`BASE-04` — Graceful Session Exit**
-  - **Steps**: Run `leafctl exit` (execute last in the test session).
-  - **Pass Criteria**: `leaf-session.target` and `graphical-session.target` stop cleanly, `Xwayland` terminates, and the display manager or TTY prompt returns cleanly without zombie processes.
+  - **Steps**: Run `leafctl exit` (execute last in the test session), then check `systemctl --user show-environment` from a TTY or subsequent login.
+  - **Pass Criteria**: `leaf-session.target` and `graphical-session.target` stop cleanly, `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_CURRENT_DESKTOP`/`XDG_SESSION_TYPE`/`LEAF_SOCKET` are unset from `systemd --user`, `Xwayland` terminates, and the display manager or TTY prompt returns cleanly without zombie processes.
 
 ---
 
@@ -73,12 +73,15 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 - **`INPUT-01` — Quasi-Mode, Latched Modes & Zero Key-Leak**
   - **Steps**: In a terminal, hold `Mod4` (quasi-mode) and press layout keys (`h/j/k/l`, etc.), then release `Mod4`. Latch `layout` mode, transition to `visual` and `resize` modes, press `Escape` (`StepBackMode`) step-by-step back to `default`. Test a `one-shot=#true` custom mode.
   - **Pass Criteria**: Zero stray characters or key-release events leak to the focused client; border color reflects active mode (`mode-layout`, `mode-visual`, `mode-resize`); status bar mode indicator updates live; `StepBackMode` unwinds cleanly.
-- **`INPUT-02` — Key Repeat, Media Keys & XKB Layout Switching**
-  - **Steps**: Hold a `repeat=#true` resize keybind to confirm smooth repeat. Press keyboard media keys (volume/mute/play-pause) if bound. Configure 2 XKB layouts (e.g., `us,de`) in `config.kdl`, reload, and run `leafctl input switch-layout next` / `prev` / `0`.
-  - **Pass Criteria**: `repeat=#true` fires continuously until release; media keys trigger bound actions; XKB layout switches live without restarting apps.
-- **`INPUT-03` — Pointer `libinput` Live Tuning**
-  - **Steps**: In `config.kdl`, adjust `input { pointer { accel-profile "flat"; accel-speed 0.2; natural-scroll #true; scroll-factor 1.5; } }` → `leafctl reload`. Verify feel, then revert to preferred settings and reload.
-  - **Pass Criteria**: `libinput` properties apply live on `leafctl reload` without replugging the mouse; `leafctl query inputs` lists attached keyboard and pointer devices accurately.
+- **`INPUT-02` — Key Repeat, Media Keys, Keyboard LEDs & Multi-Layout / Non-Latin XKB Switching**
+  - **Steps**: Hold a `repeat=#true` resize keybind to confirm smooth repeat. Toggle `Caps Lock`, `Num Lock`, and `Scroll Lock` (and optionally hotplug a USB keyboard with Caps Lock active). Press keyboard media keys (volume/mute/play-pause) if bound. Configure 2 XKB layouts including a non-Latin layout (e.g., `us,ru`) in `config.kdl`, reload, run `leafctl input switch-layout next`, and press `Mod4+h/j/k/l` and `Mod4+q`.
+  - **Pass Criteria**: `repeat=#true` fires continuously until release; physical keyboard LEDs stay in sync with XKB state (including on USB attach); media keys trigger bound actions; XKB layout switches live without restarting apps and Latin compositor keybindings continue working while a non-Latin layout is active.
+- **`INPUT-03` — Pointer `libinput` Live Tuning, `SendEventsMode` & Hi-Res Scroll Detents**
+  - **Steps**:
+    1. In `config.kdl`, adjust `input { pointer { accel-profile "flat"; accel-speed 0.2; natural-scroll #true; scroll-factor 1.5; } }` → `leafctl reload`. Verify natural-scroll direction reporting in a GTK4/browser client (`wl_pointer::axis_relative_direction`).
+    2. Hold `Mod4` (or latch `layout` mode) and slowly scroll a hi-res wheel (e.g. Logitech MX Master / G502) to step `FocusParent`/`FocusChild`, reversing direction and releasing `Mod4` mid-detent.
+    3. Test `off #true` (and `disabled-on-external-mouse #true` on a laptop touchpad) and a 6-float `calibration-matrix` via `leafctl reload`, then revert and reload.
+  - **Pass Criteria**: `libinput` properties, `SendEventsMode`, and `calibration-matrix` apply live on `leafctl reload` without replugging; modal scroll steps once per physical `v120` detent and resets on direction reversal or `Mod4` release; `leafctl query inputs` lists attached keyboard and pointer devices accurately.
 - **`INPUT-04` — Unified Mouse Gestures (Tiled, Floating, Divider, Marquee)**
   - **Steps**:
     1. `Mod4 + left-drag` on a floating window (move); `Mod4 + right-drag` (resize).
@@ -87,9 +90,9 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
     4. Direct left-drag on the gap/divider between two tiled windows (verify resize cursor shape on hover).
     5. In latched/quasi layout mode, `Shift + left-drag` across 2+ tiled windows (marquee select).
   - **Pass Criteria**: Drop-zone and marquee overlays render accurately; interactive resize coalesces configures smoothly without lag; divider hover updates cursor shape.
-- **`INPUT-05` — Focus-Follows-Mouse & Cursor Auto-Hide**
-  - **Steps**: Enable `focus-follows-mouse` and `cursor { hide-when-typing #true; hide-after-inactive-ms 3000 }`. Move mouse between tiled windows, type in a terminal (cursor hides), move mouse (cursor reappears), then sweep a high-polling-rate mouse (e.g. 1000 Hz) continuously for >3 s, stop moving and wait 3 s idle (cursor hides), and move again.
-  - **Pass Criteria**: Focus tracks pointer entry cleanly; continuous high-rate pointer motion keeps the cursor visible past 3 s with low/steady compositor CPU, and stopping motion auto-hides the cursor deterministically after 3 s with immediate reappear on motion.
+- **`INPUT-05` — Focus-Follows-Mouse, Cursor Auto-Hide & High-Polling-Rate Stability**
+  - **Steps**: Enable `focus-follows-mouse` and `cursor { hide-when-typing #true; hide-after-inactive-ms 3000 }`. Move mouse between tiled windows, type in a terminal (cursor hides), move mouse (cursor reappears), then sweep a high-polling-rate mouse (1000+ Hz) rapidly over a busy Wayland client for >3 s, stop moving and wait 3 s idle (cursor hides), and move again.
+  - **Pass Criteria**: Focus tracks pointer entry cleanly; continuous high-rate pointer motion keeps the cursor visible past 3 s with low/steady compositor CPU and zero client socket-buffer disconnects (`libwayland-server` 1 MiB buffer); stopping motion auto-hides the cursor deterministically after 3 s with immediate reappear on motion.
 - **`INPUT-06` — Cursor Shape Protocol (`wp_cursor_shape_manager_v1`)**
   - **Steps**: Hover over text, links, resize edges, and draggable areas in `firefox`, `foot`, and `leaf` split dividers.
   - **Pass Criteria**: Cursor theme/size matches `XCURSOR_THEME`/`XCURSOR_SIZE` and switches shapes cleanly via `wp_cursor_shape_manager_v1`.
@@ -110,22 +113,22 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 
 ## Suite E — Desktop Shell, Security, Capture & Selection (`SHELL`)
 
-- **`SHELL-01` — `xdg-shell` Lifecycle, Decorations, Popups, Dialogs & Foreign**
-  - **Steps**: Launch CSD (`firefox`, `google-chrome`) and SSD (`foot`, `alacritty`) apps. Open nested context menus near output edges. Open a modal file picker (`xdg_wm_dialog_v1` / `xdg_foreign_v2` via `xdg-desktop-portal-gtk`). Move a window to an unviewed workspace to exercise v6 `State::Suspended`.
-  - **Pass Criteria**: SSD apps have crisp borders with no double titlebars; CSD `window_geometry` offsets align cleanly with borders; popups constrain inside the output and dismiss on outside click; portal file dialog parents properly over its caller.
-- **`SHELL-02` — Toplevel Drag / Tab Tear-Off (`xdg_toplevel_drag_manager_v1`)**
-  - **Steps**: Open `firefox` or `google-chrome` with 3 tabs; drag a tab out of the tab bar into empty space or onto another part of the screen, then drag it back into the tab bar.
-  - **Pass Criteria**: Detached tab smoothly spawns/moves as a dragged toplevel without pointer hit-testing snagging on the dragged window itself; re-attaching succeeds cleanly.
+- **`SHELL-01` — `xdg-shell` Lifecycle, Decorations (XDG & KDE), Popups, Dialogs & Foreign**
+  - **Steps**: Launch CSD (`firefox`, `google-chrome`), SSD (`foot`, `alacritty`), and legacy KDE-decoration / SDL2 clients if available. Open nested/reactive context menus near output edges and resize the parent window. Open a fixed-size GTK dialog (e.g., GTK About) and a modal file picker (`xdg_wm_dialog_v1` / `xdg_foreign_v2` via `xdg-desktop-portal-gtk`). Move a window to an unviewed workspace to exercise v6 `State::Suspended`.
+  - **Pass Criteria**: SSD and `org_kde_kwin_server_decoration_manager` apps have crisp borders with no double titlebars; explicit `ClientSide` requests (e.g., SDL2) map cleanly without hanging hidden; CSD `window_geometry` offsets align cleanly with borders; popups constrain inside the output, re-constrain when reactive on parent resize, and dismiss on outside click; fixed-size GTK dialogs open floating and portal file dialogs parent properly over their caller.
+- **`SHELL-02` — Toplevel Drag / Tab Tear-Off (`xdg_toplevel_drag_manager_v1`) & DnD Drop Focus**
+  - **Steps**: Open `firefox` or `google-chrome` with 3 tabs; drag a tab out of the tab bar into empty space (or onto another monitor in multi-monitor setups), then drag it back into the tab bar. Also drag content from a floating GTK window onto another unfocused window.
+  - **Pass Criteria**: Detached tab smoothly spawns/moves as a dragged toplevel (on the target monitor if dropped on another output) without pointer hit-testing snagging on the dragged window itself; validated drops focus the target window; GTK DnD never spuriously hijacks into a floating window move grab; re-attaching succeeds cleanly.
 - **`SHELL-03` — Layer Shell (`zwlr_layer_shell_v1`)**
-  - **Steps**: Verify all layers simultaneously: `swaybg` (`Background`), `waybar` (`Top`, exclusive zone), `mako` (`Overlay` via `notify-send "Test" "Hello"`), and `fuzzel` (`Overlay`, `KeyboardInteractivity::Exclusive`). Dismiss `fuzzel` with `Escape` and verify focus returns to the prior window.
-  - **Pass Criteria**: Z-ordering is `Background < Bottom < Tiled/Floating < HUD < Top < Fullscreen < Ring < Overlay`; `waybar` reserves its exclusive workarea; `fuzzel` captures keyboard exclusively and restores focus cleanly on close.
-- **`SHELL-04` — Session Lock (`ext_session_lock_manager_v1`) & Crash Safety**
+  - **Steps**: Verify all layers simultaneously: `swaybg` (`Background`), `waybar` (`Top`, exclusive zone), `mako` (`Overlay` via `notify-send "Test" "Hello"`), an `OnDemand` launcher/popover if available, and `fuzzel` (`Overlay`, `KeyboardInteractivity::Exclusive`). Dismiss `fuzzel` with `Escape` and verify focus returns to the prior window.
+  - **Pass Criteria**: Z-ordering is `Background < Bottom < Tiled/Floating < HUD < Top < Fullscreen < Ring < Overlay`; `waybar` reserves its exclusive workarea; newly mapped `OnDemand` surfaces receive initial keyboard focus without re-stealing focus on subsequent commits; `fuzzel` (`Exclusive`) takes precedence over `OnDemand` and restores focus cleanly on close.
+- **`SHELL-04` — Session Lock (`ext_session_lock_manager_v1`), DPMS Wake & Crash Safety**
   - **Steps**:
     1. Take a pre-lock screenshot (`grim /tmp/prelock.png`), then run `swaylock`. Verify desktop is hidden, normal keybinds are blocked, and an `allow-when-locked=#true` bind (e.g., volume) still works.
     2. While locked (via a delayed script or another VT), run a mutating IPC command (`leafctl spawn foot`), a read-only query (`leafctl query focused`), and `grim /tmp/locked.png`.
-    3. Unlock with password.
+    3. Trigger DPMS off (`wlopm --off ...` or `swayidle` timeout) while locked, then unlock (via password or PAM/fingerprint).
     4. **Crash-safety test**: Run `swaylock & sleep 2 && kill -9 $!` (keep a TTY or delayed unlock ready to re-lock/unlock).
-  - **Pass Criteria**: Mutating IPC is rejected while locked; read-only queries succeed; `grim` capture is suppressed/blanked while locked (never leaking a cached pre-lock frame); `SIGKILL` on `swaylock` leaves an opaque black lock screen (never exposing desktop windows) until a new lock client unlocks.
+  - **Pass Criteria**: Mutating IPC is rejected while locked; read-only queries succeed; `grim` capture is suppressed/blanked while locked (never leaking a cached pre-lock frame); unlocking wakes DPMS-off displays immediately and resets the idle notifier so `swayidle` does not immediately re-lock; `SIGKILL` on `swaylock` leaves an opaque black lock screen (never exposing desktop windows) until a new lock client unlocks.
 - **`SHELL-05` — Workspace & Foreign Toplevel Protocols**
   - **Steps**: Verify `waybar` (or an `ext_workspace_manager_v1` / `zwlr_foreign_toplevel_manager_v1` taskbar module) reflects workspace switches, window titles, and active/urgent states, and can activate/close a window.
   - **Pass Criteria**: State stays synchronized with `leafctl query workspaces` and `leafctl query windows`; mutating toplevel actions are rejected while locked.
