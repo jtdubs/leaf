@@ -31,7 +31,7 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 ### Windowing, Buffers & Surfaces
 - `xdg_wm_base` (`xdg-shell`, including v6 `State::Suspended`), `zxdg_decoration_manager_v1` (server-side borders + CSD `window_geometry` offsets), and `org_kde_kwin_server_decoration_manager` (legacy KDE/Qt5 server-side decoration negotiation)
 - `xdg_toplevel_drag_manager_v1` (`xdg_toplevel_drag_v1` — browser tab tear-off & pointer-tracked window drag-and-drop)
-- `zxdg_exporter_v2` / `zxdg_importer_v2` (`xdg_foreign_v2`) & `xdg_wm_dialog_v1`
+- `zxdg_exporter_v2` / `zxdg_importer_v2` (`xdg_foreign_v2`), `xdg_wm_dialog_v1`, & `xdg_toplevel_tag_manager_v1` (`xdg_toplevel_tag_v1`)
 - `zwp_linux_dmabuf_v1`
 - `wp_fractional_scale_manager_v1` & `wp_viewporter`
 - `wp_single_pixel_buffer_manager_v1` & `wp_alpha_modifier_v1`

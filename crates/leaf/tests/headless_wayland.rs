@@ -139,6 +139,7 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
@@ -278,6 +279,7 @@ struct ClientData {
     primary_selection_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
     security_context_manager: Option<WpSecurityContextManagerV1>,
     xdg_wm_dialog: Option<XdgWmDialogV1>,
+    xdg_toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     xdg_exporter: Option<ZxdgExporterV2>,
     xdg_importer: Option<ZxdgImporterV2>,
     xdg_activation: Option<XdgActivationV1>,
@@ -448,6 +450,10 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 }
                 "xdg_wm_dialog_v1" => {
                     state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_toplevel_tag_manager_v1" => {
+                    state.xdg_toplevel_tag_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "zxdg_exporter_v2" => {
                     state.xdg_exporter = Some(registry.bind(name, version.min(1), qh, ()));
@@ -1150,6 +1156,7 @@ delegate_noop!(ClientData: ignore ExtDataControlManagerV1);
 delegate_noop!(ClientData: ignore WpSecurityContextManagerV1);
 delegate_noop!(ClientData: ignore WpSecurityContextV1);
 delegate_noop!(ClientData: ignore XdgWmDialogV1);
+delegate_noop!(ClientData: ignore XdgToplevelTagManagerV1);
 delegate_noop!(ClientData: ignore XdgDialogV1);
 delegate_noop!(ClientData: ignore ZxdgExporterV2);
 delegate_noop!(ClientData: ignore ZxdgImporterV2);
@@ -13005,4 +13012,166 @@ fn floating_toplevel_surface_offset_moves_floating_rect_even_with_active_popup()
         comp.state().core.windows[tiled_wid].floating_rect,
         tiled_before_rect
     );
+}
+
+#[test]
+fn xdg_toplevel_tag_v1_rule_matching_live_updates_clearing_and_lifecycle_noops() {
+    use leaf_core::{RuleAction, RuleMatcher, WindowRule};
+    use leaf_ipc::ResponseData;
+
+    let mut cfg = Config::default();
+    cfg.window_rules.push(WindowRule {
+        matcher: RuleMatcher {
+            app_id: Some("^org\\.example\\.Tagged$".to_string()),
+            tag: Some("^settings$".to_string()),
+            ..Default::default()
+        },
+        action: RuleAction {
+            floating: Some(true),
+            ..Default::default()
+        },
+        one_shot: false,
+    });
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let sock_path = unique_temp_path("toplevel-tag-ipc", "sock");
+    let _ = fs::remove_file(&sock_path);
+    comp.start_ipc(sock_path.clone())
+        .expect("failed to start IPC server");
+    let mut ipc_stream = UnixStream::connect(&sock_path).expect("failed to connect IPC client");
+    comp.dispatch();
+
+    let mut client = TestClient::connect(&mut comp);
+    assert!(
+        client.data.globals.contains("xdg_toplevel_tag_manager_v1"),
+        "xdg_toplevel_tag_manager_v1 global must be advertised"
+    );
+    let tag_mgr = client
+        .data
+        .xdg_toplevel_tag_manager
+        .clone()
+        .expect("xdg_toplevel_tag_manager_v1 must be bindable");
+    let wl_comp = client.data.compositor.clone().unwrap();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let qh = client.qh();
+
+    let query_windows =
+        |comp: &mut HeadlessCompositor, stream: &mut UnixStream| -> Vec<leaf_ipc::WindowSnapshot> {
+            let resp = ipc_roundtrip(
+                comp,
+                stream,
+                &Request::Query(Query::Windows {
+                    workspace: None,
+                    floating_only: false,
+                    ring_only: false,
+                    hud_only: false,
+                }),
+            );
+            assert!(resp.ok, "Query::Windows must succeed: {resp:?}");
+            match resp.data {
+                Some(ResponseData::Windows(wins)) => wins,
+                other => panic!("expected ResponseData::Windows, got {other:?}"),
+            }
+        };
+
+    // 1. Pre-Stage-1 `set_toplevel_tag` before initial empty commit safely no-ops in
+    //    `XdgToplevelTagHandler::set_tag`, persists in `XdgToplevelTagSurfaceData`, matches
+    //    the `window-rule` on Stage-1 initial commit (`floating: true`), and appears in IPC.
+    let surf_ruled = wl_comp.create_surface(&qh, ());
+    let xdg_ruled = wm_base.get_xdg_surface(&surf_ruled, &qh, false);
+    let tl_ruled = xdg_ruled.get_toplevel(&qh, ());
+    tl_ruled.set_app_id("org.example.Tagged".to_string());
+    tl_ruled.set_title("Settings".to_string());
+    tag_mgr.set_toplevel_tag(&tl_ruled, "settings".to_string());
+    tag_mgr.set_toplevel_description(&tl_ruled, "Application settings".to_string());
+    // Roundtrip BEFORE initial empty commit to prove pre-Stage-1 set_tag safely no-ops.
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().core.windows.is_empty(),
+        "pre-Stage-1 toplevel must not yet exist in core state"
+    );
+
+    // Stage-1 initial empty commit -> evaluates window-rule against pre-commit tag.
+    surf_ruled.commit();
+    client.roundtrip(&mut comp);
+    let (_pool_r, buf_r) = client.create_shm_buffer(400, 300);
+    surf_ruled.attach(Some(&buf_r), 0, 0);
+    surf_ruled.commit();
+    client.roundtrip(&mut comp);
+
+    let wid_ruled = comp.state().core.derived_focused_window().unwrap();
+    assert!(
+        comp.state().core.windows[wid_ruled].floating,
+        "pre-commit tag 'settings' must match floating window-rule on Stage-1"
+    );
+    assert_eq!(
+        comp.state().core.windows[wid_ruled].meta.tag.as_deref(),
+        Some("settings")
+    );
+    let wins = query_windows(&mut comp, &mut ipc_stream);
+    let ruled_snap = wins
+        .iter()
+        .find(|w| w.id == wid_ruled)
+        .expect("ruled window in IPC");
+    assert_eq!(ruled_snap.meta.tag.as_deref(), Some("settings"));
+    assert!(ruled_snap.floating);
+
+    // 2. Post-map `set_toplevel_tag` updates `WindowMeta.tag` live in IPC without
+    //    retroactively re-running placement rules (tiled window stays tiled even when
+    //    its tag changes to "settings").
+    let (surf_tiled, _xt, tl_tiled, _dt, _fst, _pt, _bt) =
+        client.create_mapped_toplevel(&mut comp, "org.example.Tagged", "Main");
+    client.roundtrip(&mut comp);
+    let wid_tiled = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_tiled, wid_ruled);
+    assert!(!comp.state().core.windows[wid_tiled].floating);
+    assert_eq!(comp.state().core.windows[wid_tiled].meta.tag, None);
+
+    tag_mgr.set_toplevel_tag(&tl_tiled, "settings".to_string());
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[wid_tiled].meta.tag.as_deref(),
+        Some("settings"),
+        "post-map set_toplevel_tag must update WindowMeta.tag live"
+    );
+    assert!(
+        !comp.state().core.windows[wid_tiled].floating,
+        "post-map set_toplevel_tag must NOT retroactively re-run placement rules"
+    );
+    let wins = query_windows(&mut comp, &mut ipc_stream);
+    let tiled_snap = wins
+        .iter()
+        .find(|w| w.id == wid_tiled)
+        .expect("tiled window in IPC");
+    assert_eq!(tiled_snap.meta.tag.as_deref(), Some("settings"));
+    assert!(!tiled_snap.floating);
+
+    // 3. Empty string `""` clears `WindowMeta.tag` back to `None`.
+    tag_mgr.set_toplevel_tag(&tl_tiled, String::new());
+    client.roundtrip(&mut comp);
+    assert_eq!(
+        comp.state().core.windows[wid_tiled].meta.tag,
+        None,
+        "empty tag string must normalize to None"
+    );
+    let wins = query_windows(&mut comp, &mut ipc_stream);
+    let tiled_snap = wins
+        .iter()
+        .find(|w| w.id == wid_tiled)
+        .expect("tiled window in IPC after clear");
+    assert_eq!(tiled_snap.meta.tag, None);
+
+    // 4. Post-null-buffer-unmap `set_toplevel_tag` safely no-ops without panicking.
+    surf_tiled.attach(None, 0, 0);
+    surf_tiled.commit();
+    client.roundtrip(&mut comp);
+    assert!(
+        !comp.state().core.windows.contains_key(wid_tiled),
+        "null-buffer commit must unmap tiled window from core state"
+    );
+    tag_mgr.set_toplevel_tag(&tl_tiled, "after-unmap".to_string());
+    client.roundtrip(&mut comp);
+
+    let _ = fs::remove_file(&sock_path);
 }

@@ -120,6 +120,7 @@ pub fn build_x11_window_meta(input: &X11MetaInput<'_>) -> WindowMeta {
         instance: non_empty(input.instance),
         title: non_empty(input.title),
         role: non_empty(input.role),
+        tag: None,
         window_type,
         transient_for: input.transient_for,
         is_xwayland: true,

@@ -194,6 +194,9 @@ fn format_windows(windows: &[WindowSnapshot]) -> String {
             let _ = write!(out, " {}", format_rect(rect));
         }
         let _ = write!(out, " {app_id}");
+        if let Some(ref tag) = win.meta.tag {
+            let _ = write!(out, " tag={tag:?}");
+        }
         if !title.is_empty() {
             let _ = write!(out, " \"{title}\"");
         }
@@ -577,6 +580,9 @@ fn format_rule(rule: &WindowRule) -> String {
     if let Some(v) = &rule.matcher.role {
         match_parts.push(format!("role={v}"));
     }
+    if let Some(v) = &rule.matcher.tag {
+        match_parts.push(format!("tag={v}"));
+    }
     if let Some(wt) = rule.matcher.window_type {
         match_parts.push(format!("window-type={}", format_window_type(wt)));
     }
@@ -864,5 +870,52 @@ mod tests {
             serde_json::from_str(&format_response_data(&kb_data, true).unwrap()).unwrap();
         assert_eq!(kb_json["active_mode"], "default");
         assert_eq!(kb_json["modes"][0]["binds"][0]["raw_chord"], "Mod4+Print");
+    }
+
+    #[test]
+    fn formats_window_and_rule_tags_including_spaces() {
+        use leaf_core::{RuleAction, RuleMatcher};
+
+        let mut state = State::new(CoreConfig::default());
+        state.on_monitor_added(
+            "DP-1".to_string(),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        );
+        let (w1, _) = state.on_window_pending(WindowMeta {
+            app_id: Some("org.mozilla.Thunderbird".to_string()),
+            title: Some("Compose".to_string()),
+            tag: Some("e-mail composer".to_string()),
+            ..Default::default()
+        });
+        state.apply_event(CoreEvent::WindowActivated { window_id: w1 });
+
+        let win_snaps = leaf_ipc::snapshot_windows(&state, None, false, false, false);
+        let formatted_win = format_windows(&win_snaps);
+        assert!(
+            formatted_win.contains("tag=\"e-mail composer\""),
+            "expected quoted tag with spaces in format_windows, got: {formatted_win}"
+        );
+
+        let rules_snap = RulesSnapshot {
+            static_rules: vec![WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^org\\.mozilla\\.Thunderbird$".to_string()),
+                    tag: Some("^e-mail composer$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    floating: Some(true),
+                    ..Default::default()
+                },
+                one_shot: false,
+            }],
+            one_shot_rules: Vec::new(),
+        };
+        let formatted_rules = format_rules(&rules_snap);
+        assert!(
+            formatted_rules.contains("tag=^e-mail composer$"),
+            "expected tag matcher in format_rules, got: {formatted_rules}"
+        );
     }
 }

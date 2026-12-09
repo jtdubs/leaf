@@ -16,6 +16,8 @@ pub struct RuleMatcher {
     pub class: Option<String>,
     pub instance: Option<String>,
     pub role: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub window_type: Option<WindowType>,
     pub is_xwayland: Option<bool>,
 }
@@ -29,6 +31,7 @@ impl RuleMatcher {
             ("class", self.class.as_deref()),
             ("instance", self.instance.as_deref()),
             ("role", self.role.as_deref()),
+            ("tag", self.tag.as_deref()),
         ];
         for (name, pat) in fields {
             if let Some(pattern) = pat
@@ -181,6 +184,7 @@ pub struct CompiledRuleMatcher {
     class: Option<CompiledPattern>,
     instance: Option<CompiledPattern>,
     role: Option<CompiledPattern>,
+    tag: Option<CompiledPattern>,
     window_type: Option<WindowType>,
     is_xwayland: Option<bool>,
 }
@@ -195,6 +199,7 @@ impl CompiledRuleMatcher {
             class: matcher.class.as_deref().map(CompiledPattern::compile),
             instance: matcher.instance.as_deref().map(CompiledPattern::compile),
             role: matcher.role.as_deref().map(CompiledPattern::compile),
+            tag: matcher.tag.as_deref().map(CompiledPattern::compile),
             window_type: matcher.window_type,
             is_xwayland: matcher.is_xwayland,
         }
@@ -225,6 +230,11 @@ impl CompiledRuleMatcher {
         }
         if let Some(pat) = &self.role
             && !pat.is_match(meta.role.as_deref())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.tag
+            && !pat.is_match(meta.tag.as_deref())
         {
             return false;
         }
@@ -350,6 +360,7 @@ mod tests {
             title: Some("^Editor - .*\\.rs$".to_string()),
             instance: Some("^main-inst$".to_string()),
             role: Some("^browser-window$".to_string()),
+            tag: Some("^main-editor$".to_string()),
             window_type: Some(WindowType::Normal),
             is_xwayland: Some(false),
         };
@@ -360,6 +371,7 @@ mod tests {
             title: Some("Editor - main.rs".to_string()),
             instance: Some("main-inst".to_string()),
             role: Some("browser-window".to_string()),
+            tag: Some("main-editor".to_string()),
             window_type: WindowType::Normal,
             is_xwayland: false,
             transient_for: None,
@@ -377,6 +389,10 @@ mod tests {
         let mut mismatch_role = matching_meta.clone();
         mismatch_role.role = Some("dialog".to_string());
         assert!(!compiled.matches(&mismatch_role));
+
+        let mut mismatch_tag = matching_meta.clone();
+        mismatch_tag.tag = Some("settings".to_string());
+        assert!(!compiled.matches(&mismatch_tag));
 
         // Verify ConfigUpdated and AddOneShotRule pre-compile and apply rules in State.
         let mut state = State::new(CoreConfig::default());
@@ -427,5 +443,58 @@ mod tests {
             state.workspaces[state.windows[win2].workspace.unwrap()].name,
             "code"
         );
+    }
+
+    #[test]
+    fn tag_matcher_validates_and_matches_combined_criteria() {
+        let valid = RuleMatcher {
+            app_id: Some("^org\\.mozilla\\.Thunderbird$".to_string()),
+            tag: Some("^e-mail composer$".to_string()),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid = RuleMatcher {
+            tag: Some("[unclosed".to_string()),
+            ..Default::default()
+        };
+        let err = invalid.validate().unwrap_err();
+        assert!(
+            err.contains("tag"),
+            "expected error mentioning 'tag', got: {err}"
+        );
+
+        let compiled = CompiledRuleMatcher::compile(&valid);
+
+        let matching = WindowMeta {
+            app_id: Some("org.mozilla.Thunderbird".to_string()),
+            tag: Some("e-mail composer".to_string()),
+            ..Default::default()
+        };
+        assert!(compiled.matches(&matching));
+
+        // Missing tag (None) does not match.
+        let no_tag = WindowMeta {
+            app_id: Some("org.mozilla.Thunderbird".to_string()),
+            tag: None,
+            ..Default::default()
+        };
+        assert!(!compiled.matches(&no_tag));
+
+        // Wrong tag does not match.
+        let wrong_tag = WindowMeta {
+            app_id: Some("org.mozilla.Thunderbird".to_string()),
+            tag: Some("settings".to_string()),
+            ..Default::default()
+        };
+        assert!(!compiled.matches(&wrong_tag));
+
+        // Matching tag with wrong app_id does not match combined criteria.
+        let wrong_app = WindowMeta {
+            app_id: Some("org.gnome.Evolution".to_string()),
+            tag: Some("e-mail composer".to_string()),
+            ..Default::default()
+        };
+        assert!(!compiled.matches(&wrong_app));
     }
 }

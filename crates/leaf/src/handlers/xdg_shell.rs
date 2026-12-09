@@ -10,7 +10,7 @@ use smithay::desktop::{self, PopupKind, PopupManager};
 use smithay::input::Seat;
 use smithay::input::pointer::CursorIcon;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{self, XdgToplevel};
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
     self, OrgKdeKwinServerDecoration,
 };
@@ -28,6 +28,7 @@ use smithay::wayland::shell::xdg::{
     XdgShellState, XdgToplevelSurfaceData,
 };
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
+use smithay::wayland::xdg_toplevel_tag::{XdgToplevelTagHandler, XdgToplevelTagSurfaceData};
 use tracing::warn;
 
 use crate::handlers::{desktop_protocols, pointer_constraints, toplevel_drag};
@@ -522,6 +523,16 @@ impl XdgDialogHandler for LeafState {
     }
 }
 
+impl XdgToplevelTagHandler for LeafState {
+    fn set_tag(&mut self, toplevel: XdgToplevel, _tag: String) {
+        if let Some(toplevel_surface) = self.xdg_shell_state.get_toplevel(&toplevel) {
+            sync_window_meta_update(self, &toplevel_surface);
+        }
+    }
+
+    fn set_description(&mut self, _toplevel: XdgToplevel, _description: String) {}
+}
+
 impl XdgForeignHandler for LeafState {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
         &mut self.xdg_foreign_state
@@ -728,7 +739,7 @@ fn extract_window_meta(state: &LeafState, toplevel: &ToplevelSurface) -> WindowM
         .as_ref()
         .and_then(|p| state.surface_to_window.get(&p.id()).copied());
 
-    let (app_id, title, dialog_hint, min_size, max_size) =
+    let (app_id, title, tag, dialog_hint, min_size, max_size) =
         compositor::with_states(wl_surface, |states| {
             let (app_id, title, dialog_hint) = states
                 .data_map
@@ -737,11 +748,18 @@ fn extract_window_meta(state: &LeafState, toplevel: &ToplevelSurface) -> WindowM
                 .map_or((None, None, ToplevelDialogHint::Unknown), |guard| {
                     (guard.app_id.clone(), guard.title.clone(), guard.dialog_hint)
                 });
+            let tag = states
+                .data_map
+                .get::<XdgToplevelTagSurfaceData>()
+                .and_then(XdgToplevelTagSurfaceData::tag)
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string());
             let mut cached = states.cached_state.get::<SurfaceCachedState>();
             let current = cached.current();
             (
                 app_id,
                 title,
+                tag,
                 dialog_hint,
                 current.min_size,
                 current.max_size,
@@ -764,6 +782,7 @@ fn extract_window_meta(state: &LeafState, toplevel: &ToplevelSurface) -> WindowM
         instance: None,
         title,
         role: None,
+        tag,
         window_type,
         transient_for,
         is_xwayland: false,

@@ -3010,3 +3010,53 @@ fn rejects_invalid_calibration_matrix_length_and_non_finite_entries() {
         "expected finite error for -inf, got: {inf_errs:?}"
     );
 }
+
+#[test]
+fn parses_and_validates_window_rule_tag_matcher() {
+    let kdl = r#"
+        window-rule {
+            match app-id="^org\\.example\\.App$" tag="^settings$"
+            floating #true
+        }
+    "#;
+    let cfg = parse_and_validate("test.kdl", kdl).expect("valid tag window-rule should parse");
+    assert_eq!(cfg.window_rules.len(), 1);
+    assert_eq!(
+        cfg.window_rules[0].matcher.app_id.as_deref(),
+        Some("^org\\.example\\.App$")
+    );
+    assert_eq!(
+        cfg.window_rules[0].matcher.tag.as_deref(),
+        Some("^settings$")
+    );
+    assert_eq!(cfg.window_rules[0].action.floating, Some(true));
+
+    // Invalid regex in `match tag="..."` must fail validation with an accurate span.
+    let invalid_kdl = r#"
+        window-rule {
+            match tag="[unclosed"
+            floating #true
+        }
+    "#;
+    let err = parse_and_validate("invalid_tag.kdl", invalid_kdl)
+        .expect_err("invalid tag regex must fail");
+    match err {
+        ConfigError::Validation { errors, .. } => {
+            assert_eq!(errors.len(), 1);
+            assert!(
+                errors[0]
+                    .message
+                    .contains("invalid regex in window-rule `tag`"),
+                "unexpected message: {}",
+                errors[0].message
+            );
+            let span = errors[0].span;
+            let snippet = &invalid_kdl[span.offset()..span.offset() + span.len()];
+            assert!(
+                snippet.contains("tag="),
+                "expected span to cover tag entry, got {snippet:?}"
+            );
+        }
+        other => panic!("expected ConfigError::Validation, got {other:?}"),
+    }
+}

@@ -152,7 +152,7 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
 - **Broader Ecosystem, Input & Desktop Parity (Phase 6)**:
   - **Modern Wayland & Flatpak sandbox protocols**:
     - `wp_single_pixel_buffer_v1` and `wp_alpha_modifier_v1` (composed natively via `render_elements_from_surface_tree`).
-    - `xdg_foreign_v2` and `xdg_dialog_v1` for cross-process portal/Flatpak transient dialog parenting (`transient_for` + `WindowType::Dialog`) and modal dialog hints.
+    - `xdg_foreign_v2`, `xdg_dialog_v1`, and `xdg_toplevel_tag_v1` (`xdg_toplevel_tag_manager_v1`) for cross-process portal/Flatpak transient dialog parenting (`transient_for` + `WindowType::Dialog`), modal dialog hints, and client-supplied toplevel tags (`WindowMeta.tag`).
     - `ext_data_control_v1` coexisting with `zwlr_data_control_manager_v1` through Smithay's unified `SelectionHandler`.
     - `wp_security_context_v1` (`handlers/security_context.rs`): accepts sandboxed clients on dedicated `calloop` listener sockets, tags `ClientState.security_context`, and filters privileged globals (`wp_security_context_manager_v1`, `zwlr_layer_shell_v1`, `ext_session_lock_manager_v1`, `zwlr_screencopy_manager_v1`, `zwlr_output_manager_v1`, `zwlr_output_power_manager_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_data_control_manager_v1`, `ext_data_control_v1`, `zwlr_foreign_toplevel_management_v1`, `ext_foreign_toplevel_list_v1`, `ext_workspace_manager_v1`, `zwp_input_method_manager_v2`, `ext_output_image_capture_source_manager_v1`, `ext_foreign_toplevel_image_capture_source_manager_v1`, `ext_image_copy_capture_manager_v1`, `zwlr_export_dmabuf_manager_v1`, `zwp_virtual_keyboard_manager_v1`, `zwlr_virtual_pointer_manager_v1`) out of sandboxed registries.
   - **IME, touch, gestures & graphics tablets**:
@@ -205,6 +205,7 @@ XWayland is integrated as a clean surface adapter alongside native `xdg-shell` u
   - `instance: Option<String>` (X11 `WM_CLASS` instance)
   - `title: Option<String>`
   - `role: Option<String>` (X11 `WM_WINDOW_ROLE`)
+  - `tag: Option<String>` (Wayland `xdg_toplevel_tag_v1` tag; empty strings normalized to `None`)
   - `window_type: WindowType` (`Normal`, `Dialog`, `Utility`, `Popup`, `Splash`, `Toolbar`) — for native Wayland, the shell synthesizes `WindowType::Dialog` when `xdg_toplevel.parent().is_some()` or when `min_size == max_size` (and non-zero); for X11, mapped directly from `_NET_WM_WINDOW_TYPE`.
   - `transient_for: Option<WindowId>`
   - `is_xwayland: bool`

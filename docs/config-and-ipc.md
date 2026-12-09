@@ -214,6 +214,11 @@ window-rule {
     inhibit-idle "fullscreen"        // "none", "visible", "focus", "fullscreen", "open" (or #true/#false)
 }
 
+window-rule {
+    match tag="^settings$"           // Matches `xdg_toplevel_tag_v1` tag (regex)
+    floating #true
+}
+
 // Keybindings (see Section 3 for mode/leader support)
 binds {
     Mod4+Return  { spawn "alacritty" }
@@ -360,7 +365,7 @@ leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--ring] [--hud] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--tag <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--ring] [--hud] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 

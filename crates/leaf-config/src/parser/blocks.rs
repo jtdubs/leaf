@@ -1404,6 +1404,12 @@ pub(super) fn parse_window_rule(
                                     spans.role = Some(ctx.loc(entry.span()));
                                 }
                             }
+                            Some("tag") => {
+                                if let Some(s) = entry_as_str(entry, ctx) {
+                                    matcher.tag = Some(s.to_string());
+                                    spans.tag = Some(ctx.loc(entry.span()));
+                                }
+                            }
                             Some("window-type") => {
                                 if let Some(s) = entry_as_str(entry, ctx) {
                                     match parse_window_type(s) {

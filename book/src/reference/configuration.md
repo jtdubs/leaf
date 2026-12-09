@@ -221,6 +221,11 @@ window-rule {
     border "none"                    // "none", "pixel" <px>, or <px> (non-negative)
     inhibit-idle "fullscreen"        // "none", "visible", "focus", "fullscreen", "open" (or #true/#false)
 }
+
+window-rule {
+    match tag="^settings$"           // Matches `xdg_toplevel_tag_v1` tag (regex)
+    floating #true
+}
 ```
 
 ---

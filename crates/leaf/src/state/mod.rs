@@ -100,6 +100,7 @@ use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::virtual_pointer::VirtualPointerManagerState;
 use smithay::wayland::xdg_activation::{XdgActivationState, XdgActivationToken};
 use smithay::wayland::xdg_foreign::XdgForeignState;
+use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
@@ -384,6 +385,7 @@ pub struct LeafState {
     pub kde_decoration_state: KdeDecorationState,
     pub xdg_dialog_state: XdgDialogState,
     pub xdg_foreign_state: XdgForeignState,
+    pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
     pub layer_shell_state: WlrLayerShellState,
     pub session_lock_manager_state: SessionLockManagerState,
     pub data_device_state: DataDeviceState,
@@ -663,6 +665,7 @@ impl LeafState {
         );
         let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<Self>(&display_handle);
+        let xdg_toplevel_tag_manager = XdgToplevelTagManager::new::<Self>(&display_handle);
         let layer_shell_state =
             WlrLayerShellState::new_with_filter::<Self, _>(&display_handle, |client| {
                 !ClientState::is_client_sandboxed(client)
@@ -802,6 +805,7 @@ impl LeafState {
             kde_decoration_state,
             xdg_dialog_state,
             xdg_foreign_state,
+            xdg_toplevel_tag_manager,
             layer_shell_state,
             session_lock_manager_state,
             data_device_state,

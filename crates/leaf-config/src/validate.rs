@@ -251,6 +251,7 @@ pub struct WindowRuleSpans {
     pub class: Option<LocatedSpan>,
     pub instance: Option<LocatedSpan>,
     pub role: Option<LocatedSpan>,
+    pub tag: Option<LocatedSpan>,
     pub workspace: Option<LocatedSpan>,
     pub size: Option<LocatedSpan>,
     pub floating_rect: Option<LocatedSpan>,
@@ -268,6 +269,7 @@ impl WindowRuleSpans {
             class: None,
             instance: None,
             role: None,
+            tag: None,
             workspace: None,
             size: None,
             floating_rect: None,
@@ -836,7 +838,7 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
     for (idx, rule) in config.window_rules.iter().enumerate() {
         let rule_spans = spans.window_rules.get(idx);
         let node_span = rule_spans.map_or(fallback_span, |s| s.node);
-        let regex_fields: [(&str, Option<&String>, Option<LocatedSpan>); 5] = [
+        let regex_fields: [(&str, Option<&String>, Option<LocatedSpan>); 6] = [
             (
                 "app-id",
                 rule.matcher.app_id.as_ref(),
@@ -861,6 +863,11 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 "role",
                 rule.matcher.role.as_ref(),
                 rule_spans.and_then(|s| s.role),
+            ),
+            (
+                "tag",
+                rule.matcher.tag.as_ref(),
+                rule_spans.and_then(|s| s.tag),
             ),
         ];
         for (field, pat, field_span) in regex_fields {

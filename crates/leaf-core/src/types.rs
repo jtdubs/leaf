@@ -208,6 +208,8 @@ pub struct WindowMeta {
     pub instance: Option<String>,
     pub title: Option<String>,
     pub role: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub window_type: WindowType,
     pub transient_for: Option<WindowId>,
     pub is_xwayland: bool,

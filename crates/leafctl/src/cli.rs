@@ -376,6 +376,9 @@ pub struct RuleAddArgs {
     /// Match window `role` against a regular expression.
     #[arg(long, value_name = "REGEX")]
     pub role: Option<String>,
+    /// Match window `tag` (`xdg_toplevel_tag_v1`) against a regular expression.
+    #[arg(long, value_name = "REGEX")]
+    pub tag: Option<String>,
     /// Match normalized window type.
     #[arg(long, value_name = "TYPE")]
     pub window_type: Option<WindowTypeArg>,
@@ -993,6 +996,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
         class: args.class,
         instance: args.instance,
         role: args.role,
+        tag: args.tag,
         window_type: args.window_type.map(Into::into),
         is_xwayland: args.xwayland,
     };
@@ -1567,5 +1571,45 @@ mod tests {
                 mode: Some("layout".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn parses_rule_add_tag_flag_and_validates_regex() {
+        let cli = Cli::try_parse_from([
+            "leafctl",
+            "rule",
+            "add",
+            "--app-id",
+            "^org\\.mozilla\\.Thunderbird$",
+            "--tag",
+            "^e-mail composer$",
+            "--floating",
+        ])
+        .expect("parse rule add --tag");
+        let Command::Rule(RuleArgs {
+            command: RuleCommand::Add(args),
+        }) = cli.command
+        else {
+            panic!("expected rule add command");
+        };
+        let rule = rule_from_add_args(*args).expect("valid tag regex");
+        assert_eq!(
+            rule.matcher.app_id.as_deref(),
+            Some("^org\\.mozilla\\.Thunderbird$")
+        );
+        assert_eq!(rule.matcher.tag.as_deref(), Some("^e-mail composer$"));
+        assert_eq!(rule.action.floating, Some(true));
+
+        let bad_cli =
+            Cli::try_parse_from(["leafctl", "rule", "add", "--tag", "[unclosed", "--floating"])
+                .expect("clap parses raw string");
+        let Command::Rule(RuleArgs {
+            command: RuleCommand::Add(bad_args),
+        }) = bad_cli.command
+        else {
+            panic!("expected rule add command");
+        };
+        let err = rule_from_add_args(*bad_args).expect_err("invalid tag regex must fail");
+        assert!(err.contains("tag"), "unexpected error: {err}");
     }
 }

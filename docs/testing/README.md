@@ -58,6 +58,7 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 | `xdg_wm_base` (`xdg-shell`, v6 `Suspended`, `xdg_popup`) | `core.md` | `SHELL-01`, `TILE-07` |
 | `zxdg_decoration_manager_v1`, `org_kde_kwin_server_decoration_manager` | `core.md` | `SHELL-01` |
 | `xdg_wm_dialog_v1` | `core.md` | `SHELL-01`, `TILE-07` |
+| `xdg_toplevel_tag_manager_v1` (v1) | `core.md` | `SHELL-01` |
 | `zxdg_exporter_v2` / `zxdg_importer_v2` (`xdg_foreign_v2`) | `core.md` | `SHELL-01` |
 | `xdg_toplevel_drag_manager_v1` (v1) | `core.md` | `SHELL-02` |
 | `zwp_linux_dmabuf_v1` (v4 feedback) | `profiles/`, `core.md` | `DRM-01`, `SHELL-08` |
@@ -109,7 +110,7 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 
 ## Out of Scope (Not Yet Implemented / Explicit Non-Goals)
 
-- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs, toplevel tagging (`xdg_toplevel_tag_v1`).
+- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs.
 - **Icebox (Deferred)**: HDR/color management (`wp_color_management_v1`), Wayland accessibility / AT-SPI, and upstream-Smithay-blocked items (true DRM `PAGE_FLIP_ASYNC` tearing submission — `wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR, tested in `DRM-06`; `zwp_tablet_pad_v2`; X11 `WM_WINDOW_ROLE` extraction; `ext_idle_notifier_v1` `new_with_filter`).
 - **Explicit Non-Goals**: Blur, drop shadows, rounded corners, window animations, compositor-forced opacity, minimize/maximize, cross-workspace sticky windows, focus wrap-around, multi-action macros.
 
