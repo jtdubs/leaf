@@ -7,7 +7,7 @@
 
 use leaf_core::{CoreAction, CoreEvent, MonitorId, MonitorTarget};
 use smithay::backend::input::{
-    AbsolutePositionEvent, ButtonState, Event, InputBackend, InputTime, ProximityState,
+    AbsolutePositionEvent, ButtonState, Device, Event, InputBackend, InputTime, ProximityState,
     TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
     TabletToolTipEvent, TabletToolTipState,
 };
@@ -15,9 +15,10 @@ use smithay::input::tablet::tool::{
     AxisFrame, ButtonEvent, DownEvent, MotionEvent, ProximityInEvent, ProximityOutEvent, UpEvent,
 };
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size, Transform};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
 use crate::handlers::pointer_constraints;
@@ -44,13 +45,43 @@ pub fn resolve_tablet_monitor(
         .or_else(|| state.core.monitors.keys().next())
 }
 
+/// Apply tablet physical aspect-ratio preservation (matching mutter/niri "keep aspect ratio")
+/// in pre-transform coordinates and then apply `transform` into logical output space.
+fn map_raw_tablet_point(
+    mut raw_pos: Point<f64, Logical>,
+    raw_size: Size<f64, Logical>,
+    transform: Transform,
+    tablet_size: Option<(f64, f64)>,
+) -> Point<f64, Logical> {
+    if let Some((tab_w, tab_h)) = tablet_size
+        && tab_w > 0.0
+        && tab_h > 0.0
+        && raw_size.w > 0.0
+        && raw_size.h > 0.0
+    {
+        let tablet_aspect = tab_w / tab_h;
+        let output_aspect = raw_size.w / raw_size.h;
+        let ratio = tablet_aspect / output_aspect;
+        if ratio > 1.0 {
+            raw_pos.x *= ratio;
+        } else {
+            raw_pos.y /= ratio;
+        }
+    }
+    raw_pos.x = raw_pos.x.clamp(0.0, raw_size.w);
+    raw_pos.y = raw_pos.y.clamp(0.0, raw_size.h);
+    transform.transform_point_in(raw_pos, &raw_size)
+}
+
 /// Map normalized `[0.0, 1.0]` tablet coordinates onto global logical space using
-/// [`resolve_tablet_monitor`].
+/// [`resolve_tablet_monitor`], the target output's [`Transform`], and optional physical tablet
+/// dimensions from `state.tablet_sizes` (keyed by `device_id`).
 #[must_use]
 pub fn map_tablet_normalized(
     state: &LeafState,
     norm_x: f64,
     norm_y: f64,
+    device_id: Option<&str>,
     output_monitor: Option<MonitorId>,
 ) -> Option<Point<f64, Logical>> {
     if !norm_x.is_finite() || !norm_y.is_finite() {
@@ -58,8 +89,24 @@ pub fn map_tablet_normalized(
     }
     let mid = resolve_tablet_monitor(state, output_monitor)?;
     let g = state.core.monitors.get(mid)?.geometry;
-    let x = f64::from(g.x) + norm_x.clamp(0.0, 1.0) * f64::from(g.width);
-    let y = f64::from(g.y) + norm_y.clamp(0.0, 1.0) * f64::from(g.height);
+    let transform = state
+        .outputs
+        .get(&mid)
+        .map_or(Transform::Normal, Output::current_transform);
+    let raw_size = transform
+        .invert()
+        .transform_size(Size::<f64, Logical>::from((
+            f64::from(g.width),
+            f64::from(g.height),
+        )));
+    let raw_pos = Point::<f64, Logical>::from((
+        norm_x.clamp(0.0, 1.0) * raw_size.w,
+        norm_y.clamp(0.0, 1.0) * raw_size.h,
+    ));
+    let tablet_size = device_id.and_then(|id| state.tablet_sizes.get(id).copied());
+    let pos = map_raw_tablet_point(raw_pos, raw_size, transform, tablet_size);
+    let x = f64::from(g.x) + pos.x;
+    let y = f64::from(g.y) + pos.y;
     (x.is_finite() && y.is_finite()).then_some(Point::from((x, y)))
 }
 
@@ -70,7 +117,21 @@ fn map_tablet_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
 ) -> Option<Point<f64, Logical>> {
     let mid = resolve_tablet_monitor(state, output_monitor)?;
     let g = state.core.monitors.get(mid)?.geometry;
-    let pos = event.position_transformed((g.width, g.height).into());
+    let transform = state
+        .outputs
+        .get(&mid)
+        .map_or(Transform::Normal, Output::current_transform);
+    let raw_size_i32 = transform
+        .invert()
+        .transform_size(Size::<i32, Logical>::from((g.width, g.height)));
+    let raw_pos = event.position_transformed(raw_size_i32);
+    let tablet_size = if state.tablet_sizes.is_empty() {
+        None
+    } else {
+        let dev_id = event.device().id();
+        state.tablet_sizes.get(&dev_id).copied()
+    };
+    let pos = map_raw_tablet_point(raw_pos, raw_size_i32.to_f64(), transform, tablet_size);
     let global = Point::<f64, Logical>::from((f64::from(g.x) + pos.x, f64::from(g.y) + pos.y));
     (global.x.is_finite() && global.y.is_finite()).then_some(global)
 }

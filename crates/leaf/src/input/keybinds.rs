@@ -565,6 +565,7 @@ fn compiled_bind_matches(
     active_mask: u8,
     modified_sym: Keysym,
     raw_syms: &[Keysym],
+    raw_latin_sym: Option<Keysym>,
     mod_lower_ascii: &mut Option<Option<char>>,
     nested_mod: Option<Modifier>,
 ) -> bool {
@@ -573,12 +574,16 @@ fn compiled_bind_matches(
         return false;
     }
 
-    if modified_sym == bind.keysym || raw_syms.contains(&bind.keysym) {
+    if modified_sym == bind.keysym
+        || raw_syms.contains(&bind.keysym)
+        || raw_latin_sym == Some(bind.keysym)
+    {
         return true;
     }
 
     // Handle case differences when Shift is held on alphabetic keys (e.g. `Mod4+Shift+t`
-    // where `modified_sym` is `T` and `bind.keysym` is `t`).
+    // where `modified_sym` is `T` and `bind.keysym` is `t`, or `Mod4+Shift+H` on a non-Latin
+    // layout where `raw_latin_sym` is `h`).
     if (expected_mask & MOD_SHIFT) != 0
         && let Some(target_ch) = bind.lower_ascii
     {
@@ -589,6 +594,14 @@ fn compiled_bind_matches(
         });
         if mod_ch == Some(target_ch) {
             return true;
+        }
+        if let Some(latin) = raw_latin_sym {
+            let latin_ch = char::from_u32(xkb::keysym_to_utf32(latin))
+                .filter(|&c| c != '\0')
+                .map(|c| c.to_ascii_lowercase());
+            if latin_ch == Some(target_ch) {
+                return true;
+            }
         }
     }
 
@@ -681,6 +694,12 @@ pub fn handle_key_event_from_source(
                         state.cancel_keybind_repeat();
                     }
                 }
+                let floating_mod =
+                    effective_modifier(state.config.general.floating_modifier, nested_mod);
+                if !modifier_is_active(modifiers, floating_mod) && !state.keybinds.is_modal_active()
+                {
+                    state.pointer.reset_scroll_trackers();
+                }
                 if state.keybinds.quasi_active
                     && let Some(qm) = quasi_mod
                     && !modifier_is_active(modifiers, qm)
@@ -745,6 +764,7 @@ pub fn handle_key_event_from_source(
                     raw_mask
                 };
                 let raw_syms = handle.raw_syms();
+                let raw_latin_sym = handle.raw_latin_sym_or_raw_current_sym();
                 let mut mod_lower_ascii: Option<Option<char>> = None;
 
                 if let Some(mode_cfg) = state.keybinds.keymap.modes.get(current_mode) {
@@ -759,6 +779,7 @@ pub fn handle_key_event_from_source(
                                     effective_mask,
                                     modified_sym,
                                     &raw_syms,
+                                    raw_latin_sym,
                                     &mut mod_lower_ascii,
                                     nested_mod,
                                 )
@@ -805,6 +826,7 @@ pub fn handle_key_event_from_source(
                                     raw_mask,
                                     modified_sym,
                                     &raw_syms,
+                                    raw_latin_sym,
                                     &mut mod_lower_ascii,
                                     nested_mod,
                                 )
@@ -858,6 +880,7 @@ pub fn handle_key_event_from_source(
             };
 
             let raw_syms = handle.raw_syms();
+            let raw_latin_sym = handle.raw_latin_sym_or_raw_current_sym();
             let mut mod_lower_ascii: Option<Option<char>> = None;
 
             let Some(mode_cfg) = state.keybinds.keymap.modes.get(current_mode) else {
@@ -875,6 +898,7 @@ pub fn handle_key_event_from_source(
                             effective_mask,
                             modified_sym,
                             &raw_syms,
+                            raw_latin_sym,
                             &mut mod_lower_ascii,
                             nested_mod,
                         )
@@ -923,6 +947,7 @@ pub fn handle_key_event_from_source(
                                 raw_mask,
                                 modified_sym,
                                 &raw_syms,
+                                raw_latin_sym,
                                 &mut mod_lower_ascii,
                                 nested_mod,
                             )

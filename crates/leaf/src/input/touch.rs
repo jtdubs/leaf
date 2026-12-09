@@ -7,9 +7,10 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Device, Event, InputBackend, InputTime, TouchEvent, TouchSlot,
 };
 use smithay::input::touch::{DownEvent, MotionEvent, UpEvent};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size, Transform};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
 use crate::input::pointer;
@@ -67,7 +68,7 @@ pub fn resolve_touch_monitor(
 }
 
 /// Map normalized `[0.0, 1.0]` touchscreen coordinates onto global logical space using
-/// [`resolve_touch_monitor`].
+/// [`resolve_touch_monitor`] and the target output's [`Transform`].
 #[must_use]
 pub fn map_touch_normalized(
     state: &LeafState,
@@ -82,13 +83,28 @@ pub fn map_touch_normalized(
     }
     let mid = resolve_touch_monitor(state, device_id, device_name, output_monitor)?;
     let g = state.core.monitors.get(mid)?.geometry;
-    let x = f64::from(g.x) + norm_x.clamp(0.0, 1.0) * f64::from(g.width);
-    let y = f64::from(g.y) + norm_y.clamp(0.0, 1.0) * f64::from(g.height);
+    let transform = state
+        .outputs
+        .get(&mid)
+        .map_or(Transform::Normal, Output::current_transform);
+    let raw_size = transform
+        .invert()
+        .transform_size(Size::<f64, Logical>::from((
+            f64::from(g.width),
+            f64::from(g.height),
+        )));
+    let raw_pos = Point::<f64, Logical>::from((
+        norm_x.clamp(0.0, 1.0) * raw_size.w,
+        norm_y.clamp(0.0, 1.0) * raw_size.h,
+    ));
+    let pos = transform.transform_point_in(raw_pos, &raw_size);
+    let x = f64::from(g.x) + pos.x;
+    let y = f64::from(g.y) + pos.y;
     (x.is_finite() && y.is_finite()).then_some(Point::from((x, y)))
 }
 
 /// Map an absolute normalized touch position onto global logical coordinates using
-/// [`resolve_touch_monitor`].
+/// [`resolve_touch_monitor`] and the target output's [`Transform`].
 fn map_touch_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
     state: &LeafState,
     event: &E,
@@ -104,7 +120,15 @@ fn map_touch_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
     };
     let monitor = state.core.monitors.get(monitor_id)?;
     let g = monitor.geometry;
-    let pos = event.position_transformed((g.width, g.height).into());
+    let transform = state
+        .outputs
+        .get(&monitor_id)
+        .map_or(Transform::Normal, Output::current_transform);
+    let raw_size = transform
+        .invert()
+        .transform_size(Size::<i32, Logical>::from((g.width, g.height)));
+    let pos =
+        transform.transform_point_in(event.position_transformed(raw_size), &raw_size.to_f64());
     let global = Point::<f64, Logical>::from((f64::from(g.x) + pos.x, f64::from(g.y) + pos.y));
     (global.x.is_finite() && global.y.is_finite()).then_some(global)
 }

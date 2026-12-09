@@ -40,6 +40,7 @@ pub fn run_winit(
 ) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
     let mut display: Display<LeafState> = Display::new()?;
+    backend::set_wayland_default_max_buffer_size(&mut display);
     let display_handle = display.handle();
 
     let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;

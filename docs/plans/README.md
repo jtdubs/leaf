@@ -6,6 +6,5 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [niri-hardening-plan.md](niri-hardening-plan.md) | Niri-derived DRM/GPU, Wayland client quirks, KDE SSD & Input/Session hardening | In Progress |
 
 

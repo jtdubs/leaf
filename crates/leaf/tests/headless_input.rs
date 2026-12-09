@@ -39,8 +39,9 @@ use leaf_core::{
 };
 use leaf_ipc::{IpcEvent, Query, Request, ResponseData, ShellAction, XkbLayoutTarget};
 use smithay::backend::input::{
-    AxisSource, ButtonState, InputTime, KeyState, ProximityState, Switch, SwitchState,
-    TabletToolCapabilities, TabletToolDescriptor, TabletToolTipState, TabletToolType, TouchSlot,
+    AxisRelativeDirection, AxisSource, ButtonState, InputTime, KeyState, ProximityState, Switch,
+    SwitchState, TabletToolCapabilities, TabletToolDescriptor, TabletToolTipState, TabletToolType,
+    TouchSlot,
 };
 use smithay::input::keyboard::{Keycode, keysyms};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -3203,6 +3204,8 @@ fn pointer_scroll_factor_scales_continuous_and_discrete_axis_events() {
         None,
         None,
         Some(120.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
         ptr_factor,
         ts(20),
     );
@@ -3234,6 +3237,8 @@ fn pointer_scroll_factor_scales_continuous_and_discrete_axis_events() {
         Some(-10.0),
         None,
         None,
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
         tp_factor,
         ts(30),
     );
@@ -4297,7 +4302,7 @@ fn tablet_v2_output_mapping_and_session_lock_suppression() {
     assert_eq!(comp.state().core.focused_monitor, Some(mid1));
     assert_eq!(resolve_tablet_monitor(comp.state(), None), Some(mid2));
     assert_eq!(
-        map_tablet_normalized(comp.state(), 0.5, 0.5, None),
+        map_tablet_normalized(comp.state(), 0.5, 0.5, None, None),
         Some(Point::from((1600.0, 400.0)))
     );
 
@@ -4305,7 +4310,7 @@ fn tablet_v2_output_mapping_and_session_lock_suppression() {
     comp.state_mut().config.input.tablet.output = Some("HDMI-DISCONNECTED".to_string());
     assert_eq!(resolve_tablet_monitor(comp.state(), None), Some(mid1));
     assert_eq!(
-        map_tablet_normalized(comp.state(), 0.5, 0.5, None),
+        map_tablet_normalized(comp.state(), 0.5, 0.5, None, None),
         Some(Point::from((500.0, 400.0)))
     );
     comp.state_mut().config.input.tablet.output = Some("DP-2".to_string());
@@ -4337,7 +4342,7 @@ fn tablet_v2_output_mapping_and_session_lock_suppression() {
 
     let tablet_desc = sample_tablet_descriptor();
     let tool_desc = sample_stylus_descriptor();
-    let p_dp2 = map_tablet_normalized(comp.state(), 0.5, 0.5, None).unwrap();
+    let p_dp2 = map_tablet_normalized(comp.state(), 0.5, 0.5, None, None).unwrap();
     handle_tablet_tool_proximity_raw(
         comp.state_mut(),
         &tablet_desc,
@@ -4809,6 +4814,8 @@ fn cursor_hide_when_typing_unhides_on_pointer_and_preserves_client_hidden() {
         Some(10.0),
         None,
         Some(120.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
         1.0,
         ts(80),
     );
@@ -6217,4 +6224,380 @@ fn touch_empty_config_fast_path_maps_without_device_rules() {
         .expect("mapped onto DP-1");
     assert!((pt.x - 500.0).abs() < 1e-3);
     assert!((pt.y - 200.0).abs() < 1e-3);
+}
+
+#[test]
+fn non_latin_layout_keybinding_fallback_matches_mod4_h() {
+    let mut cfg = Config::default();
+    cfg.input.keyboard.xkb_layout = Some("us,ru".to_string());
+    cfg.modes.insert(
+        "default".to_string(),
+        ModeConfig {
+            name: "default".to_string(),
+            one_shot: false,
+            binds: vec![Keybind {
+                chord: KeyChord::parse("Mod4+h").unwrap(),
+                action: ShellAction::Core(CoreAction::Focus {
+                    direction: FocusDirection::West,
+                }),
+                allow_when_locked: false,
+                allow_when_inhibited: false,
+                repeat: false,
+            }],
+        },
+    );
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _s1 = client.spawn_mapped_window(&mut comp, None);
+    let w1 = comp.state().core.derived_focused_window().unwrap();
+    let _s2 = client.spawn_mapped_window(&mut comp, None);
+    let w2 = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(w1, w2);
+
+    // Switch active XKB layout to index 1 ("ru", Cyrillic).
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::SwitchXkbLayout {
+            target: XkbLayoutTarget::Index(1),
+        },
+    )
+    .expect("switching to Russian layout should succeed");
+
+    // Hold Mod4 (Super) and press physical `h` key (Cyrillic `р` in Russian layout):
+    // `raw_latin_sym_or_raw_current_sym()` must still match `h` -> focus left -> w1.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Pressed,
+        ts(20),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_H),
+        KeyState::Released,
+        ts(30),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(40),
+    );
+
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(w1),
+        "Mod4+h must focus left even when Russian (non-Latin) XKB layout is active"
+    );
+}
+
+#[test]
+fn modal_hires_v120_scroll_accumulates_and_resets_on_mode_exit_and_modifier_release() {
+    let mut cfg = Config::default();
+    cfg.modes.insert(
+        "layout".to_string(),
+        ModeConfig {
+            name: "layout".to_string(),
+            one_shot: false,
+            binds: Vec::new(),
+        },
+    );
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _s1 = client.spawn_mapped_window(&mut comp, None);
+    let _s2 = client.spawn_mapped_window(&mut comp, None);
+    let ws_id = comp.state().core.monitors[mid].active_workspace;
+    let root = comp.state().core.workspaces[ws_id].root.unwrap();
+    let w2_target = comp.state().core.workspaces[ws_id].focused_target.unwrap();
+    assert_ne!(w2_target, FocusTarget::TiledNode(root));
+    let w2_leaf = match w2_target {
+        FocusTarget::TiledNode(node) => node,
+        other => panic!("expected TiledNode focus target, got {other:?}"),
+    };
+
+    // Latch Normal (`layout`) mode so modal scroll is active.
+    dispatch_shell_action(comp.state_mut(), ShellAction::LatchNormal).unwrap();
+
+    // 1. Hi-res wheel steps of -15 v120: first 7 steps accumulate (-105) without firing.
+    for i in 0..7 {
+        handle_pointer_axis_raw(
+            comp.state_mut(),
+            AxisSource::Wheel,
+            None,
+            None,
+            None,
+            Some(-15.0),
+            AxisRelativeDirection::Identical,
+            AxisRelativeDirection::Identical,
+            1.0,
+            ts(10 + i * 5),
+        );
+        assert_eq!(
+            comp.state().core.workspaces[ws_id].focused_target,
+            Some(FocusTarget::TiledNode(w2_leaf)),
+            "sub-detent hi-res wheel step {} must not trigger FocusParent early",
+            i + 1
+        );
+    }
+
+    // 8th step reaches -120 -> fires FocusParent once -> selects root.
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        None,
+        None,
+        Some(-15.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
+        1.0,
+        ts(60),
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root)),
+        "8th -15 v120 step (= -120) must trigger FocusParent once"
+    );
+
+    // 2. Partial downward remainder (+90) is cleared on mode exit.
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        None,
+        None,
+        Some(90.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
+        1.0,
+        ts(70),
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(root))
+    );
+    comp.state_mut().reset_interaction_mode();
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(w2_leaf))
+    );
+
+    // 3. Partial remainder while holding `floating_modifier` (Mod4) is cleared on Mod4 release.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(80),
+    );
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        None,
+        None,
+        Some(-90.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
+        1.0,
+        ts(85),
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(w2_leaf))
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(90),
+    );
+
+    // Re-holding Mod4 and sending -45 must NOT combine with stale -90 (total would be -135).
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        ts(100),
+    );
+    handle_pointer_axis_raw(
+        comp.state_mut(),
+        AxisSource::Wheel,
+        None,
+        None,
+        None,
+        Some(-45.0),
+        AxisRelativeDirection::Identical,
+        AxisRelativeDirection::Identical,
+        1.0,
+        ts(105),
+    );
+    assert_eq!(
+        comp.state().core.workspaces[ws_id].focused_target,
+        Some(FocusTarget::TiledNode(w2_leaf)),
+        "stale v120 remainder must have been reset when floating_modifier was released"
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        ts(110),
+    );
+}
+
+#[test]
+fn touch_and_tablet_coordinate_mapping_respects_all_transforms_and_tablet_aspect_ratio() {
+    use smithay::output::{PhysicalProperties, Subpixel};
+    use smithay::utils::{Size, Transform};
+
+    let phys_size = (1000, 500);
+    let (nx, ny) = (0.25, 0.2);
+
+    let all_transforms = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    for transform in all_transforms {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let mid = comp.state_mut().add_output(
+            "DP-1".to_string(),
+            phys_size,
+            60_000,
+            1.0,
+            (100, 50),
+            transform,
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "leaf".into(),
+                model: "test".into(),
+                serial_number: "0".into(),
+            },
+        );
+
+        let g = comp.state().core.monitors[mid].geometry;
+        let raw_size = transform
+            .invert()
+            .transform_size(Size::<f64, Logical>::from((
+                f64::from(g.width),
+                f64::from(g.height),
+            )));
+        let raw_pt = Point::<f64, Logical>::from((nx * raw_size.w, ny * raw_size.h));
+        let expected_local = transform.transform_point_in(raw_pt, &raw_size);
+        let expected = Point::<f64, Logical>::from((
+            f64::from(g.x) + expected_local.x,
+            f64::from(g.y) + expected_local.y,
+        ));
+
+        let touch_pt = map_touch_normalized(comp.state(), nx, ny, None, None, Some(mid))
+            .expect("touch mapped");
+        assert!(
+            (touch_pt.x - expected.x).abs() < 1e-6 && (touch_pt.y - expected.y).abs() < 1e-6,
+            "touch transform {transform:?}: expected {expected:?}, got {touch_pt:?}"
+        );
+
+        let tablet_pt =
+            map_tablet_normalized(comp.state(), nx, ny, None, Some(mid)).expect("tablet mapped");
+        assert!(
+            (tablet_pt.x - expected.x).abs() < 1e-6 && (tablet_pt.y - expected.y).abs() < 1e-6,
+            "tablet transform {transform:?}: expected {expected:?}, got {tablet_pt:?}"
+        );
+    }
+
+    // Tablet physical aspect-ratio preservation on Normal 1920x1080 and rotated _90 1080x1920:
+    // 1. Wide tablet (200x100 mm, aspect 2.0) on 1920x1080 (aspect 16/9):
+    //    a 100x100 mm physical square (norm 0.5 x 1.0) must map to a 1080x1080 logical square.
+    for transform in [Transform::Normal, Transform::_90] {
+        let mut comp = HeadlessCompositor::new(Config::default());
+        let mid = comp.state_mut().add_output(
+            "DP-1".to_string(),
+            (1920, 1080),
+            60_000,
+            1.0,
+            (0, 0),
+            transform,
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "leaf".into(),
+                model: "test".into(),
+                serial_number: "0".into(),
+            },
+        );
+        comp.state_mut()
+            .tablet_sizes
+            .insert("event7".to_string(), (200.0, 100.0));
+
+        let p0 = map_tablet_normalized(comp.state(), 0.0, 0.0, Some("event7"), Some(mid)).unwrap();
+        let p1 = map_tablet_normalized(comp.state(), 0.5, 1.0, Some("event7"), Some(mid)).unwrap();
+        let dx = (p1.x - p0.x).abs();
+        let dy = (p1.y - p0.y).abs();
+        assert!(
+            (dx - 1080.0).abs() < 1e-3 && (dy - 1080.0).abs() < 1e-3,
+            "wide tablet 100x100mm square on {transform:?} must map to 1080x1080, got {dx}x{dy}"
+        );
+
+        // 2. Square tablet (100x100 mm, aspect 1.0) on 1920x1080:
+        //    a 50x50 mm square (norm 0.5 x 0.5) must map to a 960x960 logical square.
+        comp.state_mut()
+            .tablet_sizes
+            .insert("event8".to_string(), (100.0, 100.0));
+        let q0 = map_tablet_normalized(comp.state(), 0.0, 0.0, Some("event8"), Some(mid)).unwrap();
+        let q1 = map_tablet_normalized(comp.state(), 0.5, 0.5, Some("event8"), Some(mid)).unwrap();
+        let qdx = (q1.x - q0.x).abs();
+        let qdy = (q1.y - q0.y).abs();
+        assert!(
+            (qdx - 960.0).abs() < 1e-3 && (qdy - 960.0).abs() < 1e-3,
+            "square tablet 50x50mm square on {transform:?} must map to 960x960, got {qdx}x{qdy}"
+        );
+    }
+}
+
+#[test]
+fn capslock_updates_current_led_state_and_pending_led_sync() {
+    const KEY_CAPSLOCK: u32 = 58 + 8;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1000, 800), 1.0, (0, 0));
+    assert!(!comp.state().pending_led_sync);
+    assert_ne!(comp.state().current_led_state.caps, Some(true));
+
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_CAPSLOCK),
+        KeyState::Pressed,
+        ts(10),
+    );
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_CAPSLOCK),
+        KeyState::Released,
+        ts(20),
+    );
+
+    assert!(
+        comp.state().pending_led_sync,
+        "SeatHandler::led_state_changed must set pending_led_sync"
+    );
+    assert_eq!(
+        comp.state().current_led_state.caps,
+        Some(true),
+        "pressing CapsLock must set current_led_state.caps = Some(true)"
+    );
 }

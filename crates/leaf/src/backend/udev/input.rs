@@ -8,6 +8,7 @@ use leaf_config::{
     TapButtonMap,
 };
 use leaf_ipc::InputDeviceSnapshot;
+use smithay::input::keyboard::LedState;
 use smithay::reexports::input as libinput;
 use tracing::{debug, warn};
 
@@ -20,16 +21,21 @@ pub struct LibinputDeviceTracker {
 }
 
 impl LibinputDeviceTracker {
-    /// Register a newly attached `libinput` device, apply its resolved configuration, and
-    /// record its effective `scroll_factor` (for pointer devices) and `map_to_output`
-    /// (for touch devices).
+    /// Register a newly attached `libinput` device, apply its resolved configuration, sync
+    /// hardware keyboard LEDs, and record its effective `scroll_factor` (pointer),
+    /// `map_to_output` (touch), and physical size in millimeters (tablet).
     pub fn on_device_added(
         &mut self,
         mut device: libinput::Device,
         input_cfg: &InputConfig,
+        led_state: LedState,
         scroll_factors: &mut HashMap<String, f64>,
         touch_output_map: &mut HashMap<String, Option<String>>,
+        tablet_sizes: &mut HashMap<String, (f64, f64)>,
     ) {
+        if device.has_capability(libinput::DeviceCapability::Keyboard) {
+            device.led_update(led_state.into());
+        }
         if device.has_capability(libinput::DeviceCapability::Pointer) {
             let dev_type = classify_device(&device);
             let effective = input_cfg.resolve_device(&device.name(), dev_type);
@@ -55,20 +61,47 @@ impl LibinputDeviceTracker {
             }
             touch_output_map.insert(device.sysname().to_string(), effective.map_to_output);
         }
+        if device.has_capability(libinput::DeviceCapability::TabletTool)
+            && let Some((w, h)) = device.size()
+            && w > 0.0
+            && h > 0.0
+        {
+            debug!(
+                "recording tablet '{}' (sysname={}) physical size {:.1}x{:.1} mm",
+                device.name(),
+                device.sysname(),
+                w,
+                h
+            );
+            tablet_sizes.insert(device.sysname().to_string(), (w, h));
+        }
         self.devices.push(device);
     }
 
-    /// Remove a detached `libinput` device from tracking and clear its cached `scroll_factor`
-    /// and `touch_output_map` entries.
+    /// Remove a detached `libinput` device from tracking and clear its cached `scroll_factor`,
+    /// `touch_output_map`, and `tablet_sizes` entries.
     pub fn on_device_removed(
         &mut self,
         device: &libinput::Device,
         scroll_factors: &mut HashMap<String, f64>,
         touch_output_map: &mut HashMap<String, Option<String>>,
+        tablet_sizes: &mut HashMap<String, (f64, f64)>,
     ) {
         scroll_factors.remove(device.sysname());
         touch_output_map.remove(device.sysname());
+        tablet_sizes.remove(device.sysname());
         self.devices.retain(|d| d != device);
+    }
+
+    /// Synchronize hardware keyboard LEDs (CapsLock / NumLock / ScrollLock) on all currently
+    /// attached `libinput` keyboards.
+    pub fn update_keyboard_leds(&mut self, led_state: LedState) {
+        let leds = led_state.into();
+        for device in &mut self.devices {
+            if device.has_capability(libinput::DeviceCapability::Keyboard) {
+                device.led_update(leds);
+            }
+        }
     }
 
     /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint and

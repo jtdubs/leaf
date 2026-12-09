@@ -60,6 +60,7 @@ pub enum UdevLoopEvent {
 pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, LeafState> = EventLoop::try_new()?;
     let mut display: Display<LeafState> = Display::new()?;
+    backend::set_wayland_default_max_buffer_size(&mut display);
     let display_handle = display.handle();
 
     let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;
@@ -102,6 +103,10 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|()| format!("failed to assign libinput udev seat '{seat_name}'"))?;
+    if !session.is_active() {
+        info!("libseat session is inactive at startup; suspending libinput until VT activation");
+        libinput_context.suspend();
+    }
     let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
 
     let input_queue = Rc::clone(&event_queue);
@@ -356,8 +361,10 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     device_tracker.on_device_added(
                         device,
                         &state.config.input,
+                        state.current_led_state,
                         &mut state.pointer.device_scroll_factors,
                         &mut state.touch_output_map,
+                        &mut state.tablet_sizes,
                     );
                 }
                 UdevLoopEvent::InputDeviceRemoved(device) => {
@@ -380,6 +387,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                         &device,
                         &mut state.pointer.device_scroll_factors,
                         &mut state.touch_output_map,
+                        &mut state.tablet_sizes,
                     );
                 }
                 UdevLoopEvent::FallbackFrameTick => {
@@ -396,6 +404,12 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     }
                 }
             }
+        }
+
+        // Sync hardware keyboard LEDs (CapsLock / NumLock / ScrollLock) whenever XKB lock state changes.
+        if state.pending_led_sync {
+            state.pending_led_sync = false;
+            device_tracker.update_keyboard_leds(state.current_led_state);
         }
 
         // Execute pending VT switch (`Ctrl+Alt+F1..F12`).

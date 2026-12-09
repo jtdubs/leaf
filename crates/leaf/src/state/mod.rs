@@ -16,6 +16,7 @@ use std::process::{Child, Command};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::desktop::{LayerSurface as DesktopLayerSurface, PopupManager};
+use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
@@ -566,6 +568,16 @@ pub struct LeafState {
     /// device rules. Populated by `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live
     /// config reload.
     pub touch_output_map: HashMap<String, Option<String>>,
+    /// Physical active area `(width_mm, height_mm)` for attached `libinput` graphics tablets,
+    /// keyed by `device.sysname()` (matching Smithay's `Device::id()`). Used to preserve physical
+    /// aspect ratio when mapping tablet coordinates onto an output.
+    pub tablet_sizes: HashMap<String, (f64, f64)>,
+    /// Current keyboard LED state (CapsLock / NumLock / ScrollLock) reported by
+    /// `SeatHandler::led_state_changed`.
+    pub current_led_state: LedState,
+    /// Set whenever `current_led_state` changes and needs to be synced to attached hardware
+    /// `libinput` keyboards.
+    pub pending_led_sync: bool,
     /// Set whenever `cursor` config changes on reload and requires rebuilding `CursorThemeCache`.
     pub cursor_config_dirty: bool,
     /// Set to `true` by the bare-metal `udev` DRM backend so `zwlr_output_manager_v1` routes
@@ -895,6 +907,9 @@ impl LeafState {
             output_power_dirty: false,
             input_config_dirty: false,
             touch_output_map: HashMap::new(),
+            tablet_sizes: HashMap::new(),
+            current_led_state: LedState::default(),
+            pending_led_sync: false,
             cursor_config_dirty: false,
             udev_backend_active: false,
             manages_user_session: false,
@@ -1229,6 +1244,7 @@ impl LeafState {
     /// (while preserving `Mark`).
     pub fn reset_interaction_mode(&mut self) -> bool {
         self.cancel_keybind_repeat();
+        self.pointer.reset_scroll_trackers();
         let was_quasi = self.keybinds.quasi_active;
         let prev_mode = self.keybinds.current_mode.clone();
         self.keybinds.quasi_active = false;
@@ -1606,14 +1622,75 @@ pub fn mask_process_signals() {
     }
 }
 
-/// Reset the signal mask in a child process before `exec` so spawned applications never
-/// inherit `SIGCHLD`/`SIGTERM`/`SIGINT`/`SIGHUP` blocked from the compositor's
-/// `calloop::signals::Signals` handler.
+static ORIGINAL_NOFILE_SAVED: AtomicBool = AtomicBool::new(false);
+static ORIGINAL_NOFILE_CUR: AtomicU64 = AtomicU64::new(0);
+static ORIGINAL_NOFILE_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Save the process's original `RLIMIT_NOFILE` soft/hard limits and raise the soft limit
+/// (`rlim_cur`) to the hard limit (`rlim_max`) so `leaf` can hold many Wayland client sockets,
+/// dmabuf FDs, and syncobj timelines without hitting `EMFILE`.
+///
+/// Spawned child processes restore the original limits via [`restore_nofile_rlimit`] inside
+/// [`reset_child_signals`] so legacy applications using `select(2)` or iterating up to
+/// `RLIMIT_NOFILE` are unaffected.
+pub fn store_and_increase_nofile_rlimit() {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes into the valid stack-local `rlim` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        let err = io::Error::last_os_error();
+        warn!("failed to query RLIMIT_NOFILE: {err}");
+        return;
+    }
+
+    ORIGINAL_NOFILE_CUR.store(rlim.rlim_cur, Ordering::Relaxed);
+    ORIGINAL_NOFILE_MAX.store(rlim.rlim_max, Ordering::Relaxed);
+    ORIGINAL_NOFILE_SAVED.store(true, Ordering::Release);
+
+    if rlim.rlim_cur < rlim.rlim_max {
+        let old_cur = rlim.rlim_cur;
+        rlim.rlim_cur = rlim.rlim_max;
+        // SAFETY: `setrlimit` reads the valid stack-local `rlim` struct.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } != 0 {
+            let err = io::Error::last_os_error();
+            warn!(
+                "failed to raise RLIMIT_NOFILE from {old_cur} to {}: {err}",
+                rlim.rlim_max
+            );
+        } else {
+            debug!("raised RLIMIT_NOFILE from {old_cur} to {}", rlim.rlim_max);
+        }
+    }
+}
+
+/// Restore the original `RLIMIT_NOFILE` saved by [`store_and_increase_nofile_rlimit`].
+///
+/// Async-signal-safe: performs only atomic loads and `libc::setrlimit`, safe to call inside
+/// `CommandExt::pre_exec`.
+pub fn restore_nofile_rlimit() {
+    if !ORIGINAL_NOFILE_SAVED.load(Ordering::Acquire) {
+        return;
+    }
+    let rlim = libc::rlimit {
+        rlim_cur: ORIGINAL_NOFILE_CUR.load(Ordering::Relaxed) as libc::rlim_t,
+        rlim_max: ORIGINAL_NOFILE_MAX.load(Ordering::Relaxed) as libc::rlim_t,
+    };
+    // SAFETY: `setrlimit` is async-signal-safe and reads only the valid stack-local `rlim`.
+    let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) };
+}
+
+/// Reset the signal mask and `RLIMIT_NOFILE` in a child process before `exec` so spawned
+/// applications never inherit `SIGCHLD`/`SIGTERM`/`SIGINT`/`SIGHUP` blocked from the
+/// compositor's `calloop::signals::Signals` handler or the compositor's elevated soft FD limit.
 pub fn reset_child_signals(cmd: &mut Command) {
-    // SAFETY: `sigemptyset` and `sigprocmask` are async-signal-safe POSIX functions operating
-    // solely on a stack-local `sigset_t`, performing no heap allocation or locking.
+    // SAFETY: `restore_nofile_rlimit`, `sigemptyset`, and `sigprocmask` are async-signal-safe
+    // POSIX functions operating solely on atomics and a stack-local `sigset_t`, performing no
+    // heap allocation or locking.
     unsafe {
         cmd.pre_exec(|| {
+            restore_nofile_rlimit();
             let mut set = MaybeUninit::<libc::sigset_t>::uninit();
             if libc::sigemptyset(set.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
@@ -1759,5 +1836,52 @@ mod tests {
                 "receiving {name} must set state.running = false for clean shutdown"
             );
         }
+    }
+
+    #[test]
+    fn nofile_rlimit_save_raise_and_restore() {
+        let mut initial = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into the valid stack-local `rlimit` struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut initial) },
+            0
+        );
+
+        super::store_and_increase_nofile_rlimit();
+
+        let mut raised = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into the valid stack-local `rlimit` struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut raised) },
+            0
+        );
+        assert_eq!(
+            raised.rlim_cur, initial.rlim_max,
+            "store_and_increase_nofile_rlimit must raise soft limit to hard limit"
+        );
+        assert_eq!(raised.rlim_max, initial.rlim_max);
+
+        super::restore_nofile_rlimit();
+
+        let mut restored = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into the valid stack-local `rlimit` struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut restored) },
+            0
+        );
+        assert_eq!(
+            restored.rlim_cur, initial.rlim_cur,
+            "restore_nofile_rlimit must restore original soft limit"
+        );
+        assert_eq!(restored.rlim_max, initial.rlim_max);
     }
 }

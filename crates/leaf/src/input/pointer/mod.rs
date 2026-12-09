@@ -14,8 +14,8 @@ use leaf_core::{
     WindowId, WorkspaceLayout,
 };
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, InputBackend, InputTime,
-    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device, Event,
+    InputBackend, InputTime, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent,
@@ -53,6 +53,68 @@ pub const BTN_RIGHT: u32 = 0x111;
 /// Linux evdev button code for middle mouse button.
 pub const BTN_MIDDLE: u32 = 0x112;
 
+/// One physical scroll wheel detent in Wayland `v120` units.
+pub const WHEEL_SCROLL_DETENT: f64 = 120.0;
+/// Logical-pixel accumulation threshold for continuous/touchpad modal scroll steps.
+pub const FINGER_SCROLL_THRESHOLD: f64 = 15.0;
+
+/// Accumulates hi-res wheel (`v120`) or continuous touchpad scroll deltas until a full
+/// detent threshold is reached, resetting immediately on direction reversal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollTracker {
+    threshold: f64,
+    last: f64,
+    acc: f64,
+}
+
+impl ScrollTracker {
+    /// Create a tracker firing once per `threshold` accumulated units (must be `> 0.0`).
+    #[must_use]
+    pub const fn new(threshold: f64) -> Self {
+        Self {
+            threshold,
+            last: 0.0,
+            acc: 0.0,
+        }
+    }
+
+    /// Accumulate `amount` and return the signed number of whole detents crossed
+    /// (negative for scroll up, positive for scroll down).
+    ///
+    /// Reversing scroll direction resets any sub-detent remainder so direction changes
+    /// feel crisp and never carry stale momentum.
+    pub fn accumulate(&mut self, amount: f64) -> i32 {
+        if !amount.is_finite() || amount == 0.0 || self.threshold <= 0.0 {
+            return 0;
+        }
+        let changed_direction =
+            (self.last > 0.0 && amount < 0.0) || (self.last < 0.0 && amount > 0.0);
+        if changed_direction {
+            self.acc = 0.0;
+        }
+
+        self.last = amount;
+        self.acc += amount;
+
+        if self.acc.abs() >= self.threshold {
+            let clamped = self
+                .acc
+                .clamp(-127.0 * self.threshold, 127.0 * self.threshold);
+            let ticks = (clamped / self.threshold).trunc() as i32;
+            self.acc %= self.threshold;
+            ticks
+        } else {
+            0
+        }
+    }
+
+    /// Reset accumulated remainder and direction state.
+    pub fn reset(&mut self) {
+        self.last = 0.0;
+        self.acc = 0.0;
+    }
+}
+
 /// Active compositor-owned interactive pointer grab paired with the evdev button code
 /// that initiated it.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +126,7 @@ pub struct ActivePointerGrab {
 }
 
 /// Runtime pointer tracking state owned by [`LeafState`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PointerState {
     /// Current pointer location in global logical coordinates.
     pub location: Point<f64, Logical>,
@@ -91,9 +153,38 @@ pub struct PointerState {
     /// Per-device effective `scroll_factor` keyed by `Device::id()` (libinput sysname), populated
     /// by `LibinputDeviceTracker` on `DeviceAdded` and refreshed on live config reload.
     pub device_scroll_factors: HashMap<String, f64>,
+    /// Accumulator for hi-res wheel (`v120`) detents in modal scroll navigation.
+    pub wheel_scroll_tracker: ScrollTracker,
+    /// Accumulator for continuous/touchpad scroll deltas in modal scroll navigation.
+    pub finger_scroll_tracker: ScrollTracker,
+}
+
+impl Default for PointerState {
+    fn default() -> Self {
+        Self {
+            location: Point::default(),
+            last_absolute_location: None,
+            grab: None,
+            last_hovered_window: None,
+            last_hovered_monitor: None,
+            compositor_cursor_override: false,
+            last_cursor_monitor: None,
+            suppressed_buttons: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            device_scroll_factors: HashMap::new(),
+            wheel_scroll_tracker: ScrollTracker::new(WHEEL_SCROLL_DETENT),
+            finger_scroll_tracker: ScrollTracker::new(FINGER_SCROLL_THRESHOLD),
+        }
+    }
 }
 
 impl PointerState {
+    /// Reset both wheel and continuous scroll accumulators (called on modal mode exit or
+    /// `floating_modifier` release).
+    pub fn reset_scroll_trackers(&mut self) {
+        self.wheel_scroll_tracker.reset();
+        self.finger_scroll_tracker.reset();
+    }
     /// If a tiled drag-to-reposition drop preview is active on `monitor_id`, return its rect.
     #[must_use]
     pub fn drop_preview_rect_for_monitor(&self, monitor_id: MonitorId) -> Option<Rect> {
@@ -670,18 +761,31 @@ pub fn handle_pointer_button_raw(
     }
 }
 
-/// Handle a vertical scroll step in Normal / Quasi-Normal mode (`scroll up` -> `FocusParent`,
-/// `scroll down` -> `FocusChild`). Returns `true` if intercepted by the compositor.
-pub fn handle_pointer_scroll(state: &mut LeafState, vertical_amount: f64) -> bool {
-    if state.is_session_locked() || !is_interaction_mode_active(state) || vertical_amount == 0.0 {
-        return false;
-    }
-    let direction = if vertical_amount < 0.0 {
+fn apply_scroll_ticks(state: &mut LeafState, ticks: i32) {
+    let direction = if ticks < 0 {
         FocusDirection::Parent
     } else {
         FocusDirection::Child
     };
-    let _ = state.apply_core_action(CoreAction::Focus { direction });
+    for _ in 0..ticks.unsigned_abs() {
+        let _ = state.apply_core_action(CoreAction::Focus { direction });
+    }
+}
+
+/// Handle a vertical continuous scroll delta in Normal / Quasi-Normal mode (`scroll up` ->
+/// `FocusParent`, `scroll down` -> `FocusChild`), gated by [`PointerState::finger_scroll_tracker`].
+/// Returns `true` if intercepted by the compositor.
+pub fn handle_pointer_scroll(state: &mut LeafState, vertical_amount: f64) -> bool {
+    if state.is_session_locked() || !is_interaction_mode_active(state) || vertical_amount == 0.0 {
+        return false;
+    }
+    let ticks = state
+        .pointer
+        .finger_scroll_tracker
+        .accumulate(vertical_amount);
+    if ticks != 0 {
+        apply_scroll_ticks(state, ticks);
+    }
     true
 }
 
@@ -732,13 +836,15 @@ pub fn handle_pointer_axis<B: InputBackend>(state: &mut LeafState, event: B::Poi
         event.amount(Axis::Vertical),
         event.amount_v120(Axis::Horizontal),
         event.amount_v120(Axis::Vertical),
+        event.relative_direction(Axis::Horizontal),
+        event.relative_direction(Axis::Vertical),
         scroll_factor,
         event.time(),
     );
 }
 
-/// Process a pointer scroll/axis event with explicit continuous/discrete amounts and `scroll_factor`
-/// scaling (used by backends and headless integration tests).
+/// Process a pointer scroll/axis event with explicit continuous/discrete amounts, relative
+/// directions, and `scroll_factor` scaling (used by backends and headless integration tests).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_pointer_axis_raw(
     state: &mut LeafState,
@@ -747,6 +853,8 @@ pub fn handle_pointer_axis_raw(
     vertical_continuous: Option<f64>,
     horizontal_discrete: Option<f64>,
     vertical_discrete: Option<f64>,
+    horizontal_relative_direction: AxisRelativeDirection,
+    vertical_relative_direction: AxisRelativeDirection,
     scroll_factor: f64,
     time: InputTime,
 ) {
@@ -771,17 +879,32 @@ pub fn handle_pointer_axis_raw(
         .unwrap_or_else(|| vertical_discrete.map_or(0.0, |v| v * 15.0 / 120.0))
         * scale;
 
-    // In Normal / Quasi-Normal mode, vertical scroll steps up/down the tiling tree,
-    // and all scroll events (vertical & horizontal) are suppressed from Wayland clients.
+    let can_stop = matches!(source, AxisSource::Finger | AxisSource::Continuous);
+
+    // In Normal / Quasi-Normal mode, vertical scroll steps up/down the tiling tree
+    // (accumulating hi-res `v120` wheel detents or continuous touchpad deltas), and all
+    // scroll events (vertical & horizontal) are suppressed from Wayland clients.
     if !state.is_session_locked() && is_interaction_mode_active(state) {
-        let _ = handle_pointer_scroll(state, vertical_amount);
+        if let Some(v120) = vertical_discrete {
+            let ticks = state.pointer.wheel_scroll_tracker.accumulate(v120 * scale);
+            if ticks != 0 {
+                apply_scroll_ticks(state, ticks);
+            }
+        } else if can_stop && vertical_continuous == Some(0.0) {
+            state.pointer.finger_scroll_tracker.reset();
+        } else if vertical_amount != 0.0 {
+            let _ = handle_pointer_scroll(state, vertical_amount);
+        }
         return;
     }
 
-    let can_stop = matches!(source, AxisSource::Finger | AxisSource::Continuous);
+    state.pointer.reset_scroll_trackers();
+
     let mut frame = AxisFrame::new(time).source(source);
     if horizontal_amount != 0.0 {
-        frame = frame.value(Axis::Horizontal, horizontal_amount);
+        frame = frame
+            .relative_direction(Axis::Horizontal, horizontal_relative_direction)
+            .value(Axis::Horizontal, horizontal_amount);
         if let Some(discrete) = horizontal_discrete {
             let scaled_v120 = (discrete * scale).round() as i32;
             if scaled_v120 != 0 {
@@ -792,7 +915,9 @@ pub fn handle_pointer_axis_raw(
         frame = frame.stop(Axis::Horizontal);
     }
     if vertical_amount != 0.0 {
-        frame = frame.value(Axis::Vertical, vertical_amount);
+        frame = frame
+            .relative_direction(Axis::Vertical, vertical_relative_direction)
+            .value(Axis::Vertical, vertical_amount);
         if let Some(discrete) = vertical_discrete {
             let scaled_v120 = (discrete * scale).round() as i32;
             if scaled_v120 != 0 {
@@ -961,4 +1086,51 @@ pub(super) fn clear_compositor_cursor(state: &mut LeafState) {
     state.pointer.compositor_cursor_override = false;
     state.cursor_status = state.client_cursor_status.clone();
     state.request_cursor_redraw();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScrollTracker, WHEEL_SCROLL_DETENT};
+
+    #[test]
+    fn scroll_tracker_accumulates_hires_v120_detent() {
+        let mut tracker = ScrollTracker::new(WHEEL_SCROLL_DETENT);
+        for _ in 0..7 {
+            assert_eq!(tracker.accumulate(-15.0), 0);
+        }
+        // 8th step reaches -120.0 -> fires once.
+        assert_eq!(tracker.accumulate(-15.0), -1);
+        // Remainder is 0, so another 7 steps should not fire yet.
+        for _ in 0..7 {
+            assert_eq!(tracker.accumulate(-15.0), 0);
+        }
+        assert_eq!(tracker.accumulate(-15.0), -1);
+    }
+
+    #[test]
+    fn scroll_tracker_resets_on_direction_reversal_and_explicit_reset() {
+        let mut tracker = ScrollTracker::new(WHEEL_SCROLL_DETENT);
+        // Accumulate 75% of a downward detent.
+        assert_eq!(tracker.accumulate(90.0), 0);
+        // Reversing direction clears the 90.0 remainder; -60.0 should not cross a detent.
+        assert_eq!(tracker.accumulate(-60.0), 0);
+        assert_eq!(tracker.accumulate(-60.0), -1);
+
+        // Partial remainder cleared by explicit `reset()`.
+        assert_eq!(tracker.accumulate(100.0), 0);
+        tracker.reset();
+        assert_eq!(tracker.accumulate(100.0), 0);
+        assert_eq!(tracker.accumulate(20.0), 1);
+    }
+
+    #[test]
+    fn scroll_tracker_handles_multi_detent_and_non_finite() {
+        let mut tracker = ScrollTracker::new(WHEEL_SCROLL_DETENT);
+        assert_eq!(tracker.accumulate(0.0), 0);
+        assert_eq!(tracker.accumulate(f64::NAN), 0);
+        assert_eq!(tracker.accumulate(f64::INFINITY), 0);
+        assert_eq!(tracker.accumulate(260.0), 2);
+        // Remainder of 20.0 carries over: +100.0 hits 120.0.
+        assert_eq!(tracker.accumulate(100.0), 1);
+    }
 }

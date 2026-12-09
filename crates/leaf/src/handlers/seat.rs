@@ -9,7 +9,7 @@ use smithay::backend::input::{InputTime, KeyState, TabletToolDescriptor};
 use smithay::input::dnd::{
     DnDGrab, DndFocus, DndGrabHandler, DndTarget, GrabType, OfferData, Source,
 };
-use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
+use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, LedState, ModifiersState};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
     GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -470,6 +470,11 @@ impl SeatHandler for LeafState {
             self.cursor_status = image;
             self.request_cursor_redraw();
         }
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
+        self.current_led_state = led_state;
+        self.pending_led_sync = true;
     }
 }
 

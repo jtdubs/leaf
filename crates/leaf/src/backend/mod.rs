@@ -7,17 +7,63 @@ pub mod udev;
 pub mod winit;
 
 use std::error::Error;
+use std::mem;
+use std::ptr;
 use std::sync::Arc;
 
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config_reload;
 use crate::ipc;
 use crate::state::{ClientState, LeafState};
+
+/// Default per-client `libwayland-server` ring buffer capacity (`1 MiB`), preventing
+/// high-polling-rate input devices and bursty clients from overflowing the default 4 KiB buffer.
+const WAYLAND_DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// Dynamically resolve and invoke `wl_display_set_default_max_buffer_size` (added in
+/// `libwayland-server` 1.23) to raise the per-client buffer cap to 1 MiB. Gracefully no-ops
+/// on older `libwayland-server` versions.
+pub(crate) fn set_wayland_default_max_buffer_size(display: &mut Display<LeafState>) {
+    // SAFETY:
+    // - `dlopen(..., RTLD_NOLOAD | RTLD_LAZY)` only inspects already-loaded shared objects
+    //   without loading new libraries.
+    // - `wl_display_set_default_max_buffer_size` has C ABI signature
+    //   `void (*)(struct wl_display *, size_t)` in `wayland-server-core.h` (>= 1.23).
+    // - `display.backend().handle().display_ptr()` is a valid non-null `struct wl_display *`
+    //   for the lifetime of `display`.
+    // - `dlclose` is only called on non-null handles returned by `dlopen`.
+    unsafe {
+        let mut sym = ptr::null_mut();
+        for name in [ptr::null(), c"libwayland-server.so.0".as_ptr()] {
+            let lib = libc::dlopen(name, libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+            if !lib.is_null() {
+                sym = libc::dlsym(lib, c"wl_display_set_default_max_buffer_size".as_ptr());
+                libc::dlclose(lib);
+                if !sym.is_null() {
+                    break;
+                }
+            }
+        }
+        if sym.is_null() {
+            debug!(
+                "wl_display_set_default_max_buffer_size unavailable (libwayland < 1.23); skipping"
+            );
+            return;
+        }
+        let func: unsafe extern "C" fn(*mut libc::c_void, libc::size_t) = mem::transmute(sym);
+        let display_ptr = display.backend().handle().display_ptr();
+        func(display_ptr.cast(), WAYLAND_DEFAULT_MAX_BUFFER_SIZE);
+        debug!(
+            "set libwayland-server default max buffer size to {} bytes",
+            WAYLAND_DEFAULT_MAX_BUFFER_SIZE
+        );
+    }
+}
 
 /// Bind the Wayland listening socket (`WAYLAND_DISPLAY`), Unix domain IPC socket
 /// (`LEAF_SOCKET`), and `wl_display` `calloop` poll descriptor, returning the bound

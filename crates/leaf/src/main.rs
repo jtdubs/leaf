@@ -138,6 +138,7 @@ fn main() -> ExitCode {
     if let Some(ref path) = log_path {
         info!("logging initialized (file: {})", path.display());
     }
+    leaf::state::store_and_increase_nofile_rlimit();
 
     let (config, config_source) = match load_startup_config(cli.config) {
         Ok(res) => res,
