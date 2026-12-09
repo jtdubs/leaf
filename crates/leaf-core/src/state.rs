@@ -498,7 +498,34 @@ impl State {
                     win.fullscreen_on_activate,
                 );
 
-                let Some(ws_id) = ws_opt else {
+                if let Some(ws_id) = ws_opt {
+                    if focus_on_activate {
+                        self.focus_window_in_workspace(ws_id, window_id);
+                    } else {
+                        // Still track in focus_history (at back/oldest if not stealing focus, or just push if empty).
+                        if let Some(ws) = self.workspaces.get_mut(ws_id)
+                            && !ws.focus_history.contains(&window_id)
+                        {
+                            ws.focus_history.insert(0, window_id);
+                        }
+                    }
+                    if fullscreen_on_activate && let Some(ws) = self.workspaces.get_mut(ws_id) {
+                        ws.fullscreen = Some(window_id);
+                    }
+
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                        workspace_id: ws_id,
+                    }));
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                } else {
                     // Window belongs to the global Ring. If it is the currently visible active
                     // Ring window, configure it and redraw its hosting monitor.
                     if let Some(rmid) = self.ring_monitor
@@ -512,35 +539,6 @@ impl State {
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                         window_id,
                     }));
-                    self.bump_layout_generation();
-                    return effects;
-                };
-
-                if focus_on_activate {
-                    self.focus_window_in_workspace(ws_id, window_id);
-                } else {
-                    // Still track in focus_history (at back/oldest if not stealing focus, or just push if empty).
-                    if let Some(ws) = self.workspaces.get_mut(ws_id)
-                        && !ws.focus_history.contains(&window_id)
-                    {
-                        ws.focus_history.insert(0, window_id);
-                    }
-                }
-                if fullscreen_on_activate && let Some(ws) = self.workspaces.get_mut(ws_id) {
-                    ws.fullscreen = Some(window_id);
-                }
-
-                self.emit_workspace_configures(ws_id, &mut effects);
-                effects.push(Effect::ReevaluateFocus);
-                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
-                    window_id,
-                }));
-                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
-                    workspace_id: ws_id,
-                }));
-                effects.push(self.focus_changed_event());
-                if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                    effects.push(Effect::RequestRedraw { monitor_id: mid });
                 }
             }
             CoreEvent::WindowUnmapped { window_id } => {

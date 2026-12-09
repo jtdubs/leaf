@@ -2717,3 +2717,33 @@ fn floating_size_committed_syncs_frame_without_configure_and_ignores_non_floatin
     );
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn activating_focused_urgent_ring_window_clears_urgency() {
+    let mut state = State::new(CoreConfig::default());
+    let (wid, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("term".into()),
+        ..WindowMeta::default()
+    });
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: wid,
+        urgent: true,
+    });
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    state.apply_event(CoreEvent::MonitorAdded {
+        output_name: "DP-1".into(),
+        geometry: Rect::new(0, 0, 1920, 1080),
+        workarea: Rect::new(0, 0, 1920, 1080),
+    });
+    state.apply(CoreAction::RingPrev).unwrap();
+    // Window is still Pending, so urgency remains until it activates and becomes derived focused.
+    state.apply_event(CoreEvent::WindowActivated { window_id: wid });
+
+    assert_eq!(state.derived_focused_window(), Some(wid));
+    assert!(!state.windows[wid].urgent);
+    state.check_invariants().unwrap();
+}
