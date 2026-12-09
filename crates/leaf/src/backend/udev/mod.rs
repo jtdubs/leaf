@@ -113,6 +113,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|()| format!("failed to assign libinput udev seat '{seat_name}'"))?;
+    state.drm_session_paused = !session.is_active();
     if !session.is_active() {
         info!("libseat session is inactive at startup; suspending libinput until VT activation");
         libinput_context.suspend();
@@ -167,13 +168,17 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let primary_gpu_node = resolve_primary_gpu(&seat_name, &initial_devices)?;
     info!("selected primary GPU node: {primary_gpu_node}");
 
-    let mut drm_manager =
-        DrmManager::new(primary_gpu_node, &state.config.cursor, event_loop.handle())?;
+    let drm_manager = Rc::new(RefCell::new(DrmManager::new(
+        primary_gpu_node,
+        &state.config.cursor,
+        event_loop.handle(),
+    )?));
+    state.drm_lease_backend = Some(Rc::clone(&drm_manager));
 
     // Open primary GPU first so `zwp_linux_dmabuf_v1` feedback anchors on it.
     for (node, path) in &initial_devices {
         if *node == primary_gpu_node
-            && let Err(err) = drm_manager.add_device(
+            && let Err(err) = drm_manager.borrow_mut().add_device(
                 *node,
                 path,
                 &mut session,
@@ -190,7 +195,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     }
     for (node, path) in &initial_devices {
         if *node != primary_gpu_node
-            && let Err(err) = drm_manager.add_device(
+            && let Err(err) = drm_manager.borrow_mut().add_device(
                 *node,
                 path,
                 &mut session,
@@ -241,12 +246,17 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut fallback_topology_dirty = true;
 
     while state.running {
-        let has_pending_redraws =
-            !state.redraw_requested.is_empty() || !drm_manager.mirror_redraw_pending.is_empty();
+        let (has_pending_redraws, context_lost_retry) = {
+            let dm = drm_manager.borrow();
+            (
+                !state.redraw_requested.is_empty() || !dm.mirror_redraw_pending.is_empty(),
+                dm.context_lost_retry_timeout(Instant::now()),
+            )
+        };
         let dispatch_timeout = compute_udev_dispatch_timeout(
             session_active,
             has_pending_redraws,
-            drm_manager.context_lost_retry_timeout(Instant::now()),
+            context_lost_retry,
             render::commit_timer_timeout(&state),
         );
         event_loop.dispatch(dispatch_timeout, &mut state)?;
@@ -264,7 +274,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     session_active = false;
                     fallback_topology_dirty = true;
                     libinput_context.suspend();
-                    drm_manager.pause();
+                    drm_manager.borrow_mut().pause(&mut state);
                     if let Some(keyboard) = state.seat.get_keyboard() {
                         keyboard.release_source(&mut state, KeyboardSource::MAIN);
                     }
@@ -282,16 +292,16 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     // Drain deferred device removals BEFORE `activate()` so `activate()` never
                     // touches a DRM device that was unplugged while switched away.
                     for node in pending_removed_devices.drain(..) {
-                        drm_manager.remove_device(
+                        drm_manager.borrow_mut().remove_device(
                             node,
                             &mut session,
                             &event_loop.handle(),
                             &mut state,
                         );
                     }
-                    drm_manager.activate(&mut state);
+                    drm_manager.borrow_mut().activate(&mut state);
                     for (node, path) in pending_added_devices.drain(..) {
-                        if let Err(err) = drm_manager.add_device(
+                        if let Err(err) = drm_manager.borrow_mut().add_device(
                             node,
                             &path,
                             &mut session,
@@ -308,7 +318,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             if session_active {
-                                if let Err(err) = drm_manager.add_device(
+                                if let Err(err) = drm_manager.borrow_mut().add_device(
                                     node,
                                     &path,
                                     &mut session,
@@ -339,7 +349,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             if session_active {
-                                drm_manager.device_changed(node, &mut state);
+                                drm_manager.borrow_mut().device_changed(node, &mut state);
                             } else {
                                 state.output_config_dirty = true;
                             }
@@ -353,7 +363,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                         Ok(node) => {
                             pending_added_devices.retain(|(n, _)| *n != node);
                             if session_active {
-                                drm_manager.remove_device(
+                                drm_manager.borrow_mut().remove_device(
                                     node,
                                     &mut session,
                                     &event_loop.handle(),
@@ -377,7 +387,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     metadata,
                 } => {
                     if session_active {
-                        drm_manager.handle_drm_event(
+                        drm_manager.borrow_mut().handle_drm_event(
                             node,
                             event,
                             metadata,
@@ -393,7 +403,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     metadata,
                 } => {
                     if session_active {
-                        drm_manager.handle_deferred_vblank(
+                        drm_manager.borrow_mut().handle_deferred_vblank(
                             node,
                             crtc,
                             metadata,
@@ -455,7 +465,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 }
                 UdevLoopEvent::FallbackFrameTick => {
                     if session_active {
-                        let active_monitors = drm_manager.active_monitor_ids();
+                        let active_monitors = drm_manager.borrow().active_monitor_ids();
                         render::send_fallback_frame_callbacks(
                             &state,
                             &active_monitors,
@@ -496,43 +506,49 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         // Rebuild xcursor theme cache on live reload.
         if state.cursor_config_dirty {
             state.cursor_config_dirty = false;
-            drm_manager.rebuild_cursor_cache(&state.config.cursor);
+            drm_manager
+                .borrow_mut()
+                .rebuild_cursor_cache(&state.config.cursor);
         }
 
         // Reconcile outputs on live reload or `OutputEnable` / `OutputDisable` (e.g. lid switch)
         // when the DRM session is active; while paused, `ActivateSession` will re-scan & reconcile.
         if session_active && state.output_config_dirty {
             state.output_config_dirty = false;
-            drm_manager.reconcile_outputs(&mut state);
+            drm_manager.borrow_mut().reconcile_outputs(&mut state);
             fallback_topology_dirty = true;
         }
 
         // Validate and apply queued `zwlr_output_manager_v1` `test` / `apply` configurations.
         if session_active && !state.pending_output_configs.is_empty() {
-            drm_manager.process_pending_output_configs(&mut state);
+            drm_manager
+                .borrow_mut()
+                .process_pending_output_configs(&mut state);
             fallback_topology_dirty = true;
         }
 
         // Apply `zwlr_output_power_management_v1` DPMS On/Off transitions.
         if session_active && state.output_power_dirty {
             state.output_power_dirty = false;
-            drm_manager.reconcile_output_power(&mut state);
+            drm_manager.borrow_mut().reconcile_output_power(&mut state);
             fallback_topology_dirty = true;
         }
 
         state.flush_ipc_events();
-        drm_manager.process_dmabuf_imports(&mut state);
+        drm_manager.borrow_mut().process_dmabuf_imports(&mut state);
 
         if session_active {
             let elapsed = start_time.elapsed();
-            drm_manager.flush_redraws(&mut state, elapsed);
+            drm_manager.borrow_mut().flush_redraws(&mut state, elapsed);
             // Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates after
             // `flush_redraws` so newly enabled / DPMS-On / VT-activated CRTCs have an active
             // modeset committed before `drmModeCrtcSetGamma` is invoked.
             if state.has_dirty_gamma() {
-                drm_manager.reconcile_gamma(&mut state);
+                drm_manager.borrow_mut().reconcile_gamma(&mut state);
             }
-            drm_manager.process_pending_screencopies(&mut state, elapsed);
+            drm_manager
+                .borrow_mut()
+                .process_pending_screencopies(&mut state, elapsed);
         }
 
         // Dynamically arm/disarm the 1 Hz fallback frame timer so idle sessions with all
@@ -564,7 +580,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 cached
             } else {
                 let need = render::has_occluded_or_unviewed_windows(&state, |mid| {
-                    drm_manager.is_monitor_active(mid)
+                    drm_manager.borrow().is_monitor_active(mid)
                 });
                 last_fallback_check = Some((
                     layout_gen,
@@ -604,6 +620,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         display.flush_clients()?;
     }
 
+    state.drm_lease_backend = None;
     config_reload::stop_session_target();
     logging::clear_teardown_callback();
     info!("leaf DRM/udev backend exited cleanly");

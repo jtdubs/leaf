@@ -211,7 +211,6 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ## Backlog
 In-scope capabilities ready to be scoped into upcoming phases as they are defined. Tagged with `[Priority · Size]`.
 
-- [ ] **`[P2 · M]` VR DRM Leasing (`wp_drm_lease_v1`):** Lease `non-desktop` DRM connectors to VR runtimes (SteamVR, Monado) so wired VR headsets and games work when launched from `leaf` *(available in pinned Smithay `DrmLeaseState`)*.
 - [ ] **`[P2 · L]` Virtual Outputs & Headless Backend:** Runtime `leafctl output create/destroy` virtual displays (`VIRTUAL-*` / custom-named, configured via `output-virtual`) + standalone `--backend headless` with GPU render-node EGL/GBM (and `llvmpipe` fallback) for `wayvnc` / Sunshine / Moonlight streaming.
 
 ---

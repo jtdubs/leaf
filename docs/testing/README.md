@@ -94,6 +94,7 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 | `xwayland_shell_v1` | `core.md` | `XWL-01` – `XWL-05` |
 | `zwp_pointer_gestures_v1` | *Planned: Laptop Profile* | Touchpad gestures |
 | `zwp_tablet_manager_v2` | *Planned: Peripheral Profile* | Graphics tablet stylus |
+| `wp_drm_lease_device_v1` (`wp_drm_lease_v1`) | `crates/leaf/tests/drm_lease.rs`, *Tier 3 VR HMD* | Headless global/sandbox test + VR headset smoke check |
 
 ---
 
@@ -110,7 +111,7 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 
 ## Out of Scope (Not Yet Implemented / Explicit Non-Goals)
 
-- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs.
+- **Backlog**: Runtime virtual/headless outputs.
 - **Icebox (Deferred)**: HDR/color management (`wp_color_management_v1`), Wayland accessibility / AT-SPI, and upstream-Smithay-blocked items (true DRM `PAGE_FLIP_ASYNC` tearing submission — `wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR, tested in `DRM-06`; `zwp_tablet_pad_v2`; X11 `WM_WINDOW_ROLE` extraction; `ext_idle_notifier_v1` `new_with_filter`).
 - **Explicit Non-Goals**: Blur, drop shadows, rounded corners, window animations, compositor-forced opacity, minimize/maximize, cross-workspace sticky windows, focus wrap-around, multi-action macros.
 

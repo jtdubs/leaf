@@ -57,6 +57,7 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 - `wp_fifo_manager_v1` & `wp_commit_timing_manager_v1`
 - `wp_content_type_manager_v1` (`wp_content_type_v1` — `VrrMode::OnDemand` content heuristics & DRM connector `"content type"` hints)
 - `wp_tearing_control_manager_v1` (opt-in per-output `allow-tearing` & unoccluded fullscreen gating; DRM `PAGE_FLIP_ASYNC` submission pending upstream Smithay support)
+- `wp_drm_lease_device_v1` (`wp_drm_lease_v1` — direct `non-desktop` DRM connector leasing for wired VR headsets / SteamVR / Monado)
 - `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `wp_pointer_warp_v1`
 - `zwp_keyboard_shortcuts_inhibit_manager_v1` (VMs, remote desktop, nested compositors)
 
@@ -101,7 +102,6 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 
 ## Planned / Not Yet Implemented
 
-- **VR DRM leasing:** `wp_drm_lease_v1` (Backlog)
 - **HDR / 10-bit+ color management:** `wp_color_management_v1` (Icebox — deferred)
 - **Wayland accessibility** (Icebox — deferred)
 - **Tablet pad rings/strips/express-keys:** `zwp_tablet_pad_v2` (Icebox — pending upstream Smithay support)

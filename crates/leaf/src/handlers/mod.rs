@@ -3,6 +3,7 @@
 pub mod compositor;
 pub mod desktop_protocols;
 pub mod dmabuf;
+pub mod drm_lease;
 pub mod export_dmabuf;
 pub mod ext_workspace;
 pub mod foreign_toplevel;

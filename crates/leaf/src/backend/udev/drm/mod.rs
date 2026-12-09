@@ -59,7 +59,7 @@ use crate::backend::udev::surface::{
     DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
     RenderQueueOutcome, VBlankState, VBlankThrottle, VrrPolicy, compute_vblank_throttle_delay,
 };
-use crate::handlers::{export_dmabuf, image_capture, screencopy};
+use crate::handlers::{drm_lease, export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
 use crate::state::{LeafState, SessionLockState};
 
@@ -391,6 +391,9 @@ impl DrmManager {
         self.refresh_dmabuf_feedback(state);
 
         self.reconcile_outputs(state);
+        if let Some(gpu) = self.devices.get(&node) {
+            drm_lease::init_node(state, node, &gpu.scanned_connectors);
+        }
         Ok(())
     }
 
@@ -607,6 +610,9 @@ impl DrmManager {
             "DRM device {node} changed: {} connected connector(s)",
             gpu.scanned_connectors.len()
         );
+        if let Some(gpu) = self.devices.get(&node) {
+            drm_lease::reconcile_node_connectors(state, node, &gpu.scanned_connectors);
+        }
         self.reconcile_outputs(state);
     }
 
@@ -627,6 +633,10 @@ impl DrmManager {
         loop_handle.remove(gpu.notifier_token);
 
         let device_fd = gpu.drm.device_fd().device_fd();
+
+        // Drain all active DRM leases and connector references BEFORE dropping `gpu` and
+        // unwrapping `device_fd` for `session.close(fd)`.
+        drm_lease::disable_node(state, node);
 
         for (crtc, mut surface) in gpu.surfaces.drain() {
             surface.vblank_throttle.cancel(&self.loop_handle);
@@ -1412,7 +1422,9 @@ impl DrmManager {
     }
 
     /// Pause all DRM devices (called on `SessionEvent::PauseSession` during VT switch away).
-    pub fn pause(&mut self) {
+    pub fn pause(&mut self, state: &mut LeafState) {
+        state.drm_session_paused = true;
+        drm_lease::suspend_all_nodes(state);
         for gpu in self.devices.values_mut() {
             gpu.drm.pause();
             for surface in gpu.surfaces.values_mut() {
@@ -1485,6 +1497,12 @@ impl DrmManager {
 
         state.output_config_dirty = false;
         self.reconcile_outputs(state);
+        state.drm_session_paused = false;
+        if !state.is_session_locked() {
+            for (&node, gpu) in &self.devices {
+                drm_lease::reconcile_and_resume_node(state, node, &gpu.scanned_connectors);
+            }
+        }
         // Mark active LUTs dirty so the post-`flush_redraws` pass in `run_udev` uploads them
         // once CRTCs have committed their post-VT-switch modeset.
         state.gamma_control_state.mark_active_luts_dirty();

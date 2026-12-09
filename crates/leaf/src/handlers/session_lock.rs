@@ -15,7 +15,7 @@ use smithay::wayland::session_lock::{
 };
 use tracing::{debug, info, warn};
 
-use crate::handlers::{export_dmabuf, image_capture, shortcuts_inhibit};
+use crate::handlers::{drm_lease, export_dmabuf, image_capture, shortcuts_inhibit};
 use crate::state::{ClientState, LeafState, SessionLockState, root_surface_of};
 
 impl SessionLockHandler for LeafState {
@@ -72,6 +72,9 @@ impl SessionLockHandler for LeafState {
         };
         confirmation.lock();
 
+        // Revoke active VR/HMD DRM leases and suspend connector advertisements while locked.
+        drm_lease::suspend_all_nodes(self);
+
         self.set_cursor_auto_hidden(false);
         self.reevaluate_focus();
         self.reconcile_suspended_states();
@@ -100,6 +103,9 @@ impl SessionLockHandler for LeafState {
         }
         self.reevaluate_focus();
         self.reconcile_suspended_states();
+        if !self.drm_session_paused {
+            drm_lease::resume_all_nodes_from_backend(self);
+        }
 
         for &mid in self.outputs.keys() {
             self.redraw_requested.insert(mid);

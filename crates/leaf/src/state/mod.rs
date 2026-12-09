@@ -56,6 +56,7 @@ use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, ImportNotifier};
+use smithay::wayland::drm_lease::DrmLease;
 use smithay::wayland::drm_syncobj::{self, DrmSyncobjState};
 use smithay::wayland::fifo::FifoManagerState;
 use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
@@ -106,8 +107,10 @@ use smithay::xwayland::{X11Surface, X11Wm};
 use tracing::{debug, info, warn};
 
 use crate::backend::output_config::RuntimeOutputOverride;
+use crate::backend::udev::drm::DrmManager;
 use crate::config_reload::ConfigSource;
 use crate::dbus::{DbusBridge, DbusEvent, LidStateReason, LocaleXkbDefaults, login1};
+use crate::handlers::drm_lease::DrmLeaseNodeEntry;
 use crate::handlers::export_dmabuf::{ExportDmabufManagerState, PendingExportDmabuf};
 use crate::handlers::ext_workspace::ExtWorkspaceManagerState;
 use crate::handlers::foreign_toplevel::WlrForeignToplevelManagerState;
@@ -425,6 +428,14 @@ pub struct LeafState {
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
+    /// Per-DRM-node `wp_drm_lease_v1` global, advertised connectors, and active VR/HMD leases.
+    pub drm_lease_nodes: HashMap<DrmNode, DrmLeaseNodeEntry>,
+    /// `true` while the bare-metal `libseat`/DRM session is paused (VT switched away).
+    pub drm_session_paused: bool,
+    /// Shared reference to the live `udev` [`DrmManager`] so `DrmLeaseHandler::lease_request`
+    /// and `SessionLockHandler::unlock` can inspect DRM devices synchronously without holding a
+    /// borrow across `display.dispatch_clients`.
+    pub drm_lease_backend: Option<Rc<RefCell<DrmManager>>>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub viewporter_state: ViewporterState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
@@ -839,6 +850,9 @@ impl LeafState {
             dmabuf_state,
             dmabuf_global: None,
             drm_syncobj_state: None,
+            drm_lease_nodes: HashMap::new(),
+            drm_session_paused: false,
+            drm_lease_backend: None,
             fractional_scale_manager_state,
             viewporter_state,
             cursor_shape_manager_state,
@@ -1441,8 +1455,16 @@ impl LeafState {
     /// This is the single source of truth queried by all desktop CRTC allocation paths so
     /// desktop outputs never steal a CRTC belonging to an active VR/HMD lease.
     #[must_use]
-    pub fn leased_crtcs_for_node(&self, _node: DrmNode) -> HashSet<crtc::Handle> {
-        HashSet::new()
+    pub fn leased_crtcs_for_node(&self, node: DrmNode) -> HashSet<crtc::Handle> {
+        let Some(entry) = self.drm_lease_nodes.get(&node) else {
+            return HashSet::new();
+        };
+        entry
+            .active_leases
+            .iter()
+            .flat_map(DrmLease::crtcs)
+            .copied()
+            .collect()
     }
 
     /// Request a redraw for the monitor hosting `wid`, skipping the redraw when `wid` is
