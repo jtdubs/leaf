@@ -489,6 +489,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                 } else if state.core.is_in_ring(win_id) {
                     let effects = state.core.activate_ring_window(win_id);
                     state.execute_effects(effects);
+                } else if state.core.is_hud_window(win_id) {
+                    let effects = state.core.activate_hud_window(win_id);
+                    state.execute_effects(effects);
                 } else {
                     return;
                 }

@@ -1750,6 +1750,18 @@ impl State {
                 {
                     changed = true;
                     self.clear_hud_focus(&mut effects);
+                    if self.ring_focused && self.ring_monitor != self.focused_monitor {
+                        self.ring_focused = false;
+                        if let Some(rmid) = self.ring_monitor
+                            && let Some(rwid) = self.active_ring_window()
+                        {
+                            self.emit_ring_configure(rwid, rmid, &mut effects);
+                            let redraw = Effect::RequestRedraw { monitor_id: rmid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
+                        }
+                    }
                     self.emit_workspace_configures(moved_ws, &mut effects);
                     self.emit_workspace_configures(swapped_ws, &mut effects);
                     for mid in [src_mid, dst_mid] {

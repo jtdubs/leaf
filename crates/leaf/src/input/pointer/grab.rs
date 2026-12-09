@@ -483,7 +483,50 @@ pub(super) fn update_active_grab(state: &mut LeafState, pos: Point<f64, Logical>
             let total_dy = (pos.y - start_pos.y).round() as i32;
             let step_dx = total_dx - last_applied_dx;
             let step_dy = total_dy - last_applied_dy;
-            if step_dx != 0 || step_dy != 0 {
+
+            if state.core.is_hud_window(window_id)
+                && let Some(old_mid) = state.core.effective_hud_monitor(window_id)
+                && let Some(target_mid) = monitor_at(state, pos)
+                && target_mid != old_mid
+                && let (Some(old_workarea), Some((new_name, new_workarea)), Some(win_rect)) = (
+                    state.core.monitors.get(old_mid).map(|m| m.workarea),
+                    state
+                        .core
+                        .monitors
+                        .get(target_mid)
+                        .map(|m| (m.output_name.clone(), m.workarea)),
+                    state.core.windows.get(window_id).map(|w| w.floating_rect),
+                )
+            {
+                let new_rect = Rect::new(
+                    old_workarea.x + win_rect.x + step_dx - new_workarea.x,
+                    old_workarea.y + win_rect.y + step_dy - new_workarea.y,
+                    win_rect.width,
+                    win_rect.height,
+                );
+                if let Err(err) = state.apply_core_action(CoreAction::SetHudOutput {
+                    window_id,
+                    output_name: new_name,
+                    rect: new_rect,
+                }) {
+                    warn!("SetHudOutput grab failed: {err}");
+                }
+                if let Some(ActivePointerGrab {
+                    kind:
+                        PointerGrab::MoveFloating {
+                            start_pos: start_ref,
+                            last_applied_dx: dx_ref,
+                            last_applied_dy: dy_ref,
+                            ..
+                        },
+                    ..
+                }) = state.pointer.grab.as_mut()
+                {
+                    *start_ref = pos;
+                    *dx_ref = 0;
+                    *dy_ref = 0;
+                }
+            } else if step_dx != 0 || step_dy != 0 {
                 if let Err(err) = state.apply_core_action(CoreAction::MoveFloating {
                     window_id,
                     dx: step_dx,

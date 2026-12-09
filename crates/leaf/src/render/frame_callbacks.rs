@@ -108,6 +108,16 @@ pub fn has_occluded_or_unviewed_windows(
             return true;
         }
         let Some(ws_id) = win.workspace else {
+            if state.core.is_hud_window(wid)
+                && state
+                    .core
+                    .monitors
+                    .get(mid)
+                    .and_then(|m| state.core.workspaces.get(m.active_workspace))
+                    .is_some_and(|ws| ws.fullscreen.is_some())
+            {
+                return true;
+            }
             continue;
         };
         let Some(ws) = state.core.workspaces.get(ws_id) else {

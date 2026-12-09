@@ -37,6 +37,8 @@ impl LeafState {
                 | CoreAction::RingToggleWindow { .. }
                 | CoreAction::RingPrev
                 | CoreAction::RingNext
+                | CoreAction::HudToggle
+                | CoreAction::HudToggleWindow { .. }
         );
         let outcome = self.core.apply_action(action)?;
         if may_remove_receptacle {

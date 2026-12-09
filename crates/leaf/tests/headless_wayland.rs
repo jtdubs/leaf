@@ -12170,3 +12170,483 @@ fn dpms_off_lock_and_layer_surfaces_receive_fallback_frame_callbacks_with_no_win
     lock.unlock_and_destroy();
     locker.roundtrip(&mut comp);
 }
+
+#[test]
+fn hud_shell_lifecycle_workspace_persistence_fullscreen_occlusion_and_ipc() {
+    use leaf_core::NodeSelector;
+    use leaf_ipc::ResponseData;
+
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let sock_path = unique_temp_path("hud-ipc", "sock");
+    let _ = fs::remove_file(&sock_path);
+    comp.start_ipc(sock_path.clone())
+        .expect("failed to start IPC server");
+    let mut ipc_stream = UnixStream::connect(&sock_path).expect("failed to connect IPC client");
+    comp.dispatch();
+
+    // Map tiled window A and tiled window B.
+    let mut client_a = TestClient::connect(&mut comp);
+    let (surf_a, _xa, _tla, _da, _fsa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "AppA");
+    client_a.roundtrip(&mut comp);
+    let wid_a = comp.state().core.derived_focused_window().unwrap();
+
+    let mut client_b = TestClient::connect(&mut comp);
+    let (surf_b, _xb, _tlb, _db, _fsb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "AppB");
+    client_b.roundtrip(&mut comp);
+    let wid_b = comp.state().core.derived_focused_window().unwrap();
+    assert_ne!(wid_a, wid_b);
+
+    // 1. Pin tiled window B to the HUD via IPC (`leafctl hud toggle-window`).
+    //    Default `hud_show_on_add = true` auto-shows HUD and keeps B focused.
+    let resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream,
+        &Request::Action(ShellAction::Core(CoreAction::HudToggleWindow {
+            target: None,
+        })),
+    );
+    assert!(resp.ok, "HudToggleWindow via IPC must succeed: {resp:?}");
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert!(comp.state().core.is_hud_window(wid_b));
+    assert!(comp.state().core.hud_visible);
+    assert_eq!(comp.state().core.hud_focused, Some(wid_b));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_b));
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+    assert_eq!(
+        comp.state().core.windows[wid_b].hud_output.as_deref(),
+        Some("DP-1")
+    );
+
+    // Query HUD via IPC (`leafctl query hud`).
+    let hud_query = ipc_roundtrip(&mut comp, &mut ipc_stream, &Request::Query(Query::Hud));
+    assert!(hud_query.ok, "Query::Hud must succeed: {hud_query:?}");
+    match hud_query.data {
+        Some(ResponseData::Hud(snap)) => {
+            assert!(snap.visible);
+            assert_eq!(snap.focused_window, Some(wid_b));
+            assert_eq!(snap.windows.len(), 1);
+            assert_eq!(snap.windows[0].id, wid_b);
+            assert!(snap.windows[0].in_hud);
+            assert_eq!(snap.windows[0].hud_output.as_deref(), Some("DP-1"));
+        }
+        other => panic!("expected ResponseData::Hud, got {other:?}"),
+    }
+
+    // 2. Hide HUD via IPC (`leafctl hud toggle`): focus falls back to workspace window A.
+    let resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream,
+        &Request::Action(ShellAction::Core(CoreAction::HudToggle)),
+    );
+    assert!(resp.ok);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(!comp.state().core.hud_visible);
+    assert_eq!(comp.state().core.hud_focused, None);
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
+    assert_eq!(client_a.data.keyboard_focus.as_ref(), Some(&surf_a));
+    assert!(
+        render::has_occluded_or_unviewed_windows(comp.state(), |m| m == dp1),
+        "hidden HUD window must arm fallback frame timer"
+    );
+
+    // 3. Show HUD via IPC (`leafctl hud toggle`): MUST NOT steal focus from A!
+    let resp = ipc_roundtrip(
+        &mut comp,
+        &mut ipc_stream,
+        &Request::Action(ShellAction::Core(CoreAction::HudToggle)),
+    );
+    assert!(resp.ok);
+    client_a.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+    assert!(comp.state().core.hud_visible);
+    assert_eq!(comp.state().core.hud_focused, None);
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
+    assert_eq!(client_a.data.keyboard_focus.as_ref(), Some(&surf_a));
+    assert!(
+        !render::has_occluded_or_unviewed_windows(comp.state(), |m| m == dp1),
+        "visible HUD + tiled window on active output need no fallback frame timer"
+    );
+
+    // 4. Focus HUD window B via pointer click, then switch workspace -> HUD persists on DP-1
+    //    while `hud_focused` drops cleanly.
+    let (b_cx, b_cy) = {
+        let (_, rect) = comp.state().window_content_rect(wid_b).unwrap();
+        (
+            f64::from(rect.x + rect.width / 2),
+            f64::from(rect.y + rect.height / 2),
+        )
+    };
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((b_cx, b_cy)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    client_b.roundtrip(&mut comp);
+    assert_eq!(comp.state().core.hud_focused, Some(wid_b));
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    assert!(
+        comp.state().core.hud_visible,
+        "HUD must remain visible across workspace switches"
+    );
+    assert_eq!(
+        comp.state().core.hud_focused,
+        None,
+        "switching workspaces must drop hud_focused"
+    );
+    assert_eq!(
+        comp.state().core.monitor_for_window(wid_b),
+        Some(dp1),
+        "HUD window must still be present on DP-1 on workspace 2"
+    );
+
+    // 5. Switch back to workspace "1" and fullscreen A -> HUD window B is occluded:
+    //    `request_window_redraw(wid_b)` MUST NOT mark DP-1 dirty (preserving direct scanout),
+    //    and `has_occluded_or_unviewed_windows` MUST return true so B gets throttled callbacks.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    comp.state_mut().redraw_requested.clear();
+    comp.state_mut().request_window_redraw(wid_b);
+    assert!(
+        !comp.state().redraw_requested.contains(&dp1),
+        "fullscreen-occluded HUD window must suppress redraws to preserve direct scanout"
+    );
+    assert!(
+        render::has_occluded_or_unviewed_windows(comp.state(), |m| m == dp1),
+        "fullscreen-occluded HUD window must arm throttled fallback frame callbacks"
+    );
+
+    // Exit fullscreen and unpin HUD window B -> drops into workspace "1" floating at exact rect,
+    // and pinning a floating window back into HUD works symmetrically.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let hud_rect = comp.state().core.windows[wid_b].floating_rect;
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(wid_b)),
+        })
+        .unwrap();
+    assert!(!comp.state().core.is_hud_window(wid_b));
+    assert!(comp.state().core.windows[wid_b].floating);
+    assert_eq!(comp.state().core.windows[wid_b].floating_rect, hud_rect);
+    assert!(!comp.state().core.hud_visible);
+
+    // Re-pin floating window B into HUD: preserves exact floating_rect.
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(wid_b)),
+        })
+        .unwrap();
+    assert!(comp.state().core.is_hud_window(wid_b));
+    assert_eq!(comp.state().core.windows[wid_b].floating_rect, hud_rect);
+
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn hud_multimonitor_hotplug_cross_monitor_drag_grab_cancel_and_protocols() {
+    use leaf_core::{Direction, MonitorTarget, Rect, RuleAction, RuleMatcher, WindowRule};
+    use smithay::wayland::xdg_activation::XdgActivationTokenData;
+
+    let mut cfg = Config::default();
+    cfg.window_rules.push(WindowRule {
+        matcher: RuleMatcher {
+            app_id: Some("^app\\.hudrule$".to_string()),
+            ..Default::default()
+        },
+        action: RuleAction {
+            hud: Some(true),
+            ..Default::default()
+        },
+        one_shot: false,
+    });
+    let mut comp = HeadlessCompositor::new(cfg);
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    let mut bar = TestClient::connect(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    // Map tiled window A on DP-1 and pin a second window B into HUD anchored on DP-2.
+    let mut client_a = TestClient::connect(&mut comp);
+    let (_surf_a, _xa, _tla, _da, _fsa, _pa, _ba) =
+        client_a.create_mapped_toplevel(&mut comp, "app.a", "AppA");
+    client_a.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusMonitor {
+            target: MonitorTarget::Direction(Direction::East),
+        })
+        .unwrap();
+    assert_eq!(comp.state().core.focused_monitor, Some(dp2));
+
+    let mut client_b = TestClient::connect(&mut comp);
+    let (surf_b, _xb, _tlb, _db, _fsb, _pb, _bb) =
+        client_b.create_mapped_toplevel(&mut comp, "app.b", "AppB");
+    client_b.roundtrip(&mut comp);
+    let wid_b = comp.state().core.derived_focused_window().unwrap();
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+    client_b.roundtrip(&mut comp);
+    bar.roundtrip(&mut comp);
+
+    assert!(comp.state().core.is_hud_window(wid_b));
+    assert_eq!(
+        comp.state().core.windows[wid_b].hud_output.as_deref(),
+        Some("DP-2")
+    );
+    assert_eq!(comp.state().core.monitor_for_window(wid_b), Some(dp2));
+
+    // 1. Disconnect DP-2 -> HUD window falls back deterministically to DP-1 while preserving
+    //    `hud_output = Some("DP-2")`. Reconnecting DP-2 restores it automatically.
+    comp.remove_output(dp2);
+    assert_eq!(
+        comp.state().core.windows[wid_b].hud_output.as_deref(),
+        Some("DP-2")
+    );
+    assert_eq!(comp.state().core.monitor_for_window(wid_b), Some(dp1));
+
+    let dp2_reconnected = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+    assert_eq!(
+        comp.state().core.monitor_for_window(wid_b),
+        Some(dp2_reconnected),
+        "reconnecting DP-2 must automatically restore HUD window to DP-2"
+    );
+
+    // 2. Cross-monitor `Mod4 + left-drag` of HUD window B from DP-2 -> DP-1:
+    //    updates `hud_output = Some("DP-1")`, converts `floating_rect` cleanly, and resets
+    //    delta anchor so subsequent drag motion has zero drift / double-apply.
+    const KEY_LEFTMETA: u32 = 125 + 8;
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: wid_b,
+            rect: Rect::new(100, 200, 400, 300),
+        })
+        .unwrap();
+    // Global center of B on DP-2 (origin x=1920): x = 1920 + 100 + 200 = 2220, y = 200 + 150 = 350.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((2220.0, 350.0)),
+        InputTime::from_millis(10),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(12),
+    );
+    assert!(
+        comp.state().pointer.grab.is_some(),
+        "Mod4 + left-click on HUD window must start MoveFloating grab"
+    );
+
+    // Drag across to DP-1: dx = -500, dy = +40 => pointer at (1720, 390) on DP-1.
+    // Global top-left moves from (2020, 200) -> (1520, 240), which is DP-1 workarea-relative (1520, 240).
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1720.0, 390.0)),
+        InputTime::from_millis(13),
+    );
+    assert_eq!(
+        comp.state().core.windows[wid_b].hud_output.as_deref(),
+        Some("DP-1"),
+        "dragging HUD window onto DP-1 must re-anchor hud_output to DP-1"
+    );
+    assert_eq!(
+        comp.state().core.windows[wid_b].floating_rect,
+        Rect::new(1520, 240, 400, 300),
+        "cross-monitor HUD drag must convert floating_rect seamlessly"
+    );
+
+    // Continue dragging on DP-1 by (-20, +10) => pointer at (1700, 400).
+    // Must apply ONLY (-20, +10), proving delta anchor reset prevented double-apply/drift.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((1700.0, 400.0)),
+        InputTime::from_millis(14),
+    );
+    assert_eq!(
+        comp.state().core.windows[wid_b].floating_rect,
+        Rect::new(1500, 250, 400, 300),
+        "subsequent motion after cross-monitor re-anchor must not double-apply or drift"
+    );
+
+    // 3. Hiding HUD mid-drag via `CoreAction::HudToggle` MUST cancel the active grab cleanly.
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggle)
+        .unwrap();
+    assert!(
+        comp.state().pointer.grab.is_none(),
+        "hiding HUD mid-drag must cancel active pointer grab"
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(15),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_LEFTMETA),
+        KeyState::Released,
+        InputTime::from_millis(16),
+    );
+
+    // 4. `zwlr_foreign_toplevel_handle_v1`: hidden HUD reports Minimized + empty outputs,
+    //    and `Activate` reveals the HUD and focuses B.
+    bar.roundtrip(&mut comp);
+    let b_foreign_hidden = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .expect("bar must track app.b");
+    assert!(
+        b_foreign_hidden
+            .states
+            .contains(&WlrForeignState::Minimized)
+    );
+    assert!(b_foreign_hidden.outputs.is_empty());
+
+    let b_handle = b_foreign_hidden.handle.clone();
+    let bar_seat = bar.data.seat.clone().unwrap();
+    b_handle.activate(&bar_seat);
+    bar.roundtrip(&mut comp);
+    client_b.roundtrip(&mut comp);
+
+    assert!(comp.state().core.hud_visible);
+    assert_eq!(comp.state().core.hud_focused, Some(wid_b));
+    assert_eq!(client_b.data.keyboard_focus.as_ref(), Some(&surf_b));
+    let b_foreign_shown = bar
+        .data
+        .wlr_foreign_toplevels
+        .values()
+        .find(|r| r.app_id == "app.b")
+        .unwrap();
+    assert!(!b_foreign_shown.states.contains(&WlrForeignState::Minimized));
+    assert!(!b_foreign_shown.outputs.is_empty());
+
+    // 5. `xdg_activation_v1`: hide HUD, then send a verified activation token for B -> reveals & focuses B.
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggle)
+        .unwrap();
+    assert!(!comp.state().core.hud_visible);
+
+    let act_mgr = client_a
+        .data
+        .xdg_activation
+        .clone()
+        .expect("xdg_activation_v1 must be advertised");
+    let token_obj = act_mgr.get_activation_token(&client_a.qh(), ());
+    let seat_a = client_a.data.seat.clone().unwrap();
+    // Click A to obtain a fresh verified input serial.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((100.0, 100.0)),
+        InputTime::from_millis(20),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(21),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(22),
+    );
+    client_a.roundtrip(&mut comp);
+    let serial = client_a
+        .data
+        .last_pointer_button_serial
+        .expect("client_a must receive click serial");
+    token_obj.set_serial(serial, &seat_a);
+    token_obj.commit();
+    client_a.roundtrip(&mut comp);
+    let token_str = client_a
+        .data
+        .activation_tokens
+        .pop()
+        .expect("compositor must deliver activation token");
+
+    let act_mgr_b = client_b.data.xdg_activation.clone().unwrap();
+    act_mgr_b.activate(token_str, &surf_b);
+    client_b.roundtrip(&mut comp);
+    assert!(
+        comp.state().core.hud_visible && comp.state().core.hud_focused == Some(wid_b),
+        "verified xdg_activation_v1 request on HUD window must reveal HUD and focus it"
+    );
+
+    // 6. Startup token must NOT yank a `hud #true` window out of the HUD.
+    let ws1_id = comp.state().core.workspace_by_name("1").unwrap();
+    let (tok, _) = comp
+        .state_mut()
+        .xdg_activation_state
+        .create_external_token(XdgActivationTokenData::default());
+    let tok = tok.clone();
+    let startup_token = tok.as_str().to_string();
+    comp.state_mut()
+        .startup_activation_tokens
+        .insert(tok, ws1_id);
+    let mut client_c = TestClient::connect(&mut comp);
+    let (surf_c, _xc, _tlc, _dc, _fsc, _pc, _bc) =
+        client_c.create_mapped_toplevel(&mut comp, "app.hudrule", "HudRule");
+    client_c.roundtrip(&mut comp);
+    let wid_c = comp
+        .state()
+        .core
+        .hud
+        .iter()
+        .copied()
+        .find(|&id| id != wid_b)
+        .expect("app.hudrule must be placed in HUD");
+    let act_mgr_c = client_c.data.xdg_activation.clone().unwrap();
+    act_mgr_c.activate(startup_token, &surf_c);
+    client_c.roundtrip(&mut comp);
+    assert!(
+        comp.state().core.is_hud_window(wid_c)
+            && comp.state().core.windows[wid_c].workspace.is_none(),
+        "startup activation token must not yank a HUD window onto a workspace"
+    );
+}

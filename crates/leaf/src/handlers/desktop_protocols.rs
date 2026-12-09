@@ -132,6 +132,12 @@ pub(crate) fn activate_mapped_window_focus(state: &mut LeafState, window_id: Win
         let effects = state.core.activate_ring_window(window_id);
         state.execute_effects(effects);
         state.reevaluate_focus();
+    } else if state.core.is_hud_window(window_id) {
+        state.dismiss_popup_grabs_without_reevaluate();
+        state.focus_arbiter.on_demand_layer_surface = None;
+        let effects = state.core.activate_hud_window(window_id);
+        state.execute_effects(effects);
+        state.reevaluate_focus();
     }
 }
 
@@ -271,6 +277,7 @@ impl XdgActivationHandler for LeafState {
                 return;
             };
             if !self.core.is_in_ring(window_id)
+                && !self.core.is_hud_window(window_id)
                 && !win.explicit_workspace_rule
                 && win.workspace != Some(target_ws)
                 && let Some(ws_name) = self.core.workspaces.get(target_ws).map(|w| w.name.clone())

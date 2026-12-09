@@ -104,7 +104,7 @@ Introduce the **HUD** (Heads-Up Display) as `leaf`'s third and final orthogonal 
   - **Verification Tier**: Tier 1: Host
   - **Suggested Worktree Name**: `.worktrees/hud-ipc-config`
 
-- [ ] **Batch 3: `leaf` (Smithay Shell) — HUD Rendering, Borders, Cross-Monitor Drag, Protocol Wiring & Tier 2 Tests**
+- [x] **Batch 3: `leaf` (Smithay Shell) — HUD Rendering, Borders, Cross-Monitor Drag, Protocol Wiring & Tier 2 Tests**
   - **Scope & Primary Files**:
     - `crates/leaf/src/render/mod.rs`:
       - Update `ws_focused_window` derivation so `state.core.hud_focused` on `monitor_id` resolves as the monitor's focused window (removing focused border from workspace windows while a HUD window is focused).

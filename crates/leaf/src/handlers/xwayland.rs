@@ -1430,6 +1430,13 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
         state.execute_effects(effects);
         state.reevaluate_focus();
         true
+    } else if state.core.is_hud_window(win_id) {
+        state.focus_arbiter.on_demand_layer_surface = None;
+        state.dismiss_popup_grabs_without_reevaluate();
+        let effects = state.core.activate_hud_window(win_id);
+        state.execute_effects(effects);
+        state.reevaluate_focus();
+        true
     } else {
         false
     }
@@ -1439,7 +1446,7 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
 ///
 /// Consumes a matching live startup token from both `startup_activation_tokens` and
 /// `xdg_activation_state`, moving the window to its originating workspace unless an explicit
-/// `window-rule` `workspace` or `ring` directive takes precedence (or the session is locked).
+/// `window-rule` `workspace`, `ring`, or `hud` directive takes precedence (or the session is locked).
 pub(crate) fn apply_x11_startup_id_to_mapped_window(
     state: &mut LeafState,
     win_id: WindowId,
@@ -1457,6 +1464,7 @@ pub(crate) fn apply_x11_startup_id_to_mapped_window(
         return false;
     };
     if !state.core.is_in_ring(win_id)
+        && !state.core.is_hud_window(win_id)
         && !win.explicit_workspace_rule
         && win.workspace != Some(target_ws)
         && let Some(ws_name) = state.core.workspaces.get(target_ws).map(|w| w.name.clone())

@@ -305,32 +305,18 @@ fn sync_dragged_toplevel(state: &mut LeafState, location: Point<f64, Logical>) {
         return;
     }
 
-    // Keep the dragged window's workspace synchronized with the hovered monitor.
+    // Keep the dragged window's workspace (or HUD anchor output) synchronized with the hovered monitor.
     let Some(monitor_id) = pointer::monitor_at(state, location) else {
         return;
     };
-    let Some((target_ws, workarea)) = state
+    let Some((target_ws, monitor_name, workarea)) = state
         .core
         .monitors
         .get(monitor_id)
-        .map(|m| (m.active_workspace, m.workarea))
+        .map(|m| (m.active_workspace, m.output_name.clone(), m.workarea))
     else {
         return;
     };
-
-    let current_ws = state.core.windows.get(win_id).and_then(|w| w.workspace);
-    if current_ws != Some(target_ws)
-        && let Some(ws_name) = state.core.workspaces.get(target_ws).map(|w| w.name.clone())
-        && let Err(err) = state.apply_core_action(CoreAction::MoveToWorkspace {
-            name: ws_name,
-            target: Some(NodeSelector::Window(win_id)),
-        })
-    {
-        warn!(
-            ?win_id,
-            "xdg_toplevel_drag_v1 MoveToWorkspace failed: {err}"
-        );
-    }
 
     let Some(current_size) = state
         .core
@@ -343,6 +329,38 @@ fn sync_dragged_toplevel(state: &mut LeafState, location: Point<f64, Logical>) {
     let float_border = state.core.effective_floating_border_width(win_id);
     let target_rect =
         compute_dragged_floating_rect(location, offset, workarea, float_border, current_size);
+
+    if state.core.is_hud_window(win_id) {
+        let needs_output_change = state
+            .core
+            .windows
+            .get(win_id)
+            .is_some_and(|w| w.hud_output.as_deref() != Some(monitor_name.as_str()));
+        if needs_output_change {
+            if let Err(err) = state.apply_core_action(CoreAction::SetHudOutput {
+                window_id: win_id,
+                output_name: monitor_name,
+                rect: target_rect,
+            }) {
+                warn!(?win_id, "xdg_toplevel_drag_v1 SetHudOutput failed: {err}");
+            }
+            return;
+        }
+    } else {
+        let current_ws = state.core.windows.get(win_id).and_then(|w| w.workspace);
+        if current_ws != Some(target_ws)
+            && let Some(ws_name) = state.core.workspaces.get(target_ws).map(|w| w.name.clone())
+            && let Err(err) = state.apply_core_action(CoreAction::MoveToWorkspace {
+                name: ws_name,
+                target: Some(NodeSelector::Window(win_id)),
+            })
+        {
+            warn!(
+                ?win_id,
+                "xdg_toplevel_drag_v1 MoveToWorkspace failed: {err}"
+            );
+        }
+    }
 
     let needs_update = state
         .core

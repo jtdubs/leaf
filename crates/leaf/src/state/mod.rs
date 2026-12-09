@@ -1318,20 +1318,29 @@ impl LeafState {
         let Some(mid) = self.core.monitor_for_window(wid) else {
             return;
         };
-        if let Some(ws_id) = win.workspace
-            && let Some(ws) = self.core.workspaces.get(ws_id)
-        {
-            if let Some(fs_wid) = ws.fullscreen {
-                let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
-                if wid != fs_wid && !above_fs {
+        if let Some(ws_id) = win.workspace {
+            if let Some(ws) = self.core.workspaces.get(ws_id) {
+                if let Some(fs_wid) = ws.fullscreen {
+                    let above_fs = win.floating && win.meta.transient_for == Some(fs_wid);
+                    if wid != fs_wid && !above_fs {
+                        return;
+                    }
+                } else if !win.floating
+                    && ws.layout == LayoutMode::Monocle
+                    && self.core.derived_monocle_window(ws_id) != Some(wid)
+                {
                     return;
                 }
-            } else if !win.floating
-                && ws.layout == LayoutMode::Monocle
-                && self.core.derived_monocle_window(ws_id) != Some(wid)
-            {
-                return;
             }
+        } else if self.core.is_hud_window(wid)
+            && self
+                .core
+                .monitors
+                .get(mid)
+                .and_then(|m| self.core.workspaces.get(m.active_workspace))
+                .is_some_and(|ws| ws.fullscreen.is_some())
+        {
+            return;
         }
         self.redraw_requested.insert(mid);
     }

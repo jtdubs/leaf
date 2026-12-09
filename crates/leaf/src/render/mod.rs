@@ -941,6 +941,11 @@ fn push_output_elements<R>(
     let ws_focused_window =
         if state.core.ring_focused && state.core.ring_monitor == Some(monitor_id) {
             state.core.active_ring_window()
+        } else if let Some(hud_wid) = state.core.hud_focused
+            && state.core.hud_visible
+            && state.core.effective_hud_monitor(hud_wid) == Some(monitor_id)
+        {
+            Some(hud_wid)
         } else {
             state.core.derived_focused_window_in_workspace(ws_id)
         };
@@ -1012,10 +1017,12 @@ fn push_output_elements<R>(
                 .windows
                 .get(fl.window_id)
                 .is_some_and(|w| w.urgent);
+            let is_hud = state.core.is_hud_window(fl.window_id);
             let border_color = window_border_color(
                 &state.config.theme,
                 fl.window_id,
                 is_urgent,
+                is_hud,
                 ws_focused_window,
                 is_focused_monitor,
                 state.keybinds.current_mode(),
@@ -1070,9 +1077,14 @@ fn push_output_elements<R>(
     }
 
     // Case B: Normal (non-fullscreen) composition.
+    // Strict front-to-back z-order:
+    // Overlay -> X11 OR -> Ring (above_fullscreen) -> Top -> HUD -> Workspace Floating -> Tiled/Monocle -> Bottom -> Background.
     let has_popups = state.has_active_popups();
+    let active_mode = state.keybinds.current_mode();
+    let in_interaction_mode = active_mode != "default";
+    let mode_overlay_bw = state.config.theme.border_width.max(2);
 
-    // 1. `Overlay` layer, X11 override-redirect popups/menus, and `Top` layer above workspace windows.
+    // 1. `Overlay` layer and X11 override-redirect popups/menus.
     push_layer_elements(
         renderer,
         &output,
@@ -1082,6 +1094,78 @@ fn push_output_elements<R>(
         elements,
     );
     push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
+
+    // 1.5 `above_fullscreen` floating windows (The Ring) render above `Top` layer-shell surfaces.
+    for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+        let frame = PhysicalWindowFrame::from_logical(
+            fl.frame_rect,
+            output_origin,
+            output_phys_bounds,
+            fl.border_width,
+            scale,
+            false,
+        );
+        push_window_popups(
+            renderer,
+            state,
+            fl.window_id,
+            frame.content_phys.loc,
+            scale,
+            elements,
+        );
+    }
+    for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+        let frame = PhysicalWindowFrame::from_logical(
+            fl.frame_rect,
+            output_origin,
+            output_phys_bounds,
+            fl.border_width,
+            scale,
+            false,
+        );
+        let is_urgent = state
+            .core
+            .windows
+            .get(fl.window_id)
+            .is_some_and(|w| w.urgent);
+        let is_hud = state.core.is_hud_window(fl.window_id);
+        let border_color = window_border_color(
+            &state.config.theme,
+            fl.window_id,
+            is_urgent,
+            is_hud,
+            ws_focused_window,
+            is_focused_monitor,
+            active_mode,
+        );
+        if in_interaction_mode && fl.border_width == 0 {
+            push_interaction_mode_overlay_border(
+                &mut state.solid_elements,
+                fl.window_id,
+                fl.frame_rect,
+                output_origin,
+                output_phys_bounds,
+                mode_overlay_bw,
+                scale,
+                false,
+                border_color,
+                elements,
+            );
+        }
+        push_window_elements(
+            renderer,
+            &state.mapped_windows,
+            &mut state.solid_elements,
+            fl.window_id,
+            &frame,
+            output_phys_bounds,
+            border_color,
+            scale,
+            elements,
+        );
+    }
+
+    // 2. `Top` layer surfaces (above HUD and workspace floating; below Ring and Overlay).
     push_layer_elements(
         renderer,
         &output,
@@ -1091,8 +1175,8 @@ fn push_output_elements<R>(
         elements,
     );
 
-    // 2. Unclipped popups for floating windows (topmost floating window first).
-    for fl in layout.floating.iter().rev() {
+    // 2.5 Unclipped popups for HUD and workspace floating windows (topmost first).
+    for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
         let frame = PhysicalWindowFrame::from_logical(
             fl.frame_rect,
             output_origin,
@@ -1111,7 +1195,7 @@ fn push_output_elements<R>(
         );
     }
 
-    // 1.5 Active Resize edge highlight bar for a focused FLOATING window (rendered above floating windows).
+    // 2.6 Active Resize edge highlight bar for a focused FLOATING window (rendered above floating windows).
     if let Some(ws) = state.core.workspaces.get(ws_id)
         && let Some(edge) = ws.resize_edge
         && let Some(FocusTarget::Floating(wid)) = ws.focused_target
@@ -1131,12 +1215,8 @@ fn push_output_elements<R>(
         );
     }
 
-    let active_mode = state.keybinds.current_mode();
-    let in_interaction_mode = active_mode != "default";
-    let mode_overlay_bw = state.config.theme.border_width.max(2);
-
-    // 2. Floating windows (topmost floating window first).
-    for fl in layout.floating.iter().rev() {
+    // 2.7 HUD and workspace floating windows (topmost first: HUD above workspace floating).
+    for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
         let frame = PhysicalWindowFrame::from_logical(
             fl.frame_rect,
             output_origin,
@@ -1150,10 +1230,12 @@ fn push_output_elements<R>(
             .windows
             .get(fl.window_id)
             .is_some_and(|w| w.urgent);
+        let is_hud = state.core.is_hud_window(fl.window_id);
         let border_color = window_border_color(
             &state.config.theme,
             fl.window_id,
             is_urgent,
+            is_hud,
             ws_focused_window,
             is_focused_monitor,
             active_mode,
@@ -1327,6 +1409,7 @@ fn push_output_elements<R>(
             &state.config.theme,
             monocle_wid,
             is_urgent,
+            false,
             ws_focused_window,
             is_focused_monitor,
             active_mode,
@@ -1396,6 +1479,7 @@ fn push_output_elements<R>(
                         &state.config.theme,
                         wid,
                         is_urgent,
+                        false,
                         ws_focused_window,
                         is_focused_monitor,
                         active_mode,
@@ -1532,11 +1616,22 @@ fn window_border_color(
     theme: &ThemeConfig,
     wid: WindowId,
     is_urgent: bool,
+    is_hud: bool,
     ws_focused_window: Option<WindowId>,
     is_focused_monitor: bool,
     active_mode: &str,
 ) -> Option<Color32F> {
     let is_ws_focused = ws_focused_window == Some(wid);
+    if is_hud {
+        let color = if is_urgent {
+            theme.urgent_border
+        } else if is_ws_focused && is_focused_monitor {
+            theme.hud_focused_border
+        } else {
+            theme.hud_border
+        };
+        return Some(color_to_premultiplied_f32(color));
+    }
     Some(border_color_for_focus(
         theme,
         is_ws_focused,

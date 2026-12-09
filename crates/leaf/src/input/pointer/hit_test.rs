@@ -256,14 +256,48 @@ fn hit_test_with_layout(
 
     // Case B: Normal (non-fullscreen) composition.
 
-    // 1. `Top` layer surfaces (e.g. `waybar`, `mako`, `wob`).
+    // 1. `above_fullscreen` floating windows (The Ring: popups first, then window surfaces)
+    //    render above `Top` layer surfaces.
+    if has_popups {
+        for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+            if excluded_wid == Some(fl.window_id) {
+                continue;
+            }
+            if let Some(hit) = hit_test_window_popups(state, fl.window_id, fl.content_rect, pos) {
+                return HitTestResult {
+                    monitor_id,
+                    window_id: Some(fl.window_id),
+                    surface: Some(hit),
+                    is_popup: true,
+                    layer_surface: None,
+                };
+            }
+        }
+    }
+    for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+        if excluded_wid == Some(fl.window_id) {
+            continue;
+        }
+        if rect_contains_f64(fl.frame_rect, pos) {
+            let surface = hit_test_window_surface(state, fl.window_id, fl.content_rect, pos);
+            return HitTestResult {
+                monitor_id,
+                window_id: Some(fl.window_id),
+                surface,
+                is_popup: false,
+                layer_surface: None,
+            };
+        }
+    }
+
+    // 2. `Top` layer surfaces (e.g. `waybar`, `mako`, `wob`).
     if let Some(hit) = hit_test_layer(state, monitor_id, WlrLayer::Top, pos) {
         return hit;
     }
 
-    // 2. Popups of floating windows (topmost first).
+    // 3. Popups of HUD and workspace floating windows (topmost first).
     if has_popups {
-        for fl in layout.floating.iter().rev() {
+        for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
             if excluded_wid == Some(fl.window_id) {
                 continue;
             }
@@ -279,8 +313,8 @@ fn hit_test_with_layout(
         }
     }
 
-    // 3. Floating windows (topmost first).
-    for fl in layout.floating.iter().rev() {
+    // 4. HUD and workspace floating windows (topmost first: HUD above workspace floating).
+    for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
         if excluded_wid == Some(fl.window_id) {
             continue;
         }

@@ -5243,3 +5243,268 @@ fn screencopy_clear_color_change_invalidates_age_and_session_lock_evicts_cache()
     lock.unlock_and_destroy();
     lock_client.roundtrip(&mut comp);
 }
+
+#[test]
+fn hud_z_order_borders_in_passthrough_and_layout_mode_and_session_lock() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = false;
+    config.general.default_floating_size = leaf_core::Size::new(100, 60);
+    config.theme.border_width = 4;
+    config.theme.focused_border = Color::from_rgba(0, 255, 0, 255); // pure green
+    config.theme.unfocused_border = Color::from_rgba(255, 0, 0, 255); // pure red
+    config.theme.mode_layout_border = Color::from_rgba(255, 165, 0, 255); // orange
+    config.theme.mode_unfocused_border = Color::from_rgba(80, 80, 80, 255); // gray
+    config.theme.hud_border = Color::from_rgba(0, 200, 255, 255); // bright cyan
+    config.theme.hud_focused_border = Color::from_rgba(255, 0, 255, 255); // magenta
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 120), 1.0, (0, 0));
+
+    // 1. Map tiled window W1 (blue), workspace floating window W2 (green-ish),
+    //    HUD window W3 (yellow), and Ring window W4 (white).
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut w1 = c1.map_solid_window(&mut comp, [0, 0, 255, 255]); // blue (tiled)
+    let wid1 = comp.state().core.derived_focused_window().unwrap();
+
+    let mut c2 = TestClient::connect(&mut comp);
+    let mut w2 = c2.map_solid_window(&mut comp, [0, 180, 0, 255]); // green (workspace float)
+    let wid2 = comp.state().core.derived_focused_window().unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating {
+            target: Some(leaf_core::NodeSelector::Window(wid2)),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: wid2,
+            rect: leaf_core::Rect::new(20, 20, 120, 80),
+        })
+        .unwrap();
+
+    let mut c3 = TestClient::connect(&mut comp);
+    let mut w3 = c3.map_solid_window(&mut comp, [255, 255, 0, 255]); // yellow (HUD)
+    let wid3 = comp.state().core.derived_focused_window().unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::HudToggleWindow {
+            target: Some(leaf_core::NodeSelector::Window(wid3)),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: wid3,
+            rect: leaf_core::Rect::new(50, 30, 100, 60),
+        })
+        .unwrap();
+
+    // Focus workspace float W2 so HUD is unfocused before mapping W4.
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: wid2 });
+    assert_eq!(comp.state().core.hud_focused, None);
+
+    let mut c4 = TestClient::connect(&mut comp);
+    let mut w4 = c4.map_solid_window(&mut comp, [255, 255, 255, 255]); // white (Ring)
+    let wid4 = comp
+        .state()
+        .core
+        .windows
+        .keys()
+        .find(|&id| id != wid1 && id != wid2 && id != wid3)
+        .expect("w4 must exist");
+    comp.state_mut()
+        .apply_core_action(CoreAction::RingToggleWindow {
+            target: Some(leaf_core::NodeSelector::Window(wid4)),
+        })
+        .unwrap();
+
+    // Reattach solid buffers at configured sizes for all 4 windows.
+    c1.roundtrip(&mut comp);
+    c2.roundtrip(&mut comp);
+    c3.roundtrip(&mut comp);
+    c4.roundtrip(&mut comp);
+    let cfg1 = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        cfg1.width,
+        cfg1.height,
+        [0, 0, 255, 255],
+    );
+    let cfg2 = c2.data.last_configure.clone();
+    c2.reattach_solid(
+        &mut comp,
+        &mut w2,
+        cfg2.width,
+        cfg2.height,
+        [0, 180, 0, 255],
+    );
+    let cfg3 = c3.data.last_configure.clone();
+    c3.reattach_solid(
+        &mut comp,
+        &mut w3,
+        cfg3.width,
+        cfg3.height,
+        [255, 255, 0, 255],
+    );
+
+    // 2. HUD renders ABOVE workspace floating (at overlapping center (100, 60)),
+    //    with unfocused `hud_border` (cyan) while workspace float W2 is focused (green border).
+    assert!(comp.state().core.hud_visible);
+    assert_eq!(comp.state().core.hud_focused, None);
+    let img_hud_unfocused = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_hud_unfocused.pixel(100, 60),
+        [255, 255, 0],
+        2,
+        "HUD window (yellow) must render above workspace floating window (green)",
+    );
+    assert_rgb_near(
+        img_hud_unfocused.pixel(30, 60),
+        [0, 180, 0],
+        2,
+        "workspace floating window (green) must remain visible outside HUD rect",
+    );
+    // HUD top border at (100, 31) must be `hud_border` (cyan) in Passthrough mode.
+    assert_rgb_near(
+        img_hud_unfocused.pixel(100, 31),
+        [0, 200, 255],
+        2,
+        "unfocused HUD window must render hud_border (cyan) in Passthrough mode",
+    );
+
+    // 3. Focus HUD window W3 -> HUD border switches to `hud_focused_border` (magenta),
+    //    and underlying workspace floating window W2 loses its focused border (switches to red).
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: wid3 });
+    assert_eq!(comp.state().core.hud_focused, Some(wid3));
+    let img_hud_focused = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_hud_focused.pixel(100, 31),
+        [255, 0, 255],
+        2,
+        "focused HUD window must render hud_focused_border (magenta) in Passthrough mode",
+    );
+    // W2 border at (21, 21) must be unfocused_border (red), not focused_border (green).
+    assert_rgb_near(
+        img_hud_focused.pixel(21, 21),
+        [255, 0, 0],
+        2,
+        "workspace floating window must lose focused border while HUD window is focused",
+    );
+
+    // 4. Enter Layout mode -> HUD MUST keep its distinct `hud_focused_border` (magenta),
+    //    and when unfocused in Layout mode MUST keep `hud_border` (cyan), never mode_unfocused_border.
+    comp.state_mut().set_keybind_mode("layout".to_string());
+    let img_layout_focused = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_layout_focused.pixel(100, 31),
+        [255, 0, 255],
+        2,
+        "focused HUD window must keep hud_focused_border (magenta) in Layout mode",
+    );
+
+    comp.state_mut()
+        .apply_core_event(leaf_core::CoreEvent::PointerFocusWindow { window_id: wid2 });
+    assert_eq!(comp.state().core.hud_focused, None);
+    let img_layout_unfocused = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_layout_unfocused.pixel(100, 31),
+        [0, 200, 255],
+        2,
+        "unfocused HUD window must keep hud_border (cyan) in Layout mode",
+    );
+    comp.state_mut().set_keybind_mode("default".to_string());
+
+    // 5. Toggle Ring visible -> Ring (white) renders ABOVE HUD (yellow).
+    comp.state_mut()
+        .apply_core_action(CoreAction::RingToggle)
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::SetFloatingRect {
+            window_id: wid4,
+            rect: leaf_core::Rect::new(70, 40, 60, 40),
+        })
+        .unwrap();
+    c4.roundtrip(&mut comp);
+    let cfg4 = c4.data.last_configure.clone();
+    c4.reattach_solid(
+        &mut comp,
+        &mut w4,
+        cfg4.width,
+        cfg4.height,
+        [255, 255, 255, 255],
+    );
+    let img_ring_above_hud = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_ring_above_hud.pixel(100, 60),
+        [255, 255, 255],
+        2,
+        "Ring window (white) must render above HUD window (yellow)",
+    );
+    assert_rgb_near(
+        img_ring_above_hud.pixel(58, 60),
+        [255, 255, 0],
+        2,
+        "HUD window (yellow) must remain visible outside Ring rect",
+    );
+
+    // Hide Ring again.
+    comp.state_mut()
+        .apply_core_action(CoreAction::RingToggle)
+        .unwrap();
+
+    // 6. Fullscreen tiled window W1 -> Fullscreen (blue) renders ABOVE HUD (yellow).
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(leaf_core::NodeSelector::Window(wid1)),
+        })
+        .unwrap();
+    c1.roundtrip(&mut comp);
+    let cfg1_fs = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        cfg1_fs.width,
+        cfg1_fs.height,
+        [0, 0, 255, 255],
+    );
+    let img_fs_above_hud = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_fs_above_hud.pixel(100, 60),
+        [0, 0, 255],
+        2,
+        "workspace fullscreen window (blue) must occlude HUD window (yellow)",
+    );
+
+    // Exit fullscreen so HUD is visible again, then lock the session -> HUD must be completely hidden (opaque black).
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(leaf_core::NodeSelector::Window(wid1)),
+        })
+        .unwrap();
+    let mut lock_client = TestClient::connect(&mut comp);
+    let lock_mgr = lock_client
+        .data
+        .session_lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&lock_client.qh, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(comp.state().is_session_locked());
+
+    let img_locked = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_locked.pixel(100, 60),
+        [0, 0, 0],
+        2,
+        "session lock must completely hide HUD surfaces (opaque black)",
+    );
+
+    lock.unlock_and_destroy();
+    lock_client.roundtrip(&mut comp);
+}
