@@ -72,6 +72,7 @@ pub struct WorkspaceLayout {
 }
 
 /// Compute the layout for the workspace currently displayed on `monitor_id`,
+/// plus any visible HUD windows anchored/fallen-back to `monitor_id`,
 /// plus the active global Ring window if the Ring is currently visible on `monitor_id`.
 #[must_use]
 pub fn compute_layout(state: &State, monitor_id: MonitorId) -> Option<WorkspaceLayout> {
@@ -82,12 +83,40 @@ pub fn compute_layout(state: &State, monitor_id: MonitorId) -> Option<WorkspaceL
         monitor.geometry,
         monitor.workarea,
     );
+    let workarea = monitor.workarea.clamp_min_one();
+    if state.hud_visible {
+        for &hud_wid in &state.hud {
+            if state.effective_hud_monitor(hud_wid) == Some(monitor_id)
+                && let Some(win) = state.windows.get(hud_wid)
+                && win.is_active()
+            {
+                let local = clamp_floating_to_workarea(win.floating_rect, workarea);
+                let float_border = win
+                    .border
+                    .map_or(state.config.border_width.max(0), WindowBorder::width);
+                let frame_rect = Rect::new(
+                    workarea.x + local.x,
+                    workarea.y + local.y,
+                    local.width,
+                    local.height,
+                )
+                .clamp_min_one();
+                let content_rect = frame_rect.inset_clamped(float_border);
+                layout.floating.push(FloatingLayout {
+                    window_id: hud_wid,
+                    frame_rect,
+                    content_rect,
+                    border_width: float_border,
+                    above_fullscreen: false,
+                });
+            }
+        }
+    }
     if state.ring_monitor == Some(monitor_id)
         && let Some(ring_wid) = state.active_ring_window()
         && let Some(win) = state.windows.get(ring_wid)
         && win.is_active()
     {
-        let workarea = monitor.workarea.clamp_min_one();
         let local = clamp_floating_to_workarea(win.floating_rect, workarea);
         let float_border = win
             .border

@@ -127,6 +127,7 @@ enum Op {
         fullscreen: Option<bool>,
         focus: Option<bool>,
         ring: Option<bool>,
+        hud: Option<bool>,
         ws_idx: Option<u8>,
         target_receptacle_idx: Option<usize>,
         floating_rect: Option<(i32, i32, i32, i32)>,
@@ -162,6 +163,18 @@ enum Op {
     },
     RingPrev,
     RingNext,
+    HudToggle,
+    HudToggleWindow {
+        target: TargetChoice,
+    },
+    SetHudOutput {
+        idx: usize,
+        output_idx: u8,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
     WindowUrgencyChanged {
         idx: usize,
         urgent: bool,
@@ -309,6 +322,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
             option::of(any::<bool>()),
             option::of(any::<bool>()),
             option::of(any::<bool>()),
+            option::of(any::<bool>()),
             option::of(0u8..5),
             option::of(0usize..16),
             option::of((0i32..800, 0i32..600, 1i32..800, 1i32..600)),
@@ -319,6 +333,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
                     fullscreen,
                     focus,
                     ring,
+                    hud,
                     ws_idx,
                     target_receptacle_idx,
                     floating_rect,
@@ -328,6 +343,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
                         fullscreen,
                         focus,
                         ring,
+                        hud,
                         ws_idx,
                         target_receptacle_idx,
                         floating_rect,
@@ -356,6 +372,17 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => arb_target_choice().prop_map(|target| Op::RingToggleWindow { target }),
         2 => Just(Op::RingPrev),
         2 => Just(Op::RingNext),
+        3 => Just(Op::HudToggle),
+        4 => arb_target_choice().prop_map(|target| Op::HudToggleWindow { target }),
+        3 => (0usize..12, 0u8..4, -200i32..1600, -200i32..1000, -5i32..1000, -5i32..800)
+            .prop_map(|(idx, output_idx, x, y, w, h)| Op::SetHudOutput {
+                idx,
+                output_idx,
+                x,
+                y,
+                w,
+                h,
+            }),
         4 => (0usize..12, any::<bool>()).prop_map(|(idx, urgent)| Op::WindowUrgencyChanged { idx, urgent }),
         2 => (0usize..12, 0u8..4, 0u8..4)
             .prop_map(|(idx, app_idx, title_idx)| Op::WindowMetaUpdated { idx, app_idx, title_idx }),
@@ -649,6 +676,7 @@ fn apply_op(state: &mut State, op: Op) {
             fullscreen,
             focus,
             ring,
+            hud,
             ws_idx,
             target_receptacle_idx,
             floating_rect,
@@ -675,6 +703,7 @@ fn apply_op(state: &mut State, op: Op) {
                         fullscreen,
                         focus,
                         ring,
+                        hud,
                         workspace: ws_idx.map(ws_name),
                         target_receptacle,
                         floating_rect: floating_rect.map(|(x, y, w, h)| Rect::new(x, y, w, h)),
@@ -764,6 +793,31 @@ fn apply_op(state: &mut State, op: Op) {
         }
         Op::RingNext => {
             let _ = state.apply_action(CoreAction::RingNext);
+        }
+        Op::HudToggle => {
+            let _ = state.apply_action(CoreAction::HudToggle);
+        }
+        Op::HudToggleWindow { target } => {
+            let _ = state.apply_action(CoreAction::HudToggleWindow {
+                target: resolve_choice(target, &node_ids, &window_ids),
+            });
+        }
+        Op::SetHudOutput {
+            idx,
+            output_idx,
+            x,
+            y,
+            w,
+            h,
+        } => {
+            if !window_ids.is_empty() {
+                let window_id = window_ids[idx % window_ids.len()];
+                let _ = state.apply_action(CoreAction::SetHudOutput {
+                    window_id,
+                    output_name: monitor_name(output_idx),
+                    rect: Rect::new(x, y, w, h),
+                });
+            }
         }
         Op::WindowUrgencyChanged { idx, urgent } => {
             if !window_ids.is_empty() {

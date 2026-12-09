@@ -83,6 +83,7 @@ impl State {
         enum WindowLocation {
             Workspace { ws_id: WorkspaceId, floating: bool },
             Ring,
+            Hud,
         }
 
         // Invariant 1 & 2: Canonical N-ary tree validity and window exclusivity.
@@ -139,6 +140,58 @@ impl State {
                 "Ring invariant violated: ring_focused true with ring_monitor={:?}, focused_monitor={:?}",
                 self.ring_monitor, self.focused_monitor
             ));
+        }
+
+        // HUD membership and integrity invariants.
+        for &wid in &self.hud {
+            if !self.windows.contains_key(wid) {
+                return Err(format!(
+                    "Invariant 2 violated: hud references unknown window {wid:?}"
+                ));
+            }
+            if window_locations.insert(wid, WindowLocation::Hud).is_some() {
+                return Err(format!(
+                    "Invariant 2 violated: window {wid:?} appears in hud and another collection (or duplicate in hud)"
+                ));
+            }
+        }
+        if self.hud.is_empty() {
+            if self.hud_visible {
+                return Err("HUD invariant violated: hud_visible true on empty hud".to_string());
+            }
+            if self.hud_focused.is_some() {
+                return Err(format!(
+                    "HUD invariant violated: hud_focused {:?} set on empty hud",
+                    self.hud_focused
+                ));
+            }
+        }
+        if self.ring_focused && self.hud_focused.is_some() {
+            return Err(format!(
+                "HUD invariant violated: both ring_focused and hud_focused ({:?}) are set",
+                self.hud_focused
+            ));
+        }
+        if let Some(hwid) = self.hud_focused {
+            if !self.hud_visible {
+                return Err(format!(
+                    "HUD invariant violated: hud_focused {hwid:?} set while hud_visible is false"
+                ));
+            }
+            if !self.hud.contains(&hwid) {
+                return Err(format!(
+                    "HUD invariant violated: hud_focused {hwid:?} is not in hud"
+                ));
+            }
+            if self.focused_monitor.is_none()
+                || self.effective_hud_monitor(hwid) != self.focused_monitor
+            {
+                return Err(format!(
+                    "HUD invariant violated: hud_focused {hwid:?} effective_hud_monitor={:?} != focused_monitor={:?}",
+                    self.effective_hud_monitor(hwid),
+                    self.focused_monitor
+                ));
+            }
         }
 
         for (ws_id, ws) in &self.workspaces {
@@ -400,9 +453,10 @@ impl State {
                 .get(&wid)
                 .ok_or_else(|| format!("Invariant 2 violated: window {wid:?} unplaced"))?;
             let in_ring = self.ring.contains(&wid);
-            if win.workspace.is_none() != in_ring {
+            let in_hud = self.hud.contains(&wid);
+            if win.workspace.is_none() != (in_ring || in_hud) {
                 return Err(format!(
-                    "Invariant 2 violated: window {wid:?} workspace.is_none() ({}) != ring.contains ({in_ring})",
+                    "Invariant 2 violated: window {wid:?} workspace.is_none() ({}) != (in_ring={in_ring} || in_hud={in_hud})",
                     win.workspace.is_none()
                 ));
             }
@@ -417,12 +471,32 @@ impl State {
                             win.workspace, win.floating
                         ));
                     }
+                    if win.hud_output.is_some() {
+                        return Err(format!(
+                            "Invariant 2 violated: workspace window {wid:?} has non-None hud_output {:?}",
+                            win.hud_output
+                        ));
+                    }
                 }
                 WindowLocation::Ring => {
                     if win.workspace.is_some() {
                         return Err(format!(
                             "Invariant 2 violated: ring window {wid:?} has non-None workspace {:?}",
                             win.workspace
+                        ));
+                    }
+                    if win.hud_output.is_some() {
+                        return Err(format!(
+                            "Invariant 2 violated: ring window {wid:?} has non-None hud_output {:?}",
+                            win.hud_output
+                        ));
+                    }
+                }
+                WindowLocation::Hud => {
+                    if win.workspace.is_some() || !win.floating {
+                        return Err(format!(
+                            "Invariant 2 violated: hud window {wid:?} must have workspace=None and floating=true (got ws={:?}, floating={})",
+                            win.workspace, win.floating
                         ));
                     }
                 }
@@ -507,7 +581,7 @@ impl State {
                         fl.window_id, fl.content_rect
                     ));
                 }
-                if self.is_in_ring(fl.window_id) {
+                if self.is_in_ring(fl.window_id) || self.is_hud_window(fl.window_id) {
                     continue;
                 }
                 let is_above = self

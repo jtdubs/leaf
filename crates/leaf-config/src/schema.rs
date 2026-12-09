@@ -1091,6 +1091,7 @@ impl Config {
             smart_borders: self.general.smart_borders,
             default_floating_size: self.general.default_floating_size,
             ring_show_on_add: self.general.ring_show_on_add,
+            hud_show_on_add: true,
         }
     }
 

@@ -3,10 +3,10 @@
 
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, CoreIpcEvent, Direction,
-    DropPlacement, Effect, FlipAxis, FocusDirection, FocusTarget, LayoutMode, LayoutSelection,
-    LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, Rect, RotationAngle, RuleAction,
-    RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget, WindowLifecycle,
-    WindowMeta, WindowRule, WindowType, compute_layout,
+    DropPlacement, Effect, FlipAxis, FloatingReorder, FocusDirection, FocusTarget, LayoutMode,
+    LayoutSelection, LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, Rect,
+    RotationAngle, RuleAction, RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget,
+    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -2745,5 +2745,792 @@ fn activating_focused_urgent_ring_window_clears_urgency() {
 
     assert_eq!(state.derived_focused_window(), Some(wid));
     assert!(!state.windows[wid].urgent);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_pin_tiled_and_floating_capture_rect_unpin_and_toggle_visibility() {
+    let mut state = State::new(CoreConfig::default());
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 40, 1920, 1040),
+    );
+
+    // HudToggle on empty HUD is a no-op.
+    let noop = state.apply_action(CoreAction::HudToggle).unwrap();
+    assert!(!noop.changed);
+    assert!(!state.hud_visible);
+
+    // Create two tiled windows on ad-hoc workspace "hud-src".
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "hud-src".to_string(),
+        })
+        .unwrap();
+    let w1 = map_active_window(&mut state, "term-1");
+    let w2 = map_active_window(&mut state, "term-2");
+
+    // Capture w2's tiled frame_rect before pinning.
+    let pre_layout = compute_layout(&state, mid).unwrap();
+    let w2_frame = pre_layout
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(w2))
+        .unwrap()
+        .frame_rect;
+    let expected_local = Rect::new(w2_frame.x, w2_frame.y - 40, w2_frame.width, w2_frame.height);
+
+    // Fullscreen w2, then pin it to HUD -> exits fullscreen, captures workarea-relative rect,
+    // auto-shows HUD (hud_show_on_add default = true), and keeps focus on w2.
+    state
+        .apply(CoreAction::ToggleFullscreen { target: None })
+        .unwrap();
+    let src_ws = state.workspace_by_name("hud-src").unwrap();
+    assert_eq!(state.workspaces[src_ws].fullscreen, Some(w2));
+
+    state
+        .apply(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+    assert_eq!(state.workspaces[src_ws].fullscreen, None);
+    assert!(state.is_hud_window(w2));
+    assert_eq!(state.windows[w2].workspace, None);
+    assert!(state.windows[w2].floating);
+    assert_eq!(state.windows[w2].hud_output.as_deref(), Some("DP-1"));
+    assert_eq!(state.windows[w2].floating_rect, expected_local);
+    assert!(state.hud_visible);
+    assert_eq!(state.hud_focused, Some(w2));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    assert_eq!(state.monitor_for_window(w2), Some(mid));
+
+    // Toggle w1 to floating with an exact rect, then pin it to HUD -> preserves exact rect.
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(w1)),
+        })
+        .unwrap();
+    let custom_rect = Rect::new(120, 80, 480, 320);
+    state
+        .apply(CoreAction::SetFloatingRect {
+            window_id: w1,
+            rect: custom_rect,
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(w1)),
+        })
+        .unwrap();
+    assert!(state.is_hud_window(w1));
+    assert_eq!(state.windows[w1].floating_rect, custom_rect);
+    assert_eq!(state.hud, vec![w2, w1]);
+
+    // Switching away from now-empty ad-hoc workspace "hud-src" prunes it cleanly.
+    state
+        .apply(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    assert!(state.workspace_by_name("hud-src").is_none());
+    // Switching workspaces clears hud_focused while keeping HUD visible.
+    assert!(state.hud_visible);
+    assert_eq!(state.hud_focused, None);
+
+    // Map a window on workspace "1" so we can verify HudToggle does not steal focus.
+    let ws1_win = map_active_window(&mut state, "editor");
+    assert_eq!(state.derived_focused_window(), Some(ws1_win));
+
+    // Focus w2 via pointer, then hide HUD -> clears hud_focused and returns focus to ws1_win.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w2 });
+    assert_eq!(state.hud_focused, Some(w2));
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    state.apply(CoreAction::HudToggle).unwrap();
+    assert!(!state.hud_visible);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.monitor_for_window(w2), None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_win));
+
+    // Show HUD again -> does NOT steal focus from ws1_win.
+    state.apply(CoreAction::HudToggle).unwrap();
+    assert!(state.hud_visible);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_win));
+
+    // Unpin w1 -> drops into DP-1's active workspace ("1") floating layer at exact custom_rect.
+    let ws1 = state.workspace_by_name("1").unwrap();
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(w1)),
+        })
+        .unwrap();
+    assert!(!state.is_hud_window(w1));
+    assert_eq!(state.windows[w1].workspace, Some(ws1));
+    assert!(state.windows[w1].floating);
+    assert_eq!(state.windows[w1].hud_output, None);
+    assert_eq!(state.windows[w1].floating_rect, custom_rect);
+    assert_eq!(
+        state.workspaces[ws1].focused_target,
+        Some(FocusTarget::Floating(w1))
+    );
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    assert!(state.hud_visible);
+
+    // Unpin last HUD window w2 -> resets hud_visible = false.
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(w2)),
+        })
+        .unwrap();
+    assert!(state.hud.is_empty());
+    assert!(!state.hud_visible);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.windows[w2].workspace, Some(ws1));
+    assert_eq!(state.windows[w2].floating_rect, expected_local);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_focus_clearing_pointer_raise_toggle_layer_actions_and_fullscreen_occlusion() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+
+    let ws1_tiled = map_active_window(&mut state, "editor");
+    let hud_a = map_active_window(&mut state, "pip-a");
+    let hud_b = map_active_window(&mut state, "pip-b");
+
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(hud_a)),
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(hud_b)),
+        })
+        .unwrap();
+    assert_eq!(state.hud, vec![hud_a, hud_b]);
+
+    // Mark hud_a urgent and pointer-focus it -> raises hud_a to top, focuses it, clears urgency.
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: hud_a,
+        urgent: true,
+    });
+    assert!(state.windows[hud_a].urgent);
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.hud, vec![hud_b, hud_a]);
+    assert_eq!(state.hud_focused, Some(hud_a));
+    assert_eq!(state.focused_monitor, Some(m1));
+    assert!(!state.windows[hud_a].urgent);
+
+    // No-op actions on focused HUD window: ToggleFloating, ToggleFullscreen, MoveToWorkspace, FloatingReorder.
+    assert!(
+        !state
+            .apply_action(CoreAction::ToggleFloating { target: None })
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !state
+            .apply_action(CoreAction::ToggleFullscreen { target: None })
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !state
+            .apply_action(CoreAction::MoveToWorkspace {
+                name: "3".to_string(),
+                target: None,
+            })
+            .unwrap()
+            .changed
+    );
+    let reorder_eff = state.apply_event(CoreEvent::FloatingReorder {
+        window_id: hud_a,
+        reorder: FloatingReorder::Bottom,
+    });
+    assert!(reorder_eff.is_empty());
+    assert_eq!(state.hud, vec![hud_b, hud_a]);
+
+    // Working actions on HUD window: MoveFloating, SetFloatingRect, FloatingSizeCommitted, Resize, Close.
+    let rect_before = state.windows[hud_a].floating_rect;
+    state
+        .apply(CoreAction::MoveFloating {
+            window_id: hud_a,
+            dx: 25,
+            dy: 15,
+        })
+        .unwrap();
+    assert_eq!(state.windows[hud_a].floating_rect.x, rect_before.x + 25);
+    assert_eq!(state.windows[hud_a].floating_rect.y, rect_before.y + 15);
+
+    state
+        .apply(CoreAction::SetFloatingRect {
+            window_id: hud_a,
+            rect: Rect::new(50, 60, 400, 300),
+        })
+        .unwrap();
+    assert_eq!(
+        state.windows[hud_a].floating_rect,
+        Rect::new(50, 60, 400, 300)
+    );
+
+    state
+        .apply(CoreAction::Resize {
+            direction: Direction::East,
+            delta_px: 40,
+            target: None,
+        })
+        .unwrap();
+    assert_eq!(state.windows[hud_a].floating_rect.width, 440);
+
+    let committed_eff = state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: hud_a,
+        content_size: Size::new(500, 350),
+    });
+    assert!(
+        committed_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+    assert_eq!(state.windows[hud_a].floating_rect.width, 504); // 500 + 2 * border(2)
+
+    let close_eff = state.apply(CoreAction::Close { target: None }).unwrap();
+    assert!(
+        close_eff
+            .iter()
+            .any(|e| matches!(e, Effect::CloseWindow { id } if *id == hud_a))
+    );
+
+    // FocusWorkspace on the ALREADY-active workspace ("1") clears hud_focused!
+    let ws1_name = state.workspaces[state.monitors[m1].active_workspace]
+        .name
+        .clone();
+    let same_ws = state
+        .apply_action(CoreAction::FocusWorkspace { name: ws1_name })
+        .unwrap();
+    assert!(same_ws.changed);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_tiled));
+
+    // FocusDirection::ToggleLayer from a HUD window returns focus to the workspace's tiled layer.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.hud_focused, Some(hud_a));
+    state
+        .apply(CoreAction::Focus {
+            direction: FocusDirection::ToggleLayer,
+        })
+        .unwrap();
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_tiled));
+
+    // FocusMonitor clears hud_focused.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m2));
+    assert_eq!(state.hud_focused, None);
+
+    // MoveWorkspaceToOutput clears hud_focused.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.focused_monitor, Some(m1));
+    state
+        .apply(CoreAction::MoveWorkspaceToOutput {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    assert_eq!(state.hud_focused, None);
+
+    // FocusWorkspaceNext / FocusWorkspacePrev clear hud_focused.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    state.apply(CoreAction::FocusWorkspaceNext).unwrap();
+    assert_eq!(state.hud_focused, None);
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    state.apply(CoreAction::FocusWorkspacePrev).unwrap();
+    assert_eq!(state.hud_focused, None);
+
+    // Fullscreening ws1_tiled (currently on m2 after MoveWorkspaceToOutput) does NOT occlude hud_a on m1.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.hud_focused, Some(hud_a));
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(ws1_tiled)),
+        })
+        .unwrap();
+    assert_eq!(state.hud_focused, Some(hud_a));
+    // Un-fullscreen ws1_tiled and bring its workspace back to m1 so it shares m1 with hud_a.
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(ws1_tiled)),
+        })
+        .unwrap();
+    let ws1_name = state.workspaces[state.windows[ws1_tiled].workspace.unwrap()]
+        .name
+        .clone();
+    state
+        .apply(CoreAction::FocusWorkspace { name: ws1_name })
+        .unwrap();
+
+    // Fullscreen occlusion on effective_hud_monitor (m1) clears hud_focused.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.hud_focused, Some(hud_a));
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(ws1_tiled)),
+        })
+        .unwrap();
+    assert_eq!(state.hud_focused, None);
+
+    // Un-fullscreen ws1_tiled, refocus hud_a, then activate a fullscreen_on_activate window on m1.
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(ws1_tiled)),
+        })
+        .unwrap();
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: hud_a });
+    assert_eq!(state.hud_focused, Some(hud_a));
+    state
+        .apply(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^game$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    fullscreen: Some(true),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    let _game = map_active_window(&mut state, "game");
+    assert_eq!(state.hud_focused, None);
+
+    // FocusUrgent on a hidden urgent HUD window calls activate_hud_window -> shows & focuses it.
+    state.apply(CoreAction::HudToggle).unwrap();
+    assert!(!state.hud_visible);
+    state.apply_event(CoreEvent::WindowUrgencyChanged {
+        window_id: hud_b,
+        urgent: true,
+    });
+    assert!(state.windows[hud_b].urgent);
+    state.apply(CoreAction::FocusUrgent).unwrap();
+    assert!(state.hud_visible);
+    assert_eq!(state.hud_focused, Some(hud_b));
+    assert_eq!(state.derived_focused_window(), Some(hud_b));
+    assert!(!state.windows[hud_b].urgent);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_multi_monitor_anchoring_hotplug_fallback_restore_and_set_hud_output() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let (m3, _) = state.on_monitor_added(
+        "DP-3".to_string(),
+        Rect::new(3840, 0, 1920, 1080),
+        Rect::new(3840, 0, 1920, 1080),
+    );
+
+    // Focus DP-2, map a window, and pin it to HUD -> anchored to "DP-2".
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    let pip = map_active_window(&mut state, "pip");
+    state
+        .apply(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+    assert_eq!(state.windows[pip].hud_output.as_deref(), Some("DP-2"));
+    assert_eq!(state.effective_hud_monitor(pip), Some(m2));
+
+    // Focus DP-3, then disconnect DP-2 -> fallback MUST be focus-independent canonical spatial
+    // order (DP-1 at x=0, NOT focused DP-3 at x=3840!), while preserving hud_output == Some("DP-2").
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-3".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m3));
+    let rm_eff = state.apply_event(CoreEvent::MonitorRemoved { monitor_id: m2 });
+    assert_eq!(state.windows[pip].hud_output.as_deref(), Some("DP-2"));
+    assert_eq!(state.effective_hud_monitor(pip), Some(m1));
+    assert!(
+        rm_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+
+    // Reconnect DP-2 -> HUD window automatically restores to the new DP-2 monitor,
+    // redrawing both old fallback DP-1 and reconnected DP-2!
+    let (m2_reconnected, add_eff) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    assert_eq!(state.effective_hud_monitor(pip), Some(m2_reconnected));
+    assert!(
+        add_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+    assert!(add_eff.iter().any(
+        |e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m2_reconnected)
+    ));
+
+    // Focus pip on DP-2, then drag it onto DP-3 via SetHudOutput -> updates hud_output, rect, and focused_monitor.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: pip });
+    assert_eq!(state.focused_monitor, Some(m2_reconnected));
+    assert_eq!(state.hud_focused, Some(pip));
+    let drag_rect = Rect::new(100, 120, 640, 360);
+    let drag_eff = state
+        .apply(CoreAction::SetHudOutput {
+            window_id: pip,
+            output_name: "DP-3".to_string(),
+            rect: drag_rect,
+        })
+        .unwrap();
+    assert_eq!(state.windows[pip].hud_output.as_deref(), Some("DP-3"));
+    assert_eq!(state.windows[pip].floating_rect, drag_rect);
+    assert_eq!(state.effective_hud_monitor(pip), Some(m3));
+    assert_eq!(state.focused_monitor, Some(m3));
+    assert!(drag_eff.iter().any(
+        |e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m2_reconnected)
+    ));
+    assert!(
+        drag_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m3))
+    );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_ring_interop_layout_z_order_rules_and_unmap() {
+    let mut state = State::new(CoreConfig::default());
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+
+    // AddOneShotRule rejects conflicting ring + hud.
+    let err = state
+        .apply(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher::default(),
+                action: RuleAction {
+                    ring: Some(true),
+                    hud: Some(true),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidRule(_)));
+
+    // Static rule `hud #true` places window into HUD at Stage 1 and auto-shows at Stage 2.
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: CoreConfig::default(),
+        static_rules: vec![WindowRule {
+            matcher: RuleMatcher {
+                app_id: Some("^pip-video$".to_string()),
+                ..Default::default()
+            },
+            action: RuleAction {
+                hud: Some(true),
+                ..Default::default()
+            },
+            one_shot: false,
+        }],
+    });
+    let (hud_rule_win, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("pip-video".to_string()),
+        ..Default::default()
+    });
+    assert!(state.is_hud_window(hud_rule_win));
+    assert!(!state.hud_visible);
+    state.apply_event(CoreEvent::WindowActivated {
+        window_id: hud_rule_win,
+    });
+    assert!(state.hud_visible);
+    assert_eq!(state.hud, vec![hud_rule_win]);
+
+    // Verify layout.floating z-order: workspace float -> always_above float -> HUD (above_fullscreen: false) -> Ring (above_fullscreen: true).
+    let ws_float = map_active_window(&mut state, "float-regular");
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(ws_float)),
+        })
+        .unwrap();
+    let ws_above = map_active_window(&mut state, "float-above");
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(ws_above)),
+        })
+        .unwrap();
+    state.apply_event(CoreEvent::WindowAboveChanged {
+        window_id: ws_above,
+        above: true,
+    });
+    let ring_win = map_active_window(&mut state, "ring-app");
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(ring_win)),
+        })
+        .unwrap();
+    state.apply(CoreAction::RingToggle).unwrap();
+
+    let layout = compute_layout(&state, mid).unwrap();
+    let ids: Vec<_> = layout.floating.iter().map(|f| f.window_id).collect();
+    assert_eq!(ids, vec![ws_float, ws_above, hud_rule_win, ring_win]);
+    assert!(!layout.floating[2].above_fullscreen);
+    assert!(layout.floating[3].above_fullscreen);
+
+    // Symmetric Ring <-> HUD interop:
+    // Ring -> HUD via HudToggleWindow.
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(ring_win)),
+        })
+        .unwrap();
+    assert!(!state.is_in_ring(ring_win));
+    assert!(state.is_hud_window(ring_win));
+    assert_eq!(state.hud, vec![hud_rule_win, ring_win]);
+
+    // HUD -> Ring via RingToggleWindow.
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(hud_rule_win)),
+        })
+        .unwrap();
+    assert!(!state.is_hud_window(hud_rule_win));
+    assert!(state.is_in_ring(hud_rule_win));
+    assert_eq!(state.windows[hud_rule_win].hud_output, None);
+    assert_eq!(state.hud, vec![ring_win]);
+
+    // Unmapping last HUD window clears hud_focused and resets hud_visible = false.
+    state.apply_event(CoreEvent::PointerFocusWindow {
+        window_id: ring_win,
+    });
+    assert_eq!(state.hud_focused, Some(ring_win));
+    state.apply_event(CoreEvent::WindowUnmapped {
+        window_id: ring_win,
+    });
+    assert!(state.hud.is_empty());
+    assert!(!state.hud_visible);
+    assert_eq!(state.hud_focused, None);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_reconnect_and_geometry_reposition_clear_focus_and_reactivate_workspace() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (m2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let (m3, _) = state.on_monitor_added(
+        "DP-3".to_string(),
+        Rect::new(3840, 0, 1920, 1080),
+        Rect::new(3840, 0, 1920, 1080),
+    );
+
+    let ws1_win = map_active_window(&mut state, "editor");
+    assert_eq!(state.focused_monitor, Some(m1));
+
+    // Anchor pip to DP-2, disconnect DP-2 -> falls back to DP-1, then focus pip on DP-1.
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".into()),
+        })
+        .unwrap();
+    let pip = map_active_window(&mut state, "pip");
+    state
+        .apply(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+    state.apply_event(CoreEvent::MonitorRemoved { monitor_id: m2 });
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: pip });
+    assert_eq!(state.focused_monitor, Some(m1));
+    assert_eq!(state.hud_focused, Some(pip));
+
+    // Reconnect DP-2 -> pip restores to DP-2, hud_focused clears, and ws1_win on m1 gets activated: true.
+    let (m2_new, add_eff) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_win));
+    assert!(add_eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            activated: true,
+            ..
+        } if *id == ws1_win
+    )));
+    assert!(
+        add_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+
+    // Disconnect DP-2 again and focus pip on DP-1 (fallback).
+    state.apply_event(CoreEvent::MonitorRemoved { monitor_id: m2_new });
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: pip });
+    assert_eq!(state.focused_monitor, Some(m1));
+    assert_eq!(state.hud_focused, Some(pip));
+
+    // Reposition DP-3 to x = -1920 so canonical spatial fallback moves pip from DP-1 to DP-3 ->
+    // hud_focused clears, and ws1_win on m1 gets activated: true + redraw on m1.
+    let geo_eff = state.apply_event(CoreEvent::MonitorGeometryChanged {
+        monitor_id: m3,
+        geometry: Rect::new(-1920, 0, 1920, 1080),
+        workarea: Rect::new(-1920, 0, 1920, 1080),
+    });
+    assert_eq!(state.effective_hud_monitor(pip), Some(m3));
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws1_win));
+    assert!(geo_eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            activated: true,
+            ..
+        } if *id == ws1_win
+    )));
+    assert!(
+        geo_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn hud_pin_from_ring_preserves_inactive_ring_focus_and_restores_workspace_on_hidden_add() {
+    let mut state = State::new(CoreConfig::default());
+    let (m1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let ws_win = map_active_window(&mut state, "editor");
+    let r1 = map_active_window(&mut state, "ring-1");
+    let r2 = map_active_window(&mut state, "ring-2");
+
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(r1)),
+        })
+        .unwrap();
+    state
+        .apply(CoreAction::RingToggleWindow {
+            target: Some(NodeSelector::Window(r2)),
+        })
+        .unwrap();
+    // Show Ring (active is r2), rotate so active is r1 and r2 is inactive.
+    state.apply(CoreAction::RingToggle).unwrap();
+    state.apply(CoreAction::RingNext).unwrap();
+    assert_eq!(state.active_ring_window(), Some(r1));
+    assert!(state.ring_focused);
+    assert_eq!(state.derived_focused_window(), Some(r1));
+
+    // Pin inactive Ring window r2 -> ring_focused stays true on r1!
+    state
+        .apply(CoreAction::HudToggleWindow {
+            target: Some(NodeSelector::Window(r2)),
+        })
+        .unwrap();
+    assert!(state.is_hud_window(r2));
+    assert!(state.ring_focused);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(r1));
+
+    // Set hud_show_on_add = false and hide HUD, then pin active focused Ring window r1 ->
+    // HUD stays hidden, focus falls back to ws_win, and ws_win receives activated: true!
+    state.apply(CoreAction::HudToggle).unwrap();
+    assert!(!state.hud_visible);
+    let mut cfg = state.config.clone();
+    cfg.hud_show_on_add = false;
+    state.apply_event(CoreEvent::ConfigUpdated {
+        config: cfg,
+        static_rules: vec![],
+    });
+    assert!(state.ring_focused);
+    let pin_eff = state
+        .apply(CoreAction::HudToggleWindow { target: None })
+        .unwrap();
+    assert!(!state.hud_visible);
+    assert!(!state.ring_focused);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws_win));
+    assert!(pin_eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            activated: true,
+            ..
+        } if *id == ws_win
+    )));
+    assert!(
+        pin_eff
+            .iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == m1))
+    );
+
+    // SetFocusTarget with the already-selected workspace target clears hud_focused and reactivates ws_win.
+    state.apply(CoreAction::HudToggle).unwrap();
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: r1 });
+    assert_eq!(state.hud_focused, Some(r1));
+    let ws1 = state.monitors[m1].active_workspace;
+    let existing_target = state.workspaces[ws1].focused_target.unwrap();
+    let set_target = state
+        .apply_action(CoreAction::SetFocusTarget {
+            target: existing_target,
+        })
+        .unwrap();
+    assert!(set_target.changed);
+    assert_eq!(state.hud_focused, None);
+    assert_eq!(state.derived_focused_window(), Some(ws_win));
+    assert!(set_target.effects.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow {
+            id,
+            activated: true,
+            ..
+        } if *id == ws_win
+    )));
     state.check_invariants().unwrap();
 }

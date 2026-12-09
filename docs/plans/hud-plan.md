@@ -31,7 +31,7 @@ Introduce the **HUD** (Heads-Up Display) as `leaf`'s third and final orthogonal 
 
 ## Batches
 
-- [ ] **Batch 1: `leaf-core` — HUD State Machine, Physical-Monitor Anchoring, Layout & Property Invariants**
+- [x] **Batch 1: `leaf-core` — HUD State Machine, Physical-Monitor Anchoring, Layout & Property Invariants**
   - **Scope & Primary Files**:
     - `crates/leaf-core/src/window.rs`: Add `pub hud_output: Option<String>` to `Window` (invariant: `None` for non-HUD windows; `Some(output_name)` for HUD windows pinned while a monitor exists, or `None` only if pinned in 0-monitor mode until a monitor connects/drags it). Update doc comments on `Window.workspace`.
     - `crates/leaf-core/src/types.rs`: Add `pub hud_show_on_add: bool` to `CoreConfig` (default `true`).

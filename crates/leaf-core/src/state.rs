@@ -12,7 +12,9 @@ use crate::layout::compute_workspace_layout;
 use crate::monitor::Monitor;
 use crate::rules::{CompiledRuleMatcher, WindowBorder, WindowRule, evaluate_compiled_rules};
 use crate::tree::{LeafContent, Node, NodeKind, TiledTarget};
-use crate::types::{CoreConfig, FocusTarget, LayoutMode, Mark, WindowMeta, WindowType};
+use crate::types::{
+    CoreConfig, FocusDirection, FocusTarget, LayoutMode, Mark, WindowMeta, WindowType,
+};
 use crate::window::{Window, WindowLifecycle};
 use crate::workspace::Workspace;
 
@@ -45,6 +47,12 @@ pub struct State {
     pub ring_monitor: Option<MonitorId>,
     /// Whether keyboard focus is currently on the visible active Ring window.
     pub ring_focused: bool,
+    /// Z-ordered global HUD overlay windows (top-most last; `win.workspace == None && win.floating == true`).
+    pub hud: Vec<WindowId>,
+    /// Whether the HUD overlay is currently visible across monitors.
+    pub hud_visible: bool,
+    /// Currently focused HUD window, if keyboard focus is on the HUD.
+    pub hud_focused: Option<WindowId>,
     pub focused_monitor: Option<MonitorId>,
     pub last_workspace_by_output: HashMap<String, WorkspaceId>,
     /// Persistent secondary selection (single tiled node or canonical `TiledSlice`).
@@ -85,6 +93,9 @@ impl State {
             ring_index: 0,
             ring_monitor: None,
             ring_focused: false,
+            hud: Vec::new(),
+            hud_visible: false,
+            hud_focused: None,
             focused_monitor: None,
             last_workspace_by_output: HashMap::new(),
             mark: None,
@@ -120,13 +131,49 @@ impl State {
         self.ring.contains(&wid)
     }
 
-    /// Return the monitor currently hosting `wid`, whether via its workspace or as the currently
-    /// visible active Ring window.
+    /// Return `true` if `wid` is currently a member of the global HUD.
+    #[must_use]
+    pub fn is_hud_window(&self, wid: WindowId) -> bool {
+        self.hud.contains(&wid)
+    }
+
+    /// Resolve the connected monitor that should currently host HUD window `wid`.
+    ///
+    /// Prefers the connected monitor matching `win.hud_output`; if that output is
+    /// disconnected (or `hud_output` is `None`), falls back deterministically and
+    /// focus-independently to the first connected monitor in canonical spatial order
+    /// `(m.geometry.x, m.geometry.y, mid.to_ffi())`.
+    #[must_use]
+    pub fn effective_hud_monitor(&self, wid: WindowId) -> Option<MonitorId> {
+        if !self.is_hud_window(wid) {
+            return None;
+        }
+        let win = self.windows.get(wid)?;
+        if let Some(ref output_name) = win.hud_output
+            && let Some(mid) = self
+                .monitors
+                .iter()
+                .find_map(|(mid, m)| (m.output_name == *output_name).then_some(mid))
+        {
+            return Some(mid);
+        }
+        self.monitors
+            .iter()
+            .min_by_key(|&(mid, m)| (m.geometry.x, m.geometry.y, mid.to_ffi()))
+            .map(|(mid, _)| mid)
+    }
+
+    /// Return the monitor currently hosting `wid`, whether via its workspace, as a visible
+    /// HUD window, or as the currently visible active Ring window.
     #[must_use]
     pub fn monitor_for_window(&self, wid: WindowId) -> Option<MonitorId> {
         let win = self.windows.get(wid)?;
         if let Some(ws_id) = win.workspace {
             self.monitor_for_workspace(ws_id)
+        } else if self.is_hud_window(wid) {
+            self.hud_visible
+                .then(|| self.effective_hud_monitor(wid))
+                .flatten()
         } else if self.active_ring_window() == Some(wid) {
             self.ring_monitor
         } else {
@@ -256,17 +303,63 @@ impl State {
         geometry: Rect,
         workarea: Rect,
     ) -> (MonitorId, Vec<Effect>) {
+        let prev_hud_monitors: Vec<(WindowId, Option<MonitorId>)> = self
+            .hud
+            .iter()
+            .map(|&wid| (wid, self.effective_hud_monitor(wid)))
+            .collect();
         let mid = self.add_monitor(output_name, geometry, workarea);
         let ws_id = self.monitors[mid].active_workspace;
         let mut effects = Vec::new();
+        let mut hud_focus_cleared = false;
+        if let Some(hwid) = self.hud_focused
+            && self.effective_hud_monitor(hwid) != self.focused_monitor
+        {
+            self.hud_focused = None;
+            hud_focus_cleared = true;
+        }
         self.clear_urgency_on_derived_focused(&mut effects);
         self.emit_workspace_configures(ws_id, &mut effects);
+        if hud_focus_cleared
+            && let Some(fmid) = self.focused_monitor
+            && fmid != mid
+            && let Some(fws) = self.monitors.get(fmid).map(|m| m.active_workspace)
+        {
+            self.emit_workspace_configures(fws, &mut effects);
+            let redraw = Effect::RequestRedraw { monitor_id: fmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+        if self.hud_visible {
+            for (hwid, old_mid) in prev_hud_monitors {
+                let new_mid = self.effective_hud_monitor(hwid);
+                if old_mid != new_mid {
+                    if let Some(nmid) = new_mid {
+                        self.emit_hud_configure(hwid, nmid, &mut effects);
+                        let redraw = Effect::RequestRedraw { monitor_id: nmid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
+                    if let Some(omid) = old_mid {
+                        let redraw = Effect::RequestRedraw { monitor_id: omid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
+                }
+            }
+        }
         effects.push(Effect::ReevaluateFocus);
         effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
             monitor_id: mid,
         }));
         effects.push(self.focus_changed_event());
-        effects.push(Effect::RequestRedraw { monitor_id: mid });
+        let redraw_new = Effect::RequestRedraw { monitor_id: mid };
+        if !effects.contains(&redraw_new) {
+            effects.push(redraw_new);
+        }
         self.bump_layout_generation();
         self.assert_invariants();
         (mid, effects)
@@ -274,8 +367,8 @@ impl State {
 
     /// Stage 1 of the two-stage `xdg_toplevel` lifecycle: register a `Pending` window,
     /// evaluate window rules once, place it into its target workspace (or directly into
-    /// `self.ring` when matched by a `ring #true` rule), and emit its initial
-    /// `ConfigureWindow` without stealing focus.
+    /// `self.ring` / `self.hud` when matched by a `ring #true` / `hud #true` rule),
+    /// and emit its initial `ConfigureWindow` without stealing focus.
     pub fn on_window_pending(&mut self, meta: WindowMeta) -> (WindowId, Vec<Effect>) {
         self.on_window_pending_in_workspace(meta, None)
     }
@@ -283,7 +376,7 @@ impl State {
     /// Stage 1 of the two-stage `xdg_toplevel` lifecycle with an optional startup-notification
     /// workspace hint.
     ///
-    /// Explicit `window-rule` `ring #true` and `workspace` directives always take
+    /// Explicit `window-rule` `ring #true`, `hud #true`, and `workspace` directives always take
     /// precedence over `preferred_workspace`. If `preferred_workspace` refers to a removed
     /// workspace, placement falls back to [`Self::active_or_fallback_workspace`].
     pub fn on_window_pending_in_workspace(
@@ -300,6 +393,7 @@ impl State {
         );
 
         let start_in_ring = resolved.ring == Some(true);
+        let start_in_hud = !start_in_ring && resolved.hud == Some(true);
         let explicit_workspace_rule = resolved.workspace.is_some();
         let focus_on_activate = resolved.focus.unwrap_or(true);
         let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
@@ -312,6 +406,7 @@ impl State {
                 workspace: None,
                 lifecycle: WindowLifecycle::Pending,
                 floating: true,
+                hud_output: None,
                 explicit_workspace_rule,
                 urgent: false,
                 urgent_seq: None,
@@ -347,6 +442,60 @@ impl State {
             return (win_id, effects);
         }
 
+        if start_in_hud {
+            let ref_ws = self.active_or_fallback_workspace();
+            let hud_output = self
+                .focused_monitor
+                .or_else(|| {
+                    self.monitors
+                        .iter()
+                        .min_by_key(|&(mid, m)| (m.geometry.x, m.geometry.y, mid.to_ffi()))
+                        .map(|(mid, _)| mid)
+                })
+                .and_then(|mid| self.monitors.get(mid))
+                .map(|m| m.output_name.clone());
+            let win_id = self.windows.insert_with_key(|id| Window {
+                id,
+                meta,
+                workspace: None,
+                lifecycle: WindowLifecycle::Pending,
+                floating: true,
+                hud_output,
+                explicit_workspace_rule,
+                urgent: false,
+                urgent_seq: None,
+                always_above: false,
+                floating_rect: Rect::new(0, 0, 1, 1),
+                last_floating_rect: None,
+                requested_size: resolved.size,
+                min_size: None,
+                max_size: None,
+                border: resolved.border,
+                inhibit_idle: resolved.inhibit_idle,
+                focus_on_activate,
+                fullscreen_on_activate: false,
+            });
+            let float_rect = resolved
+                .floating_rect
+                .map(Rect::clamp_min_one)
+                .unwrap_or_else(|| self.default_floating_rect_for_workspace(ref_ws, win_id));
+            if let Some(win) = self.windows.get_mut(win_id) {
+                win.floating_rect = float_rect;
+            }
+            self.hud.push(win_id);
+
+            let effects = vec![Effect::ConfigureWindow {
+                id: win_id,
+                rect: float_rect.clamp_min_one(),
+                tiled: false,
+                fullscreen: false,
+                activated: false,
+            }];
+            self.bump_layout_generation();
+            self.assert_invariants();
+            return (win_id, effects);
+        }
+
         let target_ws = match resolved.workspace {
             Some(ref name) => self.get_or_create_workspace(name),
             None => preferred_workspace
@@ -365,6 +514,7 @@ impl State {
             workspace: Some(target_ws),
             lifecycle: WindowLifecycle::Pending,
             floating: is_floating,
+            hud_output: None,
             explicit_workspace_rule,
             urgent: false,
             urgent_seq: None,
@@ -433,6 +583,11 @@ impl State {
                 let prev_mon = self.focused_monitor;
                 let was_ring_mon = self.ring_monitor == Some(monitor_id);
                 let prev_ring_wid = was_ring_mon.then(|| self.active_ring_window()).flatten();
+                let prev_hud_monitors: Vec<(WindowId, Option<MonitorId>)> = self
+                    .hud
+                    .iter()
+                    .map(|&wid| (wid, self.effective_hud_monitor(wid)))
+                    .collect();
                 if self.remove_monitor(monitor_id).is_some() {
                     if let Some(rwid) = prev_ring_wid
                         && let Some(rwin) = self.windows.get(rwid)
@@ -454,6 +609,28 @@ impl State {
                             monitor_id: new_mon,
                         });
                     }
+                    if self.hud_visible {
+                        for (hwid, old_mid) in prev_hud_monitors {
+                            let new_mid = self.effective_hud_monitor(hwid);
+                            if old_mid != new_mid {
+                                if let Some(nmid) = new_mid {
+                                    self.emit_hud_configure(hwid, nmid, &mut effects);
+                                    let redraw = Effect::RequestRedraw { monitor_id: nmid };
+                                    if !effects.contains(&redraw) {
+                                        effects.push(redraw);
+                                    }
+                                } else if let Some(hwin) = self.windows.get(hwid) {
+                                    effects.push(Effect::ConfigureWindow {
+                                        id: hwid,
+                                        rect: hwin.floating_rect.clamp_min_one(),
+                                        tiled: false,
+                                        fullscreen: false,
+                                        activated: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
                         monitor_id,
@@ -466,18 +643,73 @@ impl State {
                 geometry,
                 workarea,
             } => {
+                let prev_hud_monitors: Vec<(WindowId, Option<MonitorId>)> = self
+                    .hud
+                    .iter()
+                    .map(|&wid| (wid, self.effective_hud_monitor(wid)))
+                    .collect();
                 if self.update_monitor_geometry(monitor_id, geometry, workarea) {
+                    let mut hud_focus_cleared = false;
+                    if let Some(hwid) = self.hud_focused
+                        && self.effective_hud_monitor(hwid) != self.focused_monitor
+                    {
+                        self.hud_focused = None;
+                        hud_focus_cleared = true;
+                    }
                     let ws_id = self.monitors[monitor_id].active_workspace;
                     self.emit_workspace_configures(ws_id, &mut effects);
+                    if hud_focus_cleared
+                        && let Some(fmid) = self.focused_monitor
+                        && fmid != monitor_id
+                        && let Some(fws) = self.monitors.get(fmid).map(|m| m.active_workspace)
+                    {
+                        self.emit_workspace_configures(fws, &mut effects);
+                        let redraw = Effect::RequestRedraw { monitor_id: fmid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
                     if self.ring_monitor == Some(monitor_id)
                         && let Some(rwid) = self.active_ring_window()
                     {
                         self.emit_ring_configure(rwid, monitor_id, &mut effects);
                     }
+                    if self.hud_visible {
+                        self.emit_hud_configures_on_monitor(monitor_id, &mut effects);
+                        for (hwid, old_mid) in prev_hud_monitors {
+                            let new_mid = self.effective_hud_monitor(hwid);
+                            if old_mid != new_mid {
+                                if let Some(nmid) = new_mid
+                                    && nmid != monitor_id
+                                {
+                                    self.emit_hud_configure(hwid, nmid, &mut effects);
+                                    let redraw = Effect::RequestRedraw { monitor_id: nmid };
+                                    if !effects.contains(&redraw) {
+                                        effects.push(redraw);
+                                    }
+                                }
+                                if let Some(omid) = old_mid
+                                    && omid != monitor_id
+                                {
+                                    let redraw = Effect::RequestRedraw { monitor_id: omid };
+                                    if !effects.contains(&redraw) {
+                                        effects.push(redraw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if hud_focus_cleared {
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                    }
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged {
                         monitor_id,
                     }));
-                    effects.push(Effect::RequestRedraw { monitor_id });
+                    let redraw = Effect::RequestRedraw { monitor_id };
+                    if !effects.contains(&redraw) {
+                        effects.push(redraw);
+                    }
                 }
             }
             CoreEvent::WindowPending { meta } => {
@@ -509,8 +741,17 @@ impl State {
                             ws.focus_history.insert(0, window_id);
                         }
                     }
-                    if fullscreen_on_activate && let Some(ws) = self.workspaces.get_mut(ws_id) {
-                        ws.fullscreen = Some(window_id);
+                    if fullscreen_on_activate {
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.fullscreen = Some(window_id);
+                        }
+                        if let Some(fs_mon) = self.monitor_for_workspace(ws_id)
+                            && self.hud_focused.is_some_and(|hwid| {
+                                self.effective_hud_monitor(hwid) == Some(fs_mon)
+                            })
+                        {
+                            self.clear_hud_focus(&mut effects);
+                        }
                     }
 
                     self.emit_workspace_configures(ws_id, &mut effects);
@@ -523,8 +764,28 @@ impl State {
                     }));
                     effects.push(self.focus_changed_event());
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
+                } else if self.is_hud_window(window_id) {
+                    if !self.hud_visible && self.config.hud_show_on_add {
+                        self.hud_visible = true;
+                        self.emit_all_hud_configures_and_redraws(&mut effects);
+                    } else if self.hud_visible
+                        && let Some(hmid) = self.effective_hud_monitor(window_id)
+                    {
+                        self.emit_hud_configure(window_id, hmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: hmid });
+                    }
+                    if self.hud_focused == Some(window_id) {
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                    }
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
                 } else {
                     // Window belongs to the global Ring. If it is the currently visible active
                     // Ring window, configure it and redraw its hosting monitor.
@@ -542,6 +803,10 @@ impl State {
                 }
             }
             CoreEvent::WindowUnmapped { window_id } => {
+                let was_hud = self.is_hud_window(window_id);
+                let prev_hud_mon = was_hud
+                    .then(|| self.effective_hud_monitor(window_id))
+                    .flatten();
                 let Some(win) = self.windows.remove(window_id) else {
                     return effects;
                 };
@@ -567,6 +832,36 @@ impl State {
                         window_id,
                     }));
                     effects.push(self.focus_changed_event());
+                } else if was_hud {
+                    let was_hud_focused = self.hud_focused == Some(window_id);
+                    let was_hud_visible = self.hud_visible;
+                    self.hud.retain(|&id| id != window_id);
+                    if was_hud_focused {
+                        self.hud_focused = None;
+                    }
+                    if self.hud.is_empty() {
+                        self.hud_visible = false;
+                    }
+                    self.window_nodes.remove(window_id);
+                    if was_hud_focused {
+                        if let Some(mid) = self.focused_monitor
+                            && let Some(ws_id) = self.monitors.get(mid).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(ws_id, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                    }
+                    if was_hud_visible && let Some(hmid) = prev_hud_mon {
+                        let redraw = Effect::RequestRedraw { monitor_id: hmid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
                 } else {
                     let prev_ring_mon = self.ring_monitor;
                     let was_active = self.active_ring_window() == Some(window_id);
@@ -639,6 +934,11 @@ impl State {
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
                     }
+                } else if self.is_hud_window(window_id)
+                    && self.hud_visible
+                    && let Some(hmid) = self.effective_hud_monitor(window_id)
+                {
+                    effects.push(Effect::RequestRedraw { monitor_id: hmid });
                 }
             }
             CoreEvent::WindowAboveChanged { window_id, above } => {
@@ -741,6 +1041,11 @@ impl State {
                         && let Some(mid) = self.monitor_for_workspace(ws_id)
                     {
                         effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    } else if self.is_hud_window(window_id)
+                        && self.hud_visible
+                        && let Some(hmid) = self.effective_hud_monitor(window_id)
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: hmid });
                     } else if ws_opt.is_none()
                         && self.active_ring_window() == Some(window_id)
                         && let Some(rmid) = self.ring_monitor
@@ -753,65 +1058,136 @@ impl State {
                 let Some(ws_opt) = self.windows.get(window_id).map(|w| w.workspace) else {
                     return effects;
                 };
-                let Some(ws_id) = ws_opt else {
-                    // Pointer focused a Ring window.
-                    if self.active_ring_window() == Some(window_id)
-                        && let Some(rmid) = self.ring_monitor
+                if let Some(ws_id) = ws_opt {
+                    let prev_mon = self.focused_monitor;
+                    let was_ring_focused = self.ring_focused;
+                    self.ring_focused = false;
+                    let was_hud_focused = self.clear_hud_focus(&mut effects);
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        self.focused_monitor = Some(mid);
+                    }
+                    let monitor_changed = prev_mon != self.focused_monitor;
+                    let window_focused = self.focus_window_in_workspace(ws_id, window_id);
+                    if was_ring_focused || was_hud_focused || monitor_changed || window_focused {
+                        if was_ring_focused
+                            && let Some(rmid) = self.ring_monitor
+                            && let Some(rwid) = self.active_ring_window()
+                        {
+                            self.emit_ring_configure(rwid, rmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                        }
+                        if monitor_changed
+                            && let Some(prev) = prev_mon
+                            && let Some(prev_ws) =
+                                self.monitors.get(prev).map(|m| m.active_workspace)
+                            && prev_ws != ws_id
+                        {
+                            self.emit_workspace_configures(prev_ws, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: prev });
+                        }
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            let redraw = Effect::RequestRedraw { monitor_id: mid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
+                        }
+                    }
+                } else if self.is_hud_window(window_id) {
+                    if self.hud_visible
+                        && let Some(hmid) = self.effective_hud_monitor(window_id)
                     {
                         let prev_mon = self.focused_monitor;
-                        let was_focused = self.ring_focused && prev_mon == Some(rmid);
-                        self.focused_monitor = Some(rmid);
-                        self.ring_focused = true;
-                        if !was_focused {
-                            if prev_mon != Some(rmid)
+                        let was_ring_focused = self.ring_focused;
+                        let prev_hud = self.hud_focused;
+                        let z_changed = self.hud.last().copied() != Some(window_id);
+                        if z_changed {
+                            self.hud.retain(|&id| id != window_id);
+                            self.hud.push(window_id);
+                        }
+                        self.ring_focused = false;
+                        self.focused_monitor = Some(hmid);
+                        self.hud_focused = Some(window_id);
+                        if was_ring_focused
+                            || prev_hud != Some(window_id)
+                            || prev_mon != Some(hmid)
+                            || z_changed
+                        {
+                            if was_ring_focused
+                                && let Some(rmid) = self.ring_monitor
+                                && let Some(rwid) = self.active_ring_window()
+                            {
+                                self.emit_ring_configure(rwid, rmid, &mut effects);
+                                effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                            }
+                            if let Some(old_hud) = prev_hud
+                                && old_hud != window_id
+                                && let Some(old_hmid) = self.effective_hud_monitor(old_hud)
+                            {
+                                self.emit_hud_configure(old_hud, old_hmid, &mut effects);
+                                if old_hmid != hmid {
+                                    let redraw = Effect::RequestRedraw {
+                                        monitor_id: old_hmid,
+                                    };
+                                    if !effects.contains(&redraw) {
+                                        effects.push(redraw);
+                                    }
+                                }
+                            }
+                            if prev_mon != Some(hmid)
                                 && let Some(prev) = prev_mon
                                 && let Some(prev_ws) =
                                     self.monitors.get(prev).map(|m| m.active_workspace)
                             {
                                 self.emit_workspace_configures(prev_ws, &mut effects);
-                                effects.push(Effect::RequestRedraw { monitor_id: prev });
+                                let redraw = Effect::RequestRedraw { monitor_id: prev };
+                                if !effects.contains(&redraw) {
+                                    effects.push(redraw);
+                                }
                             }
-                            if let Some(ws_id) = self.monitors.get(rmid).map(|m| m.active_workspace)
+                            if let Some(ws_id) = self.monitors.get(hmid).map(|m| m.active_workspace)
                             {
                                 self.emit_workspace_configures(ws_id, &mut effects);
                             }
-                            self.emit_ring_configure(window_id, rmid, &mut effects);
+                            self.emit_hud_configure(window_id, hmid, &mut effects);
                             effects.push(Effect::ReevaluateFocus);
                             effects.push(self.focus_changed_event());
-                            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                            let redraw = Effect::RequestRedraw { monitor_id: hmid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
                         }
                     }
-                    return effects;
-                };
-                let prev_mon = self.focused_monitor;
-                let was_ring_focused = self.ring_focused;
-                self.ring_focused = false;
-                if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                    self.focused_monitor = Some(mid);
-                }
-                let monitor_changed = prev_mon != self.focused_monitor;
-                let window_focused = self.focus_window_in_workspace(ws_id, window_id);
-                if was_ring_focused || monitor_changed || window_focused {
-                    if was_ring_focused
-                        && let Some(rmid) = self.ring_monitor
-                        && let Some(rwid) = self.active_ring_window()
-                    {
-                        self.emit_ring_configure(rwid, rmid, &mut effects);
-                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
-                    }
-                    if monitor_changed
-                        && let Some(prev) = prev_mon
-                        && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
-                        && prev_ws != ws_id
-                    {
-                        self.emit_workspace_configures(prev_ws, &mut effects);
-                        effects.push(Effect::RequestRedraw { monitor_id: prev });
-                    }
-                    self.emit_workspace_configures(ws_id, &mut effects);
-                    effects.push(Effect::ReevaluateFocus);
-                    effects.push(self.focus_changed_event());
-                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                } else if self.active_ring_window() == Some(window_id)
+                    && let Some(rmid) = self.ring_monitor
+                {
+                    // Pointer focused a Ring window.
+                    let prev_mon = self.focused_monitor;
+                    let was_focused = self.ring_focused && prev_mon == Some(rmid);
+                    let was_hud_focused = self.clear_hud_focus(&mut effects);
+                    self.focused_monitor = Some(rmid);
+                    self.ring_focused = true;
+                    if !was_focused || was_hud_focused {
+                        if prev_mon != Some(rmid)
+                            && let Some(prev) = prev_mon
+                            && let Some(prev_ws) =
+                                self.monitors.get(prev).map(|m| m.active_workspace)
+                        {
+                            self.emit_workspace_configures(prev_ws, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: prev });
+                        }
+                        if let Some(ws_id) = self.monitors.get(rmid).map(|m| m.active_workspace) {
+                            self.emit_workspace_configures(ws_id, &mut effects);
+                        }
+                        self.emit_ring_configure(window_id, rmid, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        let redraw = Effect::RequestRedraw { monitor_id: rmid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
             }
@@ -828,6 +1204,9 @@ impl State {
                     .collect();
                 for (mid, ws_id) in viewed {
                     self.emit_workspace_configures(ws_id, &mut effects);
+                    if self.hud_visible {
+                        self.emit_hud_configures_on_monitor(mid, &mut effects);
+                    }
                     if self.ring_monitor == Some(mid)
                         && let Some(rwid) = self.active_ring_window()
                     {
@@ -869,7 +1248,13 @@ impl State {
                 if was_ring_focused {
                     self.ring_focused = false;
                 }
-                if self.navigate_focus(ws_id, direction) || was_ring_focused {
+                let was_hud_focused = self.clear_hud_focus(&mut effects);
+                let nav_dir = if was_hud_focused && direction == FocusDirection::ToggleLayer {
+                    FocusDirection::Tiled
+                } else {
+                    direction
+                };
+                if self.navigate_focus(ws_id, nav_dir) || was_ring_focused || was_hud_focused {
                     changed = true;
                     if was_ring_focused
                         && let Some(rmid) = self.ring_monitor
@@ -882,7 +1267,10 @@ impl State {
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
             }
@@ -1028,6 +1416,29 @@ impl State {
                             effects.push(Effect::RequestRedraw { monitor_id: rmid });
                         }
                     }
+                } else if target.is_none()
+                    && self.hud_visible
+                    && let Some(hwid) = self.hud_focused
+                {
+                    if self.resize_floating_edge(hwid, direction, delta_px) {
+                        changed = true;
+                        if let Some(hmid) = self.effective_hud_monitor(hwid) {
+                            self.emit_hud_configure(hwid, hmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: hmid });
+                        }
+                    }
+                } else if let Some(NodeSelector::Window(wid)) = target
+                    && self.is_hud_window(wid)
+                {
+                    if self.resize_floating_edge(wid, direction, delta_px) {
+                        changed = true;
+                        if self.hud_visible
+                            && let Some(hmid) = self.effective_hud_monitor(wid)
+                        {
+                            self.emit_hud_configure(wid, hmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: hmid });
+                        }
+                    }
                 } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     let resized = match ft {
                         FocusTarget::TiledNode(nid) => self.resize_tiled_edge(
@@ -1103,6 +1514,12 @@ impl State {
                         if let Some(mid) = self.monitor_for_workspace(ws_id) {
                             effects.push(Effect::RequestRedraw { monitor_id: mid });
                         }
+                    } else if self.is_hud_window(window_id) {
+                        if self.hud_visible
+                            && let Some(hmid) = self.effective_hud_monitor(window_id)
+                        {
+                            effects.push(Effect::RequestRedraw { monitor_id: hmid });
+                        }
                     } else if self.active_ring_window() == Some(window_id)
                         && let Some(rmid) = self.ring_monitor
                     {
@@ -1122,6 +1539,13 @@ impl State {
                         self.emit_workspace_configures(ws_id, &mut effects);
                         if let Some(mid) = self.monitor_for_workspace(ws_id) {
                             effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    } else if self.is_hud_window(window_id) {
+                        if self.hud_visible
+                            && let Some(hmid) = self.effective_hud_monitor(window_id)
+                        {
+                            self.emit_hud_configure(window_id, hmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: hmid });
                         }
                     } else if self.active_ring_window() == Some(window_id)
                         && let Some(rmid) = self.ring_monitor
@@ -1144,6 +1568,12 @@ impl State {
                 {
                     changed = true;
                     effects.push(Effect::CloseWindow { id: rwid });
+                } else if target.is_none()
+                    && self.hud_visible
+                    && let Some(hwid) = self.hud_focused
+                {
+                    changed = true;
+                    effects.push(Effect::CloseWindow { id: hwid });
                 } else if let Some((ws_id, ft)) = self.resolve_target(target)? {
                     match ft {
                         FocusTarget::Floating(wid) => {
@@ -1178,7 +1608,8 @@ impl State {
                 }
             }
             CoreAction::ToggleFloating { target } => {
-                if let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
+                if !(target.is_none() && self.hud_focused.is_some())
+                    && let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
                     && self.toggle_window_floating(wid)
                 {
                     changed = true;
@@ -1194,41 +1625,123 @@ impl State {
                 }
             }
             CoreAction::ToggleFullscreen { target } => {
-                if let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
+                if !(target.is_none() && self.hud_focused.is_some())
+                    && let Some((ws_id, wid)) = self.resolve_concrete_window(target)?
                     && self.toggle_window_fullscreen(wid)
                 {
                     changed = true;
+                    let entered_fullscreen = self
+                        .workspaces
+                        .get(ws_id)
+                        .is_some_and(|ws| ws.fullscreen == Some(wid));
+                    let mut cleared_hud_focus = false;
+                    if entered_fullscreen
+                        && let Some(fs_mon) = self.monitor_for_workspace(ws_id)
+                        && self
+                            .hud_focused
+                            .is_some_and(|hwid| self.effective_hud_monitor(hwid) == Some(fs_mon))
+                    {
+                        cleared_hud_focus = self.clear_hud_focus(&mut effects);
+                    }
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
                         window_id: wid,
                     }));
+                    if cleared_hud_focus {
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                    }
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
             }
             CoreAction::FocusWorkspace { name } => {
+                let was_hud_focused = self.clear_hud_focus(&mut effects);
                 if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_by_name(&name)
-                    && ws_changed
                 {
-                    changed = true;
-                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    if ws_changed {
+                        changed = true;
+                        self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    } else if was_hud_focused {
+                        changed = true;
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            let redraw = Effect::RequestRedraw { monitor_id: mid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
+                        }
+                    }
                 }
             }
             CoreAction::FocusWorkspaceNext => {
-                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(true)
-                    && ws_changed
-                {
+                let was_hud_focused = self.clear_hud_focus(&mut effects);
+                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(true) {
+                    if ws_changed {
+                        changed = true;
+                        self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    } else if was_hud_focused {
+                        changed = true;
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            let redraw = Effect::RequestRedraw { monitor_id: mid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
+                        }
+                    }
+                } else if was_hud_focused {
                     changed = true;
-                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    let ws_id = self.active_or_fallback_workspace();
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
                 }
             }
             CoreAction::FocusWorkspacePrev => {
-                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(false)
-                    && ws_changed
-                {
+                let was_hud_focused = self.clear_hud_focus(&mut effects);
+                if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_cycle(false) {
+                    if ws_changed {
+                        changed = true;
+                        self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    } else if was_hud_focused {
+                        changed = true;
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        effects.push(Effect::ReevaluateFocus);
+                        effects.push(self.focus_changed_event());
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            let redraw = Effect::RequestRedraw { monitor_id: mid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
+                        }
+                    }
+                } else if was_hud_focused {
                     changed = true;
-                    self.emit_workspace_switch_effects(ws_id, swapped_mon, &mut effects);
+                    let ws_id = self.active_or_fallback_workspace();
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
                 }
             }
             CoreAction::MoveWorkspaceToOutput { target } => {
@@ -1236,14 +1749,15 @@ impl State {
                     self.move_workspace_to_output(&target)
                 {
                     changed = true;
+                    self.clear_hud_focus(&mut effects);
                     self.emit_workspace_configures(moved_ws, &mut effects);
                     self.emit_workspace_configures(swapped_ws, &mut effects);
-                    effects.push(Effect::RequestRedraw {
-                        monitor_id: src_mid,
-                    });
-                    effects.push(Effect::RequestRedraw {
-                        monitor_id: dst_mid,
-                    });
+                    for mid in [src_mid, dst_mid] {
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
                         workspace_id: moved_ws,
@@ -1261,7 +1775,8 @@ impl State {
                 }
             }
             CoreAction::MoveToWorkspace { name, target } => {
-                if let Some((_, wid)) = self.resolve_concrete_window(target)?
+                if !(target.is_none() && self.hud_focused.is_some())
+                    && let Some((_, wid)) = self.resolve_concrete_window(target)?
                     && let Some((src_ws, dst_ws)) = self.move_window_to_workspace(wid, &name)
                 {
                     changed = true;
@@ -1306,6 +1821,7 @@ impl State {
                 let was_ring_focused = self.ring_focused;
                 if self.focus_monitor(&target) {
                     changed = true;
+                    self.clear_hud_focus(&mut effects);
                     if was_ring_focused
                         && !self.ring_focused
                         && let Some(rmid) = self.ring_monitor
@@ -1322,18 +1838,29 @@ impl State {
                                 self.monitors.get(prev).map(|m| m.active_workspace)
                         {
                             self.emit_workspace_configures(prev_ws, &mut effects);
-                            effects.push(Effect::RequestRedraw { monitor_id: prev });
+                            let redraw = Effect::RequestRedraw { monitor_id: prev };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
                         }
                         if let Some(mid) = self.focused_monitor {
                             let ws_id = self.monitors[mid].active_workspace;
                             self.emit_workspace_configures(ws_id, &mut effects);
-                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                            let redraw = Effect::RequestRedraw { monitor_id: mid };
+                            if !effects.contains(&redraw) {
+                                effects.push(redraw);
+                            }
                         }
                     }
                 }
             }
             CoreAction::AddOneShotRule { mut rule } => {
                 rule.matcher.validate().map_err(CoreError::InvalidRule)?;
+                if rule.action.ring == Some(true) && rule.action.hud == Some(true) {
+                    return Err(CoreError::InvalidRule(
+                        "window rule cannot set both ring and hud to true".to_string(),
+                    ));
+                }
                 if let Some(ref ws) = rule.action.workspace
                     && ws.trim().is_empty()
                 {
@@ -1472,13 +1999,18 @@ impl State {
             }
             CoreAction::FocusMru => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.focus_mru(ws_id) {
+                let was_hud_focused = self.hud_focused.is_some();
+                if self.focus_mru(ws_id) || was_hud_focused {
+                    self.clear_hud_focus(&mut effects);
                     changed = true;
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
             }
@@ -1554,26 +2086,43 @@ impl State {
             }
             CoreAction::SetFocusTarget { target } => {
                 let ws_id = self.active_or_fallback_workspace();
-                if self.set_focus_target(ws_id, target) {
+                let is_same_target = self
+                    .workspaces
+                    .get(ws_id)
+                    .is_some_and(|ws| ws.focused_target == Some(target));
+                let target_changed = self.set_focus_target(ws_id, target);
+                let was_hud_focused = if target_changed || is_same_target {
+                    self.clear_hud_focus(&mut effects)
+                } else {
+                    false
+                };
+                if target_changed || was_hud_focused {
                     changed = true;
-                    let next_depth = match target {
-                        FocusTarget::TiledNode(nid)
-                            if self.nodes.get(nid).is_some_and(Node::is_split) =>
-                        {
-                            Some(self.node_depth(nid))
+                    if target_changed {
+                        let next_depth = match target {
+                            FocusTarget::TiledNode(nid)
+                                if self.nodes.get(nid).is_some_and(Node::is_split) =>
+                            {
+                                Some(self.node_depth(nid))
+                            }
+                            FocusTarget::TiledSlice { parent, .. } => {
+                                Some(self.node_depth(parent) + 1)
+                            }
+                            _ => None,
+                        };
+                        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                            ws.navigation_depth = next_depth;
+                            ws.visual_anchor = None;
                         }
-                        FocusTarget::TiledSlice { parent, .. } => Some(self.node_depth(parent) + 1),
-                        _ => None,
-                    };
-                    if let Some(ws) = self.workspaces.get_mut(ws_id) {
-                        ws.navigation_depth = next_depth;
-                        ws.visual_anchor = None;
                     }
                     self.emit_workspace_configures(ws_id, &mut effects);
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
             }
@@ -1588,6 +2137,19 @@ impl State {
             }
             CoreAction::RingNext => {
                 changed = self.rotate_ring(true, &mut effects);
+            }
+            CoreAction::HudToggle => {
+                changed = self.toggle_hud(&mut effects);
+            }
+            CoreAction::HudToggleWindow { target } => {
+                changed = self.toggle_window_in_hud(target, &mut effects)?;
+            }
+            CoreAction::SetHudOutput {
+                window_id,
+                output_name,
+                rect,
+            } => {
+                changed = self.set_hud_output(window_id, output_name, rect, &mut effects)?;
             }
         }
         let prev_effect_len = effects.len();
@@ -1694,6 +2256,7 @@ impl State {
 
         // Show (or summon from another monitor) onto `mon_id`.
         let prev_mon = self.ring_monitor;
+        self.clear_hud_focus(effects);
         self.ring_monitor = Some(mon_id);
         self.ring_focused = true;
         if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
@@ -1712,9 +2275,15 @@ impl State {
         if let Some(prev) = prev_mon
             && prev != mon_id
         {
-            effects.push(Effect::RequestRedraw { monitor_id: prev });
+            let redraw = Effect::RequestRedraw { monitor_id: prev };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         }
-        effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        let redraw = Effect::RequestRedraw { monitor_id: mon_id };
+        if !effects.contains(&redraw) {
+            effects.push(redraw);
+        }
         true
     }
 
@@ -1740,6 +2309,7 @@ impl State {
         if next_idx == self.ring_index && prev_mon == Some(mon_id) && was_focused {
             return false;
         }
+        self.clear_hud_focus(effects);
         self.ring_index = next_idx;
         self.ring_monitor = Some(mon_id);
         self.ring_focused = true;
@@ -1777,17 +2347,23 @@ impl State {
         if let Some(prev) = prev_mon
             && prev != mon_id
         {
-            effects.push(Effect::RequestRedraw { monitor_id: prev });
+            let redraw = Effect::RequestRedraw { monitor_id: prev };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         }
-        effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+        let redraw = Effect::RequestRedraw { monitor_id: mon_id };
+        if !effects.contains(&redraw) {
+            effects.push(redraw);
+        }
         true
     }
 
     /// Toggle membership of the target (or focused) window in the global Ring:
     /// - If already in `self.ring`, ejects it back into the active workspace's tiled tree.
-    /// - Otherwise, detaches it from its workspace and inserts it into `self.ring` right after
-    ///   `self.ring_index`, keeping an already-visible Ring visible (or auto-showing if
-    ///   `self.config.ring_show_on_add` is enabled).
+    /// - Otherwise, detaches it from its workspace (or HUD) and inserts it into `self.ring`
+    ///   right after `self.ring_index`, keeping an already-visible Ring visible (or auto-showing
+    ///   if `self.config.ring_show_on_add` is enabled).
     fn toggle_window_in_ring(
         &mut self,
         target: Option<NodeSelector>,
@@ -1821,27 +2397,49 @@ impl State {
         Ok(self.add_window_to_ring(wid, effects))
     }
 
-    /// Detach `wid` from its workspace and insert it into `self.ring` immediately after
+    /// Detach `wid` from its workspace (or HUD) and insert it into `self.ring` immediately after
     /// `self.ring_index`.
     fn add_window_to_ring(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
-        let Some((src_ws, was_floating)) = self
-            .windows
-            .get(wid)
-            .and_then(|w| w.workspace.map(|ws| (ws, w.floating)))
-        else {
-            return false;
-        };
+        let from_hud = self.is_hud_window(wid);
+        let mut src_ws_opt: Option<WorkspaceId> = None;
+        let mut prev_hud_mon: Option<MonitorId> = None;
+        let was_floating;
 
-        if let Some(ws) = self.workspaces.get_mut(src_ws)
-            && ws.fullscreen == Some(wid)
-        {
-            ws.fullscreen = None;
-        }
+        if from_hud {
+            prev_hud_mon = self
+                .hud_visible
+                .then(|| self.effective_hud_monitor(wid))
+                .flatten();
+            self.hud.retain(|&id| id != wid);
+            if self.hud_focused == Some(wid) {
+                self.hud_focused = None;
+            }
+            if self.hud.is_empty() {
+                self.hud_visible = false;
+            }
+            was_floating = true;
+        } else {
+            let Some((src_ws, wf)) = self
+                .windows
+                .get(wid)
+                .and_then(|w| w.workspace.map(|ws| (ws, w.floating)))
+            else {
+                return false;
+            };
+            src_ws_opt = Some(src_ws);
+            was_floating = wf;
 
-        if was_floating {
-            self.detach_floating_window(src_ws, wid);
-        } else if let Some(nid) = self.window_node(wid) {
-            self.remove_tiled_leaf(src_ws, nid);
+            if let Some(ws) = self.workspaces.get_mut(src_ws)
+                && ws.fullscreen == Some(wid)
+            {
+                ws.fullscreen = None;
+            }
+
+            if was_floating {
+                self.detach_floating_window(src_ws, wid);
+            } else if let Some(nid) = self.window_node(wid) {
+                self.remove_tiled_leaf(src_ws, nid);
+            }
         }
 
         let prev_active_ring = self.active_ring_window();
@@ -1852,6 +2450,7 @@ impl State {
                 win.last_floating_rect = Some(win.floating_rect);
             }
             win.workspace = None;
+            win.hud_output = None;
             win.floating = true;
             win.floating_rect.clamp_min_one()
         } else {
@@ -1867,7 +2466,9 @@ impl State {
             self.ring_index = insert_pos;
         }
 
-        self.gc_workspace_if_eligible(src_ws);
+        if let Some(src_ws) = src_ws_opt {
+            self.gc_workspace_if_eligible(src_ws);
+        }
 
         // Visibility policy:
         // - If the Ring was already visible, keep it visible (on focused_monitor if any) and focus
@@ -1884,8 +2485,11 @@ impl State {
         if let Some(mon_id) = show_mon {
             self.ring_monitor = Some(mon_id);
             self.ring_focused = self.focused_monitor == Some(mon_id);
+            if self.ring_focused {
+                self.clear_hud_focus(effects);
+            }
             if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace)
-                && ws_id != src_ws
+                && Some(ws_id) != src_ws_opt
             {
                 self.emit_workspace_configures(ws_id, effects);
             }
@@ -1909,9 +2513,15 @@ impl State {
             if let Some(prev) = prev_ring_mon
                 && prev != mon_id
             {
-                effects.push(Effect::RequestRedraw { monitor_id: prev });
+                let redraw = Effect::RequestRedraw { monitor_id: prev };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
             }
-            effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+            let redraw = Effect::RequestRedraw { monitor_id: mon_id };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         } else {
             self.ring_monitor = None;
             self.ring_focused = false;
@@ -1922,15 +2532,36 @@ impl State {
                 fullscreen: false,
                 activated: false,
             });
+            if from_hud
+                && let Some(mid) = self.focused_monitor
+                && let Some(ws_id) = self.monitors.get(mid).map(|m| m.active_workspace)
+            {
+                self.emit_workspace_configures(ws_id, effects);
+                let redraw = Effect::RequestRedraw { monitor_id: mid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
         }
 
-        if self.workspaces.contains_key(src_ws) {
+        if let Some(hmid) = prev_hud_mon {
+            let redraw = Effect::RequestRedraw { monitor_id: hmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+        if let Some(src_ws) = src_ws_opt
+            && self.workspaces.contains_key(src_ws)
+        {
             self.emit_workspace_configures(src_ws, effects);
             effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
                 workspace_id: src_ws,
             }));
             if let Some(mid) = self.monitor_for_workspace(src_ws) {
-                effects.push(Effect::RequestRedraw { monitor_id: mid });
+                let redraw = Effect::RequestRedraw { monitor_id: mid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
             }
         }
         effects.push(Effect::ReevaluateFocus);
@@ -1950,6 +2581,7 @@ impl State {
         let prev_ring_mon = self.ring_monitor;
         self.remove_from_ring(wid);
         self.ring_focused = false;
+        self.clear_hud_focus(effects);
 
         let ws_id = self.active_or_fallback_workspace();
         if let Some(win) = self.windows.get_mut(wid) {
@@ -1973,7 +2605,10 @@ impl State {
                 }
                 self.emit_ring_configure(next_rwid, rmid, effects);
             }
-            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+            let redraw = Effect::RequestRedraw { monitor_id: rmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         }
 
         self.emit_workspace_configures(ws_id, effects);
@@ -1986,7 +2621,10 @@ impl State {
         }));
         effects.push(self.focus_changed_event());
         if let Some(mid) = self.monitor_for_workspace(ws_id) {
-            effects.push(Effect::RequestRedraw { monitor_id: mid });
+            let redraw = Effect::RequestRedraw { monitor_id: mid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         }
         true
     }
@@ -2004,6 +2642,7 @@ impl State {
         let prev_wid = self.active_ring_window();
         self.ring_index = idx;
         if let Some(mon_id) = self.focused_monitor {
+            self.clear_hud_focus(&mut effects);
             self.ring_monitor = Some(mon_id);
             self.ring_focused = true;
             if let Some(ws_id) = self.monitors.get(mon_id).map(|m| m.active_workspace) {
@@ -2034,9 +2673,15 @@ impl State {
             if let Some(prev) = prev_mon
                 && prev != mon_id
             {
-                effects.push(Effect::RequestRedraw { monitor_id: prev });
+                let redraw = Effect::RequestRedraw { monitor_id: prev };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
             }
-            effects.push(Effect::RequestRedraw { monitor_id: mon_id });
+            let redraw = Effect::RequestRedraw { monitor_id: mon_id };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         } else {
             self.clear_urgency_on_window(target_wid, &mut effects);
         }
@@ -2048,8 +2693,610 @@ impl State {
         effects
     }
 
-    /// Focus the most recently urgent `Active` window across all workspaces, monitors, and the
-    /// global Ring. Returns `false` when no active urgent window exists.
+    /// Emit a `ConfigureWindow` effect for a visible HUD window on `monitor_id`.
+    fn emit_hud_configure(&self, wid: WindowId, monitor_id: MonitorId, effects: &mut Vec<Effect>) {
+        let Some(win) = self.windows.get(wid) else {
+            return;
+        };
+        let Some(monitor) = self.monitors.get(monitor_id) else {
+            return;
+        };
+        let workarea = monitor.workarea.clamp_min_one();
+        let border = self.effective_floating_border_width(wid);
+        let local = Rect::new(
+            win.floating_rect
+                .x
+                .clamp(0, (workarea.width - win.floating_rect.width).max(0)),
+            win.floating_rect
+                .y
+                .clamp(0, (workarea.height - win.floating_rect.height).max(0)),
+            win.floating_rect.width.clamp(1, workarea.width.max(1)),
+            win.floating_rect.height.clamp(1, workarea.height.max(1)),
+        );
+        let frame_rect = Rect::new(
+            workarea.x + local.x,
+            workarea.y + local.y,
+            local.width,
+            local.height,
+        )
+        .clamp_min_one();
+        let content_rect = frame_rect.inset_clamped(border);
+        let activated = self.derived_focused_window() == Some(wid);
+        effects.push(Effect::ConfigureWindow {
+            id: wid,
+            rect: content_rect,
+            tiled: false,
+            fullscreen: false,
+            activated,
+        });
+    }
+
+    /// Emit `ConfigureWindow` effects for all HUD windows currently hosted on `monitor_id`.
+    fn emit_hud_configures_on_monitor(&self, monitor_id: MonitorId, effects: &mut Vec<Effect>) {
+        if !self.hud_visible {
+            return;
+        }
+        for &wid in &self.hud {
+            if self.effective_hud_monitor(wid) == Some(monitor_id) {
+                self.emit_hud_configure(wid, monitor_id, effects);
+            }
+        }
+    }
+
+    /// Emit `ConfigureWindow` and deduplicated `RequestRedraw` effects for all visible HUD windows.
+    fn emit_all_hud_configures_and_redraws(&self, effects: &mut Vec<Effect>) {
+        for &wid in &self.hud {
+            if let Some(hmid) = self.effective_hud_monitor(wid) {
+                self.emit_hud_configure(wid, hmid, effects);
+                let redraw = Effect::RequestRedraw { monitor_id: hmid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        }
+    }
+
+    /// Clear `self.hud_focused` if set, re-configuring the previously focused HUD window
+    /// (with `activated: false`) and requesting a redraw on its effective monitor.
+    fn clear_hud_focus(&mut self, effects: &mut Vec<Effect>) -> bool {
+        let Some(prev_hud_wid) = self.hud_focused.take() else {
+            return false;
+        };
+        if self.hud_visible
+            && let Some(hmid) = self.effective_hud_monitor(prev_hud_wid)
+        {
+            self.emit_hud_configure(prev_hud_wid, hmid, effects);
+            let redraw = Effect::RequestRedraw { monitor_id: hmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+        true
+    }
+
+    /// Toggle visibility of the global HUD overlay without stealing focus.
+    fn toggle_hud(&mut self, effects: &mut Vec<Effect>) -> bool {
+        if self.hud.is_empty() {
+            return false;
+        }
+        let mut affected_monitors: Vec<MonitorId> = Vec::new();
+        for &wid in &self.hud {
+            if let Some(mid) = self.effective_hud_monitor(wid)
+                && !affected_monitors.contains(&mid)
+            {
+                affected_monitors.push(mid);
+            }
+        }
+
+        if self.hud_visible {
+            self.hud_visible = false;
+            let was_hud_focused = self.hud_focused.take().is_some();
+            for &wid in &self.hud {
+                if let Some(win) = self.windows.get(wid) {
+                    effects.push(Effect::ConfigureWindow {
+                        id: wid,
+                        rect: win.floating_rect.clamp_min_one(),
+                        tiled: false,
+                        fullscreen: false,
+                        activated: false,
+                    });
+                }
+                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                    window_id: wid,
+                }));
+            }
+            if was_hud_focused {
+                if let Some(mid) = self.focused_monitor
+                    && let Some(ws_id) = self.monitors.get(mid).map(|m| m.active_workspace)
+                {
+                    self.emit_workspace_configures(ws_id, effects);
+                    if !affected_monitors.contains(&mid) {
+                        affected_monitors.push(mid);
+                    }
+                }
+                effects.push(Effect::ReevaluateFocus);
+                effects.push(self.focus_changed_event());
+            }
+            for mid in affected_monitors {
+                effects.push(Effect::RequestRedraw { monitor_id: mid });
+            }
+            true
+        } else {
+            self.hud_visible = true;
+            for &wid in &self.hud {
+                if let Some(mid) = self.effective_hud_monitor(wid) {
+                    self.emit_hud_configure(wid, mid, effects);
+                }
+                effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                    window_id: wid,
+                }));
+            }
+            for mid in affected_monitors {
+                effects.push(Effect::RequestRedraw { monitor_id: mid });
+            }
+            true
+        }
+    }
+
+    /// Toggle membership of the target (or focused) window in the global HUD.
+    fn toggle_window_in_hud(
+        &mut self,
+        target: Option<NodeSelector>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool, CoreError> {
+        let wid = match target {
+            Some(NodeSelector::Window(w)) => {
+                if !self.windows.contains_key(w) {
+                    return Err(CoreError::UnknownWindow(w));
+                }
+                w
+            }
+            Some(NodeSelector::Node(nid)) => {
+                let node = self.nodes.get(nid).ok_or(CoreError::UnknownNode(nid))?;
+                let Some(w) = node.window_id() else {
+                    return Ok(false);
+                };
+                w
+            }
+            None => {
+                let Some(w) = self.derived_focused_window() else {
+                    return Ok(false);
+                };
+                w
+            }
+        };
+
+        if self.is_hud_window(wid) {
+            return Ok(self.unpin_window_from_hud(wid, effects));
+        }
+        Ok(self.pin_window_to_hud(wid, effects))
+    }
+
+    /// Pin `wid` from its workspace (tiled or floating) or from `self.ring` into `self.hud`.
+    fn pin_window_to_hud(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
+        let was_focused = self.derived_focused_window() == Some(wid);
+        let was_hud_visible = self.hud_visible;
+        let mut src_ws_opt: Option<WorkspaceId> = None;
+        let mut cleared_ring_focus = false;
+
+        if self.is_in_ring(wid) {
+            let prev_ring_mon = self.ring_monitor;
+            let was_active_ring = self.active_ring_window() == Some(wid);
+            let had_ring_focus = self.ring_focused;
+            self.remove_from_ring(wid);
+            if was_active_ring && had_ring_focus {
+                self.ring_focused = false;
+                cleared_ring_focus = true;
+            }
+            let anchor_output = self
+                .focused_monitor
+                .or(prev_ring_mon)
+                .and_then(|mid| self.monitors.get(mid))
+                .map(|m| m.output_name.clone());
+            if let Some(win) = self.windows.get_mut(wid) {
+                win.workspace = None;
+                win.floating = true;
+                win.hud_output = anchor_output;
+            } else {
+                return false;
+            }
+            if was_active_ring && let Some(rmid) = prev_ring_mon {
+                if let Some(next_rwid) = self.active_ring_window()
+                    && self.ring_monitor == Some(rmid)
+                {
+                    let centered = self.centered_ring_rect_for_monitor(Some(rmid), next_rwid);
+                    if let Some(w) = self.windows.get_mut(next_rwid) {
+                        w.floating_rect = centered;
+                    }
+                    self.emit_ring_configure(next_rwid, rmid, effects);
+                }
+                let redraw = Effect::RequestRedraw { monitor_id: rmid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        } else {
+            let Some((src_ws, was_floating)) = self
+                .windows
+                .get(wid)
+                .and_then(|w| w.workspace.map(|ws| (ws, w.floating)))
+            else {
+                return false;
+            };
+            src_ws_opt = Some(src_ws);
+            let src_mon = self.monitor_for_workspace(src_ws).or(self.focused_monitor);
+            let anchor_output = src_mon
+                .and_then(|mid| self.monitors.get(mid))
+                .map(|m| m.output_name.clone());
+
+            if was_floating {
+                self.detach_floating_window(src_ws, wid);
+                self.gc_workspace_if_eligible(src_ws);
+                if let Some(win) = self.windows.get_mut(wid) {
+                    win.workspace = None;
+                    win.floating = true;
+                    win.hud_output = anchor_output;
+                } else {
+                    return false;
+                }
+            } else {
+                // Capture leaf's current frame_rect BEFORE calling remove_tiled_leaf.
+                let captured_rect = if let Some(mid) = self.monitor_for_workspace(src_ws)
+                    && let Some(mon) = self.monitors.get(mid)
+                {
+                    let layout = compute_workspace_layout(self, src_ws, mon.geometry, mon.workarea);
+                    let workarea = mon.workarea.clamp_min_one();
+                    layout
+                        .leaves
+                        .iter()
+                        .find(|leaf| leaf.content == LeafContent::Window(wid))
+                        .map(|leaf| {
+                            Rect::new(
+                                leaf.frame_rect.x - workarea.x,
+                                leaf.frame_rect.y - workarea.y,
+                                leaf.frame_rect.width,
+                                leaf.frame_rect.height,
+                            )
+                            .clamp_min_one()
+                        })
+                } else {
+                    None
+                };
+                let default_rect = self.default_floating_rect_for_workspace(src_ws, wid);
+                let new_rect = captured_rect.unwrap_or_else(|| {
+                    self.windows
+                        .get(wid)
+                        .and_then(|w| w.last_floating_rect)
+                        .unwrap_or(default_rect)
+                });
+
+                if let Some(ws) = self.workspaces.get_mut(src_ws)
+                    && ws.fullscreen == Some(wid)
+                {
+                    ws.fullscreen = None;
+                }
+                if let Some(nid) = self.window_node(wid) {
+                    self.remove_tiled_leaf(src_ws, nid);
+                }
+                self.gc_workspace_if_eligible(src_ws);
+
+                if let Some(win) = self.windows.get_mut(wid) {
+                    win.workspace = None;
+                    win.floating = true;
+                    win.floating_rect = new_rect;
+                    win.hud_output = anchor_output;
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        self.hud.push(wid);
+
+        if !self.hud_visible && self.config.hud_show_on_add {
+            self.hud_visible = true;
+        }
+
+        if was_focused
+            && self.hud_visible
+            && let Some(hmid) = self.effective_hud_monitor(wid)
+        {
+            self.ring_focused = false;
+            self.focused_monitor = Some(hmid);
+            self.hud_focused = Some(wid);
+        }
+
+        if self.hud_visible {
+            if !was_hud_visible {
+                self.emit_all_hud_configures_and_redraws(effects);
+            } else if let Some(hmid) = self.effective_hud_monitor(wid) {
+                self.emit_hud_configure(wid, hmid, effects);
+                let redraw = Effect::RequestRedraw { monitor_id: hmid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        } else if let Some(win) = self.windows.get(wid) {
+            effects.push(Effect::ConfigureWindow {
+                id: wid,
+                rect: win.floating_rect.clamp_min_one(),
+                tiled: false,
+                fullscreen: false,
+                activated: false,
+            });
+        }
+
+        if let Some(src_ws) = src_ws_opt
+            && self.workspaces.contains_key(src_ws)
+        {
+            self.emit_workspace_configures(src_ws, effects);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+                workspace_id: src_ws,
+            }));
+            if let Some(mid) = self.monitor_for_workspace(src_ws) {
+                let redraw = Effect::RequestRedraw { monitor_id: mid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        } else if cleared_ring_focus
+            && self.hud_focused.is_none()
+            && let Some(fmid) = self.focused_monitor
+            && let Some(fws) = self.monitors.get(fmid).map(|m| m.active_workspace)
+        {
+            self.emit_workspace_configures(fws, effects);
+            let redraw = Effect::RequestRedraw { monitor_id: fmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: wid,
+        }));
+        effects.push(self.focus_changed_event());
+        true
+    }
+
+    /// Unpin `wid` from `self.hud` back into its effective monitor's active workspace floating
+    /// layer at its exact `floating_rect`, focusing it.
+    fn unpin_window_from_hud(&mut self, wid: WindowId, effects: &mut Vec<Effect>) -> bool {
+        if !self.is_hud_window(wid) {
+            return false;
+        }
+        let eff_mon = self.effective_hud_monitor(wid);
+        let prev_mon = self.focused_monitor;
+        let was_ring_focused = self.ring_focused;
+
+        self.hud.retain(|&id| id != wid);
+        if self.hud_focused == Some(wid) {
+            self.hud_focused = None;
+        } else {
+            self.clear_hud_focus(effects);
+        }
+        if self.hud.is_empty() {
+            self.hud_visible = false;
+        }
+        self.ring_focused = false;
+
+        let target_ws = eff_mon
+            .and_then(|mid| self.monitors.get(mid))
+            .map(|m| m.active_workspace)
+            .unwrap_or_else(|| self.active_or_fallback_workspace());
+        if let Some(mid) = eff_mon {
+            self.focused_monitor = Some(mid);
+        }
+
+        if let Some(win) = self.windows.get_mut(wid) {
+            win.workspace = Some(target_ws);
+            win.floating = true;
+            win.hud_output = None;
+        } else {
+            return false;
+        }
+
+        if let Some(ws) = self.workspaces.get_mut(target_ws) {
+            ws.floating.push(wid);
+        }
+        self.partition_floating_by_above(target_ws);
+        self.focus_window_in_workspace(target_ws, wid);
+
+        if was_ring_focused
+            && let Some(rmid) = self.ring_monitor
+            && let Some(rwid) = self.active_ring_window()
+        {
+            self.emit_ring_configure(rwid, rmid, effects);
+            let redraw = Effect::RequestRedraw { monitor_id: rmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+        if prev_mon != self.focused_monitor
+            && let Some(prev) = prev_mon
+            && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
+            && prev_ws != target_ws
+        {
+            self.emit_workspace_configures(prev_ws, effects);
+            let redraw = Effect::RequestRedraw { monitor_id: prev };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+
+        self.emit_workspace_configures(target_ws, effects);
+        effects.push(Effect::ReevaluateFocus);
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id: wid,
+        }));
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WorkspaceChanged {
+            workspace_id: target_ws,
+        }));
+        effects.push(self.focus_changed_event());
+        if let Some(mid) = self.monitor_for_workspace(target_ws) {
+            let redraw = Effect::RequestRedraw { monitor_id: mid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        }
+        true
+    }
+
+    /// Re-anchor a HUD window to `output_name` with new workarea-relative `rect`.
+    fn set_hud_output(
+        &mut self,
+        window_id: WindowId,
+        output_name: String,
+        rect: Rect,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool, CoreError> {
+        if !self.windows.contains_key(window_id) {
+            return Err(CoreError::UnknownWindow(window_id));
+        }
+        if !self.is_hud_window(window_id) {
+            return Ok(false);
+        }
+        let old_mon = self.effective_hud_monitor(window_id);
+        let clamped_rect = rect.clamp_min_one();
+        if let Some(win) = self.windows.get_mut(window_id) {
+            win.hud_output = Some(output_name);
+            win.floating_rect = clamped_rect;
+        }
+        let new_mon = self.effective_hud_monitor(window_id);
+
+        if self.hud_focused == Some(window_id) {
+            if let Some(nmid) = new_mon {
+                self.focused_monitor = Some(nmid);
+            } else {
+                self.hud_focused = None;
+            }
+            if old_mon != new_mon {
+                if let Some(omid) = old_mon
+                    && let Some(ows) = self.monitors.get(omid).map(|m| m.active_workspace)
+                {
+                    self.emit_workspace_configures(ows, effects);
+                }
+                if let Some(nmid) = new_mon
+                    && let Some(nws) = self.monitors.get(nmid).map(|m| m.active_workspace)
+                {
+                    self.emit_workspace_configures(nws, effects);
+                }
+                effects.push(Effect::ReevaluateFocus);
+                effects.push(self.focus_changed_event());
+            }
+        }
+
+        if self.hud_visible {
+            if let Some(nmid) = new_mon {
+                self.emit_hud_configure(window_id, nmid, effects);
+                let redraw = Effect::RequestRedraw { monitor_id: nmid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+            if let Some(omid) = old_mon
+                && old_mon != new_mon
+            {
+                let redraw = Effect::RequestRedraw { monitor_id: omid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+        }
+        effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+            window_id,
+        }));
+        Ok(true)
+    }
+
+    /// Show the HUD, raise `wid` to top of `self.hud`, focus it on its effective monitor,
+    /// clear `ring_focused` and urgency, and emit configures/redraws/focus effects.
+    /// Used by `focus_most_recent_urgent` and shell activation protocols.
+    pub fn activate_hud_window(&mut self, target_wid: WindowId) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.is_hud_window(target_wid) {
+            return effects;
+        }
+        let was_visible = self.hud_visible;
+        let prev_mon = self.focused_monitor;
+        let was_ring_focused = self.ring_focused;
+        let prev_hud_focused = self.hud_focused;
+
+        self.hud.retain(|&id| id != target_wid);
+        self.hud.push(target_wid);
+        self.hud_visible = true;
+
+        if let Some(hmid) = self.effective_hud_monitor(target_wid) {
+            self.ring_focused = false;
+            self.focused_monitor = Some(hmid);
+            self.hud_focused = Some(target_wid);
+
+            if was_ring_focused
+                && let Some(rmid) = self.ring_monitor
+                && let Some(rwid) = self.active_ring_window()
+            {
+                self.emit_ring_configure(rwid, rmid, &mut effects);
+                let redraw = Effect::RequestRedraw { monitor_id: rmid };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+            if let Some(old_hud) = prev_hud_focused
+                && old_hud != target_wid
+                && was_visible
+                && let Some(old_hmid) = self.effective_hud_monitor(old_hud)
+            {
+                self.emit_hud_configure(old_hud, old_hmid, &mut effects);
+                if old_hmid != hmid {
+                    let redraw = Effect::RequestRedraw {
+                        monitor_id: old_hmid,
+                    };
+                    if !effects.contains(&redraw) {
+                        effects.push(redraw);
+                    }
+                }
+            }
+            if prev_mon != Some(hmid)
+                && let Some(prev) = prev_mon
+                && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
+            {
+                self.emit_workspace_configures(prev_ws, &mut effects);
+                let redraw = Effect::RequestRedraw { monitor_id: prev };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
+            }
+            if let Some(ws_id) = self.monitors.get(hmid).map(|m| m.active_workspace) {
+                self.emit_workspace_configures(ws_id, &mut effects);
+            }
+            if !was_visible {
+                self.emit_all_hud_configures_and_redraws(&mut effects);
+            } else {
+                self.emit_hud_configure(target_wid, hmid, &mut effects);
+            }
+            effects.push(Effect::ReevaluateFocus);
+            effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                window_id: target_wid,
+            }));
+            effects.push(self.focus_changed_event());
+            let redraw = Effect::RequestRedraw { monitor_id: hmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
+        } else {
+            self.clear_urgency_on_window(target_wid, &mut effects);
+        }
+
+        self.clear_urgency_on_derived_focused(&mut effects);
+        if !effects.is_empty() {
+            self.bump_layout_generation();
+        }
+        self.assert_invariants();
+        effects
+    }
+
+    /// Focus the most recently urgent `Active` window across all workspaces, monitors, the HUD,
+    /// and the global Ring. Returns `false` when no active urgent window exists.
     fn focus_most_recent_urgent(&mut self, effects: &mut Vec<Effect>) -> bool {
         let Some(target_wid) = self
             .windows
@@ -2062,6 +3309,11 @@ impl State {
         };
 
         let Some(target_ws) = self.windows.get(target_wid).and_then(|w| w.workspace) else {
+            if self.is_hud_window(target_wid) {
+                let hud_effects = self.activate_hud_window(target_wid);
+                effects.extend(hud_effects);
+                return true;
+            }
             // Urgent window is in the Ring -> select it and surface the Ring on focused_monitor.
             if !self.is_in_ring(target_wid) {
                 return false;
@@ -2073,12 +3325,16 @@ impl State {
 
         let was_ring_focused = self.ring_focused;
         self.ring_focused = false;
+        self.clear_hud_focus(effects);
         if was_ring_focused
             && let Some(rmid) = self.ring_monitor
             && let Some(rwid) = self.active_ring_window()
         {
             self.emit_ring_configure(rwid, rmid, effects);
-            effects.push(Effect::RequestRedraw { monitor_id: rmid });
+            let redraw = Effect::RequestRedraw { monitor_id: rmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
         }
 
         if let Some(target_mon) = self.monitor_for_workspace(target_ws) {
@@ -2091,14 +3347,20 @@ impl State {
                 && prev_ws != target_ws
             {
                 self.emit_workspace_configures(prev_ws, effects);
-                effects.push(Effect::RequestRedraw { monitor_id: prev });
+                let redraw = Effect::RequestRedraw { monitor_id: prev };
+                if !effects.contains(&redraw) {
+                    effects.push(redraw);
+                }
             }
             self.emit_workspace_configures(target_ws, effects);
             effects.push(Effect::ReevaluateFocus);
             effects.push(self.focus_changed_event());
-            effects.push(Effect::RequestRedraw {
+            let redraw = Effect::RequestRedraw {
                 monitor_id: target_mon,
-            });
+            };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
+            }
             true
         } else if self.focused_monitor.is_some() {
             if let Some((ws_id, ws_changed, swapped_mon)) = self.focus_workspace_by_id(target_ws) {
@@ -2110,7 +3372,10 @@ impl State {
                     effects.push(Effect::ReevaluateFocus);
                     effects.push(self.focus_changed_event());
                     if let Some(mid) = self.monitor_for_workspace(ws_id) {
-                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
                     }
                 }
                 true
@@ -2156,6 +3421,14 @@ impl State {
                 if !effects.contains(&redraw) {
                     effects.push(redraw);
                 }
+            }
+        } else if self.is_hud_window(wid)
+            && self.hud_visible
+            && let Some(hmid) = self.effective_hud_monitor(wid)
+        {
+            let redraw = Effect::RequestRedraw { monitor_id: hmid };
+            if !effects.contains(&redraw) {
+                effects.push(redraw);
             }
         }
     }

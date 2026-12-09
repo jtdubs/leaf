@@ -115,6 +115,12 @@ impl State {
         } else if self.focused_monitor != self.ring_monitor {
             self.ring_focused = false;
         }
+        if let Some(hwid) = self.hud_focused
+            && (self.focused_monitor.is_none()
+                || self.effective_hud_monitor(hwid) != self.focused_monitor)
+        {
+            self.hud_focused = None;
+        }
 
         Some(monitor)
     }

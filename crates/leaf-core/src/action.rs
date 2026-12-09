@@ -175,6 +175,21 @@ pub enum CoreAction {
     RingPrev,
     /// Rotate the Ring forward and ensure it is visible on the focused monitor.
     RingNext,
+    /// Toggle visibility of the global HUD overlay without stealing focus.
+    HudToggle,
+    /// Toggle membership of the target (or focused) window in the global HUD:
+    /// pins workspace or Ring windows into the HUD, or unpins a HUD window back
+    /// into its effective monitor's active workspace floating layer.
+    HudToggleWindow {
+        target: Option<NodeSelector>,
+    },
+    /// Re-anchor a HUD window to `output_name` with new workarea-relative `rect`
+    /// (e.g. during cross-monitor pointer drag).
+    SetHudOutput {
+        window_id: WindowId,
+        output_name: String,
+        rect: Rect,
+    },
 }
 
 /// Protocol-agnostic stacking reorder directive for a floating window within its workspace.

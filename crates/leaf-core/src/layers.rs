@@ -156,7 +156,7 @@ impl State {
     /// Reorder a floating window within its workspace's floating stack while preserving
     /// uniqueness, membership, and `always_above` partitioning.
     ///
-    /// No-op (`false`) for unknown, tiled, fullscreen, or Ring windows, self-targets,
+    /// No-op (`false`) for unknown, tiled, fullscreen, Ring, or HUD windows, self-targets,
     /// cross-workspace/non-floating siblings, or when the effective stacking order is unchanged.
     pub(crate) fn reorder_floating_window(
         &mut self,

@@ -965,6 +965,7 @@ pub fn rule_from_add_args(args: RuleAddArgs) -> Result<WindowRule, String> {
             focus: args.focus,
             fullscreen: args.fullscreen.then_some(true),
             ring: args.ring.then_some(true),
+            hud: None,
             size: args.size,
             floating_rect: args.floating_rect,
             target_receptacle: args.receptacle.map(NodeId::from_ffi),

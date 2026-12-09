@@ -22,10 +22,14 @@ pub enum WindowLifecycle {
 pub struct Window {
     pub id: WindowId,
     pub meta: WindowMeta,
-    /// Owning workspace when placed on a workspace, or `None` while in `State.ring`.
+    /// Owning workspace when placed on a workspace, or `None` while in `State.ring` or `State.hud`.
     pub workspace: Option<WorkspaceId>,
     pub lifecycle: WindowLifecycle,
     pub floating: bool,
+    /// Preferred physical output name when pinned in `State.hud` (`None` for non-HUD windows,
+    /// or for a HUD window pinned in 0-monitor mode until a monitor connects/drags it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_output: Option<String>,
     /// True when a `window-rule` explicitly assigned this window to a `workspace` at Stage 1.
     pub explicit_workspace_rule: bool,
     /// True when the window has an active urgency hint (always `false` on the derived focused window).

@@ -226,6 +226,13 @@ pub struct CoreConfig {
     /// Whether adding a window to a hidden Ring automatically shows the Ring.
     #[serde(default)]
     pub ring_show_on_add: bool,
+    /// Whether pinning/adding a window to a hidden HUD automatically shows the HUD.
+    #[serde(default = "default_true")]
+    pub hud_show_on_add: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for CoreConfig {
@@ -239,6 +246,7 @@ impl Default for CoreConfig {
             smart_borders: true,
             default_floating_size: Size::new(800, 600),
             ring_show_on_add: false,
+            hud_show_on_add: true,
         }
     }
 }

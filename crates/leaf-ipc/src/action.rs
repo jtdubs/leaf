@@ -222,5 +222,8 @@ fn format_core_action(action: &CoreAction) -> String {
         CoreAction::RingToggleWindow { .. } => "ring-toggle-window".to_string(),
         CoreAction::RingPrev => "ring-prev".to_string(),
         CoreAction::RingNext => "ring-next".to_string(),
+        CoreAction::HudToggle => "hud-toggle".to_string(),
+        CoreAction::HudToggleWindow { .. } => "hud-toggle-window".to_string(),
+        CoreAction::SetHudOutput { output_name, .. } => format!("set-hud-output {output_name}"),
     }
 }
