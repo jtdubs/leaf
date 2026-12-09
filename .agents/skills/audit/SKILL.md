@@ -43,7 +43,7 @@ Use this workflow to perform a thorough, evidence-backed, read-only audit of `le
 ### 2. Phase 0 — Automated Baseline (Run Concurrently with Subagents)
 
 Collect objective static signal on `main`:
-- Per-crate `src/` vs `tests/` line counts and largest files.
+- Per-crate `src/` vs `tests/` line counts and largest files (used strictly as a triage signal to inspect for mixed concerns, emerging subdomain/sub-topic seams, or duplicated test setup — never as a quota for mechanical splits).
 - Inventories of `unsafe`, `TODO`/`FIXME`/`HACK`, `#[allow(...)]`, `panic!`/`todo!`/`unimplemented!`, and production `unwrap()`/`expect()`.
 - Pure-crate dependency check (`cargo tree -p leaf-core --depth 1`, `leaf-ipc`, `leaf-config`, `leafctl` — confirming zero Smithay/Wayland/IO dependencies).
 - Stricter diagnostic clippy pass:

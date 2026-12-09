@@ -16,7 +16,7 @@ Use this workflow in a fresh conversation (or independent subagent) to perform a
 2. **Diff & Contract Scoped**: Review `jj diff --no-pager -r 'main..@'` in the target worktree against [AGENTS.md](../../../AGENTS.md), the relevant design docs in `docs/`, and the batch's acceptance criteria in `docs/plans/`. Do not audit untouched pre-existing code.
 3. **Blocker vs. Advisory Split**:
    - **Blocker (P0/P1)**: Correctness bugs, invariant violations, unhandled panic/unwrap paths, architectural rule breaches (e.g., Smithay/IO leaking into `leaf-core` or `leafctl`, deprecated shims violating ZBC), or missing critical tests for the batch's Verification Tier.
-   - **Advisory (P2)**: Style, naming, minor ergonomics, or optional follow-ups. Advisories are reported for awareness and **never** block approval.
+   - **Advisory (P2)**: Style, naming, minor ergonomics, mixed concerns or unrelated additions appended to a catch-all module/test file, copy-pasted test harness boilerplate that belongs in shared helpers, or optional follow-ups. Advisories are reported for awareness and **never** block approval.
 4. **Burden of Proof & Permission to Approve**:
    - Every Blocker must cite a concrete failure trace, edge case, or specific rule/invariant from `AGENTS.md` or `docs/*.md`.
    - If no P0/P1 Blockers exist, **approve cleanly** — do not invent nitpicks to justify requesting changes.

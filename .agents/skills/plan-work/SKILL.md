@@ -17,6 +17,7 @@ Use this workflow to decompose a roadmap phase (from [docs/roadmap.md](../../../
 3. **Topological Ordering**: Foundational types, `leaf-core` state/invariants, and wire/config schemas come before Smithay shell consumers.
 4. **Explicit Verification Tier**: Tag every batch with its Verification Tier from [AGENTS.md](../../../AGENTS.md) (`Tier 1: Host`, `Tier 2: Headless/Nested Wayland`, or `Tier 3: Bare-Metal TTY Hardware Gate`).
 5. **Pragmatic Scope**: Filter every item through Target Realism and Remediation Proportionality — do not invent speculative abstractions.
+6. **Domain-Cohesive Modules & Topical Tests**: When defining *Scope & Primary Files*, place new domains or test topics in dedicated submodules or topical `tests/<topic>.rs` files rather than appending unrelated concerns to an existing catch-all file. Never propose mechanical `_1`/`_2` splits solely for line count.
 
 ## Procedure
 

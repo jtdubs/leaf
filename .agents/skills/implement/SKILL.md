@@ -35,8 +35,9 @@ Use this workflow to execute a single batch from `docs/plans/<name>-plan.md` cle
    jj describe -m "<type>: <concise summary>" --no-pager -R .worktrees/<feature-name>
    ```
 3. **Implement & Test**:
-   - Implement the batch strictly inside `.worktrees/<feature-name>`, honoring `leaf-core` purity and Rust import conventions from [AGENTS.md](../../../AGENTS.md).
-   - Add unit tests and `proptest` invariants (for `leaf-core`) or snapshot/integration tests as required by the batch.
+   - Implement the batch strictly inside `.worktrees/<feature-name>`, honoring `leaf-core` purity, Rust import conventions, and module/test organization from [AGENTS.md](../../../AGENTS.md).
+   - Keep modules focused on a single cohesive domain: split along natural subdomain seams if a file starts mixing distinct concerns, rather than turning it into a grab-bag (and never split mechanically as `_1`/`_2`).
+   - Add unit tests and `proptest` invariants (for `leaf-core`) or topical integration tests as required by the batch; reuse or extract shared harness helpers in `tests/common/` instead of copy-pasting setup across tests.
    - Mark the batch `- [x]` in `docs/plans/<name>-plan.md`.
 4. **Verify**:
    - Run all checks required by the batch's Verification Tier inside `.worktrees/<feature-name>`.

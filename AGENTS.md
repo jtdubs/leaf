@@ -52,6 +52,9 @@ The primary target is a reliable daily driver replacing `sway` on both a desktop
 - **Rust Import Conventions**:
   - Import types and traits directly into scope with `use`; avoid inline 3+ segment paths.
   - For free functions, import the parent module and call `module::func(...)`.
+- **Module & Test Organization**:
+  - Organize production modules around a single cohesive domain. When a module accumulates multiple distinct concerns or clear subdomain boundaries emerge, split it into a multi-file module (`domain/mod.rs` + focused submodules) along those conceptual seams — never split mechanically (`foo_1.rs` / `foo_2.rs`) to satisfy an arbitrary line-count target.
+  - Organize integration tests topically (`tests/<topic>.rs`) rather than by milestone/phase or into catch-all buckets. A large single-topic test file is fine; split only when natural sub-topics emerge, and factor repeated compositor/client harness setup into shared helpers (e.g., `tests/common/`).
 
 ## Jujutsu & Worktree Operations
 
