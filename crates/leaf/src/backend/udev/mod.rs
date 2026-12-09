@@ -25,6 +25,7 @@ use smithay::backend::udev::{UdevBackend, UdevEvent, primary_gpu};
 use smithay::input::keyboard::KeyboardSource;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
+use smithay::reexports::drm::control::crtc;
 use smithay::reexports::input as libinput;
 use smithay::reexports::wayland_server::Display;
 use tracing::{debug, error, info, warn};
@@ -49,6 +50,11 @@ pub enum UdevLoopEvent {
     Drm {
         node: DrmNode,
         event: DrmEvent,
+        metadata: Option<DrmEventMetadata>,
+    },
+    DeferredVBlank {
+        node: DrmNode,
+        crtc: crtc::Handle,
         metadata: Option<DrmEventMetadata>,
     },
     InputDeviceAdded(libinput::Device),
@@ -144,7 +150,8 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let primary_gpu_node = resolve_primary_gpu(&seat_name, &initial_devices)?;
     info!("selected primary GPU node: {primary_gpu_node}");
 
-    let mut drm_manager = DrmManager::new(primary_gpu_node, &state.config.cursor)?;
+    let mut drm_manager =
+        DrmManager::new(primary_gpu_node, &state.config.cursor, event_loop.handle())?;
 
     // Open primary GPU first so `zwp_linux_dmabuf_v1` feedback anchors on it.
     for (node, path) in &initial_devices {
@@ -212,6 +219,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut session_active = session.is_active();
     let mut fallback_timer_token: Option<RegistrationToken> = None;
     let mut pending_added_devices: Vec<(DrmNode, PathBuf)> = Vec::new();
+    let mut pending_removed_devices: Vec<DrmNode> = Vec::new();
     let mut last_fallback_check: Option<(u64, usize, usize, usize, bool, bool)> = None;
     let mut fallback_topology_dirty = true;
 
@@ -254,6 +262,16 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     if let Err(err) = libinput_context.resume() {
                         warn!("failed to resume libinput context: {err:?}");
                     }
+                    // Drain deferred device removals BEFORE `activate()` so `activate()` never
+                    // touches a DRM device that was unplugged while switched away.
+                    for node in pending_removed_devices.drain(..) {
+                        drm_manager.remove_device(
+                            node,
+                            &mut session,
+                            &event_loop.handle(),
+                            &mut state,
+                        );
+                    }
                     drm_manager.activate(&mut state);
                     for (node, path) in pending_added_devices.drain(..) {
                         if let Err(err) = drm_manager.add_device(
@@ -288,6 +306,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                                     "deferring hotplugged DRM device {node} ({}) while session is paused",
                                     path.display()
                                 );
+                                // Keep any prior `pending_removed_devices` entry intact so an
+                                // unplug+replug while switched away still tears down the stale FD
+                                // before `activate()` and then opens the fresh FD below.
                                 if !pending_added_devices.iter().any(|(n, _)| *n == node) {
                                     pending_added_devices.push((node, path));
                                 }
@@ -314,12 +335,21 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             pending_added_devices.retain(|(n, _)| *n != node);
-                            drm_manager.remove_device(
-                                node,
-                                &mut session,
-                                &event_loop.handle(),
-                                &mut state,
-                            );
+                            if session_active {
+                                drm_manager.remove_device(
+                                    node,
+                                    &mut session,
+                                    &event_loop.handle(),
+                                    &mut state,
+                                );
+                            } else {
+                                info!(
+                                    "deferring removed DRM device {node} while session is paused"
+                                );
+                                if !pending_removed_devices.contains(&node) {
+                                    pending_removed_devices.push(node);
+                                }
+                            }
                         }
                         Err(err) => debug!("ignoring udev Removed for non-DRM node: {err}"),
                     }
@@ -333,6 +363,22 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                         drm_manager.handle_drm_event(
                             node,
                             event,
+                            metadata,
+                            &event_queue,
+                            &mut state,
+                            start_time.elapsed(),
+                        );
+                    }
+                }
+                UdevLoopEvent::DeferredVBlank {
+                    node,
+                    crtc,
+                    metadata,
+                } => {
+                    if session_active {
+                        drm_manager.handle_deferred_vblank(
+                            node,
+                            crtc,
                             metadata,
                             &mut state,
                             start_time.elapsed(),

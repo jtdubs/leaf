@@ -246,6 +246,8 @@ pub struct GeneralConfig {
     pub ring_show_on_add: bool,
     /// Whether pinning a window to a hidden HUD automatically shows the HUD.
     pub hud_show_on_add: bool,
+    /// Skip DRM commits when only the cursor moved and VRR is active (reduces VRR flicker).
+    pub skip_cursor_only_updates_during_vrr: bool,
 }
 
 impl Default for GeneralConfig {
@@ -265,6 +267,7 @@ impl Default for GeneralConfig {
             default_floating_size: Size::new(800, 600),
             ring_show_on_add: false,
             hud_show_on_add: true,
+            skip_cursor_only_updates_during_vrr: false,
         }
     }
 }

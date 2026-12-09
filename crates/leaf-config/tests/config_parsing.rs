@@ -2791,3 +2791,32 @@ fn rejects_invalid_output_device_and_name_collisions() {
         );
     }
 }
+
+#[test]
+fn parses_general_skip_cursor_only_updates_during_vrr_and_defaults_false() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.general.skip_cursor_only_updates_during_vrr);
+
+    let cfg = parse_and_validate(
+        "skip-cursor-vrr.kdl",
+        r#"
+        general {
+            skip-cursor-only-updates-during-vrr #true
+        }
+        "#,
+    )
+    .expect("valid skip-cursor-only-updates-during-vrr config");
+    assert!(cfg.general.skip_cursor_only_updates_during_vrr);
+
+    let errs = expect_validation_errors(
+        r#"
+        general {
+            skip-cursor-only-updates-during-vrr "yes"
+        }
+        "#,
+    );
+    assert!(
+        errs.iter().any(|m| m.contains("expected boolean")),
+        "expected boolean error for skip-cursor-only-updates-during-vrr, got {errs:?}"
+    );
+}

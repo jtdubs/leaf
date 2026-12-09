@@ -25,6 +25,7 @@ general {
     default-floating-size width=960 height=640
     ring-show-on-add #false          // #true to auto-show the Ring when adding a window while hidden
     hud-show-on-add #true            // #true (default) to auto-show the HUD when pinning a window while hidden
+    skip-cursor-only-updates-during-vrr #false // #true to skip cursor-only DRM commits while VRR is active
 }
 
 // Borders & interaction-model indicators

@@ -557,6 +557,32 @@ pub fn stop_session_target() {
         &[SESSION_TARGET, GRAPHICAL_SESSION_TARGET],
         Some(SESSION_STOP_TIMEOUT),
     );
+    let mut unset_cmd = Command::new("systemctl");
+    unset_cmd
+        .args([
+            "--user",
+            "unset-environment",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "LEAF_SOCKET",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::state::reset_child_signals(&mut unset_cmd);
+    match unset_cmd.status() {
+        Ok(status) if status.success() => {
+            debug!("systemctl --user unset-environment succeeded on exit");
+        }
+        Ok(status) => {
+            debug!("best-effort systemctl --user unset-environment exited with {status}");
+        }
+        Err(err) => {
+            debug!("best-effort systemctl --user unset-environment skipped: {err}");
+        }
+    }
 }
 
 fn run_systemctl_targets(verb: &str, targets: &[&str], wait_timeout: Option<Duration>) {

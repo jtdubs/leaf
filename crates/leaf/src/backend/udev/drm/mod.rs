@@ -3,6 +3,7 @@
 
 mod connector;
 mod edid;
+pub mod gamma;
 pub mod multigpu;
 mod output_mgmt;
 
@@ -15,6 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use std::{env, mem};
 
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use leaf_config::CursorConfig;
 use leaf_core::MonitorId;
@@ -35,8 +37,10 @@ use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
+use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::{
-    Device as ControlDevice, Mode as DrmMode, connector as drm_connector, crtc,
+    AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, connector as drm_connector, crtc,
+    property,
 };
 use smithay::reexports::drm::{Device as DrmCapDevice, DriverCapability};
 use smithay::reexports::rustix::fs::OFlags;
@@ -53,7 +57,7 @@ use crate::backend::output_config::{
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
     DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
-    RenderQueueOutcome, VBlankState, VrrPolicy,
+    RenderQueueOutcome, VBlankState, VBlankThrottle, VrrPolicy, compute_vblank_throttle_delay,
 };
 use crate::handlers::{export_dmabuf, image_capture, screencopy};
 use crate::render::cursor::CursorThemeCache;
@@ -65,6 +69,7 @@ use self::connector::{
     assign_crtcs_with_reserved, disambiguate_connectors, find_matching_drm_mode, scan_connectors,
     select_free_crtc,
 };
+use self::gamma::GammaMode;
 use self::multigpu::{
     GpuRenderRoute, build_dmabuf_feedback_spec, dmabuf_import_node_order, elect_primary_gpu,
     filter_intel_ccs_modifiers, invalid_modifier_fallback_formats, prime_linear_fallback_formats,
@@ -247,6 +252,7 @@ pub struct DrmManager {
     pub cursor_cache: CursorThemeCache,
     pub damaged_monitors: HashSet<MonitorId>,
     pub mirror_redraw_pending: HashSet<(DrmNode, crtc::Handle)>,
+    loop_handle: LoopHandle<'static, LeafState>,
     gpu_recovery: GpuResetRecoveryPolicy,
     last_session_lock: SessionLockTag,
     redraw_scratch: Vec<MonitorId>,
@@ -255,7 +261,11 @@ pub struct DrmManager {
 
 impl DrmManager {
     /// Create a new [`DrmManager`] anchored on `primary_gpu`.
-    pub fn new(primary_gpu: DrmNode, cursor_config: &CursorConfig) -> Result<Self, Box<dyn Error>> {
+    pub fn new(
+        primary_gpu: DrmNode,
+        cursor_config: &CursorConfig,
+        loop_handle: LoopHandle<'static, LeafState>,
+    ) -> Result<Self, Box<dyn Error>> {
         let gpus = GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High))?;
         Ok(Self {
             primary_gpu,
@@ -267,6 +277,7 @@ impl DrmManager {
             cursor_cache: CursorThemeCache::from_config(cursor_config),
             damaged_monitors: HashSet::new(),
             mirror_redraw_pending: HashSet::new(),
+            loop_handle,
             gpu_recovery: GpuResetRecoveryPolicy::default(),
             last_session_lock: SessionLockTag::Unlocked,
             redraw_scratch: Vec::new(),
@@ -615,6 +626,8 @@ impl DrmManager {
         let device_fd = gpu.drm.device_fd().device_fd();
 
         for (crtc, mut surface) in gpu.surfaces.drain() {
+            surface.vblank_throttle.cancel(&self.loop_handle);
+            surface.gamma_mode.destroy_active_blob(&gpu.drm);
             let _ = surface.compositor.clear();
             match surface.role {
                 OutputSurfaceRole::Independent { monitor_id } => {
@@ -661,6 +674,8 @@ impl DrmManager {
             for rl_node in renderless_nodes {
                 if let Some(rl_gpu) = self.devices.get_mut(&rl_node) {
                     for (crtc, mut surface) in rl_gpu.surfaces.drain() {
+                        surface.vblank_throttle.cancel(&self.loop_handle);
+                        surface.gamma_mode.destroy_active_blob(&rl_gpu.drm);
                         let _ = surface.compositor.clear();
                         match surface.role {
                             OutputSurfaceRole::Independent { monitor_id } => {
@@ -914,6 +929,8 @@ impl DrmManager {
             && let Some(mut surface) = gpu.surfaces.remove(&crtc)
         {
             info!("disabling output '{name}' (crtc={crtc:?})");
+            surface.vblank_throttle.cancel(&self.loop_handle);
+            surface.gamma_mode.destroy_active_blob(&gpu.drm);
             if let Err(err) = surface.compositor.clear() {
                 debug!("clear CRTC on disable '{name}' returned: {err}");
             }
@@ -972,6 +989,7 @@ impl DrmManager {
                     surface.drm_mode = new_drm_mode;
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
+                    surface.vblank_throttle.cancel(&self.loop_handle);
                     surface.hw_cursor.reset();
                     surface.overlay_scanout.reset();
                     surface.vrr.capable =
@@ -1157,7 +1175,9 @@ impl DrmManager {
             )
         };
 
-        let compositor = match create_drm_compositor_with_fallbacks(
+        reset_connector_hdr_and_colorspace(&gpu.drm, conn.handle, &resolved.name);
+
+        let mut compositor = match create_drm_compositor_with_fallbacks(
             gpu,
             crtc,
             drm_mode,
@@ -1182,21 +1202,22 @@ impl DrmManager {
             }
         };
 
-        let gamma_size = match gpu.drm.get_crtc(crtc) {
-            Ok(info) => info.gamma_length(),
-            Err(err) => {
-                warn!(
-                    "failed to query CRTC gamma_length for '{}' (crtc={crtc:?}): {err}",
-                    resolved.name
-                );
-                0
-            }
-        };
+        let mut gamma_mode = GammaMode::probe(&gpu.drm, crtc, &resolved.name);
+        if let Err(err) = gamma_mode.reset_to_identity(&gpu.drm, crtc) {
+            debug!(
+                "best-effort initial gamma identity reset failed on '{}' (crtc={crtc:?}): {err}",
+                resolved.name
+            );
+        }
+        let gamma_size = gamma_mode.gamma_size();
         if let OutputSurfaceRole::Independent { monitor_id } = role {
             state.set_output_gamma_size(monitor_id, gamma_size);
         }
 
         let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
+        // Explicitly disable VRR on output enable even when `!vrr_capable` so a stale kernel
+        // `VRR_ENABLED=1` from a prior session/modeset never persists.
+        let _ = compositor.use_vrr(false);
         let make = output_config::non_empty_metadata(&conn.physical_properties.make);
         let model = output_config::non_empty_metadata(&conn.physical_properties.model);
         let serial = output_config::non_empty_metadata(&conn.physical_properties.serial_number);
@@ -1256,6 +1277,8 @@ impl DrmManager {
             render_node,
             compositor,
             vblank_state: VBlankState::Idle,
+            vblank_throttle: VBlankThrottle::default(),
+            gamma_mode,
             snapshot: ActiveOutputSnapshot {
                 mode: resolved.mode,
                 scale: resolved.scale,
@@ -1306,6 +1329,7 @@ impl DrmManager {
                         );
                     }
                     surface.vblank_state.reset();
+                    surface.vblank_throttle.cancel(&self.loop_handle);
                     surface.mirror_cache = None;
                     surface.dpms_on = false;
                 } else {
@@ -1319,6 +1343,7 @@ impl DrmManager {
                     }
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
+                    surface.vblank_throttle.cancel(&self.loop_handle);
                     surface.mirror_cache = None;
                     match surface.role {
                         OutputSurfaceRole::Independent { monitor_id } => {
@@ -1335,7 +1360,7 @@ impl DrmManager {
     }
 
     /// Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates (or linear identity
-    /// resets) via `drm::control::Device::set_gamma`.
+    /// resets) via atomic `GAMMA_LUT` property blobs with legacy `set_gamma` fallback.
     ///
     /// If DRM rejects the LUT upload, the active controller (if any) is notified with `failed`.
     pub fn reconcile_gamma(&mut self, state: &mut LeafState) {
@@ -1344,10 +1369,10 @@ impl DrmManager {
             let Some(&(node, crtc)) = self.monitor_to_crtc.get(&monitor_id) else {
                 continue;
             };
-            let Some(gpu) = self.devices.get(&node) else {
+            let Some(gpu) = self.devices.get_mut(&node) else {
                 continue;
             };
-            let Some(surface) = gpu.surfaces.get(&crtc) else {
+            let Some(surface) = gpu.surfaces.get_mut(&crtc) else {
                 continue;
             };
             if !surface.dpms_on {
@@ -1355,20 +1380,21 @@ impl DrmManager {
                 // the monitor dirty on DPMS On).
                 continue;
             }
-            let Some(lut) = state.effective_gamma_lut(monitor_id) else {
-                continue;
+            let result = if let Some(lut) = state.output_gamma_lut(monitor_id) {
+                surface.gamma_mode.apply(&gpu.drm, crtc, lut)
+            } else {
+                surface.gamma_mode.reset_to_identity(&gpu.drm, crtc)
             };
-            match gpu.drm.set_gamma(crtc, &lut.red, &lut.green, &lut.blue) {
+            match result {
                 Ok(()) => {
                     debug!(
-                        "applied {}-entry gamma LUT to '{}' (crtc={crtc:?})",
-                        lut.red.len(),
+                        "applied gamma LUT update to '{}' (crtc={crtc:?})",
                         surface.connector_name
                     );
                 }
                 Err(err) => {
                     warn!(
-                        "DRM set_gamma failed on '{}' (crtc={crtc:?}): {err}",
+                        "DRM gamma LUT update failed on '{}' (crtc={crtc:?}): {err}",
                         surface.connector_name
                     );
                     state.gamma_control_state.notify_apply_failed(monitor_id);
@@ -1383,13 +1409,14 @@ impl DrmManager {
             gpu.drm.pause();
             for surface in gpu.surfaces.values_mut() {
                 surface.vblank_state.reset();
+                surface.vblank_throttle.cancel(&self.loop_handle);
             }
         }
     }
 
     /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
-    /// reset compositor state/buffers, re-scan connectors, mark active gamma LUTs dirty for
-    /// post-redraw upload, and schedule full redraws.
+    /// reset compositor state/buffers, reset connector HDR/Colorspace state, re-scan connectors,
+    /// mark active gamma LUTs dirty for post-redraw upload, and schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
         self.gpu_recovery.reset();
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
@@ -1399,6 +1426,11 @@ impl DrmManager {
                 continue;
             }
             for (&crtc, surface) in &mut gpu.surfaces {
+                reset_connector_hdr_and_colorspace(
+                    &gpu.drm,
+                    surface.connector,
+                    &surface.connector_name,
+                );
                 if let Err(err) = surface.compositor.reset_state() {
                     warn!(
                         "DrmCompositor::reset_state failed on '{}': {err}",
@@ -1407,6 +1439,7 @@ impl DrmManager {
                 }
                 surface.compositor.reset_buffers();
                 surface.vblank_state.reset();
+                surface.vblank_throttle.cancel(&self.loop_handle);
                 surface.mirror_cache = None;
                 surface.hw_cursor.reset();
                 surface.overlay_scanout.reset();
@@ -1499,6 +1532,7 @@ impl DrmManager {
                 };
                 match renderer.as_mut().import_dmabuf(&dmabuf, None) {
                     Ok(_) => {
+                        dmabuf.set_node(*rn);
                         imported = true;
                         break;
                     }
@@ -1524,39 +1558,126 @@ impl DrmManager {
         }
     }
 
-    /// Handle a `DrmEvent` for `node` (`VBlank` or `Error`).
+    /// Handle a `DrmEvent` for `node` (`VBlank` or `Error`), deferring early/spurious VBlanks
+    /// via a one-shot calloop timer (`UdevLoopEvent::DeferredVBlank`).
     pub fn handle_drm_event(
         &mut self,
         node: DrmNode,
         event: DrmEvent,
-        metadata: Option<DrmEventMetadata>,
+        mut metadata: Option<DrmEventMetadata>,
+        event_queue: &Rc<RefCell<VecDeque<UdevLoopEvent>>>,
         state: &mut LeafState,
         elapsed: Duration,
     ) {
         match event {
             DrmEvent::VBlank(crtc) => {
-                let redraw_target = self
+                if let Some(surface) = self
                     .devices
                     .get_mut(&node)
                     .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                    .and_then(|surface| {
-                        let needs_redraw = surface.on_vblank(state, metadata, elapsed);
-                        (needs_redraw && surface.dpms_on).then(|| surface.monitor_id())
-                    });
-
-                match redraw_target {
-                    Some(Some(monitor_id)) => {
-                        state.redraw_requested.insert(monitor_id);
+                {
+                    if let Some(token) = surface.vblank_throttle.timer_token.take() {
+                        self.loop_handle.remove(token);
                     }
-                    Some(None) => {
-                        self.mirror_redraw_pending.insert((node, crtc));
+                    if let Some(delay) = compute_vblank_throttle_delay(
+                        surface.vblank_throttle.last_vblank,
+                        elapsed,
+                        surface.snapshot.mode.refresh_mhz,
+                    ) {
+                        if !surface.vblank_throttle.warned {
+                            surface.vblank_throttle.warned = true;
+                            warn!(
+                                output = %surface.connector_name,
+                                refresh_mhz = surface.snapshot.mode.refresh_mhz,
+                                ?delay,
+                                "output delivering VBlanks faster than expected; throttling early VBlank"
+                            );
+                        }
+                        let queue_clone = Rc::clone(event_queue);
+                        let mut deferred_meta = metadata;
+                        match self.loop_handle.insert_source(
+                            Timer::from_duration(delay),
+                            move |_, _, _| {
+                                queue_clone
+                                    .borrow_mut()
+                                    .push_back(UdevLoopEvent::DeferredVBlank {
+                                        node,
+                                        crtc,
+                                        metadata: deferred_meta.take(),
+                                    });
+                                TimeoutAction::Drop
+                            },
+                        ) {
+                            Ok(token) => {
+                                surface.vblank_throttle.timer_token = Some(token);
+                                return;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    output = %surface.connector_name,
+                                    "failed to arm VBlankThrottle timer ({err}); delivering VBlank immediately"
+                                );
+                                metadata = deferred_meta;
+                            }
+                        }
                     }
-                    None => {}
+                    surface.vblank_throttle.last_vblank = Some(elapsed);
                 }
+
+                self.deliver_vblank(node, crtc, metadata, state, elapsed);
             }
             DrmEvent::Error(err) => {
                 error!("DRM device {node} error event: {err}");
             }
+        }
+    }
+
+    /// Deliver a previously throttled `UdevLoopEvent::DeferredVBlank` without re-throttling so
+    /// deferred VBlanks can never loop.
+    pub fn handle_deferred_vblank(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        metadata: Option<DrmEventMetadata>,
+        state: &mut LeafState,
+        elapsed: Duration,
+    ) {
+        if let Some(surface) = self
+            .devices
+            .get_mut(&node)
+            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+        {
+            surface.vblank_throttle.timer_token = None;
+            surface.vblank_throttle.last_vblank = Some(elapsed);
+        }
+        self.deliver_vblank(node, crtc, metadata, state, elapsed);
+    }
+
+    fn deliver_vblank(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        metadata: Option<DrmEventMetadata>,
+        state: &mut LeafState,
+        elapsed: Duration,
+    ) {
+        let redraw_target = self
+            .devices
+            .get_mut(&node)
+            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+            .and_then(|surface| {
+                let needs_redraw = surface.on_vblank(state, metadata, elapsed);
+                (needs_redraw && surface.dpms_on).then(|| surface.monitor_id())
+            });
+
+        match redraw_target {
+            Some(Some(monitor_id)) => {
+                state.redraw_requested.insert(monitor_id);
+            }
+            Some(None) => {
+                self.mirror_redraw_pending.insert((node, crtc));
+            }
+            None => {}
         }
     }
 
@@ -1816,11 +1937,11 @@ impl DrmManager {
         crtc: crtc::Handle,
         state: &mut LeafState,
     ) {
-        if let Some(old_surface) = self
-            .devices
-            .get_mut(&node)
-            .and_then(|gpu| gpu.surfaces.remove(&crtc))
+        if let Some(gpu) = self.devices.get_mut(&node)
+            && let Some(mut old_surface) = gpu.surfaces.remove(&crtc)
         {
+            old_surface.vblank_throttle.cancel(&self.loop_handle);
+            old_surface.gamma_mode.destroy_active_blob(&gpu.drm);
             let role = old_surface.role.clone();
             drop(old_surface);
             self.cleanup_removed_crtc_role(node, crtc, role, state);
@@ -2025,6 +2146,8 @@ impl DrmManager {
                 role,
                 device_node,
                 compositor: old_compositor,
+                vblank_throttle: mut old_vblank_throttle,
+                gamma_mode: mut old_gamma_mode,
                 snapshot,
                 drm_mode,
                 overlay_scanout: old_overlay_policy,
@@ -2035,6 +2158,8 @@ impl DrmManager {
                 dpms_on,
                 ..
             } = old_surface;
+            old_vblank_throttle.cancel(&self.loop_handle);
+            old_gamma_mode.destroy_active_blob(&gpu.drm);
             drop(old_compositor);
 
             let mode_source = match &role {
@@ -2077,7 +2202,9 @@ impl DrmManager {
                 }
             };
 
+            let gamma_mode = GammaMode::probe(&gpu.drm, crtc, &connector_name);
             let vrr_capable = query_vrr_capable(&compositor, connector, &connector_name);
+            let _ = compositor.use_vrr(false);
             if !dpms_on && let Err(err) = compositor.clear() {
                 debug!(
                     "re-applying DPMS Off on '{connector_name}' after ContextLost recovery returned: {err}"
@@ -2093,6 +2220,8 @@ impl DrmManager {
                 render_node,
                 compositor,
                 vblank_state: VBlankState::Idle,
+                vblank_throttle: VBlankThrottle::default(),
+                gamma_mode,
                 snapshot,
                 drm_mode,
                 mirror_cache: None,
@@ -2425,6 +2554,84 @@ fn query_vrr_capable(
                 "vrr_supported query failed (treating as unsupported): {err}"
             );
             false
+        }
+    }
+}
+
+/// Best-effort reset of DRM connector `"HDR_OUTPUT_METADATA"` (to `0`) and `"Colorspace"` (to
+/// `"Default"`) on output connect and VT resume so switching from an HDR session (e.g. Gamescope
+/// or KDE) back into SDR `leaf` never leaves displays washed out.
+fn reset_connector_hdr_and_colorspace(
+    drm: &DrmDevice,
+    connector: drm_connector::Handle,
+    output_name: &str,
+) {
+    let Ok(props) = drm.get_properties(connector) else {
+        return;
+    };
+    let mut updates: Vec<(property::Handle, u64)> = Vec::new();
+    let (handles, values) = props.as_props_and_values();
+    for (&prop_handle, &raw_value) in handles.iter().zip(values.iter()) {
+        let Ok(prop_info) = drm.get_property(prop_handle) else {
+            continue;
+        };
+        match prop_info.name().to_str() {
+            Ok("HDR_OUTPUT_METADATA") => {
+                if matches!(prop_info.value_type(), property::ValueType::Blob) && raw_value != 0 {
+                    updates.push((prop_handle, 0));
+                }
+            }
+            Ok("Colorspace") => {
+                if let property::ValueType::Enum(values) = prop_info.value_type() {
+                    let default_val = values
+                        .values()
+                        .1
+                        .iter()
+                        .find(|item| item.name().to_str() == Ok("Default"))
+                        .map_or(0, |item| item.value());
+                    if raw_value != default_val {
+                        updates.push((prop_handle, default_val));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if updates.is_empty() {
+        return;
+    }
+
+    if drm.is_atomic() {
+        let mut req = AtomicModeReq::new();
+        for &(prop_handle, val) in &updates {
+            req.add_raw_property(connector.into(), prop_handle, val);
+        }
+        match drm.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req) {
+            Ok(()) => {
+                debug!(
+                    output = %output_name,
+                    count = updates.len(),
+                    "reset connector HDR_OUTPUT_METADATA / Colorspace to SDR default (atomic)"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    output = %output_name,
+                    "best-effort atomic HDR_OUTPUT_METADATA / Colorspace reset failed: {err}"
+                );
+            }
+        }
+    } else {
+        for &(prop_handle, val) in &updates {
+            if let Err(err) = drm.set_property(connector, prop_handle, val) {
+                debug!(
+                    output = %output_name,
+                    ?prop_handle,
+                    val,
+                    "best-effort legacy HDR_OUTPUT_METADATA / Colorspace reset failed: {err}"
+                );
+            }
         }
     }
 }

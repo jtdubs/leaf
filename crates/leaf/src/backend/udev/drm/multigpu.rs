@@ -315,8 +315,9 @@ impl DmabufFeedbackSpec {
 ///   `primary_render_node.dev_id()` if `target_scanout_formats` is non-empty.
 /// - **Render-capable secondary GPU** (`target_render_node == Some(sec_rn)` with `sec_rn != primary_render_node`):
 ///   `main_device = primary_render_node.dev_id()`, plus a `TrancheFlags::Scanout` tranche on
-///   `sec_rn.dev_id()` (if `target_scanout_formats` is non-empty) and a render preference tranche
-///   on `sec_rn.dev_id()` (`TrancheFlags::empty()`, if `target_render_formats` is non-empty).
+///   `sec_rn.dev_id()` filtered to [`Modifier::Linear`] (preventing cross-GPU tiled scanout
+///   corruption; omitted if `target_scanout_formats` has no linear formats) and a render preference
+///   tranche on `sec_rn.dev_id()` (`TrancheFlags::empty()`, if `target_render_formats` is non-empty).
 /// - **Render-less secondary DRM device** (`target_render_node == None`, e.g. DisplayLink/USB-C):
 ///   `main_device = primary_render_node.dev_id()` with no secondary `cardN` tranche, so clients
 ///   continue allocating on `primary_render_node`.
@@ -347,7 +348,11 @@ pub fn build_dmabuf_feedback_spec<N: GpuNodeId>(
         }
         Some(sec_rn) => {
             if let Some(scanout) = target_scanout_formats {
-                let formats: Vec<Format> = scanout.iter().copied().collect();
+                let formats: Vec<Format> = scanout
+                    .iter()
+                    .copied()
+                    .filter(|fmt| fmt.modifier == Modifier::Linear)
+                    .collect();
                 if !formats.is_empty() {
                     tranches.push(DmabufTrancheSpec {
                         target_device: sec_rn.dev_id(),
@@ -594,12 +599,18 @@ mod tests {
             code: Fourcc::Argb8888,
             modifier: Modifier::Linear,
         };
-        let primary_formats: FormatSet = [fmt_xrgb, fmt_argb].into_iter().collect();
-        let primary_scanout: FormatSet = [fmt_xrgb].into_iter().collect();
-        let secondary_formats: FormatSet = [fmt_xrgb, fmt_argb].into_iter().collect();
-        let secondary_scanout: FormatSet = [fmt_xrgb].into_iter().collect();
+        let fmt_tiled = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::I915_y_tiled,
+        };
+        let primary_formats: FormatSet = [fmt_xrgb, fmt_argb, fmt_tiled].into_iter().collect();
+        let primary_scanout: FormatSet = [fmt_xrgb, fmt_tiled].into_iter().collect();
+        let secondary_formats: FormatSet = [fmt_xrgb, fmt_argb, fmt_tiled].into_iter().collect();
+        let secondary_scanout: FormatSet = [fmt_xrgb, fmt_tiled].into_iter().collect();
+        let secondary_tiled_only: FormatSet = [fmt_tiled].into_iter().collect();
 
-        // 1. Primary GPU output: main_device & scanout tranche both anchored on rn0.dev_id().
+        // 1. Primary GPU output: main_device & scanout tranche both anchored on rn0.dev_id(),
+        //    and same-GPU scanout preserves tiled formats.
         let primary_spec = build_dmabuf_feedback_spec(
             rn0,
             &primary_formats,
@@ -612,9 +623,15 @@ mod tests {
         assert_eq!(primary_spec.tranches.len(), 1);
         assert_eq!(primary_spec.tranches[0].target_device, rn0.dev_id());
         assert_eq!(primary_spec.tranches[0].flags, TrancheFlags::Scanout);
+        assert!(primary_spec.tranches[0].formats.contains(&fmt_xrgb));
+        assert!(
+            primary_spec.tranches[0].formats.contains(&fmt_tiled),
+            "same-GPU scanout tranche must preserve tiled formats"
+        );
         assert!(primary_spec.build().is_ok());
 
-        // 2. Render-capable secondary GPU output: main_device = rn0, tranches = rn1 (never card1!).
+        // 2. Render-capable secondary GPU output: main_device = rn0, tranches = rn1 (never card1!),
+        //    and cross-GPU scanout tranche strips tiled formats (keeping only Modifier::Linear).
         let secondary_spec = build_dmabuf_feedback_spec(
             rn0,
             &primary_formats,
@@ -627,9 +644,28 @@ mod tests {
         assert_eq!(secondary_spec.tranches[0].target_device, rn1.dev_id());
         assert_ne!(secondary_spec.tranches[0].target_device, card1.dev_id());
         assert_eq!(secondary_spec.tranches[0].flags, TrancheFlags::Scanout);
+        assert_eq!(secondary_spec.tranches[0].formats, vec![fmt_xrgb]);
+        assert!(
+            !secondary_spec.tranches[0].formats.contains(&fmt_tiled),
+            "cross-GPU secondary scanout tranche must strip tiled formats"
+        );
         assert_eq!(secondary_spec.tranches[1].target_device, rn1.dev_id());
         assert_eq!(secondary_spec.tranches[1].flags, TrancheFlags::empty());
         assert!(secondary_spec.build().is_ok());
+
+        // 2b. Cross-GPU secondary scanout with only tiled formats omits the scanout tranche.
+        let secondary_no_linear_spec = build_dmabuf_feedback_spec(
+            rn0,
+            &primary_formats,
+            Some(rn1),
+            Some(&secondary_formats),
+            Some(&secondary_tiled_only),
+        );
+        assert_eq!(secondary_no_linear_spec.tranches.len(), 1);
+        assert_eq!(
+            secondary_no_linear_spec.tranches[0].flags,
+            TrancheFlags::empty()
+        );
 
         // 3. Render-less secondary DRM device: main_device = rn0, no bogus cardN tranche.
         let renderless_spec = build_dmabuf_feedback_spec(rn0, &primary_formats, None, None, None);

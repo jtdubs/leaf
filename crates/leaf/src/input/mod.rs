@@ -9,7 +9,7 @@ pub mod touch;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use leaf_config::WarpCursorMode;
 use leaf_core::{CoreAction, LeafContent, MonitorId, Rect, WindowId};
@@ -362,7 +362,11 @@ pub fn spawn_command_in_dir(
     };
 
     let mut cmd = Command::new(program);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("NOTIFY_SOCKET");
     crate::state::reset_child_signals(&mut cmd);
     if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         let path = Path::new(dir);

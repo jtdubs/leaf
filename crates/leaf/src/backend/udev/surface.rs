@@ -3,6 +3,7 @@
 use std::fmt::Display;
 use std::time::{Duration, Instant};
 
+use calloop::{LoopHandle, RegistrationToken};
 use leaf_config::VrrMode;
 use leaf_core::{LeafContent, MonitorId, Rect, WorkspaceLayout};
 use smithay::backend::SwapBuffersError;
@@ -33,6 +34,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::backend::output_config::{self, ActiveOutputSnapshot};
 use crate::backend::udev::drm::ConnectorContentTypeProp;
+use crate::backend::udev::drm::gamma::GammaMode;
 use crate::handlers::{desktop_protocols, input_method, tearing};
 use crate::render::cursor::{self, CursorThemeCache};
 use crate::render::geometry::rects_intersect;
@@ -509,11 +511,13 @@ pub const fn desired_vrr_enabled(
 /// - `ALLOW_CURSOR_PLANE_SCANOUT` when `use_hardware_cursor` is `true`
 /// - `ALLOW_PRIMARY_PLANE_SCANOUT | ALLOW_PRIMARY_PLANE_SCANOUT_ANY` when `allow_primary_scanout` is `true`
 /// - `ALLOW_OVERLAY_PLANE_SCANOUT` when `allow_overlay_scanout` is `true`
+/// - `SKIP_CURSOR_ONLY_UPDATES` when `skip_cursor_only_updates` is `true`
 #[must_use]
 pub fn compute_frame_flags(
     use_hardware_cursor: bool,
     allow_primary_scanout: bool,
     allow_overlay_scanout: bool,
+    skip_cursor_only_updates: bool,
 ) -> FrameFlags {
     let mut flags = FrameFlags::empty();
     if use_hardware_cursor {
@@ -526,11 +530,14 @@ pub fn compute_frame_flags(
     if allow_overlay_scanout {
         flags |= FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
     }
+    if skip_cursor_only_updates {
+        flags |= FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
+    }
     flags
 }
 
 /// Execute the progressive `DrmCompositor::render_frame` fallback ladder:
-///   1. Requested flags (overlay + primary + HW cursor)
+///   1. Requested flags (overlay + primary + HW cursor + optional VRR cursor-only skip)
 ///   2. Drop overlay scanout (if enabled) — the **only** step that credits
 ///      [`OverlayScanoutPolicy::on_overlay_fallback_succeeded`] on success.
 ///   3. Drop primary direct scanout (if enabled)
@@ -540,6 +547,7 @@ pub fn compute_frame_flags(
 /// Smithay's `From<FrameError>` maps plane-format/claim rejections to
 /// `SwapBuffersError::ContextLost`, which should transparently fall back to GL compositing
 /// rather than triggering GPU reset.
+#[allow(clippy::too_many_arguments)]
 fn run_frame_fallback_ladder<T, E: Display>(
     connector_name: &str,
     overlay_scanout: &mut OverlayScanoutPolicy,
@@ -547,10 +555,15 @@ fn run_frame_fallback_ladder<T, E: Display>(
     use_hw_cursor: bool,
     allow_primary_scanout: bool,
     allow_overlay_scanout: bool,
+    skip_cursor_only_updates: bool,
     mut render_with_flags: impl FnMut(FrameFlags) -> Result<T, E>,
 ) -> Result<T, E> {
-    let frame_flags =
-        compute_frame_flags(use_hw_cursor, allow_primary_scanout, allow_overlay_scanout);
+    let frame_flags = compute_frame_flags(
+        use_hw_cursor,
+        allow_primary_scanout,
+        allow_overlay_scanout,
+        skip_cursor_only_updates,
+    );
     let mut attempt = render_with_flags(frame_flags);
 
     if attempt.is_ok() {
@@ -567,7 +580,12 @@ fn run_frame_fallback_ladder<T, E: Display>(
     // responsible for the failure.
     if allow_overlay_scanout && let Err(ref err) = attempt {
         let overlay_failed_err = err.to_string();
-        let no_overlay_flags = compute_frame_flags(use_hw_cursor, allow_primary_scanout, false);
+        let no_overlay_flags = compute_frame_flags(
+            use_hw_cursor,
+            allow_primary_scanout,
+            false,
+            skip_cursor_only_updates,
+        );
         attempt = render_with_flags(no_overlay_flags);
         if attempt.is_ok() {
             if overlay_scanout.on_overlay_fallback_succeeded() {
@@ -601,7 +619,7 @@ fn run_frame_fallback_ladder<T, E: Display>(
                  falling back to GL compositing"
             );
         }
-        let gl_flags = compute_frame_flags(use_hw_cursor, false, false);
+        let gl_flags = compute_frame_flags(use_hw_cursor, false, false, skip_cursor_only_updates);
         attempt = render_with_flags(gl_flags);
         if attempt.is_ok() {
             if use_hw_cursor {
@@ -703,6 +721,51 @@ impl VBlankState {
     }
 }
 
+/// Compute the throttle delay for an incoming `DrmEvent::VBlank` at `timestamp` given
+/// `last_vblank` and the output's `refresh_mhz`.
+///
+/// Some drivers emit early/spurious VBlanks well before the refresh interval elapses.
+/// When `elapsed < refresh_period / 2`, returns `Some((refresh_period / 2) - elapsed)` so the
+/// caller can defer delivery via a one-shot calloop timer; otherwise returns `None`.
+#[must_use]
+pub fn compute_vblank_throttle_delay(
+    last_vblank: Option<Duration>,
+    timestamp: Duration,
+    refresh_mhz: i32,
+) -> Option<Duration> {
+    if refresh_mhz <= 0 {
+        return None;
+    }
+    let last = last_vblank?;
+    let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
+    let half_period = refresh_period / 2;
+    let elapsed = timestamp.saturating_sub(last);
+    if elapsed < half_period {
+        Some(half_period - elapsed)
+    } else {
+        None
+    }
+}
+
+/// Per-CRTC throttle state for deferring early/spurious `DrmEvent::VBlank` deliveries.
+#[derive(Debug, Default)]
+pub struct VBlankThrottle {
+    pub last_vblank: Option<Duration>,
+    pub timer_token: Option<RegistrationToken>,
+    pub warned: bool,
+}
+
+impl VBlankThrottle {
+    /// Cancel any pending deferred VBlank timer and clear `last_vblank` (e.g. on session pause,
+    /// DPMS Off, output disable, mode change, or device removal).
+    pub fn cancel(&mut self, loop_handle: &LoopHandle<'static, LeafState>) {
+        if let Some(token) = self.timer_token.take() {
+            loop_handle.remove(token);
+        }
+        self.last_vblank = None;
+    }
+}
+
 /// Whether a DRM CRTC backs an independent `leaf-core` monitor or mirrors/clones another output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputSurfaceRole {
@@ -786,6 +849,10 @@ pub struct DrmOutputSurface {
     pub render_node: DrmNode,
     pub compositor: LeafDrmCompositor,
     pub vblank_state: VBlankState,
+    /// Per-CRTC throttle state for deferring early/spurious VBlanks.
+    pub vblank_throttle: VBlankThrottle,
+    /// Per-CRTC gamma LUT mode (atomic `GAMMA_LUT` property blob or legacy `set_gamma`).
+    pub gamma_mode: GammaMode,
     pub snapshot: ActiveOutputSnapshot,
     pub drm_mode: DrmMode,
     /// Persistent per-mirror offscreen render target and damage tracker (`None` for independent
@@ -982,6 +1049,8 @@ impl DrmOutputSurface {
         let clear_color = render::output_clear_color(&state.config.general, fullscreen_black);
         let allow_primary_scanout = scanout_state.is_unoccluded_fullscreen();
         let allow_overlay_scanout = !state.is_session_locked() && self.overlay_scanout.is_enabled();
+        let skip_cursor_only_updates = state.config.general.skip_cursor_only_updates_during_vrr
+            && self.compositor.vrr_enabled();
 
         let attempt = run_frame_fallback_ladder(
             &self.connector_name,
@@ -990,6 +1059,7 @@ impl DrmOutputSurface {
             use_hw_cursor,
             allow_primary_scanout,
             allow_overlay_scanout,
+            skip_cursor_only_updates,
             |flags| {
                 self.compositor
                     .render_frame(renderer, &elements, clear_color, flags)
@@ -1427,29 +1497,41 @@ mod tests {
             unoccluded_fs
         ));
 
-        // FrameFlags gating across all 8 combinations of (hw_cursor, primary_scanout, overlay_scanout).
+        // FrameFlags gating across all 16 combinations of
+        // (hw_cursor, primary_scanout, overlay_scanout, skip_cursor_only_updates).
         for use_hw in [false, true] {
             for allow_primary in [false, true] {
                 for allow_overlay in [false, true] {
-                    let flags = compute_frame_flags(use_hw, allow_primary, allow_overlay);
-                    assert_eq!(
-                        flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT),
-                        use_hw
-                    );
-                    assert_eq!(
-                        flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT),
-                        allow_primary
-                    );
-                    assert_eq!(
-                        flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY),
-                        allow_primary
-                    );
-                    assert_eq!(
-                        flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT),
-                        allow_overlay
-                    );
-                    if !use_hw && !allow_primary && !allow_overlay {
-                        assert!(flags.is_empty());
+                    for skip_cursor_vrr in [false, true] {
+                        let flags = compute_frame_flags(
+                            use_hw,
+                            allow_primary,
+                            allow_overlay,
+                            skip_cursor_vrr,
+                        );
+                        assert_eq!(
+                            flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT),
+                            use_hw
+                        );
+                        assert_eq!(
+                            flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT),
+                            allow_primary
+                        );
+                        assert_eq!(
+                            flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY),
+                            allow_primary
+                        );
+                        assert_eq!(
+                            flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT),
+                            allow_overlay
+                        );
+                        assert_eq!(
+                            flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES),
+                            skip_cursor_vrr
+                        );
+                        if !use_hw && !allow_primary && !allow_overlay && !skip_cursor_vrr {
+                            assert!(flags.is_empty());
+                        }
                     }
                 }
             }
@@ -1832,6 +1914,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 |flags| {
                     seen_flags.push(flags);
                     if flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT) {
@@ -1860,6 +1943,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 |flags| {
                     if flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT) {
                         Err("overlay plane rejected")
@@ -1878,5 +1962,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vblank_throttle_delay_calculation() {
+        // 60 Hz => period = 16_666_666 ns, half_period = 8_333_333 ns.
+        let refresh_60hz = 60_000;
+        let expected_period = Duration::from_nanos(1_000_000_000_000u64 / 60_000);
+        let expected_half = expected_period / 2;
+
+        // First VBlank (no previous timestamp) fires immediately.
+        assert_eq!(
+            compute_vblank_throttle_delay(None, Duration::from_millis(100), refresh_60hz),
+            None
+        );
+
+        // Sub-half-period VBlank defers by `refresh / 2 - elapsed`.
+        let last = Duration::from_millis(100);
+        let elapsed = Duration::from_millis(2);
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(last), last + elapsed, refresh_60hz),
+            Some(expected_half - elapsed)
+        );
+
+        // Zero elapsed (back-to-back spurious VBlank) defers by full `refresh / 2`.
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(last), last, refresh_60hz),
+            Some(expected_half)
+        );
+
+        // Exactly half-period or normal period fires immediately.
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(last), last + expected_half, refresh_60hz),
+            None
+        );
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(last), last + expected_period, refresh_60hz),
+            None
+        );
+
+        // Zero or negative/unknown refresh rate never panics and fires immediately.
+        assert_eq!(compute_vblank_throttle_delay(Some(last), last, 0), None);
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(last), last, -60_000),
+            None
+        );
     }
 }

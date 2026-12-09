@@ -153,6 +153,11 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
                     general.hud_show_on_add = v;
                 }
             }
+            "skip-cursor-only-updates-during-vrr" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    general.skip_cursor_only_updates_during_vrr = v;
+                }
+            }
             other => {
                 ctx.error(
                     format!("unknown option '{other}' in `general` block"),

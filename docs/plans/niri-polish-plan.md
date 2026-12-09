@@ -6,7 +6,7 @@ All batches preserve `AGENTS.md` non-negotiables (`leaf-core` 100% pure, zero-Sm
 
 ---
 
-- [ ] **Batch 1: DRM, Multi-GPU, Atomic Gamma LUT, VBlank Throttle & Session Hygiene**
+- [x] **Batch 1: DRM, Multi-GPU, Atomic Gamma LUT, VBlank Throttle & Session Hygiene**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/blocks.rs` (opt-in `general.skip-cursor-only-updates-during-vrr`)
     - `crates/leaf/src/backend/udev/drm/mod.rs`
