@@ -6,3 +6,5 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
+| [hud-plan.md](hud-plan.md) | HUD orthogonal window collection (physical-monitor ambient floating layer) | Planned |
+
