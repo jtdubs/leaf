@@ -2695,6 +2695,7 @@ fn parses_output_device_and_resolves_specificity() {
         Some("GSM"),
         Some("LG TV SSCR2"),
         Some("0x01010101"),
+        false,
     )
     .expect("should resolve desk-oled");
     assert_eq!(resolved.name, "desk-oled");
@@ -2708,6 +2709,7 @@ fn parses_output_device_and_resolves_specificity() {
         Some("GSM"),
         Some("LG TV SSCR2"),
         Some("OTHER"),
+        false,
     )
     .expect("should resolve generic-lg");
     assert_eq!(resolved.name, "generic-lg");
@@ -2721,6 +2723,7 @@ fn parses_output_device_and_resolves_specificity() {
         Some("SAM"),
         Some("Odyssey"),
         None,
+        false,
     )
     .expect("should fall back to HDMI-A-1 port");
     assert_eq!(resolved.name, "HDMI-A-1");
@@ -2733,6 +2736,7 @@ fn parses_output_device_and_resolves_specificity() {
         Some("DEL"),
         Some("DELL U2723QE"),
         None,
+        false,
     )
     .expect("should resolve left-dell");
     assert_eq!(left.name, "left-dell");
@@ -2742,6 +2746,7 @@ fn parses_output_device_and_resolves_specificity() {
         Some("DEL"),
         Some("DELL U2723QE"),
         None,
+        false,
     )
     .expect("should resolve right-dell");
     assert_eq!(right.name, "right-dell");
@@ -3058,5 +3063,199 @@ fn parses_and_validates_window_rule_tag_matcher() {
             );
         }
         other => panic!("expected ConfigError::Validation, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_valid_output_virtual_and_enforces_strict_resolution_precedence() {
+    let kdl = r#"
+        output-port "DP-1" {
+            mode "2560x1440@144"
+            scale 1.0
+        }
+        output-device "desk-oled" {
+            match make="GSM" model="LG TV" port="VIRTUAL-1"
+            scale 1.25
+        }
+        output-virtual "VIRTUAL-1" {
+            mode "1920x1080@60"
+            position x=-1920 y=0
+            scale 1.5
+            transform "90"
+            enabled #true
+        }
+        output-virtual "stream" {
+            mode "2560x1440"
+        }
+    "#;
+
+    let cfg = parse_and_validate("virtual.kdl", kdl).expect("valid output-virtual config");
+    assert_eq!(cfg.outputs.len(), 4);
+
+    let v1 = &cfg.outputs[2];
+    assert!(v1.is_virtual());
+    assert!(!v1.is_device());
+    assert_eq!(v1.device_name(), None);
+    assert_eq!(v1.name, "VIRTUAL-1");
+    assert_eq!(
+        v1.mode,
+        Some(leaf_config::OutputMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: Some(60.0),
+        })
+    );
+    assert_eq!(v1.position, Some(Point::new(-1920, 0)));
+    assert_eq!(v1.scale, Some(1.5));
+    assert_eq!(v1.transform, OutputTransform::Rot90);
+    assert!(v1.enabled);
+
+    // Virtual output resolution matches ONLY `OutputTarget::Virtual` (ignores output-device/port).
+    let resolved_v1 = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "VIRTUAL-1",
+        Some("GSM"),
+        Some("LG TV"),
+        None,
+        true,
+    )
+    .expect("should resolve VIRTUAL-1");
+    assert!(resolved_v1.is_virtual());
+    assert_eq!(resolved_v1.name, "VIRTUAL-1");
+
+    // Virtual output never falls back to output-port even if name matches.
+    assert!(
+        leaf_config::resolve_output_config(&cfg.outputs, "DP-1", None, None, None, true).is_none()
+    );
+    assert!(leaf_config::resolve_virtual_output_config(&cfg.outputs, "DP-1").is_none());
+    assert_eq!(
+        leaf_config::resolve_virtual_output_config(&cfg.outputs, "stream").map(|c| c.name.as_str()),
+        Some("stream")
+    );
+
+    // Physical output resolution never matches `OutputTarget::Virtual`.
+    assert!(
+        leaf_config::resolve_output_config(&cfg.outputs, "stream", None, None, None, false)
+            .is_none()
+    );
+    // Physical output on port "VIRTUAL-1" with matching EDID resolves `output-device`, not `output-virtual`.
+    let resolved_phys = leaf_config::resolve_output_config(
+        &cfg.outputs,
+        "VIRTUAL-1",
+        Some("GSM"),
+        Some("LG TV"),
+        None,
+        false,
+    )
+    .expect("physical output should resolve output-device");
+    assert!(resolved_phys.is_device());
+    assert_eq!(resolved_phys.name, "desk-oled");
+}
+
+#[test]
+fn rejects_hardware_only_directives_on_output_virtual_regardless_of_value() {
+    // Even default values like `vrr "off"` or `allow-tearing #false` must be rejected.
+    let kdl = r#"
+        output-virtual "VIRTUAL-1" {
+            mode "1920x1080@60"
+            vrr "off"
+            allow-tearing #false
+            allow-overlay-scanout #false
+            mirror "DP-1"
+        }
+    "#;
+
+    let err = parse_and_validate("virtual_hw.kdl", kdl)
+        .expect_err("hardware-only directives on output-virtual must fail");
+    match err {
+        ConfigError::Validation { errors, .. } => {
+            assert_eq!(errors.len(), 4, "expected 4 errors, got: {errors:#?}");
+            let joined: String = errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for opt in ["vrr", "allow-tearing", "allow-overlay-scanout", "mirror"] {
+                assert!(
+                    joined.contains(opt),
+                    "expected error mentioning `{opt}`, got:\n{joined}"
+                );
+            }
+        }
+        other => panic!("expected ConfigError::Validation, got {other:?}"),
+    }
+
+    // Also verify programmatic `validate_config` catches hardware-only fields on virtual outputs.
+    let mut cfg = Config::default();
+    let mut out = leaf_config::OutputConfig::new_virtual("VIRTUAL-1".to_string());
+    out.vrr = VrrMode::On;
+    out.allow_tearing = true;
+    out.allow_overlay_scanout = Some(false);
+    out.mirror = Some("DP-1".to_string());
+    cfg.outputs.push(out);
+    let issues = leaf_config::validate_config(&cfg, &leaf_config::SpanTable::default());
+    assert_eq!(issues.len(), 4);
+}
+
+#[test]
+fn rejects_output_virtual_empty_names_and_cross_target_collisions() {
+    // Empty and whitespace-only names.
+    for bad in [r#"output-virtual "" { }"#, r#"output-virtual "   " { }"#] {
+        let err = parse_and_validate("empty.kdl", bad).expect_err("empty name must fail");
+        match err {
+            ConfigError::Validation { errors, .. } => {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.message.contains("output-virtual name cannot be empty")),
+                    "unexpected errors: {errors:#?}"
+                );
+            }
+            other => panic!("expected ConfigError::Validation, got {other:?}"),
+        }
+    }
+
+    // Duplicate output-virtual.
+    let dup_virtual = r#"
+        output-virtual "VIRTUAL-1" { scale 1.0 }
+        output-virtual "VIRTUAL-1" { scale 2.0 }
+    "#;
+    assert!(parse_and_validate("dup_virtual.kdl", dup_virtual).is_err());
+
+    // Cross-target collisions: port vs virtual, device vs virtual, virtual vs port, virtual vs device.
+    let collisions = [
+        r#"
+            output-port "SHARED" { scale 1.0 }
+            output-virtual "SHARED" { scale 1.0 }
+        "#,
+        r#"
+            output-device "SHARED" {
+                match make="GSM"
+            }
+            output-virtual "SHARED" { scale 1.0 }
+        "#,
+        r#"
+            output-virtual "SHARED" { scale 1.0 }
+            output-port "SHARED" { scale 1.0 }
+        "#,
+        r#"
+            output-virtual "SHARED" { scale 1.0 }
+            output-device "SHARED" {
+                match make="GSM"
+            }
+        "#,
+    ];
+    for (i, kdl) in collisions.iter().enumerate() {
+        let err = parse_and_validate("collision.kdl", kdl)
+            .expect_err(&format!("collision case {i} must fail"));
+        match err {
+            ConfigError::Validation { errors, .. } => {
+                assert!(
+                    errors.iter().any(|e| e.message.contains("collides with")),
+                    "case {i}: expected collision error, got: {errors:#?}"
+                );
+            }
+            other => panic!("case {i}: expected ConfigError::Validation, got {other:?}"),
+        }
     }
 }

@@ -17,11 +17,57 @@ pub struct Monitor {
     /// Optional matched `output-device` friendly name (e.g. `"desk-oled"`), set by the shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    /// Whether this monitor is a runtime virtual output (`output-virtual` / `leafctl output create`).
+    #[serde(default)]
+    pub is_virtual: bool,
     /// Full logical output rectangle.
     pub geometry: Rect,
     /// Usable rectangle after subtracting layer-shell exclusive zones (e.g. `waybar`).
     pub workarea: Rect,
     pub active_workspace: WorkspaceId,
+}
+
+impl Monitor {
+    /// Construct a physical monitor viewport (`is_virtual = false`).
+    #[must_use]
+    pub fn new(
+        id: MonitorId,
+        output_name: String,
+        device_name: Option<String>,
+        geometry: Rect,
+        workarea: Rect,
+        active_workspace: WorkspaceId,
+    ) -> Self {
+        Self {
+            id,
+            output_name,
+            device_name,
+            is_virtual: false,
+            geometry,
+            workarea,
+            active_workspace,
+        }
+    }
+
+    /// Construct a runtime virtual monitor viewport (`is_virtual = true`, `device_name = None`).
+    #[must_use]
+    pub fn new_virtual(
+        id: MonitorId,
+        output_name: String,
+        geometry: Rect,
+        workarea: Rect,
+        active_workspace: WorkspaceId,
+    ) -> Self {
+        Self {
+            id,
+            output_name,
+            device_name: None,
+            is_virtual: true,
+            geometry,
+            workarea,
+            active_workspace,
+        }
+    }
 }
 
 impl State {
@@ -79,17 +125,21 @@ impl State {
         &mut self,
         output_name: String,
         device_name: Option<String>,
+        is_virtual: bool,
         geometry: Rect,
         workarea: Rect,
     ) -> MonitorId {
+        debug_assert!(
+            !is_virtual || device_name.is_none(),
+            "virtual monitors cannot have an output-device friendly name"
+        );
         let ws_id = self.select_workspace_for_new_monitor(&output_name, device_name.as_deref());
-        let mid = self.monitors.insert_with_key(|id| Monitor {
-            id,
-            output_name,
-            device_name,
-            geometry,
-            workarea,
-            active_workspace: ws_id,
+        let mid = self.monitors.insert_with_key(|id| {
+            if is_virtual {
+                Monitor::new_virtual(id, output_name, geometry, workarea, ws_id)
+            } else {
+                Monitor::new(id, output_name, device_name, geometry, workarea, ws_id)
+            }
         });
         if self.focused_monitor.is_none() {
             self.focused_monitor = Some(mid);

@@ -1,6 +1,6 @@
 //! Newline-delimited JSON (NDJSON) IPC wire protocol types and codecs.
 
-use leaf_core::{CoreIpcEvent, LayoutTemplate, MonitorId, State, WindowId, WorkspaceId};
+use leaf_core::{CoreIpcEvent, LayoutTemplate, MonitorId, Point, State, WindowId, WorkspaceId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,6 +18,15 @@ pub enum ProtocolError {
     EmptyLine,
     #[error("IPC JSON serialization/deserialization failed: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Pure wire representation of an explicit output display mode (`WxH[@Hz]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OutputModeSpec {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_mhz: Option<u32>,
 }
 
 /// Read-only state queries supported by the IPC server.
@@ -91,6 +100,19 @@ pub enum Request {
         #[serde(default)]
         replace: bool,
     },
+    /// Create a runtime virtual output and return its [`MonitorSnapshot`].
+    OutputCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<OutputModeSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<Point>,
+    },
+    /// Destroy a runtime virtual output by name.
+    OutputDestroy { name: String },
 }
 
 impl Request {
@@ -100,16 +122,20 @@ impl Request {
     pub const fn is_mutating(&self) -> bool {
         match self {
             Self::Query(_) | Self::Subscribe(_) | Self::LayoutSave { .. } => false,
-            Self::Action(_) | Self::LayoutRestore { .. } => true,
+            Self::Action(_)
+            | Self::LayoutRestore { .. }
+            | Self::OutputCreate { .. }
+            | Self::OutputDestroy { .. } => true,
         }
     }
 }
 
-/// Typed payload returned in `Response::data` for successful query requests.
+/// Typed payload returned in `Response::data` for successful query/create requests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum ResponseData {
     Monitors(Vec<MonitorSnapshot>),
+    Monitor(MonitorSnapshot),
     Workspaces(Vec<WorkspaceSnapshot>),
     Windows(Vec<WindowSnapshot>),
     Hud(HudSnapshot),

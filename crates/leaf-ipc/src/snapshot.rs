@@ -19,6 +19,9 @@ pub struct MonitorSnapshot {
     /// Matched `output-device` friendly name (e.g. `"desk-oled"`), if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    /// Whether this monitor is a runtime virtual output (`output-virtual` / `leafctl output create`).
+    #[serde(default)]
+    pub is_virtual: bool,
     /// EDID manufacturer / PNP ID (populated by the compositor shell when available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub make: Option<String>,
@@ -260,6 +263,7 @@ pub fn snapshot_monitors(state: &State) -> Vec<MonitorSnapshot> {
                 id,
                 output_name: mon.output_name.clone(),
                 device_name: mon.device_name.clone(),
+                is_virtual: mon.is_virtual,
                 make: None,
                 model: None,
                 serial: None,

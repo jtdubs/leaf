@@ -10,7 +10,8 @@ use regex::Regex;
 use thiserror::Error;
 
 use crate::schema::{
-    Config, Modifier, OutputDeviceMatch, OutputTarget, XWaylandScale, is_valid_keysym_syntax,
+    Config, Modifier, OutputDeviceMatch, OutputTarget, VrrMode, XWaylandScale,
+    is_valid_keysym_syntax,
 };
 
 /// Identifier for a source file in a multi-file configuration (root + `include`d files).
@@ -526,17 +527,14 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         }
     }
 
-    // Outputs: unique names across `output-port` and `output-device`, valid matchers, scales.
-    let mut seen_outputs: HashMap<&str, bool> = HashMap::new();
+    // Outputs: unique names across `output-port`, `output-device`, and `output-virtual`,
+    // valid matchers, scales, and virtual-output restrictions.
+    let mut seen_outputs: HashMap<&str, &'static str> = HashMap::new();
     let mut seen_device_matchers: HashSet<&OutputDeviceMatch> = HashSet::new();
     for (idx, out) in config.outputs.iter().enumerate() {
         let out_spans = spans.outputs.get(idx);
         let node_span = out_spans.map_or(fallback_span, |s| s.node);
-        let kind_label = if out.is_device() {
-            "output-device"
-        } else {
-            "output-port"
-        };
+        let kind_label = out.target_kind_label();
         if out.name.trim().is_empty() {
             issues.push(ValidationIssue::new(
                 format!("{kind_label} name cannot be empty"),
@@ -544,8 +542,8 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 node_span,
                 None,
             ));
-        } else if let Some(&prev_is_device) = seen_outputs.get(out.name.as_str()) {
-            let (msg, help) = if prev_is_device == out.is_device() {
+        } else if let Some(&prev_kind) = seen_outputs.get(out.name.as_str()) {
+            let (msg, help) = if prev_kind == kind_label {
                 (
                     format!("duplicate `{kind_label}` block for '{}'", out.name),
                     format!("merge settings into a single `{kind_label}` block"),
@@ -553,15 +551,10 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             } else {
                 (
                     format!(
-                        "`{kind_label}` name '{}' collides with an existing `{}` block",
-                        out.name,
-                        if prev_is_device {
-                            "output-device"
-                        } else {
-                            "output-port"
-                        }
+                        "`{kind_label}` name '{}' collides with an existing `{prev_kind}` block",
+                        out.name
                     ),
-                    "choose a unique friendly name for `output-device` that does not match any `output-port` connector name".to_string(),
+                    "output names must be unique across `output-port`, `output-device`, and `output-virtual` blocks".to_string(),
                 )
             };
             issues.push(ValidationIssue::new(
@@ -571,7 +564,57 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                 Some(help),
             ));
         } else {
-            seen_outputs.insert(out.name.as_str(), out.is_device());
+            seen_outputs.insert(out.name.as_str(), kind_label);
+        }
+
+        if out.is_virtual() {
+            if out.vrr != VrrMode::Off {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`vrr` is a hardware-only option and is not supported in `output-virtual` '{}'",
+                        out.name
+                    ),
+                    "not supported on virtual outputs",
+                    node_span,
+                    Some("remove `vrr` from the `output-virtual` block".to_string()),
+                ));
+            }
+            if out.allow_tearing {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`allow-tearing` is a hardware-only option and is not supported in `output-virtual` '{}'",
+                        out.name
+                    ),
+                    "not supported on virtual outputs",
+                    node_span,
+                    Some("remove `allow-tearing` from the `output-virtual` block".to_string()),
+                ));
+            }
+            if out.allow_overlay_scanout.is_some() {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`allow-overlay-scanout` is a hardware-only option and is not supported in `output-virtual` '{}'",
+                        out.name
+                    ),
+                    "not supported on virtual outputs",
+                    node_span,
+                    Some(
+                        "remove `allow-overlay-scanout` from the `output-virtual` block"
+                            .to_string(),
+                    ),
+                ));
+            }
+            if out.mirror.is_some() {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`mirror` is a hardware-only option and is not supported in `output-virtual` '{}'",
+                        out.name
+                    ),
+                    "not supported on virtual outputs",
+                    out_spans.and_then(|s| s.mirror).unwrap_or(node_span),
+                    Some("remove `mirror` from the `output-virtual` block".to_string()),
+                ));
+            }
         }
 
         if let OutputTarget::Device(ref matcher) = out.target {

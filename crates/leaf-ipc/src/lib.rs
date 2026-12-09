@@ -9,8 +9,8 @@ pub mod snapshot;
 pub use action::{ShellAction, XkbLayoutTarget, format_shell_action};
 pub use leaf_core;
 pub use protocol::{
-    EventKind, IpcEvent, ProtocolError, Query, Request, Response, ResponseData, decode_line,
-    encode_line, execute_query,
+    EventKind, IpcEvent, OutputModeSpec, ProtocolError, Query, Request, Response, ResponseData,
+    decode_line, encode_line, execute_query,
 };
 pub use snapshot::{
     FocusedSnapshot, HudSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
@@ -801,5 +801,75 @@ mod tests {
         let kb_resp = Response::ok(ResponseData::Keybinds(kb_snap));
         let kb_resp_line = encode_line(&kb_resp).unwrap();
         assert_eq!(decode_line::<Response>(&kb_resp_line).unwrap(), kb_resp);
+    }
+
+    #[test]
+    fn virtual_output_ipc_roundtrip_and_mutating_classification() {
+        let create_full = Request::OutputCreate {
+            name: Some("VIRTUAL-1".to_string()),
+            mode: Some(OutputModeSpec {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: Some(120_000),
+            }),
+            scale: Some(1.5),
+            position: Some(leaf_core::Point::new(-2560, 0)),
+        };
+        assert!(create_full.is_mutating());
+        let line = encode_line(&create_full).unwrap();
+        assert_eq!(decode_line::<Request>(&line).unwrap(), create_full);
+
+        let create_minimal = Request::OutputCreate {
+            name: None,
+            mode: Some(OutputModeSpec {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: None,
+            }),
+            scale: None,
+            position: None,
+        };
+        assert!(create_minimal.is_mutating());
+        let line_min = encode_line(&create_minimal).unwrap();
+        assert!(!line_min.contains("refresh_mhz"));
+        assert_eq!(decode_line::<Request>(&line_min).unwrap(), create_minimal);
+
+        let destroy = Request::OutputDestroy {
+            name: "VIRTUAL-1".to_string(),
+        };
+        assert!(destroy.is_mutating());
+        let destroy_line = encode_line(&destroy).unwrap();
+        assert_eq!(decode_line::<Request>(&destroy_line).unwrap(), destroy);
+
+        // Verify `MonitorSnapshot.is_virtual` is populated from `leaf_core::State` and round-trips
+        // inside both `ResponseData::Monitors` and `ResponseData::Monitor`.
+        let mut state = State::new(CoreConfig::default());
+        state.on_monitor_added(
+            "DP-1".to_string(),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        );
+        state.on_virtual_monitor_added(
+            "VIRTUAL-1".to_string(),
+            Rect::new(1920, 0, 1920, 1080),
+            Rect::new(1920, 0, 1920, 1080),
+        );
+
+        let monitors = snapshot_monitors(&state);
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(monitors[0].output_name, "DP-1");
+        assert!(!monitors[0].is_virtual);
+        assert_eq!(monitors[1].output_name, "VIRTUAL-1");
+        assert!(monitors[1].is_virtual);
+
+        let single_resp = Response::ok(ResponseData::Monitor(monitors[1].clone()));
+        let single_line = encode_line(&single_resp).unwrap();
+        assert_eq!(decode_line::<Response>(&single_line).unwrap(), single_resp);
+
+        // Verify `is_virtual` defaults to `false` when deserializing legacy JSON without the field.
+        let mut raw_val = serde_json::to_value(&monitors[0]).unwrap();
+        raw_val.as_object_mut().unwrap().remove("is_virtual");
+        let deserialized: MonitorSnapshot = serde_json::from_value(raw_val).unwrap();
+        assert!(!deserialized.is_virtual);
     }
 }

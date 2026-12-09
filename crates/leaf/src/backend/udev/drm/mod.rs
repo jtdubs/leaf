@@ -882,6 +882,7 @@ impl DrmManager {
                     make,
                     model,
                     serial,
+                    false,
                 );
                 let new_vrr = output_config::resolve_output_vrr(
                     &surface.connector_name,
@@ -1245,6 +1246,7 @@ impl DrmManager {
             make,
             model,
             serial,
+            false,
         );
         let vrr_mode = output_config::resolve_output_vrr(
             &resolved.name,

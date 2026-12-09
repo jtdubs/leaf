@@ -19,8 +19,8 @@ use crate::validate::{
 use self::actions::parse_binds_block;
 use self::blocks::{
     parse_cursor, parse_environment, parse_general, parse_gestures, parse_input, parse_mode,
-    parse_output_device, parse_output_port, parse_switches, parse_theme, parse_window_rule,
-    parse_workspace, parse_xwayland,
+    parse_output_device, parse_output_port, parse_output_virtual, parse_switches, parse_theme,
+    parse_window_rule, parse_workspace, parse_xwayland,
 };
 
 /// Maximum allowed nesting depth for `include` directives (root file is depth 0).
@@ -180,6 +180,12 @@ fn parse_document_into(
             }
             "output-device" => {
                 if let Some((out_cfg, out_spans)) = parse_output_device(node, ctx) {
+                    config.outputs.push(out_cfg);
+                    ctx.spans.outputs.push(out_spans);
+                }
+            }
+            "output-virtual" => {
+                if let Some((out_cfg, out_spans)) = parse_output_virtual(node, ctx) {
                     config.outputs.push(out_cfg);
                     ctx.spans.outputs.push(out_spans);
                 }

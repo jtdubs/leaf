@@ -989,13 +989,15 @@ pub enum OutputTarget {
     Port,
     /// `output-device "<friendly-name>" { match ... }` — matches by EDID (and optional `port`).
     Device(OutputDeviceMatch),
+    /// `output-virtual "<name>"` — matches a runtime virtual output by name (e.g. `"VIRTUAL-1"`).
+    Virtual,
 }
 
-/// Declarative per-output configuration (`output-port` or `output-device`).
+/// Declarative per-output configuration (`output-port`, `output-device`, or `output-virtual`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputConfig {
-    /// Connector name (for [`OutputTarget::Port`]) or user-chosen friendly name (for
-    /// [`OutputTarget::Device`]).
+    /// Connector name (for [`OutputTarget::Port`]), user-chosen friendly name (for
+    /// [`OutputTarget::Device`]), or virtual output name (for [`OutputTarget::Virtual`]).
     pub name: String,
     pub target: OutputTarget,
     pub mode: Option<OutputMode>,
@@ -1052,23 +1054,61 @@ impl OutputConfig {
         }
     }
 
+    /// Construct a virtual-output `output-virtual` configuration with default settings.
+    #[must_use]
+    pub fn new_virtual(name: String) -> Self {
+        Self {
+            name,
+            target: OutputTarget::Virtual,
+            mode: None,
+            position: None,
+            scale: None,
+            enabled: true,
+            transform: OutputTransform::Normal,
+            vrr: VrrMode::Off,
+            allow_tearing: false,
+            allow_overlay_scanout: None,
+            mirror: None,
+        }
+    }
+
     /// Returns `true` if this is an `output-device` block.
     #[must_use]
     pub const fn is_device(&self) -> bool {
         matches!(self.target, OutputTarget::Device(_))
     }
 
+    /// Returns `true` if this is an `output-virtual` block.
+    #[must_use]
+    pub const fn is_virtual(&self) -> bool {
+        matches!(self.target, OutputTarget::Virtual)
+    }
+
+    /// Returns the KDL block kind name (`"output-port"`, `"output-device"`, or `"output-virtual"`).
+    #[must_use]
+    pub const fn target_kind_label(&self) -> &'static str {
+        match self.target {
+            OutputTarget::Port => "output-port",
+            OutputTarget::Device(_) => "output-device",
+            OutputTarget::Virtual => "output-virtual",
+        }
+    }
+
     /// Returns the friendly device name if this is an `output-device` block, or `None` for
-    /// `output-port`.
+    /// `output-port` / `output-virtual`.
     #[must_use]
     pub fn device_name(&self) -> Option<&str> {
         self.is_device().then_some(self.name.as_str())
     }
 }
 
-/// Resolve the single best-matching [`OutputConfig`] for a discovered output.
+/// Resolve the single best-matching [`OutputConfig`] for a discovered physical or virtual output.
 ///
-/// Precedence (highest first):
+/// Virtual outputs (`is_virtual == true`) match **only** [`OutputTarget::Virtual`] blocks by
+/// exact `name`.
+///
+/// Physical outputs (`is_virtual == false`) match **only** [`OutputTarget::Device`] and
+/// [`OutputTarget::Port`] blocks with precedence (highest first):
 /// 1. Matching `output-device` blocks, ranked by [`OutputDeviceMatch::specificity`]
 ///    (`serial` > number of EDID fields > optional `port`), with later declaration order
 ///    breaking exact ties.
@@ -1080,7 +1120,12 @@ pub fn resolve_output_config<'a>(
     make: Option<&str>,
     model: Option<&str>,
     serial: Option<&str>,
+    is_virtual: bool,
 ) -> Option<&'a OutputConfig> {
+    if is_virtual {
+        return resolve_virtual_output_config(outputs, port);
+    }
+
     let best_device = outputs
         .iter()
         .enumerate()
@@ -1098,6 +1143,17 @@ pub fn resolve_output_config<'a>(
             .iter()
             .find(|cfg| matches!(cfg.target, OutputTarget::Port) && cfg.name == port)
     })
+}
+
+/// Resolve the matching `output-virtual` [`OutputConfig`] for a runtime virtual output by name.
+#[must_use]
+pub fn resolve_virtual_output_config<'a>(
+    outputs: &'a [OutputConfig],
+    name: &str,
+) -> Option<&'a OutputConfig> {
+    outputs
+        .iter()
+        .find(|cfg| matches!(cfg.target, OutputTarget::Virtual) && cfg.name == name)
 }
 
 /// Declarative workspace monitor affinity hint.

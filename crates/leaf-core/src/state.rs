@@ -328,12 +328,34 @@ impl State {
         geometry: Rect,
         workarea: Rect,
     ) -> (MonitorId, Vec<Effect>) {
+        self.on_monitor_added_inner(output_name, device_name, false, geometry, workarea)
+    }
+
+    /// Connect a runtime virtual monitor (`is_virtual = true`) and return both its newly assigned
+    /// [`MonitorId`] and emitted effects.
+    pub fn on_virtual_monitor_added(
+        &mut self,
+        output_name: String,
+        geometry: Rect,
+        workarea: Rect,
+    ) -> (MonitorId, Vec<Effect>) {
+        self.on_monitor_added_inner(output_name, None, true, geometry, workarea)
+    }
+
+    fn on_monitor_added_inner(
+        &mut self,
+        output_name: String,
+        device_name: Option<String>,
+        is_virtual: bool,
+        geometry: Rect,
+        workarea: Rect,
+    ) -> (MonitorId, Vec<Effect>) {
         let prev_hud_monitors: Vec<(WindowId, Option<MonitorId>)> = self
             .hud
             .iter()
             .map(|&wid| (wid, self.effective_hud_monitor(wid)))
             .collect();
-        let mid = self.add_monitor(output_name, device_name, geometry, workarea);
+        let mid = self.add_monitor(output_name, device_name, is_virtual, geometry, workarea);
         let ws_id = self.monitors[mid].active_workspace;
         let mut effects = Vec::new();
         let mut hud_focus_cleared = false;

@@ -133,6 +133,33 @@ fn spawn_mock_state_server(
                     Ok(_) => Response::ok_empty(),
                     Err(err) => Response::err(err.to_string()),
                 },
+                Request::OutputCreate {
+                    name,
+                    mode,
+                    position,
+                    ..
+                } => {
+                    let out_name = name.unwrap_or_else(|| "VIRTUAL-1".to_string());
+                    let (w, h) = mode
+                        .map(|m| (m.width as i32, m.height as i32))
+                        .unwrap_or((1920, 1080));
+                    let (x, y) = position.map(|p| (p.x, p.y)).unwrap_or((1920, 0));
+                    let rect = Rect::new(x, y, w, h);
+                    let (mid, _) = state.on_virtual_monitor_added(out_name, rect, rect);
+                    let snap = leaf_ipc::snapshot_monitors(&state)
+                        .into_iter()
+                        .find(|m| m.id == mid)
+                        .expect("created virtual monitor snapshot");
+                    Response::ok(ResponseData::Monitor(snap))
+                }
+                Request::OutputDestroy { name } => {
+                    if let Some(mid) = state.monitor_by_name(&name) {
+                        state.apply_event(CoreEvent::MonitorRemoved { monitor_id: mid });
+                        Response::ok_action(true)
+                    } else {
+                        Response::err(format!("unknown virtual output '{name}'"))
+                    }
+                }
             };
 
             let encoded = encode_line(&resp).expect("encode response");
@@ -1430,4 +1457,138 @@ fn hud_cli_commands_query_and_rule_add() {
         Request::Action(ShellAction::Core(CoreAction::AddOneShotRule { rule }))
             if rule.action.hud == Some(true) && rule.action.ring.is_none()
     ));
+}
+
+#[test]
+fn output_create_destroy_and_virtual_monitors_cli_flow() {
+    // Verify `--help` works cleanly for both subcommands.
+    let create_help = leafctl_cmd()
+        .args(["output", "create", "--help"])
+        .output()
+        .expect("run leafctl output create --help");
+    assert!(create_help.status.success());
+    let create_help_stdout = String::from_utf8_lossy(&create_help.stdout);
+    assert!(create_help_stdout.contains("--mode"));
+    assert!(create_help_stdout.contains("--pos"));
+
+    let destroy_help = leafctl_cmd()
+        .args(["output", "destroy", "--help"])
+        .output()
+        .expect("run leafctl output destroy --help");
+    assert!(destroy_help.status.success());
+
+    let dir = TempDirGuard(temp_dir("virtual-output"));
+    let sock = dir.0.join("leaf-virtual.sock");
+    let state = populated_state();
+    let (recorded, handle) = spawn_mock_state_server(&sock, state, 4);
+
+    // 1. Create virtual output with negative `--pos`, `--mode`, and `--scale` (text output).
+    let create_out = leafctl_cmd()
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "output",
+            "create",
+            "--mode",
+            "1920x1080@60",
+            "--scale",
+            "1.5",
+            "--pos",
+            "-1920,0",
+        ])
+        .output()
+        .expect("run output create");
+    assert!(
+        create_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let create_stdout = String::from_utf8_lossy(&create_out.stdout);
+    assert!(
+        create_stdout.contains("VIRTUAL-1 [virtual]"),
+        "expected VIRTUAL-1 [virtual] in output, got: {create_stdout}"
+    );
+    assert!(create_stdout.contains("1920x1080+-1920+0"));
+
+    // 2. Query monitors -> renders `[virtual]` for VIRTUAL-1.
+    let query_out = leafctl_cmd()
+        .args(["--socket", sock.to_str().unwrap(), "query", "monitors"])
+        .output()
+        .expect("run query monitors");
+    assert!(query_out.status.success());
+    let query_stdout = String::from_utf8_lossy(&query_out.stdout);
+    assert!(
+        query_stdout.contains("VIRTUAL-1 [virtual]"),
+        "expected [virtual] in query monitors, got: {query_stdout}"
+    );
+
+    // 3. Create a second named virtual output with `--json`.
+    let create_json = leafctl_cmd()
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--json",
+            "output",
+            "create",
+            "--name",
+            "stream",
+            "--mode",
+            "2560x1440",
+        ])
+        .output()
+        .expect("run output create --json");
+    assert!(create_json.status.success());
+    let snap: leaf_ipc::MonitorSnapshot =
+        serde_json::from_slice(&create_json.stdout).expect("parse MonitorSnapshot JSON");
+    assert_eq!(snap.output_name, "stream");
+    assert!(snap.is_virtual);
+
+    // 4. Destroy `VIRTUAL-1`.
+    let destroy_out = leafctl_cmd()
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "output",
+            "destroy",
+            "VIRTUAL-1",
+        ])
+        .output()
+        .expect("run output destroy");
+    assert!(destroy_out.status.success());
+
+    handle.join().expect("mock server finished");
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(
+        reqs[0],
+        Request::OutputCreate {
+            name: None,
+            mode: Some(leaf_ipc::OutputModeSpec {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60_000),
+            }),
+            scale: Some(1.5),
+            position: Some(leaf_core::Point::new(-1920, 0)),
+        }
+    );
+    assert_eq!(reqs[1], Request::Query(Query::Monitors));
+    assert_eq!(
+        reqs[2],
+        Request::OutputCreate {
+            name: Some("stream".to_string()),
+            mode: Some(leaf_ipc::OutputModeSpec {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: None,
+            }),
+            scale: None,
+            position: None,
+        }
+    );
+    assert_eq!(
+        reqs[3],
+        Request::OutputDestroy {
+            name: "VIRTUAL-1".to_string(),
+        }
+    );
 }

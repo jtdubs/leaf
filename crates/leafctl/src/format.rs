@@ -17,6 +17,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
     if json {
         return match data {
             ResponseData::Monitors(v) => serde_json::to_string_pretty(v),
+            ResponseData::Monitor(v) => serde_json::to_string_pretty(v),
             ResponseData::Workspaces(v) => serde_json::to_string_pretty(v),
             ResponseData::Windows(v) => serde_json::to_string_pretty(v),
             ResponseData::Hud(v) => serde_json::to_string_pretty(v),
@@ -32,6 +33,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
 
     Ok(match data {
         ResponseData::Monitors(monitors) => format_monitors(monitors),
+        ResponseData::Monitor(monitor) => format_monitor(monitor),
         ResponseData::Workspaces(workspaces) => format_workspaces(workspaces),
         ResponseData::Windows(windows) => format_windows(windows),
         ResponseData::Hud(hud) => format_hud(hud),
@@ -75,6 +77,26 @@ pub fn format_event(event: &IpcEvent, json: bool) -> Result<String, serde_json::
     })
 }
 
+fn format_monitor(mon: &MonitorSnapshot) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "{}", mon.output_name);
+    if let Some(ref device_name) = mon.device_name {
+        let _ = write!(out, " [{device_name}]");
+    }
+    if mon.is_virtual {
+        out.push_str(" [virtual]");
+    }
+    let _ = write!(
+        out,
+        " (id={}) {} workarea={} workspace={}",
+        mon.id.to_ffi(),
+        format_rect(mon.geometry),
+        format_rect(mon.workarea),
+        mon.active_workspace_name,
+    );
+    out
+}
+
 fn format_monitors(monitors: &[MonitorSnapshot]) -> String {
     if monitors.is_empty() {
         return "No monitors connected.".to_string();
@@ -88,6 +110,9 @@ fn format_monitors(monitors: &[MonitorSnapshot]) -> String {
         let _ = write!(out, "{marker} {}", mon.output_name);
         if let Some(ref device_name) = mon.device_name {
             let _ = write!(out, " [{device_name}]");
+        }
+        if mon.is_virtual {
+            out.push_str(" [virtual]");
         }
         let _ = write!(
             out,
@@ -917,5 +942,44 @@ mod tests {
             formatted_rules.contains("tag=^e-mail composer$"),
             "expected tag matcher in format_rules, got: {formatted_rules}"
         );
+    }
+
+    #[test]
+    fn virtual_monitor_and_single_monitor_formatting() {
+        let mut state = State::new(CoreConfig::default());
+        state.on_monitor_added(
+            "DP-1".to_string(),
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        );
+        state.on_virtual_monitor_added(
+            "VIRTUAL-1".to_string(),
+            Rect::new(1920, 0, 2560, 1440),
+            Rect::new(1920, 0, 2560, 1440),
+        );
+
+        let snaps = leaf_ipc::snapshot_monitors(&state);
+        assert_eq!(snaps.len(), 2);
+
+        let list_text = format_response_data(&ResponseData::Monitors(snaps.clone()), false)
+            .expect("format monitors text");
+        let lines: Vec<&str> = list_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("DP-1"));
+        assert!(!lines[0].contains("[virtual]"));
+        assert!(lines[1].contains("VIRTUAL-1 [virtual]"));
+        assert!(lines[1].contains("2560x1440+1920+0"));
+
+        let single_text = format_response_data(&ResponseData::Monitor(snaps[1].clone()), false)
+            .expect("format single monitor text");
+        assert!(single_text.contains("VIRTUAL-1 [virtual]"));
+        assert!(single_text.contains("2560x1440+1920+0"));
+        assert!(single_text.contains("workspace="));
+
+        let single_json = format_response_data(&ResponseData::Monitor(snaps[1].clone()), true)
+            .expect("format single monitor json");
+        let parsed: MonitorSnapshot = serde_json::from_str(&single_json).expect("valid JSON");
+        assert_eq!(parsed.output_name, "VIRTUAL-1");
+        assert!(parsed.is_virtual);
     }
 }

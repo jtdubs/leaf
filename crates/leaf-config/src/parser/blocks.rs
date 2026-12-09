@@ -946,6 +946,41 @@ pub(super) fn parse_output_port(
     Some((cfg, spans))
 }
 
+pub(super) fn parse_output_virtual(
+    node: &KdlNode,
+    ctx: &mut ParseCtx,
+) -> Option<(OutputConfig, OutputSpans)> {
+    let (name, _) = expect_single_str(node, ctx)?;
+    let mut cfg = OutputConfig::new_virtual(name.to_string());
+    let mut spans = OutputSpans {
+        node: ctx.loc(node.span()),
+        match_node: None,
+        scale: None,
+        mirror: None,
+    };
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "vrr" | "allow-tearing" | "allow-overlay-scanout" | "mirror" => {
+                    let opt = child.name().value();
+                    ctx.error_with_help(
+                        format!(
+                            "`{opt}` is a hardware-only option and is not supported in `output-virtual`"
+                        ),
+                        "not supported on virtual outputs",
+                        child.span(),
+                        "remove this directive from the `output-virtual` block",
+                    );
+                }
+                _ => parse_output_option(child, "output-virtual", &mut cfg, &mut spans, ctx),
+            }
+        }
+    }
+
+    Some((cfg, spans))
+}
+
 pub(super) fn parse_output_device(
     node: &KdlNode,
     ctx: &mut ParseCtx,

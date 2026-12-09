@@ -23,6 +23,7 @@ enum Op {
         name_idx: u8,
         w: i32,
         h: i32,
+        is_virtual: bool,
     },
     RemoveMonitor {
         idx: usize,
@@ -284,7 +285,7 @@ fn arb_target_choice() -> impl Strategy<Value = TargetChoice> {
 
 fn arb_op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => (0u8..4, 100i32..3840, 100i32..2160).prop_map(|(name_idx, w, h)| Op::AddMonitor { name_idx, w, h }),
+        2 => (0u8..4, 100i32..3840, 100i32..2160, any::<bool>()).prop_map(|(name_idx, w, h, is_virtual)| Op::AddMonitor { name_idx, w, h, is_virtual }),
         1 => (0usize..4).prop_map(|idx| Op::RemoveMonitor { idx }),
         1 => (0usize..4, 8i32..2560, 8i32..1440).prop_map(|(idx, w, h)| Op::ResizeMonitor { idx, w, h }),
         6 => (0u8..4, any::<bool>(), option::of(0usize..8)).prop_map(|(app_idx, is_dialog, transient_idx)| Op::WindowPending { app_idx, is_dialog, transient_idx }),
@@ -452,16 +453,31 @@ fn apply_op(state: &mut State, op: Op) {
     let node_ids: Vec<_> = state.nodes.keys().collect();
 
     match op {
-        Op::AddMonitor { name_idx, w, h } => {
-            let name = monitor_name(name_idx);
+        Op::AddMonitor {
+            name_idx,
+            w,
+            h,
+            is_virtual,
+        } => {
+            let name = if is_virtual {
+                format!("VIRTUAL-{}", name_idx + 1)
+            } else {
+                monitor_name(name_idx)
+            };
             // Avoid duplicate output names if already connected.
             if !state.monitors.values().any(|m| m.output_name == name) {
                 let x = (state.monitors.len() as i32) * 2000;
-                let _ = state.on_monitor_added(
-                    name,
-                    Rect::new(x, 0, w, h),
-                    Rect::new(x, 0, w, h.saturating_sub(24).max(1)),
-                );
+                let geom = Rect::new(x, 0, w, h);
+                let work = Rect::new(x, 0, w, h.saturating_sub(24).max(1));
+                let (mid, _) = if is_virtual {
+                    state.on_virtual_monitor_added(name, geom, work)
+                } else {
+                    state.on_monitor_added(name, geom, work)
+                };
+                assert_eq!(state.monitors[mid].is_virtual, is_virtual);
+                if is_virtual {
+                    assert_eq!(state.monitors[mid].device_name, None);
+                }
             }
         }
         Op::RemoveMonitor { idx } => {

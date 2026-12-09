@@ -193,8 +193,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
             execute_action_request(cli.socket.as_deref(), &req, cli.json)
         }
         Command::Output(args) => {
+            let prints_data = matches!(args.command, cli::OutputCommand::Create { .. });
             let req = cli::request_from_output(args.command);
-            execute_action_request(cli.socket.as_deref(), &req, cli.json)
+            if prints_data {
+                execute_query_request(cli.socket.as_deref(), &req, cli.json)
+            } else {
+                execute_action_request(cli.socket.as_deref(), &req, cli.json)
+            }
         }
         Command::Input(args) => {
             let req = cli::request_from_input(args.command).map_err(AppError::Message)?;

@@ -22,6 +22,7 @@ pub use schema::{
     PointerConfig, ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig,
     TapButtonMap, ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode,
     WorkspaceConfig, XWaylandConfig, XWaylandScale, is_valid_keysym_syntax, resolve_output_config,
+    resolve_virtual_output_config,
 };
 pub use validate::{
     ConfigDiagnostic, ConfigError, DeviceInputSpans, GestureSwipeSpans, LocatedSpan, SourceId,

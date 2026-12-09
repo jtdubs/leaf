@@ -4,12 +4,13 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use leaf_config::OutputMode;
 use leaf_core::{
     CoreAction, Direction, FlipAxis, FocusDirection, InhibitIdleRule, LayoutSelection,
-    MonitorTarget, NodeId, NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
+    MonitorTarget, NodeId, NodeSelector, Point, Rect, RotationAngle, RuleAction, RuleMatcher, Size,
     SwapTarget, WindowBorder, WindowId, WindowRule, WindowType,
 };
-use leaf_ipc::{EventKind, Query, Request, ShellAction, XkbLayoutTarget};
+use leaf_ipc::{EventKind, OutputModeSpec, Query, Request, ShellAction, XkbLayoutTarget};
 
 /// `leafctl` — IPC client and offline config validator for the `leaf` Wayland compositor.
 #[derive(Debug, Parser)]
@@ -322,6 +323,26 @@ pub enum OutputCommand {
         /// Stop mirroring and restore `output` as an independent monitor.
         #[arg(long)]
         off: bool,
+    },
+    /// Create a runtime virtual output (auto-named `VIRTUAL-N` if `--name` is omitted).
+    Create {
+        /// Explicit virtual output name (defaults to `VIRTUAL-1`, `VIRTUAL-2`, ...).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Display mode as `<width>x<height>[@<hz>]` (e.g. `1920x1080@60` or `2560x1440`).
+        #[arg(long, value_name = "WxH[@Hz]", value_parser = parse_output_mode_spec)]
+        mode: Option<OutputModeSpec>,
+        /// Output scale factor (e.g. `1.0`, `1.5`, `2.0`).
+        #[arg(long, value_name = "FACTOR", value_parser = parse_positive_scale)]
+        scale: Option<f64>,
+        /// Logical output position as `<x>,<y>` (supports negative coordinates, e.g. `-1920,0`).
+        #[arg(long, value_name = "X,Y", allow_hyphen_values = true, value_parser = parse_point)]
+        pos: Option<Point>,
+    },
+    /// Destroy a runtime virtual output by name.
+    Destroy {
+        /// Name of the virtual output to destroy (e.g. `VIRTUAL-1`).
+        name: String,
     },
 }
 
@@ -957,7 +978,71 @@ pub fn request_from_output(cmd: OutputCommand) -> Request {
             };
             Request::Action(ShellAction::OutputMirror { output, source })
         }
+        OutputCommand::Create {
+            name,
+            mode,
+            scale,
+            pos,
+        } => Request::OutputCreate {
+            name,
+            mode,
+            scale,
+            position: pos,
+        },
+        OutputCommand::Destroy { name } => Request::OutputDestroy { name },
     }
+}
+
+fn parse_output_mode_spec(raw: &str) -> Result<OutputModeSpec, String> {
+    if raw.eq_ignore_ascii_case("preferred") {
+        return Err(
+            "mode 'preferred' is not valid for `output create`: specify an explicit <width>x<height>[@<refresh_hz>] mode"
+                .to_string(),
+        );
+    }
+    let mode = OutputMode::parse(raw).map_err(|err| err.to_string())?;
+    let refresh_mhz = match mode.refresh_hz {
+        Some(hz) => {
+            let mhz = (hz * 1000.0).round();
+            if !mhz.is_finite() || mhz < 1.0 || mhz > f64::from(u32::MAX) {
+                return Err(format!("invalid refresh rate in output mode '{raw}'"));
+            }
+            Some(mhz as u32)
+        }
+        None => None,
+    };
+    Ok(OutputModeSpec {
+        width: mode.width,
+        height: mode.height,
+        refresh_mhz,
+    })
+}
+
+fn parse_positive_scale(raw: &str) -> Result<f64, String> {
+    let scale: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid scale '{raw}': expected a positive number"))?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "scale must be a positive finite number (got {raw})"
+        ));
+    }
+    Ok(scale)
+}
+
+fn parse_point(raw: &str) -> Result<Point, String> {
+    let (x_str, y_str) = raw.split_once(',').ok_or_else(|| {
+        format!("invalid position '{raw}': expected <x>,<y> (e.g. 1920,0 or -1920,0)")
+    })?;
+    let x: i32 = x_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid x coordinate in position '{raw}'"))?;
+    let y: i32 = y_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid y coordinate in position '{raw}'"))?;
+    Ok(Point::new(x, y))
 }
 
 /// Parse an `input switch-layout` target string (`next`, `prev`, or 0-based index).
@@ -1611,5 +1696,100 @@ mod tests {
         };
         let err = rule_from_add_args(*bad_args).expect_err("invalid tag regex must fail");
         assert!(err.contains("tag"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn output_create_and_destroy_cli_parsing() {
+        // Minimal `output create` with no flags.
+        let cli = Cli::try_parse_from(["leafctl", "output", "create"]).expect("parse minimal");
+        let Command::Output(args) = cli.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::OutputCreate {
+                name: None,
+                mode: None,
+                scale: None,
+                position: None,
+            }
+        );
+
+        // Full `output create` with negative `--pos` (verifying `allow_hyphen_values = true`).
+        let cli = Cli::try_parse_from([
+            "leafctl",
+            "output",
+            "create",
+            "--name",
+            "stream",
+            "--mode",
+            "2560x1440@120",
+            "--scale",
+            "1.5",
+            "--pos",
+            "-2560,-100",
+        ])
+        .expect("parse full output create with negative pos");
+        let Command::Output(args) = cli.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::OutputCreate {
+                name: Some("stream".to_string()),
+                mode: Some(OutputModeSpec {
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: Some(120_000),
+                }),
+                scale: Some(1.5),
+                position: Some(Point::new(-2560, -100)),
+            }
+        );
+
+        // Mode without refresh rate.
+        let cli = Cli::try_parse_from(["leafctl", "output", "create", "--mode", "1920x1080"])
+            .expect("parse mode without refresh");
+        let Command::Output(args) = cli.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::OutputCreate {
+                name: None,
+                mode: Some(OutputModeSpec {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: None,
+                }),
+                scale: None,
+                position: None,
+            }
+        );
+
+        // Reject `"preferred"` mode and non-positive scales.
+        let preferred_err =
+            Cli::try_parse_from(["leafctl", "output", "create", "--mode", "preferred"])
+                .expect_err("preferred mode must be rejected");
+        assert!(
+            preferred_err.to_string().contains("preferred"),
+            "unexpected error: {preferred_err}"
+        );
+        assert!(Cli::try_parse_from(["leafctl", "output", "create", "--scale", "0"]).is_err());
+        assert!(Cli::try_parse_from(["leafctl", "output", "create", "--scale", "-1.5"]).is_err());
+        assert!(Cli::try_parse_from(["leafctl", "output", "create", "--pos", "1920"]).is_err());
+
+        // `output destroy <name>`.
+        let cli = Cli::try_parse_from(["leafctl", "output", "destroy", "VIRTUAL-1"])
+            .expect("parse output destroy");
+        let Command::Output(args) = cli.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::OutputDestroy {
+                name: "VIRTUAL-1".to_string(),
+            }
+        );
     }
 }

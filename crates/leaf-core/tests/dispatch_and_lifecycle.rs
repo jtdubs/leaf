@@ -3623,3 +3623,65 @@ fn monitor_device_name_precedence_and_hotplug_restore() {
 
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn virtual_monitor_connect_metadata_and_hotplug_workspace_preservation() {
+    let mut state = State::new(CoreConfig::default());
+
+    let (m_phys, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    assert!(!state.monitors[m_phys].is_virtual);
+
+    let (m_virt, effects) = state.on_virtual_monitor_added(
+        "VIRTUAL-1".into(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let virt = &state.monitors[m_virt];
+    assert!(virt.is_virtual);
+    assert_eq!(virt.output_name, "VIRTUAL-1");
+    assert_eq!(virt.device_name, None);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::EmitIpcEvent(CoreIpcEvent::MonitorChanged { monitor_id }) if *monitor_id == m_virt
+    )));
+    let virt_ws = virt.active_workspace;
+    assert_ne!(virt_ws, state.monitors[m_phys].active_workspace);
+
+    // Focus the virtual monitor and place a window on its workspace.
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("VIRTUAL-1".into()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(m_virt));
+    let (win_id, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("foot".into()),
+        ..Default::default()
+    });
+    state
+        .apply(CoreEvent::WindowActivated { window_id: win_id })
+        .unwrap();
+    assert_eq!(state.windows[win_id].workspace, Some(virt_ws));
+
+    // Detaching the virtual monitor preserves its workspace and falls back focus to DP-1.
+    state.apply_event(CoreEvent::MonitorRemoved { monitor_id: m_virt });
+    assert!(!state.monitors.contains_key(m_virt));
+    assert_eq!(state.focused_monitor, Some(m_phys));
+    assert!(state.workspaces.contains_key(virt_ws));
+    assert_eq!(state.windows[win_id].workspace, Some(virt_ws));
+
+    // Reconnecting VIRTUAL-1 restores its last viewed workspace via `last_workspace_by_output`.
+    let (m_virt2, _) = state.on_virtual_monitor_added(
+        "VIRTUAL-1".into(),
+        Rect::new(1920, 0, 2560, 1440),
+        Rect::new(1920, 0, 2560, 1440),
+    );
+    assert!(state.monitors[m_virt2].is_virtual);
+    assert_eq!(state.monitors[m_virt2].active_workspace, virt_ws);
+
+    state.check_invariants().unwrap();
+}

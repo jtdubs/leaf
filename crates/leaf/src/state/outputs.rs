@@ -140,6 +140,7 @@ impl LeafState {
                 head.make.as_deref(),
                 head.model.as_deref(),
                 head.serial_number.as_deref(),
+                false,
             );
             if cfg.and_then(|c| c.device_name()) == Some(name) {
                 return Some(connector.clone());
@@ -169,6 +170,7 @@ impl LeafState {
                 head.make.as_deref(),
                 head.model.as_deref(),
                 head.serial_number.as_deref(),
+                false,
             )
             .and_then(|c| c.device_name().map(str::to_string));
         }
@@ -207,12 +209,14 @@ impl LeafState {
                 let make = output_config::non_empty_metadata(&props.make);
                 let model = output_config::non_empty_metadata(&props.model);
                 let serial = output_config::non_empty_metadata(&props.serial_number);
+                let is_virtual = self.core.monitors.get(mid).is_some_and(|m| m.is_virtual);
                 let device_name = leaf_config::resolve_output_config(
                     &self.config.outputs,
                     &output.name(),
                     make,
                     model,
                     serial,
+                    is_virtual,
                 )
                 .and_then(|cfg| cfg.device_name().map(str::to_string));
                 (mid, device_name)
@@ -273,9 +277,15 @@ impl LeafState {
         let make = output_config::non_empty_metadata(&physical_properties.make);
         let model = output_config::non_empty_metadata(&physical_properties.model);
         let serial = output_config::non_empty_metadata(&physical_properties.serial_number);
-        let device_name =
-            leaf_config::resolve_output_config(&self.config.outputs, &name, make, model, serial)
-                .and_then(|cfg| cfg.device_name().map(str::to_string));
+        let device_name = leaf_config::resolve_output_config(
+            &self.config.outputs,
+            &name,
+            make,
+            model,
+            serial,
+            false,
+        )
+        .and_then(|cfg| cfg.device_name().map(str::to_string));
 
         let output = Output::new(name.clone(), physical_properties);
         let mode = Mode {

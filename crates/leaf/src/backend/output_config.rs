@@ -108,7 +108,7 @@ pub fn resolve_output_vrr(
         .get(name)
         .and_then(|o| o.vrr)
         .or_else(|| {
-            leaf_config::resolve_output_config(config_outputs, name, make, model, serial)
+            leaf_config::resolve_output_config(config_outputs, name, make, model, serial, false)
                 .map(|o| o.vrr)
         })
         .unwrap_or(VrrMode::Off)
@@ -261,6 +261,7 @@ pub fn reconcile_outputs(
             output.make.as_deref(),
             output.model.as_deref(),
             output.serial.as_deref(),
+            false,
         );
         let device_name = cfg.and_then(|c| c.device_name().map(str::to_string));
         let wlr = wlr_overrides.get(&output.name);

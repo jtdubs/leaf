@@ -22,7 +22,7 @@
 
 ## Batches
 
-- [ ] **Batch 1: `output-virtual` Config Schema, `leafctl output create/destroy`, and `leaf-core` Virtual Output Metadata**
+- [x] **Batch 1: `output-virtual` Config Schema, `leafctl output create/destroy`, and `leaf-core` Virtual Output Metadata**
   - **Scope & Primary Files:**
     - `crates/leaf-core/src/monitor.rs`, `crates/leaf-core/src/state.rs`: add `is_virtual: bool` to `Monitor` (default `false`, helper constructor/connect path for virtual monitors).
     - `crates/leaf-config/src/schema.rs`, `crates/leaf-config/src/parser/mod.rs`, `crates/leaf-config/src/parser/blocks.rs`, `crates/leaf-config/src/validate.rs`: add `OutputTarget::Virtual` and `output-virtual "<name>" { ... }`; enforce unique names across `output-port`, `output-device`, and `output-virtual`; reject hardware-only options (`vrr`, `allow-tearing`, `allow-overlay-scanout`, `mirror`) on `output-virtual` regardless of value; update `resolve_output_config()` (or add `resolve_virtual_output_config()` / `is_virtual` parameter) so virtual outputs match **only** `OutputTarget::Virtual` and physical outputs match **only** `OutputTarget::Device`/`Port`, updating all call sites.
