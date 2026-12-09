@@ -565,7 +565,8 @@ pub fn handle_surface_commit(
                 .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
             state.execute_effects(effects);
             if !toplevel.is_initial_configure_sent() || (is_remap && !configured_in_effects) {
-                toplevel.send_configure();
+                let serial = toplevel.send_configure();
+                state.unacked_configure_serial.insert(win_id, serial);
             }
             win_id
         };
@@ -573,9 +574,12 @@ pub fn handle_surface_commit(
         // Keep size hints synchronized on subsequent pending commits (e.g. before first buffer).
         state.sync_window_size_hints(win_id);
 
-        // Stage 2: First non-null buffer commit -> promote window to Active.
+        // Stage 2: First non-null buffer commit -> sync floating committed size before
+        // promoting to Active so the first visible frame and `activated=true` configure
+        // already match the client's committed geometry.
         if buffer_commit == BufferCommit::NewBuffer {
             state.pending_toplevels.remove(&surface_id);
+            state.sync_floating_committed_size(win_id);
             state.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
             toplevel_drag::on_toplevel_mapped(state, win_id, &surface_id);
             if let Some(pending_act) = state.pending_surface_activations.remove(&surface_id)
@@ -619,7 +623,8 @@ pub fn handle_surface_commit(
         return;
     }
 
-    // Forward updated `xdg_toplevel` min_size/max_size hints into `leaf-core` on commit.
+    // Forward updated `xdg_toplevel` min_size/max_size hints and committed floating content
+    // geometry into `leaf-core` on commit.
     if let Some(&win_id) = state.surface_to_window.get(&surface_id)
         && matches!(
             state.mapped_windows.get(&win_id),
@@ -627,6 +632,7 @@ pub fn handle_surface_commit(
         )
     {
         state.sync_window_size_hints(win_id);
+        state.sync_floating_committed_size(win_id);
     }
 
     // Initial configure for `xdg_popup` on its first commit.

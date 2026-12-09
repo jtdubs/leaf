@@ -1938,3 +1938,102 @@ fn e2e_ipc_action_changed_and_spawn_session_lock_enforcement() {
 
     let _ = fs::remove_file(&out_file);
 }
+
+#[test]
+fn floating_committed_size_snaps_border_flush_without_configure_loop() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 2;
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    // One-shot floating rule requesting an 800x500 outer frame (796x496 content with 2px border).
+    comp.state_mut()
+        .apply_core_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("foot".into()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    floating: Some(true),
+                    floating_rect: Some(leaf_core::Rect::new(100, 100, 800, 500)),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .expect("add one-shot floating rule");
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.queue.handle();
+    let compositor = client.data.compositor.clone().expect("wl_compositor");
+    let wm_base = client.data.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.data.shm.clone().expect("wl_shm");
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id("foot".into());
+    toplevel.set_title("foot-float".into());
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let initial_cfg = client
+        .data
+        .configures
+        .last()
+        .cloned()
+        .expect("initial configure must arrive");
+    assert_eq!((initial_cfg.width, initial_cfg.height), (796, 496));
+    let configures_before_commit = client.data.configures.len();
+
+    // Simulate a terminal rounding down to character-cell boundaries (792x494) on first buffer commit.
+    let (_pool1, buf1) = common::create_shm_buffer(&shm, &qh, 792, 494);
+    xdg_surface.set_window_geometry(0, 0, 792, 494);
+    surface.attach(Some(&buf1), 0, 0);
+    surface.damage_buffer(0, 0, 792, 494);
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    // Border/frame must snap flush to 796x498 (792x494 + 2px border) immediately on map,
+    // and the Stage 2 `activated=true` configure must carry the client's snapped 792x494 size.
+    let activated_cfg = client
+        .data
+        .configures
+        .last()
+        .cloned()
+        .expect("activated configure must arrive");
+    assert_eq!((activated_cfg.width, activated_cfg.height), (792, 494));
+    let configures_after_map = client.data.configures.len();
+    assert_eq!(configures_after_map, configures_before_commit + 1);
+    let layout = compute_layout(&comp.state().core, mid).expect("layout");
+    assert_eq!(layout.floating.len(), 1);
+    let fl = &layout.floating[0];
+    assert_eq!((fl.frame_rect.width, fl.frame_rect.height), (796, 498));
+    assert_eq!((fl.content_rect.width, fl.content_rect.height), (792, 494));
+
+    // A subsequent client-initiated resize (e.g. font size change) snaps flush with zero configures.
+    let (_pool2, buf2) = common::create_shm_buffer(&shm, &qh, 640, 400);
+    xdg_surface.set_window_geometry(0, 0, 640, 400);
+    surface.attach(Some(&buf2), 0, 0);
+    surface.damage_buffer(0, 0, 640, 400);
+    surface.commit();
+    client.roundtrip(&mut comp);
+
+    let layout2 = compute_layout(&comp.state().core, mid).expect("layout2");
+    let fl2 = &layout2.floating[0];
+    assert_eq!((fl2.frame_rect.width, fl2.frame_rect.height), (644, 404));
+    assert_eq!(
+        (fl2.content_rect.width, fl2.content_rect.height),
+        (640, 400)
+    );
+    assert_eq!(
+        client.data.configures.len(),
+        configures_after_map,
+        "syncing committed floating size must not trigger a configure loop"
+    );
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+}

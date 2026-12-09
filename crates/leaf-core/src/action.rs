@@ -236,6 +236,13 @@ pub enum CoreEvent {
         min_size: Option<Size>,
         max_size: Option<Size>,
     },
+    /// A floating window committed a buffer whose logical content size differs from the
+    /// requested configure size (e.g., terminal character-cell rounding or natural dialog size).
+    /// Updates `floating_rect` to wrap `content_size` cleanly without re-sending a configure.
+    FloatingSizeCommitted {
+        window_id: WindowId,
+        content_size: Size,
+    },
     PointerFocusWindow {
         window_id: WindowId,
     },

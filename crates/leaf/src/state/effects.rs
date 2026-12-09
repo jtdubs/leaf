@@ -1,13 +1,17 @@
 //! `leaf-core` action/event dispatch, `Effect` execution, and interactive-resize configure coalescing.
 
-use leaf_core::{CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, Rect, WindowId};
+use leaf_core::{
+    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, Rect, Size as CoreSize, WindowId,
+};
 use leaf_ipc::IpcEvent;
+use smithay::desktop::utils as desktop_utils;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Rectangle, Transform};
-use smithay::wayland::shell::xdg::{Configure, ToplevelSurface};
+use smithay::wayland::compositor;
+use smithay::wayland::shell::xdg::{Configure, SurfaceCachedState, ToplevelSurface};
 use tracing::warn;
 
 use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
@@ -153,6 +157,53 @@ impl LeafState {
                 window_id: win_id,
                 min_size: min_opt,
                 max_size: max_opt,
+            });
+        }
+    }
+
+    /// Synchronize a floating Wayland toplevel's committed logical content size back into
+    /// `leaf-core`'s `floating_rect` once its latest configure has been acknowledged (and
+    /// outside interactive pointer resize). This keeps borders, hit-testing, and IPC queries
+    /// flush when clients round floating sizes (e.g. terminals snapping to character cells).
+    pub fn sync_floating_committed_size(&mut self, win_id: WindowId) {
+        if self.interactive_resize_active || self.unacked_configure_serial.contains_key(&win_id) {
+            return;
+        }
+        let is_floating_non_fs = self.core.windows.get(win_id).is_some_and(|win| {
+            win.floating
+                && !win
+                    .workspace
+                    .and_then(|ws_id| self.core.workspaces.get(ws_id))
+                    .is_some_and(|ws| ws.fullscreen == Some(win_id))
+        });
+        if !is_floating_non_fs {
+            return;
+        }
+        let Some(ManagedWindow::Wayland(toplevel)) = self.mapped_windows.get(&win_id) else {
+            return;
+        };
+        let surface = toplevel.wl_surface();
+        let geo_size = compositor::with_states(surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+                .map(|g| g.size)
+        });
+        let committed_size = if let Some(size) = geo_size
+            && size.w > 0
+            && size.h > 0
+        {
+            Some(size)
+        } else {
+            let bbox = desktop_utils::bbox_from_surface_tree(surface, (0, 0));
+            (bbox.size.w > 0 && bbox.size.h > 0).then_some(bbox.size)
+        };
+        if let Some(size) = committed_size {
+            self.apply_core_event(CoreEvent::FloatingSizeCommitted {
+                window_id: win_id,
+                content_size: CoreSize::new(size.w, size.h),
             });
         }
     }
@@ -327,10 +378,11 @@ impl LeafState {
                     self.window_suspended_state.insert(id, suspended);
                 }
 
-                if self.interactive_resize_active
-                    && let Some(serial) = sent_serial
-                {
-                    self.in_flight_configures.insert(id, serial);
+                if let Some(serial) = sent_serial {
+                    self.unacked_configure_serial.insert(id, serial);
+                    if self.interactive_resize_active {
+                        self.in_flight_configures.insert(id, serial);
+                    }
                 }
             }
             ManagedWindow::X11(x11) => {
@@ -390,6 +442,14 @@ impl LeafState {
         let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
             return;
         };
+
+        let acked_latest = self
+            .unacked_configure_serial
+            .get(&win_id)
+            .is_some_and(|&sent| toplevel_cfg.serial >= sent);
+        if acked_latest {
+            self.unacked_configure_serial.remove(&win_id);
+        }
 
         let acked_in_flight = self
             .in_flight_configures

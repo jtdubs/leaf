@@ -2554,3 +2554,128 @@ fn ws_floating_stays_partitioned_across_spawn_move_scratchpad_and_refocus() {
     assert_eq!(layout_order, vec![reg1, moved_reg, reg2, above_win]);
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn floating_size_committed_syncs_frame_without_configure_and_ignores_non_floating() {
+    let mut state = State::new(CoreConfig {
+        border_width: 2,
+        ..CoreConfig::default()
+    });
+    let (mid, _) = state.on_monitor_added(
+        "DP-1".into(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+
+    // 1. Floating window opened with explicit 800x500 rule.
+    state
+        .apply(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("foot".into()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    floating: Some(true),
+                    floating_rect: Some(Rect::new(100, 100, 800, 500)),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    let w_float = map_active_window(&mut state, "foot");
+    let orig_rect = state.windows[w_float].floating_rect;
+    assert_eq!((orig_rect.width, orig_rect.height), (800, 500));
+
+    // Client commits character-cell-rounded 792x494 content -> frame wraps to 796x498 with 2px border.
+    let gen_before = state.layout_generation();
+    let eff = state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: w_float,
+        content_size: Size::new(792, 494),
+    });
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+        "FloatingSizeCommitted must not re-emit ConfigureWindow: {eff:?}"
+    );
+    assert!(eff.contains(&Effect::RequestRedraw { monitor_id: mid }));
+    assert!(state.layout_generation() > gen_before);
+    let updated = state.windows[w_float].floating_rect;
+    assert_eq!((updated.x, updated.y), (orig_rect.x, orig_rect.y));
+    assert_eq!((updated.width, updated.height), (796, 498));
+    let layout = compute_layout(&state, mid).unwrap();
+    let fl = layout
+        .floating
+        .iter()
+        .find(|f| f.window_id == w_float)
+        .unwrap();
+    assert_eq!((fl.content_rect.width, fl.content_rect.height), (792, 494));
+
+    // 2. Repeating the same committed size is a strict no-op.
+    let gen_same = state.layout_generation();
+    let noop_eff = state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: w_float,
+        content_size: Size::new(792, 494),
+    });
+    assert!(noop_eff.is_empty());
+    assert_eq!(state.layout_generation(), gen_same);
+
+    // 3. Borderless floating window wraps content_size with 0px border.
+    state
+        .apply(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("noborder".into()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    floating: Some(true),
+                    floating_rect: Some(Rect::new(120, 120, 600, 400)),
+                    border: Some(leaf_core::WindowBorder::None),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+    let w_nb = map_active_window(&mut state, "noborder");
+    state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: w_nb,
+        content_size: Size::new(590, 390),
+    });
+    assert_eq!(
+        (
+            state.windows[w_nb].floating_rect.width,
+            state.windows[w_nb].floating_rect.height
+        ),
+        (590, 390)
+    );
+
+    // 4. Tiled and fullscreen windows ignore FloatingSizeCommitted.
+    let w_tiled = map_active_window(&mut state, "tiled");
+    let tiled_eff = state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: w_tiled,
+        content_size: Size::new(300, 200),
+    });
+    assert!(tiled_eff.is_empty());
+
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(w_float)),
+        })
+        .unwrap();
+    let fs_eff = state.apply_event(CoreEvent::FloatingSizeCommitted {
+        window_id: w_float,
+        content_size: Size::new(500, 300),
+    });
+    assert!(fs_eff.is_empty());
+    assert_eq!(
+        (
+            state.windows[w_float].floating_rect.width,
+            state.windows[w_float].floating_rect.height
+        ),
+        (796, 498)
+    );
+    state.check_invariants().unwrap();
+}

@@ -601,6 +601,62 @@ impl State {
                     win.max_size = norm_max;
                 }
             }
+            CoreEvent::FloatingSizeCommitted {
+                window_id,
+                content_size,
+            } => {
+                if content_size.width <= 0 || content_size.height <= 0 {
+                    return effects;
+                }
+                let Some((is_floating, ws_opt, border)) = self
+                    .windows
+                    .get(window_id)
+                    .map(|w| (w.floating, w.workspace, w.border))
+                else {
+                    return effects;
+                };
+                if !is_floating {
+                    return effects;
+                }
+                let is_fullscreen = ws_opt
+                    .and_then(|ws_id| self.workspaces.get(ws_id))
+                    .is_some_and(|ws| ws.fullscreen == Some(window_id));
+                if is_fullscreen {
+                    return effects;
+                }
+                let default_float_border = self.config.border_width.max(0);
+                let float_border = border.map_or(default_float_border, WindowBorder::width);
+                let frame_w = content_size
+                    .width
+                    .saturating_add(float_border.saturating_mul(2))
+                    .max(1);
+                let frame_h = content_size
+                    .height
+                    .saturating_add(float_border.saturating_mul(2))
+                    .max(1);
+                let changed = if let Some(win) = self.windows.get_mut(window_id) {
+                    if win.floating_rect.width != frame_w || win.floating_rect.height != frame_h {
+                        win.floating_rect.width = frame_w;
+                        win.floating_rect.height = frame_h;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    self.bump_layout_generation();
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    if let Some(ws_id) = ws_opt
+                        && let Some(mid) = self.monitor_for_workspace(ws_id)
+                    {
+                        effects.push(Effect::RequestRedraw { monitor_id: mid });
+                    }
+                }
+            }
             CoreEvent::PointerFocusWindow { window_id } => {
                 let Some(ws_id) = self.windows.get(window_id).and_then(|w| w.workspace) else {
                     return effects;

@@ -515,6 +515,8 @@ pub struct LeafState {
     pub interactive_resize_active: bool,
     pub in_flight_configures: HashMap<WindowId, Serial>,
     pub coalesced_configures: HashMap<WindowId, PendingConfigure>,
+    /// Latest sent `xdg_toplevel` configure serial not yet acknowledged by the client.
+    pub unacked_configure_serial: HashMap<WindowId, Serial>,
 
     // Shell focus arbitration & runtime bookkeeping
     pub focus_arbiter: ShellFocusArbiter,
@@ -853,6 +855,7 @@ impl LeafState {
             interactive_resize_active: false,
             in_flight_configures: HashMap::new(),
             coalesced_configures: HashMap::new(),
+            unacked_configure_serial: HashMap::new(),
             focus_arbiter: ShellFocusArbiter::default(),
             last_ext_workspace_focus: None,
             cursor_status: CursorImageStatus::default_named(),
@@ -1163,6 +1166,7 @@ impl LeafState {
         }
         self.in_flight_configures.remove(&win_id);
         self.coalesced_configures.remove(&win_id);
+        self.unacked_configure_serial.remove(&win_id);
         self.window_synced_output.remove(&win_id);
         self.window_suspended_state.remove(&win_id);
         image_capture::stop_sessions_for_toplevel(self, win_id);

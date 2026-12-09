@@ -226,6 +226,7 @@ impl CompositorHandler for LeafState {
             xdg_shell::handle_surface_commit(self, surface, buffer_commit);
         } else if let Some(&wid) = self.surface_to_window.get(&surface_id) {
             self.sync_window_size_hints(wid);
+            self.sync_floating_committed_size(wid);
         }
 
         if needs_redraw && !self.pending_toplevels.contains_key(&surface_id) {
