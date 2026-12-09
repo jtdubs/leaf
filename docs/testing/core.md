@@ -26,7 +26,7 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 ## Suite C — Core Window Management, Tiling Tree & Workspaces (`TILE`)
 
 - **`TILE-01` — Canonical Alternating N-ary Tree (`longest-side` & `spiral`)**
-  - **Steps**: On an empty workspace, spawn 5 terminal windows (`foot`/`alacritty`) sequentially under `longest-side`, inspect `leafctl query tree`. Repeat with `insertion-scheme "spiral"` via `leafctl reload`.
+  - **Steps**: On an empty workspace, spawn 5 terminal windows (`foot`/`alacritty`) sequentially under `longest-side`, inspect `leafctl query tree`. Repeat with `general { automatic-scheme "spiral" }` via `leafctl reload`.
   - **Pass Criteria**: Splits alternate axes canonically; tree contains no single-child internal splits; all 5 windows partition the exclusive workarea cleanly without overlap.
 - **`TILE-02` — Preselection & Receptacles**
   - **Steps**: Preselect `east` with ratio `0.3` on a focused window (verify translucent preselect overlay), spawn a terminal into it. Insert an empty receptacle (`leafctl node insert-receptacle` and `open-receptacle south`), spawn a window into it, then insert another receptacle and run `leafctl node kill-receptacles`.
@@ -87,10 +87,10 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
   - **Steps**: Hover over text, links, resize edges, and draggable areas in `firefox`, `foot`, and `leaf` split dividers.
   - **Pass Criteria**: Cursor theme/size matches `XCURSOR_THEME`/`XCURSOR_SIZE` and switches shapes cleanly via `wp_cursor_shape_manager_v1`.
 - **`INPUT-07` — Gaming Pointer Protocols (Lock, Confine, Relative, Warp)**
-  - **Steps**: Open a WebGL FPS / pointer-lock demo in `firefox` or `google-chrome` (or a native Wayland game) requesting `zwp_pointer_constraints_v1` + `zwp_relative_pointer_manager_v1` (and `wp_pointer_warp_v1` if applicable). Rotate 360° continuously, then press `Escape` to release lock.
+  - **Steps**: Open a WebGL FPS / pointer-lock demo (e.g., `https://mdn.github.io/dom-examples/pointer-lock/`) in `firefox` or `google-chrome` (or a native Wayland game) requesting `zwp_pointer_constraints_v1` + `zwp_relative_pointer_manager_v1` (and `wp_pointer_warp_v1` if applicable). Rotate 360° continuously, then press `Escape` to release lock.
   - **Pass Criteria**: Pointer locks/confines cleanly inside the surface, relative deltas are smooth and unbounded (never hitting output edges), and unlocking restores normal cursor control.
 - **`INPUT-08` — Keyboard Shortcuts Inhibit (`zwp_keyboard_shortcuts_inhibit_manager_v1`)**
-  - **Steps**: Focus a client requesting shortcut inhibition (e.g., nested `leaf --backend winit`, remote desktop/VM viewer, or a fullscreen keyboard-lock demo). Press `Mod4` bindings, an `allow-when-inhibited=#true` bind, and `Ctrl+Alt+F3`.
+  - **Steps**: Focus a client requesting shortcut inhibition (e.g., a Wayland VM/remote desktop viewer like `virt-viewer`/`remmina`, or a fullscreen page in `google-chrome`/`chromium` calling `navigator.keyboard.lock()`). Press `Mod4` bindings, an `allow-when-inhibited=#true` bind, and `Ctrl+Alt+F3`.
   - **Pass Criteria**: Normal compositor keybinds and quasi-mode pass through to the inhibiting client; `allow-when-inhibited=#true` binds, session-lock, and VT switching still work.
 - **`INPUT-09` — Input Method / IME (`zwp_text_input_manager_v3`, `zwp_input_method_manager_v2`)** *(Requires `fcitx5` or `ibus`)*
   - **Steps**: Start `fcitx5`, focus `foot` or `firefox`, toggle IME, type preedit text with candidate popup near the right/bottom edge of the output. Test a compositor keybind while IME is active.
