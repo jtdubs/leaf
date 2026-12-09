@@ -39,9 +39,9 @@ jobs:
           fi
 
       - name: Install mdBook
-        uses: peaceiris/actions-mdbook@v2
+        uses: taiki-e/install-action@v2
         with:
-          mdbook-version: "0.5.4"
+          tool: mdbook@0.5.4
 
       - name: Build mdBook
         run: mdbook build book
