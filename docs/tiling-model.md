@@ -12,6 +12,8 @@ State
 ├── workspaces: SlotMap<WorkspaceId, Workspace>         # Global pool
 ├── nodes: SlotMap<NodeId, Node>                        # Arena for all tiling tree nodes
 ├── windows: SlotMap<WindowId, Window>                  # All mapped windows
+├── ring: Vec<WindowId>                                 # Global circular overlay (+ ring_index, ring_monitor, ring_focused)
+├── hud: Vec<WindowId>                                  # Monitor-anchored floating overlay (+ hud_visible, hud_focused)
 ├── focused_monitor: Option<MonitorId>
 ├── last_workspace_by_output: HashMap<String, WorkspaceId>
 └── one_shot_rules: Vec<WindowRule>                     # Ephemeral IPC rules
@@ -180,7 +182,7 @@ Additional tree operation rules:
 
 ---
 
-## 4. Layers: Tiled, Monocle, Floating, Fullscreen & The Ring
+## 4. Layers: Tiled, Monocle, Floating, The HUD, Fullscreen & The Ring
 
 Rendering and input hit-testing follow a strict layer stack per monitor (bottom to top) when the session is unlocked (`SessionLockState::Unlocked`):
 
@@ -191,19 +193,28 @@ Rendering and input hit-testing follow a strict layer stack per monitor (bottom 
 3. **Floating Layer**:
    - Independent z-ordered stack of floating windows (`floating: Vec<WindowId>`).
    - Supports pointer move/resize with `floating_modifier` (`Mod4` + left/right drag).
-4. **Top `wlr-layer-shell`** (`waybar`, `mako`, `wob`)
-5. **Fullscreen Window** (`workspace.fullscreen`):
-   - Covers the entire monitor `geometry` (above `waybar`).
+4. **The HUD (Monitor-Anchored Floating Overlay)**:
+   - A physical-monitor-anchored, multi-window z-ordered floating composition (`hud: Vec<WindowId>`, `hud_visible: bool`, `hud_focused: Option<WindowId>`) that is **orthogonal to workspaces** — ideal for ambient/cross-cutting windows (PiP videos, live dashboards, calls, timers).
+   - Renders above tiled/monocle and per-workspace floating windows, and **below** Top `wlr-layer-shell`, `workspace.fullscreen` (`above_fullscreen: false`), and The Ring. When a monitor's active workspace has a fullscreen window, HUD windows on that monitor are occluded (redraws suppressed to preserve direct scanout).
+   - **Physical-monitor anchoring & hotplug**: Each HUD window stores its preferred physical `hud_output: Option<String>` and `workarea`-relative `floating_rect`. When `hud_output` is connected, it renders on that output. If `hud_output` disconnects while other monitors remain connected, `effective_hud_monitor(wid)` falls back deterministically and focus-independently to the first connected monitor in canonical spatial order `(m.geometry.x, m.geometry.y, mid.to_ffi())`, clamping to `workarea` while preserving `hud_output` so reconnecting that display restores the window automatically. Dragging a HUD window across physical monitors (`Mod4` + left-drag) re-anchors `hud_output` and converts `floating_rect` to the new monitor's `workarea` atomically (`SetHudOutput`).
+   - **Lifecycle & focus**:
+     - Pinning (`hud-toggle-window`) moves a workspace tiled/floating window or Ring window into `hud` (`workspace = None`, `floating = true`, `hud_output = Some(output_name)`), clears `ws.fullscreen` if needed, and auto-shows the HUD when `general { hud-show-on-add #true }` (default `#true`). Unpinning drops the window into its effective monitor's `active_workspace.floating` at its exact `floating_rect` and focuses it.
+     - Showing the HUD (`hud-toggle`) does **not** steal keyboard focus; hiding while a HUD window is focused falls back cleanly to `focused_monitor.active_workspace`'s derived window.
+     - Clicking a HUD window focuses it, raises it within `hud`, updates `focused_monitor`, and clears urgency. Switching workspaces (including pressing the active workspace key), focusing a workspace target/monitor, entering fullscreen on the HUD window's monitor, or activating the Ring clears `hud_focused`.
+     - Transients (`transient_for`) spawned by a HUD window open as normal floating windows on the monitor's active workspace.
+5. **Top `wlr-layer-shell`** (`waybar`, `mako`, `wob`)
+6. **Fullscreen Window** (`workspace.fullscreen`):
+   - Covers the entire monitor `geometry` (above `waybar` and the HUD).
    - **Focus-change policy**: Focusing any other non-transient window on the same workspace (via map, `focus`, or click) automatically **exits fullscreen** so a focused window is never hidden behind a fullscreen surface.
    - **Fullscreen-transient sublayer**: Floating dialogs whose `transient_for == Some(fullscreen_wid)` render *above* the fullscreen window without exiting fullscreen.
-6. **The Ring (Global Circular Overlay)**:
+7. **The Ring (Global Circular Overlay)**:
    - A global circular list of floating utility windows (`ring: Vec<WindowId>`, `ring_index: usize`, `ring_monitor: Option<MonitorId>`, `ring_focused: bool`) that is **orthogonal to workspaces**.
-   - At most **one** Ring window (`ring[ring_index]`) is visible at a time, centered on `ring_monitor` above both tiled/floating layers and workspace fullscreen windows (`above_fullscreen: true`).
+   - At most **one** Ring window (`ring[ring_index]`) is visible at a time, centered on `ring_monitor` above tiled/floating layers, the HUD, and workspace fullscreen windows (`above_fullscreen: true`).
    - Switching workspaces on `ring_monitor` preserves the Ring's visibility and focus state.
    - **Multi-monitor summon**: Pressing `ring-toggle` while focused on `ring_monitor` hides the Ring; focusing another monitor and pressing `ring-toggle` (or `ring-prev` / `ring-next`) summons the Ring to that monitor. Disconnecting `ring_monitor` hides the Ring without losing its members.
    - **Membership (`ring-toggle-window`)**: Adding a workspace window detaches it from its workspace and inserts it immediately after `ring_index` (advancing `ring_index` to it). If the Ring is already visible, it stays visible and focuses the newly added window; if hidden, it auto-shows only when `general { ring-show-on-add #true }` (default `#false`). Toggling a Ring member ejects it back into the active workspace as a tiled window and focuses it.
    - **Rotation (`ring-prev` / `ring-next`)**: Rotates `ring_index` backward or forward (wrapping) and ensures the Ring is visible and focused on the focused monitor.
-7. **Overlay `wlr-layer-shell`** (`tofi`) & **`xdg_popup`s** (above their parent's layer).
+8. **Overlay `wlr-layer-shell`** (`tofi`) & **`xdg_popup`s** (above their parent's layer).
 
 *(Session lock via `ext-session-lock-v1` is handled above this stack by the Smithay shell; see [docs/architecture.md](architecture.md#4-shell-focus-arbiter--session-lock-security).)*
 
@@ -214,18 +225,18 @@ Rendering and input hit-testing follow a strict layer stack per monitor (bottom 
 Rules are evaluated **once** at initial window placement (on `xdg_toplevel` initial empty commit):
 - **One-shot rules** (from `leafctl rule add --one-shot ...`): evaluated first and consumed upon first match.
 - **Static rules** (from KDL config): matched against `app_id`, `title`, `class`, `instance`, `role`, `window_type`, `is_xwayland`.
-- **Supported actions**: `floating true|false`, `workspace <name>`, `ring true|false`, `focus true|false`, `fullscreen true|false`, `size <w> <h>`, `floating-rect <x> <y> <w> <h>`, `border <none|px>`, `inhibit-idle <policy>`, `target-receptacle <node_id>` (ignored gracefully if that receptacle no longer exists).
+- **Supported actions**: `floating true|false`, `workspace <name>`, `ring true|false`, `hud true|false` (mutually exclusive with `ring true`), `focus true|false`, `fullscreen true|false`, `size <w> <h>`, `floating-rect <x> <y> <w> <h>`, `border <none|px>`, `inhibit-idle <policy>`, `target-receptacle <node_id>` (ignored gracefully if that receptacle no longer exists).
 
 ---
 
 ## 6. Core Invariants (Property-Tested)
 
-`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/receptacle/slice-select/swap/reposition/resize/rotate/ring/workspace-switch/monitor-hotplug operations:
+`leaf-core` enforces these invariants via `proptest` across random sequences of map/unmap/split/receptacle/slice-select/swap/reposition/resize/rotate/ring/hud/workspace-switch/monitor-hotplug operations:
 1. **Canonical N-ary tree validity**: Every `NodeId` reachable from a workspace `root` exists in `nodes`, has a consistent `parent` pointer, forms an acyclic tree, and no unreachable orphan nodes remain in `nodes`. Every `Split` has `children.len() >= 2`, strictly alternating `axis` (no child `Split` has `child.axis == parent.axis`), and all `weight` values finite and `> 0.0`.
-2. **Window exclusivity**: Every `WindowId` in `windows` appears in *exactly one* place (one tiled leaf, one workspace's `floating` list, or the global `ring`), never in two places simultaneously.
+2. **Window exclusivity (`tiled ⊕ ws.floating ⊕ ring ⊕ hud`)**: Every `WindowId` in `windows` appears in *exactly one* place (one tiled leaf, one workspace's `floating` list, the global `ring`, or the global `hud`), never in two places simultaneously.
 3. **Exact partition**: In `Tiled` mode with zero gaps, the union of all leaf rects (windows + receptacles) equals `monitor.workarea` with zero overlap, and every emitted configure rect has `width >= 1 && height >= 1`.
 4. **Viewport & workspace-order bijection**: No two active monitors reference the same `WorkspaceId`; `workspace_order` is a bijection with `workspaces.keys()`; every `WorkspaceId` in `last_workspace_by_output` exists in `workspaces`.
-5. **Referential workspace & Ring integrity**:
+5. **Referential workspace, Ring & HUD integrity**:
    - For every workspace `ws`:
      - `ws.focused_target`: `TiledNode(nid)` is reachable from `ws.root`; `TiledSlice { parent, start, end }` references a reachable `Split` with `start < end`, `end <= parent.children.len()`, and `2 <= end - start < parent.children.len()`; `Floating(wid)` is in `ws.floating`; `Some` iff `ws.root.is_some() || !ws.floating.is_empty()`.
      - `ws.fullscreen`: if `Some(wid)`, `wid` belongs to `ws` (tiled or floating).
@@ -233,4 +244,9 @@ Rules are evaluated **once** at initial window placement (on `xdg_toplevel` init
    - For the global Ring:
      - When `ring.is_empty()`: `ring_index == 0`, `ring_monitor == None`, and `ring_focused == false`.
      - When `!ring.is_empty()`: `ring_index < ring.len()`, every member has `workspace == None && floating == true`, `ring_monitor` (if `Some`) exists in `monitors`, and `ring_focused` implies `ring_monitor.is_some()`.
+   - For the global HUD:
+     - When `hud.is_empty()`: `hud_visible == false` and `hud_focused == None`.
+     - Every member of `hud` has `workspace == None && floating == true`; every non-HUD window has `hud_output == None`.
+     - `ring_focused` and `hud_focused.is_some()` are never both true simultaneously.
+     - When `hud_focused == Some(wid)`: `hud_visible == true`, `hud.contains(&wid)`, and `effective_hud_monitor(wid) == focused_monitor`.
 6. **Monitor focus**: `focused_monitor` is `Some` iff `monitors` is non-empty.

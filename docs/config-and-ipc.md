@@ -28,6 +28,8 @@ general {
     outer-gap 0
     background "#161920"
     default-floating-size width=960 height=640
+    ring-show-on-add #false          // #true to auto-show the Ring when adding a window while hidden
+    hud-show-on-add #true            // #true (default) to auto-show the HUD when pinning a window while hidden
 }
 
 // Minimalist borders, drop-preview & interaction-model indicators
@@ -43,6 +45,8 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#434C5E"
+    hud-border "#5E81AC"
+    hud-focused-border "#A3BE8C"
     urgent-border "#BF616A"
 }
 
@@ -195,6 +199,12 @@ window-rule {
 }
 
 window-rule {
+    match title="^Picture-in-Picture$"
+    hud #true                        // Mutually exclusive with `ring #true`
+    floating-rect x=1420 y=740 width=480 height=270
+}
+
+window-rule {
     match app-id="^mpv$"
     floating #true
     floating-rect x=100 y=80 width=1280 height=720
@@ -214,11 +224,13 @@ binds {
     Mod4+Shift+c { reload-config }
     Mod4+Space   { switch-xkb-layout "next" } // "next", "prev", or 0-based index
 
-    // The Ring & output mirroring
+    // The Ring, The HUD & output mirroring
     Mod4+minus        { ring-toggle }
     Mod4+Shift+minus  { ring-toggle-window }
     Mod4+bracketleft  { ring-prev }
     Mod4+bracketright { ring-next }
+    Mod4+p            { hud-toggle-window }
+    Mod4+backslash    { hud-toggle }
     Mod4+Shift+m      { output-mirror "HDMI-A-1" "eDP-1" } // or "off"
 
     // Spatial & tree navigation
@@ -289,7 +301,7 @@ Because all actions in `binds` map directly to `leaf_ipc::ShellAction` (wrapping
   - Subscription: client sends `{ "subscribe": ["workspace", "focus", "window"] }` → server replies with an initial `{ "ok": true }` ack line, then streams one JSON event per line until disconnect.
   - **Non-blocking backpressure**: Subscriber writes are non-blocking with a bounded per-client queue on the `calloop` event loop; slow/wedged subscribers are disconnected rather than stalling the compositor.
 - **Wire ID format**: All `SlotMap` IDs (`NodeId`, `WindowId`, `WorkspaceId`, `MonitorId`) serialize as opaque `u64` integers (`KeyData::as_ffi()`).
-- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed; mutating commands (`node`, `workspace`, `ring`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected with an error.
+- **Session-lock IPC policy**: While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed; mutating commands (`node`, `workspace`, `ring`, `hud`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected with an error.
 
 ### CLI Design (`leafctl ...`)
 Modern, readable subcommands via `clap`. Human-readable output by default (silent exit 0 for actions); global `--json` flag outputs machine-readable JSON for queries, subscriptions, and action responses (`{"ok":true,"changed":...}`).
@@ -298,7 +310,8 @@ Modern, readable subcommands via `clap`. Human-readable output by default (silen
 # State interrogation
 leafctl query monitors [--json]
 leafctl query workspaces [--json]
-leafctl query windows [--workspace <name>] [--floating] [--ring] [--json]
+leafctl query windows [--workspace <name>] [--floating] [--ring] [--hud] [--json]
+leafctl query hud [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
@@ -327,7 +340,7 @@ leafctl node close
 leafctl node toggle-floating
 leafctl node toggle-fullscreen
 
-# Workspaces, Ring, monitors, outputs & input
+# Workspaces, Ring, HUD, monitors, outputs & input
 leafctl workspace focus <name>
 leafctl workspace next
 leafctl workspace prev
@@ -338,12 +351,14 @@ leafctl ring toggle
 leafctl ring toggle-window [--node <id> | --window <id>]
 leafctl ring prev
 leafctl ring next
+leafctl hud toggle
+leafctl hud toggle-window [--node <id> | --window <id>]
 leafctl monitor focus <west|south|north|east|next|prev|name>
 leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
 
 # Ephemeral runtime rules
-leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--ring] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
+leafctl rule add --one-shot [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] [--window-type <type>] [--xwayland <bool>] [--floating] [--fullscreen] [--ring] [--hud] [--focus <bool>] [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] [--workspace <name>] [--receptacle <id>]
 leafctl rule list [--json]
 leafctl rule clear
 

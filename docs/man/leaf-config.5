@@ -121,6 +121,10 @@ When adding a window to the global Ring while the Ring is hidden, automatically 
 .BR #false ).
 When the Ring is already visible, adding a window always keeps it visible and focuses the newly added window.
 .TP
+.B hud\-show\-on\-add \fI#true|#false\fR
+When pinning a window to the monitor\-anchored HUD while the HUD is hidden, automatically show the HUD (default:
+.BR #true ).
+.TP
 .B automatic\-scheme \fI"longest\-side"|"spiral"\fR
 Automatic split direction heuristic for new tiled windows (default:
 .BR "longest\-side" ).
@@ -186,6 +190,16 @@ Accent border color while Resize mode is active.
 .TP
 .B mode\-unfocused\-border \fI<color>\fR
 Visible border color for unfocused windows and receptacles while in any interaction mode.
+.TP
+.B hud\-border \fI<color>\fR
+Border color for unfocused windows pinned to the monitor\-anchored HUD (default:
+.BR "#5E81AC" ;
+visible in both Passthrough and interaction modes).
+.TP
+.B hud\-focused\-border \fI<color>\fR
+Border color for the focused window pinned to the monitor\-anchored HUD (default:
+.BR "#A3BE8C" ;
+visible in both Passthrough and interaction modes).
 .TP
 .B urgent\-border \fI<color>\fR
 Border color for unfocused windows with an active urgency hint.
@@ -460,6 +474,9 @@ Rule directives:
 .B fullscreen \fI#true|#false\fR,
 .B workspace \fI"<name>"\fR,
 .B ring \fI#true|#false\fR,
+.B hud \fI#true|#false\fR
+(mutually exclusive with
+.BR "ring #true" ),
 .B size width=\fI<px>\fB height=\fI<px>\fR,
 .B floating\-rect x=\fI<px>\fB y=\fI<px>\fB width=\fI<px>\fB height=\fI<px>\fR,
 .B border \fI"none"|"pixel" <px>\fR,
@@ -559,7 +576,7 @@ blocks:
 .BR resize\-auto\-edge ,
 .BR resize\-exit .
 .TP
-.B Window, Layout, Workspace & Ring
+.B Window, Layout, Workspace, Ring & HUD
 .BR close\-window ,
 .BR toggle\-fullscreen ,
 .BR toggle\-floating ,
@@ -573,7 +590,9 @@ blocks:
 .BR ring\-toggle ,
 .BR ring\-toggle\-window ,
 .BR ring\-prev ,
-.BR ring\-next .
+.BR ring\-next ,
+.BR hud\-toggle ,
+.BR hud\-toggle\-window .
 .SH EXAMPLES
 .EX
 general {

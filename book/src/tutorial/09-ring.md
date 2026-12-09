@@ -22,8 +22,9 @@ Layer stack (top → bottom)
   2. ★ The Ring (at most 1 centered window — global, workspace-independent)
   3. Fullscreen window (per-workspace)
   4. Top bar (waybar, notifications)
-  5. Floating layer (per-workspace)
-  6. Tiled / Monocle tree (per-workspace)
+  5. The HUD (monitor-anchored floating overlay — workspace-independent)
+  6. Floating layer (per-workspace)
+  7. Tiled / Monocle tree (per-workspace)
 ```
 
 ---
@@ -128,13 +129,4 @@ leafctl rule add --one-shot --app-id "^foot$" --ring --size 900x560
 
 ---
 
-## You’ve Got the Whole Grammar!
-
-That’s the entire `leaf` interaction model:
-- **Hold <kbd>Mod4</kbd>** for fast chords; **<kbd>Mod4</kbd>+<kbd>Esc</kbd>** to latch hands-free.
-- **<kbd>i</kbd>/<kbd>a</kbd>/<kbd>O</kbd>/<kbd>o</kbd>** for receptacles, **<kbd>u</kbd>/<kbd>d</kbd>** for tree depth, **<kbd>v</kbd>** for Visual slices.
-- **<kbd>Space</kbd>** for persistent Mark, **<kbd>s</kbd>/<kbd>m</kbd>/<kbd>/</kbd>/<kbd>=</kbd>** for structural surgery.
-- **<kbd>z</kbd>** for edge-based Resize, and the exact same vocabulary on the mouse.
-- **<kbd>1</kbd>.. <kbd>0</kbd>** for global workspaces across monitor viewports, and **<kbd>-</kbd>/<kbd>_</kbd>/<kbd>[</kbd>/<kbd>]</kbd>** for the orthogonal Ring overlay.
-
-From here, check out the [Default Keymap Cheat Sheet](../reference/keymap.md), customize your [Configuration](../reference/configuration.md), or explore [Hardware & Desktop Guides](../guides/hardware.md).
+**Next:** [10. The HUD: Monitor-Anchored Overlay](10-hud.md) — pin ambient windows (PiP videos, calls, dashboards) to a physical monitor across workspace switches.

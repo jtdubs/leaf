@@ -74,6 +74,8 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
 | **The Ring** | `-` | Toggle Ring visibility | Hides the Ring if visible on the focused monitor, or shows/summons it to the focused monitor |
 | | `_` (`Shift+-`) | Toggle Ring membership | Adds focused window to the Ring (after active slot), or ejects a Ring window back into the active workspace |
 | | `[` / `]` | Rotate Ring prev / next | Rotates backward/forward through the Ring and ensures it is visible and focused |
+| **The HUD** | `p` | Pin / unpin HUD window | Pins focused window to the physical-monitor-anchored HUD, or unpins a HUD window back to the active workspace's floating layer |
+| | `\` (`backslash`) | Toggle HUD visibility | Shows or hides the entire HUD across monitors without stealing keyboard focus |
 | **Workspaces** | `1..9` | Focus workspace | Brings workspace onto focused monitor (swapping if viewed elsewhere) |
 | | `Shift+1..9` | Send to workspace | Moves focused selection to target workspace |
 | **Launch** | `Return` | Spawn terminal | New window lands directly in focused receptacle if one is selected |
@@ -132,8 +134,9 @@ Mouse gestures behave identically whether **`Mod4` is held (Quasi-Layout)** or *
 
 ## 6. Visual Legibility Requirements
 
-Modal tree editing must be unmistakable at a glance. The renderer and IPC layer expose four distinct visual cues:
+Modal tree editing must be unmistakable at a glance. The renderer and IPC layer expose five distinct visual cues:
 1. **Active Mode & Always-Visible Borders**: Distinct accent border state (`mode-layout-border`, `mode-visual-border`, `mode-resize-border`) + visible unfocused window/receptacle outlines (`mode-unfocused-border`) that appear even when `smart-borders` or `border-width 0` hides borders in Passthrough, plus `mode_changed` IPC events (`default`, `layout`, `visual`, `resize`) for status bars (`waybar`).
 2. **Elevated Selection & Receptacles**: Clear bounding outline/tint around any selected `Split`, `TiledSlice`, or focused `Receptacle` so the user always sees the exact structural unit being targeted.
 3. **Persistent Mark**: High-contrast border/badge on the marked node or slice that remains visible even in Passthrough until consumed (`s`/`m`) or cleared (`Space`).
 4. **Active Resize Edge**: Bright, thick highlight along the currently grabbed edge/divider while in Resize mode.
+5. **HUD Overlay Borders**: Dedicated `hud-border` (unfocused) and `hud-focused-border` (focused) colors — rendered in both Passthrough and Layout/Visual/Resize modes with precedence `urgent-border` > `hud-focused-border` > `hud-border` — so monitor-anchored HUD windows remain visually unmistakable from workspace floating windows.

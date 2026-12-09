@@ -29,6 +29,8 @@ Active while holding <kbd>Mod4</kbd> (Quasi-Layout), or modifier-free after <kbd
 | **The Ring** | <kbd>-</kbd> | Toggle Ring visibility (hide on focused monitor, or show/summon here) |
 | | <kbd>_</kbd> (<kbd>Shift</kbd>+<kbd>-</kbd>) | Toggle focused window's membership in the Ring |
 | | <kbd>[</kbd> / <kbd>]</kbd> | Rotate Ring backward / forward (auto-shows Ring) |
+| **The HUD** | <kbd>p</kbd> | Pin focused window to the monitor-anchored HUD, or unpin back to workspace floating |
+| | <kbd>\\</kbd> (`backslash`) | Toggle HUD visibility across monitors without stealing focus |
 | **Workspaces** | <kbd>1</kbd>.. <kbd>9</kbd>, <kbd>0</kbd> | Focus workspace `1`..`10` (swaps if viewed on another monitor) |
 | | <kbd>Shift</kbd>+<kbd>1</kbd>.. <kbd>9</kbd>, <kbd>Shift</kbd>+<kbd>0</kbd> | Move focused window to workspace `1`..`10` |
 | **Launch & Session** | <kbd>Return</kbd> | Spawn terminal (`alacritty`) |

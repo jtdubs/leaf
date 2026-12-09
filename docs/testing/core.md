@@ -58,6 +58,13 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
     2. Test a static `window-rule` in `config.kdl` (e.g., `border "none"`, `workspace "3"`, `inhibit-idle "visible"`).
     3. Build a 3-window layout on workspace `4`, run `leafctl layout save --workspace 4 --with-apps > /tmp/ws4.json`, close the windows, and run `leafctl layout restore --workspace 4 --file /tmp/ws4.json --spawn`.
   - **Pass Criteria**: One-shot rule consumes once; static rules apply deterministically; layout restore recreates receptacles/splits and repopulates spawned apps.
+- **`TILE-11` — The HUD (Monitor-Anchored Floating Overlay)**
+  - **Steps**:
+    1. Pin two windows into the HUD (`Mod4+p` or `leafctl hud toggle-window`), drag/resize them to distinct corners, and verify distinct `hud-border` / `hud-focused-border` colors in both Passthrough and Layout mode.
+    2. Switch workspaces (`1` → `2` → `1`), toggle HUD visibility (`Mod4+\` or `leafctl hud toggle`) confirming showing the HUD does not steal keyboard focus, and inspect `leafctl query hud` and `leafctl query windows --hud`.
+    3. Fullscreen a workspace window (`F11`) on the HUD's monitor and verify the HUD is cleanly occluded underneath fullscreen; summon The Ring (`Mod4+-`) and verify The Ring renders above the HUD.
+    4. *(Multi-monitor)* `Mod4 + left-drag` a HUD window onto another monitor to re-anchor `hud_output`; unpin a HUD window (`Mod4+p`) and verify it drops into the active workspace's floating layer at its exact rect.
+  - **Pass Criteria**: HUD windows persist across workspace switches, anchor to their physical monitor, render above workspace floating and below Top layer-shell / fullscreen / The Ring, never steal focus on `hud-toggle`, and unpin cleanly.
 
 ---
 
@@ -111,7 +118,7 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
   - **Pass Criteria**: Detached tab smoothly spawns/moves as a dragged toplevel without pointer hit-testing snagging on the dragged window itself; re-attaching succeeds cleanly.
 - **`SHELL-03` — Layer Shell (`zwlr_layer_shell_v1`)**
   - **Steps**: Verify all layers simultaneously: `swaybg` (`Background`), `waybar` (`Top`, exclusive zone), `mako` (`Overlay` via `notify-send "Test" "Hello"`), and `fuzzel` (`Overlay`, `KeyboardInteractivity::Exclusive`). Dismiss `fuzzel` with `Escape` and verify focus returns to the prior window.
-  - **Pass Criteria**: Z-ordering is `Background < Bottom < Tiled/Floating < Top < Fullscreen < Overlay`; `waybar` reserves its exclusive workarea; `fuzzel` captures keyboard exclusively and restores focus cleanly on close.
+  - **Pass Criteria**: Z-ordering is `Background < Bottom < Tiled/Floating < HUD < Top < Fullscreen < Ring < Overlay`; `waybar` reserves its exclusive workarea; `fuzzel` captures keyboard exclusively and restores focus cleanly on close.
 - **`SHELL-04` — Session Lock (`ext_session_lock_manager_v1`) & Crash Safety**
   - **Steps**:
     1. Take a pre-lock screenshot (`grim /tmp/prelock.png`), then run `swaylock`. Verify desktop is hidden, normal keybinds are blocked, and an `allow-when-locked=#true` bind (e.g., volume) still works.
@@ -179,7 +186,7 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
 - **`CFG-03` — `leafctl` Query, Subscribe & IPC Robustness**
   - **Steps**:
     1. Check socket permissions: `ls -la "$LEAF_SOCKET"` (expect `srw-------` / `0o600`).
-    2. Run `leafctl query monitors`, `workspaces`, `windows`, `tree`, `focused`, `inputs` (both text and `--json`).
+    2. Run `leafctl query monitors`, `workspaces`, `windows`, `hud`, `tree`, `focused`, `inputs` (both text and `--json`).
     3. Run `leafctl subscribe --json all` in one terminal while switching workspaces, changing modes, and opening/closing windows.
     4. **Wedged subscriber test**: Pipe `leafctl subscribe --json all | sleep 10` while rapidly switching workspaces/focus 300+ times.
   - **Pass Criteria**: All queries return valid JSON; live events stream immediately; wedged subscriber is cleanly evicted by the 64 KiB / 256-item queue cap without stalling `leaf` or `waybar`.

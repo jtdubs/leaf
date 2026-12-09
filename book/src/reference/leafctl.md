@@ -13,7 +13,8 @@ All query commands print human-readable output by default; pass the global `--js
 ```bash
 leafctl query monitors [--json]
 leafctl query workspaces [--json]
-leafctl query windows [--workspace <name>] [--floating] [--ring] [--json]
+leafctl query windows [--workspace <name>] [--floating] [--ring] [--hud] [--json]
+leafctl query hud [--json]
 leafctl query tree [--workspace <name>] [--json]
 leafctl query focused [--json]
 leafctl query inputs [--json]
@@ -48,7 +49,7 @@ leafctl node toggle-floating
 leafctl node toggle-fullscreen
 ```
 
-### Workspaces, The Ring, Monitors, Outputs & Input
+### Workspaces, The Ring, The HUD, Monitors, Outputs & Input
 
 ```bash
 leafctl workspace focus <name>
@@ -63,6 +64,9 @@ leafctl ring toggle-window [--node <id> | --window <id>]
 leafctl ring prev
 leafctl ring next
 
+leafctl hud toggle
+leafctl hud toggle-window [--node <id> | --window <id>]
+
 leafctl monitor focus <west|south|north|east|next|prev|name>
 leafctl output mirror <output> <source|off|--off>
 leafctl input switch-layout <next|prev|<index>>
@@ -74,7 +78,7 @@ leafctl input switch-layout <next|prev|<index>>
 leafctl rule add --one-shot \
     [--app-id <re>] [--title <re>] [--class <re>] [--instance <re>] [--role <re>] \
     [--window-type <type>] [--xwayland <bool>] \
-    [--floating] [--fullscreen] [--ring] [--focus <bool>] \
+    [--floating] [--fullscreen] [--ring] [--hud] [--focus <bool>] \
     [--size <w>x<h>] [--floating-rect <x>,<y>,<w>x<h>] \
     [--border <none|px>] [--inhibit-idle <none|visible|focus|fullscreen|open>] \
     [--workspace <name>] [--receptacle <id>]
@@ -117,4 +121,4 @@ leafctl man <out-dir>
 ## Event Stream & Session-Lock Policy
 
 - **Events:** `monitor_changed`, `workspace_changed`, `focus_changed`, `window_changed`, and `mode_changed` stream as NDJSON lines over a non-blocking, bounded per-client queue (slow subscribers are disconnected rather than stalling the compositor).
-- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed, while mutating commands (`node`, `workspace`, `ring`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected.
+- **Session-lock security:** While `ext-session-lock-v1` is active, read-only `query`, `subscribe`, `rule list`, and `layout save` requests are allowed, while mutating commands (`node`, `workspace`, `ring`, `hud`, `monitor`, `output`, `input`, `rule add/remove`, `layout restore`, `spawn`, `reload`, `exit`) are rejected.

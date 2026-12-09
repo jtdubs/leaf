@@ -130,7 +130,7 @@ Introduce the **HUD** (Heads-Up Display) as `leaf`'s third and final orthogonal 
   - **Verification Tier**: Tier 2: Headless/Nested Wayland
   - **Suggested Worktree Name**: `.worktrees/hud-shell`
 
-- [ ] **Batch 4: Canonical Docs, User Book & Manpages**
+- [x] **Batch 4: Canonical Docs, User Book & Manpages**
   - **Scope & Primary Files**:
     - `docs/tiling-model.md`: Document the HUD in §1 Top-Level Entities, §4 Layer Stack (between Workspace Floating and Top `wlr-layer-shell` / Fullscreen / Ring), §5 Window Rules (`hud`), and §6 Core Invariants.
     - `docs/interaction-model.md`: Add HUD bindings (`p`, `\`) to §2 Tight Keyboard Vocabulary and visual border cues to §6.

@@ -24,6 +24,7 @@ general {
     background "#161920"
     default-floating-size width=960 height=640
     ring-show-on-add #false          // #true to auto-show the Ring when adding a window while hidden
+    hud-show-on-add #true            // #true (default) to auto-show the HUD when pinning a window while hidden
 }
 
 // Borders & interaction-model indicators
@@ -39,6 +40,8 @@ theme {
     mode-visual-border "#B48EAD"
     mode-resize-border "#D08770"
     mode-unfocused-border "#4C566A"
+    hud-border "#5E81AC"
+    hud-focused-border "#A3BE8C"
     urgent-border "#BF616A"
 }
 
@@ -188,6 +191,12 @@ window-rule {
 window-rule {
     match app-id="^dropdown-term$"
     ring #true
+}
+
+window-rule {
+    match title="^Picture-in-Picture$"
+    hud #true                        // Mutually exclusive with `ring #true`
+    floating-rect x=1420 y=740 width=480 height=270
 }
 
 window-rule {

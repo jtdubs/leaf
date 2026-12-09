@@ -17,6 +17,7 @@
 - [7. Mouse Gestures](tutorial/07-mouse-gestures.md)
 - [8. Workspaces & Monitors](tutorial/08-workspaces.md)
 - [9. The Ring: Orthogonal Utility Overlay](tutorial/09-ring.md)
+- [10. The HUD: Monitor-Anchored Overlay](tutorial/10-hud.md)
 
 # Guides & Ecosystem
 - [NVIDIA, HiDPI & Multi-GPU](guides/hardware.md)
