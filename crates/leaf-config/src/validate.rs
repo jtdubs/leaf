@@ -178,12 +178,17 @@ pub struct SpanTable {
     pub repeat_rate: Option<LocatedSpan>,
     pub accel_speed: Option<LocatedSpan>,
     pub touchpad_scroll_factor: Option<LocatedSpan>,
+    pub touchpad_calibration_matrix: Option<LocatedSpan>,
     pub pointer_accel_speed: Option<LocatedSpan>,
     pub pointer_scroll_factor: Option<LocatedSpan>,
+    pub pointer_calibration_matrix: Option<LocatedSpan>,
     pub trackpoint_accel_speed: Option<LocatedSpan>,
     pub trackpoint_scroll_factor: Option<LocatedSpan>,
+    pub trackpoint_calibration_matrix: Option<LocatedSpan>,
     pub tablet_output: Option<LocatedSpan>,
+    pub tablet_calibration_matrix: Option<LocatedSpan>,
     pub touch_output: Option<LocatedSpan>,
+    pub touch_calibration_matrix: Option<LocatedSpan>,
     pub input_devices: Vec<DeviceInputSpans>,
     pub gesture_swipe_threshold: Option<LocatedSpan>,
     pub gesture_swipes: Vec<GestureSwipeSpans>,
@@ -213,6 +218,7 @@ pub struct DeviceInputSpans {
     pub accel_speed: Option<LocatedSpan>,
     pub scroll_factor: Option<LocatedSpan>,
     pub map_to_output: Option<LocatedSpan>,
+    pub calibration_matrix: Option<LocatedSpan>,
 }
 
 impl DeviceInputSpans {
@@ -224,6 +230,7 @@ impl DeviceInputSpans {
             accel_speed: None,
             scroll_factor: None,
             map_to_output: None,
+            calibration_matrix: None,
         }
     }
 }
@@ -394,6 +401,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         spans.touchpad_scroll_factor.unwrap_or(fallback_span),
         &mut issues,
     );
+    validate_calibration_matrix(
+        "touchpad",
+        config.input.touchpad.calibration_matrix,
+        spans.touchpad_calibration_matrix.unwrap_or(fallback_span),
+        &mut issues,
+    );
     validate_accel_speed(
         "pointer",
         config.input.pointer.accel_speed,
@@ -404,6 +417,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         "pointer",
         config.input.pointer.scroll_factor,
         spans.pointer_scroll_factor.unwrap_or(fallback_span),
+        &mut issues,
+    );
+    validate_calibration_matrix(
+        "pointer",
+        config.input.pointer.calibration_matrix,
+        spans.pointer_calibration_matrix.unwrap_or(fallback_span),
         &mut issues,
     );
     validate_accel_speed(
@@ -418,6 +437,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
         spans.trackpoint_scroll_factor.unwrap_or(fallback_span),
         &mut issues,
     );
+    validate_calibration_matrix(
+        "trackpoint",
+        config.input.trackpoint.calibration_matrix,
+        spans.trackpoint_calibration_matrix.unwrap_or(fallback_span),
+        &mut issues,
+    );
     if let Some(ref output) = config.input.tablet.output
         && output.trim().is_empty()
     {
@@ -428,6 +453,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             Some("specify an output connector name such as \"DP-1\" or omit `output`".to_string()),
         ));
     }
+    validate_calibration_matrix(
+        "tablet",
+        config.input.tablet.calibration_matrix,
+        spans.tablet_calibration_matrix.unwrap_or(fallback_span),
+        &mut issues,
+    );
     if let Some(ref output) = config.input.touch.output
         && output.trim().is_empty()
     {
@@ -438,6 +469,12 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             Some("specify an output connector name such as \"eDP-1\" or omit `output`".to_string()),
         ));
     }
+    validate_calibration_matrix(
+        "touch",
+        config.input.touch.calibration_matrix,
+        spans.touch_calibration_matrix.unwrap_or(fallback_span),
+        &mut issues,
+    );
 
     for (idx, rule) in config.input.devices.iter().enumerate() {
         let dev_spans = spans.input_devices.get(idx);
@@ -462,6 +499,14 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
             "device",
             rule.overrides.scroll_factor,
             dev_spans.and_then(|s| s.scroll_factor).unwrap_or(node_span),
+            &mut issues,
+        );
+        validate_calibration_matrix(
+            "device",
+            rule.overrides.calibration_matrix,
+            dev_spans
+                .and_then(|s| s.calibration_matrix)
+                .unwrap_or(node_span),
             &mut issues,
         );
         if let Some(ref output) = rule.overrides.map_to_output
@@ -1174,6 +1219,27 @@ fn validate_scroll_factor(
         issues.push(ValidationIssue::new(
             format!("{section} scroll-factor must be > 0 (got {factor})"),
             "expected a finite positive number",
+            span,
+            None,
+        ));
+    }
+}
+
+fn validate_calibration_matrix(
+    section: &str,
+    calibration_matrix: Option<[f32; 6]>,
+    span: LocatedSpan,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(matrix) = calibration_matrix
+        && let Some((idx, val)) = matrix.iter().enumerate().find(|&(_, v)| !v.is_finite())
+    {
+        issues.push(ValidationIssue::new(
+            format!(
+                "{section} calibration-matrix entry {} must be finite (got {val})",
+                idx + 1
+            ),
+            "expected finite floating-point matrix entries",
             span,
             None,
         ));

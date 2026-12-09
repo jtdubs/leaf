@@ -2820,3 +2820,193 @@ fn parses_general_skip_cursor_only_updates_during_vrr_and_defaults_false() {
         "expected boolean error for skip-cursor-only-updates-during-vrr, got {errs:?}"
     );
 }
+
+#[test]
+fn parses_and_resolves_send_events_mode_and_calibration_matrix() {
+    let cfg = parse_and_validate(
+        "send-events-calib.kdl",
+        r#"
+        input {
+            touchpad {
+                off #false
+                disabled-on-external-mouse #true
+                calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0
+            }
+            pointer {
+                off #true
+                calibration-matrix 0.5 0.0 0.25 0.0 0.5 0.25
+            }
+            trackpoint {
+                off #false
+                calibration-matrix 1.0 0.0 0.0 0.0 -1.0 1.0
+            }
+            touch {
+                off #true
+                output "eDP-1"
+                calibration-matrix 0.0 -1.0 1.0 1.0 0.0 0.0
+            }
+            tablet {
+                off #false
+                output "DP-1"
+                calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0
+            }
+            device {
+                match name="Synaptics.*" type="touchpad"
+                off #true
+                disabled-on-external-mouse #false
+                calibration-matrix -1.0 0.0 1.0 0.0 -1.0 1.0
+            }
+            device {
+                match name="Wacom.*" type="tablet"
+                off #true
+                calibration-matrix 0.0 1.0 0.0 -1.0 0.0 1.0
+            }
+        }
+        "#,
+    )
+    .expect("valid send-events and calibration-matrix config");
+
+    assert!(!cfg.input.touchpad.off);
+    assert!(cfg.input.touchpad.disabled_on_external_mouse);
+    assert_eq!(
+        cfg.input.touchpad.calibration_matrix,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    );
+    assert!(cfg.input.pointer.off);
+    assert_eq!(
+        cfg.input.pointer.calibration_matrix,
+        Some([0.5, 0.0, 0.25, 0.0, 0.5, 0.25])
+    );
+    assert!(!cfg.input.trackpoint.off);
+    assert_eq!(
+        cfg.input.trackpoint.calibration_matrix,
+        Some([1.0, 0.0, 0.0, 0.0, -1.0, 1.0])
+    );
+    assert!(cfg.input.touch.off);
+    assert_eq!(
+        cfg.input.touch.calibration_matrix,
+        Some([0.0, -1.0, 1.0, 1.0, 0.0, 0.0])
+    );
+    assert!(!cfg.input.tablet.off);
+    assert_eq!(
+        cfg.input.tablet.calibration_matrix,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    );
+
+    // Type-level resolution.
+    let tp_default = cfg
+        .input
+        .resolve_device("ELAN Touchpad", InputDeviceType::Touchpad);
+    assert!(!tp_default.off);
+    assert!(tp_default.disabled_on_external_mouse);
+    assert_eq!(
+        tp_default.calibration_matrix,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    );
+
+    // Device override takes precedence over type-level settings.
+    let tp_override = cfg
+        .input
+        .resolve_device("Synaptics TM3276", InputDeviceType::Touchpad);
+    assert!(tp_override.off);
+    assert!(!tp_override.disabled_on_external_mouse);
+    assert_eq!(
+        tp_override.calibration_matrix,
+        Some([-1.0, 0.0, 1.0, 0.0, -1.0, 1.0])
+    );
+
+    let touch_eff = cfg
+        .input
+        .resolve_device("ELAN Touchscreen", InputDeviceType::Touch);
+    assert!(touch_eff.off);
+    assert_eq!(touch_eff.map_to_output.as_deref(), Some("eDP-1"));
+    assert_eq!(
+        touch_eff.calibration_matrix,
+        Some([0.0, -1.0, 1.0, 1.0, 0.0, 0.0])
+    );
+
+    let tablet_default = cfg
+        .input
+        .resolve_device("Huion Pen", InputDeviceType::Tablet);
+    assert!(!tablet_default.off);
+    assert_eq!(tablet_default.map_to_output.as_deref(), Some("DP-1"));
+    assert_eq!(
+        tablet_default.calibration_matrix,
+        Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    );
+
+    let tablet_override = cfg
+        .input
+        .resolve_device("Wacom Intuos Pro", InputDeviceType::Tablet);
+    assert!(tablet_override.off);
+    assert_eq!(
+        tablet_override.calibration_matrix,
+        Some([0.0, 1.0, 0.0, -1.0, 0.0, 1.0])
+    );
+}
+
+#[test]
+fn rejects_invalid_calibration_matrix_length_and_non_finite_entries() {
+    let errs_short = expect_validation_errors(
+        r#"
+        input {
+            touch {
+                calibration-matrix 1.0 0.0 0.0 0.0 1.0
+            }
+        }
+        "#,
+    );
+    assert!(
+        errs_short
+            .iter()
+            .any(|m| m.contains("expects exactly 6 numeric arguments (got 5)")),
+        "expected 6-element length error, got: {errs_short:?}"
+    );
+
+    let errs_long = expect_validation_errors(
+        r#"
+        input {
+            tablet {
+                calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0 1.0
+            }
+        }
+        "#,
+    );
+    assert!(
+        errs_long
+            .iter()
+            .any(|m| m.contains("expects exactly 6 numeric arguments (got 7)")),
+        "expected 6-element length error, got: {errs_long:?}"
+    );
+
+    // Overflowing f32 (1e40 -> inf) must be rejected as non-finite during parsing.
+    let errs_inf = expect_validation_errors(
+        r#"
+        input {
+            touchpad {
+                calibration-matrix 1.0 0.0 1e40 0.0 1.0 0.0
+            }
+        }
+        "#,
+    );
+    assert!(
+        errs_inf.iter().any(|m| m.contains("must be finite")),
+        "expected non-finite error for f32 overflow, got: {errs_inf:?}"
+    );
+
+    // Programmatic standalone validation must also reject NaN / Inf matrices.
+    let mut cfg = Config::default();
+    cfg.input.touch.calibration_matrix = Some([1.0, 0.0, f32::NAN, 0.0, 1.0, 0.0]);
+    let standalone_errs = validate_config_standalone(&cfg).expect_err("NaN matrix must fail");
+    assert!(
+        standalone_errs.iter().any(|m| m.contains("must be finite")),
+        "expected finite error from standalone validation, got: {standalone_errs:?}"
+    );
+
+    cfg.input.touch.calibration_matrix = Some([1.0, 0.0, 0.0, f32::NEG_INFINITY, 1.0, 0.0]);
+    let inf_errs = validate_config_standalone(&cfg).expect_err("Inf matrix must fail");
+    assert!(
+        inf_errs.iter().any(|m| m.contains("must be finite")),
+        "expected finite error for -inf, got: {inf_errs:?}"
+    );
+}

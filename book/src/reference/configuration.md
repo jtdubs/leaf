@@ -75,6 +75,8 @@ input {
         repeat-rate 30
     }
     touchpad {
+        off #false                       // Disable all events from this device class
+        disabled-on-external-mouse #false // Disable touchpad automatically when an external mouse is connected
         tap #true
         dwt #false
         disable-while-trackpointing #true
@@ -90,8 +92,10 @@ input {
         scroll-method "two-finger"       // "two-finger", "edge", "on-button-down", or "no-scroll"
         scroll-button-lock #false        // Lock scroll-on-button-down on click instead of hold
         scroll-factor 1.0                // > 0.0
+        // calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0
     }
     pointer {
+        off #false
         accel-profile "flat"
         accel-speed 0.0
         natural-scroll #false
@@ -99,22 +103,30 @@ input {
         middle-emulation #false
         scroll-button-lock #false
         scroll-factor 1.0
+        // calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0
     }
     trackpoint {
+        off #false
         accel-profile "adaptive"
         accel-speed 0.3
         scroll-method "on-button-down"
         scroll-button 274                // Linux evdev button code (274 = BTN_MIDDLE)
         scroll-button-lock #false
+        // calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0
     }
     tablet {
+        off #false
         output "DP-1"                    // Optional output connector to map stylus coordinates onto
+        // calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0 // 2x3 libinput affine calibration matrix
     }
     touch {
+        off #false
         output "eDP-1"                   // Optional output connector to map touchscreen coordinates onto
+        // calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0 // 2x3 libinput affine calibration matrix
     }
     // Per-device rules override type-level settings (matched by regex `name` and/or `type`:
-    // "touchpad", "pointer", "trackpoint", or "touch")
+    // "touchpad", "pointer", "trackpoint", "touch", or "tablet"). Supports `off`,
+    // `disabled-on-external-mouse`, `calibration-matrix`, and all pointer/touchpad options.
     device {
         match name="Logitech.*MX.*" type="pointer"
         accel-profile "flat"

@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use calloop::Interest;
+use leaf_core::CoreAction;
 use smithay::backend::renderer::utils;
 use smithay::desktop;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
@@ -213,6 +214,7 @@ impl CompositorHandler for LeafState {
                     monitor_id,
                     keyboard_interactivity: cached.keyboard_interactivity,
                     layer: cached.layer,
+                    has_committed_buffer: false,
                 },
             );
             layer_shell::handle_surface_commit(self, surface, monitor_id, buffer_commit, true);
@@ -227,6 +229,35 @@ impl CompositorHandler for LeafState {
         } else if let Some(&wid) = self.surface_to_window.get(&surface_id) {
             self.sync_window_size_hints(wid);
             self.sync_floating_committed_size(wid);
+        }
+
+        if let Some(&wid) = self.surface_to_window.get(&surface_id) {
+            let buffer_delta = compositor::with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer_delta
+                    .take()
+            });
+            if let Some(delta) = buffer_delta
+                && (delta.x != 0 || delta.y != 0)
+            {
+                let is_floating_non_fs = self.core.windows.get(wid).is_some_and(|win| {
+                    win.floating
+                        && !win
+                            .workspace
+                            .and_then(|ws_id| self.core.workspaces.get(ws_id))
+                            .is_some_and(|ws| ws.fullscreen == Some(wid))
+                });
+                if is_floating_non_fs {
+                    let _ = self.apply_core_action(CoreAction::MoveFloating {
+                        window_id: wid,
+                        dx: delta.x,
+                        dy: delta.y,
+                    });
+                }
+            }
         }
 
         if needs_redraw && !self.pending_toplevels.contains_key(&surface_id) {

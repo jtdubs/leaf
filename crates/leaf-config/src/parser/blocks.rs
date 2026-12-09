@@ -8,6 +8,7 @@ use leaf_core::{
     AutomaticScheme, InhibitIdleRule, Point, Rect, RuleAction, RuleMatcher, WindowBorder,
     WindowRule,
 };
+use miette::SourceSpan;
 
 use crate::schema::{
     AccelProfile, ClickMethod, CursorConfig, DeviceInputMatcher, DeviceInputOverrides,
@@ -23,8 +24,8 @@ use crate::validate::{
 
 use super::actions::{parse_binds_block, parse_single_action_block};
 use super::{
-    ParseCtx, entry_as_bool, entry_as_i32, entry_as_str, expect_children, expect_no_args,
-    expect_single_bool, expect_single_color, expect_single_f64, expect_single_i32,
+    ParseCtx, entry_as_bool, entry_as_f64, entry_as_i32, entry_as_str, expect_children,
+    expect_no_args, expect_single_bool, expect_single_color, expect_single_f64, expect_single_i32,
     expect_single_i64, expect_single_str, parse_size_node, parse_window_type, positional_entries,
 };
 
@@ -311,6 +312,17 @@ fn parse_tablet(node: &KdlNode, tablet: &mut TabletConfig, ctx: &mut ParseCtx) {
     };
     for child in children.nodes() {
         match child.name().value() {
+            "off" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tablet.off = v;
+                }
+            }
+            "calibration-matrix" => {
+                if let Some((matrix, span)) = parse_calibration_matrix(child, ctx) {
+                    tablet.calibration_matrix = Some(matrix);
+                    ctx.spans.tablet_calibration_matrix = Some(ctx.loc(span));
+                }
+            }
             "output" => {
                 if let Some((s, span)) = expect_single_str(child, ctx) {
                     tablet.output = Some(s.to_string());
@@ -335,6 +347,17 @@ fn parse_touch(node: &KdlNode, touch: &mut TouchConfig, ctx: &mut ParseCtx) {
     };
     for child in children.nodes() {
         match child.name().value() {
+            "off" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    touch.off = v;
+                }
+            }
+            "calibration-matrix" => {
+                if let Some((matrix, span)) = parse_calibration_matrix(child, ctx) {
+                    touch.calibration_matrix = Some(matrix);
+                    ctx.spans.touch_calibration_matrix = Some(ctx.loc(span));
+                }
+            }
             "output" => {
                 if let Some((s, span)) = expect_single_str(child, ctx) {
                     touch.output = Some(s.to_string());
@@ -487,6 +510,45 @@ fn parse_scroll_button(node: &KdlNode, ctx: &mut ParseCtx) -> Option<u32> {
     }
 }
 
+fn parse_calibration_matrix(node: &KdlNode, ctx: &mut ParseCtx) -> Option<([f32; 6], SourceSpan)> {
+    let pos = positional_entries(node, ctx);
+    if pos.len() != 6 {
+        ctx.error_with_help(
+            format!(
+                "`calibration-matrix` expects exactly 6 numeric arguments (got {})",
+                pos.len()
+            ),
+            "expected 6 numbers",
+            node.span(),
+            "specify 6 finite floats representing the 2x3 libinput affine calibration matrix (e.g. `calibration-matrix 1.0 0.0 0.0 0.0 1.0 0.0`)",
+        );
+        return None;
+    }
+    let mut matrix = [0.0f32; 6];
+    let mut ok = true;
+    for (idx, entry) in pos.iter().enumerate() {
+        if let Some(v) = entry_as_f64(entry, ctx) {
+            let f = v as f32;
+            if !f.is_finite() {
+                ctx.error(
+                    format!(
+                        "calibration-matrix entry {} must be finite (got {v})",
+                        idx + 1
+                    ),
+                    "must be a finite number",
+                    entry.span(),
+                );
+                ok = false;
+            } else {
+                matrix[idx] = f;
+            }
+        } else {
+            ok = false;
+        }
+    }
+    ok.then_some((matrix, node.span()))
+}
+
 fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
     expect_no_args(node, ctx);
     let Some(children) = expect_children(node, "touchpad", ctx) else {
@@ -494,6 +556,22 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
     };
     for child in children.nodes() {
         match child.name().value() {
+            "off" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.off = v;
+                }
+            }
+            "disabled-on-external-mouse" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    tp.disabled_on_external_mouse = v;
+                }
+            }
+            "calibration-matrix" => {
+                if let Some((matrix, span)) = parse_calibration_matrix(child, ctx) {
+                    tp.calibration_matrix = Some(matrix);
+                    ctx.spans.touchpad_calibration_matrix = Some(ctx.loc(span));
+                }
+            }
             "tap" => {
                 if let Some(v) = expect_single_bool(child, ctx) {
                     tp.tap = v;
@@ -600,6 +678,22 @@ fn parse_pointer(
     };
     for child in children.nodes() {
         match child.name().value() {
+            "off" => {
+                if let Some(v) = expect_single_bool(child, ctx) {
+                    ptr.off = v;
+                }
+            }
+            "calibration-matrix" => {
+                if let Some((matrix, span)) = parse_calibration_matrix(child, ctx) {
+                    ptr.calibration_matrix = Some(matrix);
+                    let loc = Some(ctx.loc(span));
+                    if is_trackpoint {
+                        ctx.spans.trackpoint_calibration_matrix = loc;
+                    } else {
+                        ctx.spans.pointer_calibration_matrix = loc;
+                    }
+                }
+            }
             "accel-profile" => {
                 if let Some(p) = parse_accel_profile(child, ctx) {
                     ptr.accel_profile = Some(p);
@@ -694,7 +788,7 @@ fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, D
                                             format!("unknown input device type '{s}'"),
                                             "invalid device type",
                                             entry.span(),
-                                            "expected \"touchpad\", \"pointer\", \"trackpoint\", or \"touch\"",
+                                            "expected \"touchpad\", \"pointer\", \"trackpoint\", \"touch\", or \"tablet\"",
                                         ),
                                     }
                                 }
@@ -710,6 +804,22 @@ fn parse_device_input(node: &KdlNode, ctx: &mut ParseCtx) -> (DeviceInputRule, D
                                 entry.span(),
                             ),
                         }
+                    }
+                }
+                "off" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.off = Some(v);
+                    }
+                }
+                "disabled-on-external-mouse" => {
+                    if let Some(v) = expect_single_bool(child, ctx) {
+                        overrides.disabled_on_external_mouse = Some(v);
+                    }
+                }
+                "calibration-matrix" => {
+                    if let Some((matrix, span)) = parse_calibration_matrix(child, ctx) {
+                        overrides.calibration_matrix = Some(matrix);
+                        spans.calibration_matrix = Some(ctx.loc(span));
                     }
                 }
                 "tap" => {

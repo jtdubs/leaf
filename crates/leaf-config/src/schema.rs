@@ -439,6 +439,7 @@ pub enum InputDeviceType {
     Pointer,
     Trackpoint,
     Touch,
+    Tablet,
 }
 
 impl InputDeviceType {
@@ -449,6 +450,7 @@ impl InputDeviceType {
             "pointer" => Some(Self::Pointer),
             "trackpoint" => Some(Self::Trackpoint),
             "touch" => Some(Self::Touch),
+            "tablet" => Some(Self::Tablet),
             _ => None,
         }
     }
@@ -457,6 +459,9 @@ impl InputDeviceType {
 /// Touchpad input settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TouchpadConfig {
+    pub off: bool,
+    pub disabled_on_external_mouse: bool,
+    pub calibration_matrix: Option<[f32; 6]>,
     pub tap: bool,
     pub dwt: bool,
     pub disable_while_trackpointing: Option<bool>,
@@ -478,6 +483,9 @@ pub struct TouchpadConfig {
 impl Default for TouchpadConfig {
     fn default() -> Self {
         Self {
+            off: false,
+            disabled_on_external_mouse: false,
+            calibration_matrix: None,
             tap: true,
             dwt: false,
             disable_while_trackpointing: None,
@@ -501,6 +509,8 @@ impl Default for TouchpadConfig {
 /// Mouse / pointer / trackpoint input settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PointerConfig {
+    pub off: bool,
+    pub calibration_matrix: Option<[f32; 6]>,
     pub accel_profile: Option<AccelProfile>,
     pub accel_speed: Option<f64>,
     pub natural_scroll: bool,
@@ -517,13 +527,16 @@ pub struct PointerConfig {
 pub struct DeviceInputMatcher {
     /// Regular expression matched against the `libinput` device name.
     pub name: Option<String>,
-    /// Optional device classification filter (`touchpad`, `pointer`, `trackpoint`, or `touch`).
+    /// Optional device classification filter (`touchpad`, `pointer`, `trackpoint`, `touch`, or `tablet`).
     pub device_type: Option<InputDeviceType>,
 }
 
 /// Optional per-device property overrides layered above type-level defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceInputOverrides {
+    pub off: Option<bool>,
+    pub disabled_on_external_mouse: Option<bool>,
+    pub calibration_matrix: Option<[f32; 6]>,
     pub tap: Option<bool>,
     pub dwt: Option<bool>,
     pub disable_while_trackpointing: Option<bool>,
@@ -574,9 +587,12 @@ impl DeviceInputRule {
 }
 
 /// Fully resolved effective `libinput` configuration for a single device after applying
-/// precedence: `device` rule overrides > type-level (`touchpad`/`trackpoint`/`pointer`/`touch`) > defaults.
+/// precedence: `device` rule overrides > type-level (`touchpad`/`trackpoint`/`pointer`/`touch`/`tablet`) > defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveDeviceConfig {
+    pub off: bool,
+    pub disabled_on_external_mouse: bool,
+    pub calibration_matrix: Option<[f32; 6]>,
     pub tap: Option<bool>,
     pub dwt: Option<bool>,
     pub disable_while_trackpointing: Option<bool>,
@@ -599,6 +615,9 @@ pub struct EffectiveDeviceConfig {
 impl Default for EffectiveDeviceConfig {
     fn default() -> Self {
         Self {
+            off: false,
+            disabled_on_external_mouse: false,
+            calibration_matrix: None,
             tap: None,
             dwt: None,
             disable_while_trackpointing: None,
@@ -621,8 +640,10 @@ impl Default for EffectiveDeviceConfig {
 }
 
 /// Graphics tablet input settings (`input { tablet { ... } }`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TabletConfig {
+    pub off: bool,
+    pub calibration_matrix: Option<[f32; 6]>,
     /// Optional output connector name (e.g. `"DP-1"`) to map absolute tablet coordinates onto.
     /// When `None` (or if the named output is not currently connected), falls back to the
     /// focused or primary monitor.
@@ -630,8 +651,10 @@ pub struct TabletConfig {
 }
 
 /// Touchscreen input settings (`input { touch { ... } }`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TouchConfig {
+    pub off: bool,
+    pub calibration_matrix: Option<[f32; 6]>,
     /// Optional output connector name (e.g. `"eDP-1"`) to map absolute touch coordinates onto.
     /// When `None` (or if the named output is not currently connected), falls back to the
     /// backend-supplied output, focused monitor, or first connected monitor.
@@ -653,7 +676,7 @@ pub struct InputConfig {
 impl InputConfig {
     /// Resolve the effective `libinput` settings for a device identified by `name` and
     /// `device_type`, applying matching `device` rules in declaration order on top of the
-    /// type-level (`touchpad` / `trackpoint` / `pointer` / `touch`) configuration.
+    /// type-level (`touchpad` / `trackpoint` / `pointer` / `touch` / `tablet`) configuration.
     #[must_use]
     pub fn resolve_device(
         &self,
@@ -662,6 +685,9 @@ impl InputConfig {
     ) -> EffectiveDeviceConfig {
         let mut effective = match device_type {
             InputDeviceType::Touchpad => EffectiveDeviceConfig {
+                off: self.touchpad.off,
+                disabled_on_external_mouse: self.touchpad.disabled_on_external_mouse,
+                calibration_matrix: self.touchpad.calibration_matrix,
                 tap: Some(self.touchpad.tap),
                 dwt: Some(self.touchpad.dwt),
                 disable_while_trackpointing: self.touchpad.disable_while_trackpointing,
@@ -683,7 +709,15 @@ impl InputConfig {
             InputDeviceType::Pointer => effective_from_pointer(&self.pointer),
             InputDeviceType::Trackpoint => effective_from_pointer(&self.trackpoint),
             InputDeviceType::Touch => EffectiveDeviceConfig {
+                off: self.touch.off,
+                calibration_matrix: self.touch.calibration_matrix,
                 map_to_output: self.touch.output.clone(),
+                ..EffectiveDeviceConfig::default()
+            },
+            InputDeviceType::Tablet => EffectiveDeviceConfig {
+                off: self.tablet.off,
+                calibration_matrix: self.tablet.calibration_matrix,
+                map_to_output: self.tablet.output.clone(),
                 ..EffectiveDeviceConfig::default()
             },
         };
@@ -693,6 +727,15 @@ impl InputConfig {
                 continue;
             }
             let o = &rule.overrides;
+            if let Some(v) = o.off {
+                effective.off = v;
+            }
+            if let Some(v) = o.disabled_on_external_mouse {
+                effective.disabled_on_external_mouse = v;
+            }
+            if let Some(v) = o.calibration_matrix {
+                effective.calibration_matrix = Some(v);
+            }
             if let Some(v) = o.tap {
                 effective.tap = Some(v);
             }
@@ -752,6 +795,8 @@ impl InputConfig {
 
 fn effective_from_pointer(ptr: &PointerConfig) -> EffectiveDeviceConfig {
     EffectiveDeviceConfig {
+        off: ptr.off,
+        calibration_matrix: ptr.calibration_matrix,
         accel_profile: ptr.accel_profile,
         accel_speed: ptr.accel_speed,
         natural_scroll: Some(ptr.natural_scroll),

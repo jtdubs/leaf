@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
+use leaf_core::{CoreAction, CoreEvent, MonitorTarget};
 use smithay::backend::input::{InputTime, KeyState, TabletToolDescriptor};
 use smithay::input::dnd::{
     DnDGrab, DndFocus, DndGrabHandler, DndTarget, GrabType, OfferData, Source,
@@ -36,7 +37,7 @@ use tracing::{debug, warn};
 
 use crate::handlers::toplevel_drag;
 use crate::input::pointer;
-use crate::state::{DndIcon, KeyboardFocusTarget, LeafState, PointerFocusTarget};
+use crate::state::{DndIcon, KeyboardFocusTarget, LeafState, PointerFocusTarget, root_surface_of};
 
 impl IsAlive for KeyboardFocusTarget {
     fn alive(&self) -> bool {
@@ -624,15 +625,45 @@ impl WaylandDndGrabHandler for LeafState {
 impl DndGrabHandler for LeafState {
     fn dropped(
         &mut self,
-        _target: Option<DndTarget<'_, Self>>,
-        _validated: bool,
+        target: Option<DndTarget<'_, Self>>,
+        validated: bool,
         _seat: Seat<Self>,
-        _location: Point<f64, Logical>,
+        location: Point<f64, Logical>,
     ) {
         self.dnd_grab_active = false;
         toplevel_drag::on_drag_ended(self);
         if self.dnd_icon.take().is_some() {
             self.request_cursor_redraw();
+        }
+
+        if self.is_session_locked() {
+            return;
+        }
+
+        if validated
+            && let Some(surface) = target.and_then(|t| match t {
+                DndTarget::Pointer(focus) => focus.wl_surface(),
+                DndTarget::Touch(surface) => Some(surface.clone()),
+            })
+        {
+            let root = root_surface_of(&surface);
+            if let Some(&window_id) = self.surface_to_window.get(&root.id()) {
+                self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
+                return;
+            }
+        }
+
+        if let Some(monitor_id) = pointer::monitor_at(self, location)
+            && self.core.focused_monitor != Some(monitor_id)
+            && let Some(mon_name) = self
+                .core
+                .monitors
+                .get(monitor_id)
+                .map(|m| m.output_name.clone())
+        {
+            let _ = self.apply_core_action(CoreAction::FocusMonitor {
+                target: MonitorTarget::Name(mon_name),
+            });
         }
     }
 

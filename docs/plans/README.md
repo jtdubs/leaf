@@ -6,6 +6,5 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [niri-polish-plan.md](niri-polish-plan.md) | Niri-derived DRM/session/Wayland/input polish (Groups 1 & 2) | In Progress |
 
 

@@ -29,6 +29,7 @@ use leaf::input::touch::{
 };
 use leaf::input::{dispatch_shell_action, handle_switch_toggle};
 use leaf::ipc;
+use leaf::state::PointerFocusTarget;
 use leaf_config::{
     Config, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule, InputDeviceType, KeyChord,
     Keybind, ModeConfig, Modifier, SwipeBinding, SwipeDirection, WarpCursorMode,
@@ -43,6 +44,7 @@ use smithay::backend::input::{
     SwitchState, TabletToolCapabilities, TabletToolDescriptor, TabletToolTipState, TabletToolType,
     TouchSlot,
 };
+use smithay::input::dnd::{DndGrabHandler, DndTarget};
 use smithay::input::keyboard::{Keycode, keysyms};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::input::tablet::tool::AxisFrame as TabletAxisFrame;
@@ -3849,7 +3851,12 @@ fn pointer_gestures_forward_swipe_pinch_hold_and_suppress_when_locked() {
 
     // 1. Unbound swipe gesture forwards begin/update/end to client.
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(20));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-25.5, 12.25)), ts(30));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-25.5, 12.25)),
+        Point::from((-25.5, 12.25)),
+        ts(30),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(40));
 
     // 2. Pinch gesture forwards begin/update/end to client.
@@ -3899,7 +3906,12 @@ fn pointer_gestures_forward_swipe_pinch_hold_and_suppress_when_locked() {
     client.data.hold_begins.clear();
 
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(100));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((50.0, 0.0)), ts(110));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((50.0, 0.0)),
+        Point::from((50.0, 0.0)),
+        ts(110),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(120));
     handle_gesture_pinch_begin_raw(comp.state_mut(), 2, ts(130));
     handle_gesture_pinch_end_raw(comp.state_mut(), false, ts(140));
@@ -3978,19 +3990,34 @@ fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_deliver
 
     // 1. 3-finger swipe left crossing threshold switches "1" -> "2" and suppresses client delivery.
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(20));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-60.0, 10.0)), ts(30));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-60.0, 10.0)),
+        Point::from((-60.0, 10.0)),
+        ts(30),
+    );
     assert_eq!(
         active_ws(&comp),
         "1",
         "below threshold should not switch yet"
     );
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-50.0, -5.0)), ts(40));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-50.0, -5.0)),
+        Point::from((-50.0, -5.0)),
+        ts(40),
+    );
     assert_eq!(
         active_ws(&comp),
         "2",
         "crossing threshold should switch to next workspace"
     );
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-150.0, 0.0)), ts(50));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-150.0, 0.0)),
+        Point::from((-150.0, 0.0)),
+        ts(50),
+    );
     assert_eq!(
         active_ws(&comp),
         "2",
@@ -4005,13 +4032,23 @@ fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_deliver
 
     // 2. Cancelled 3-finger swipe below threshold does not switch workspaces.
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(70));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-80.0, 0.0)), ts(80));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-80.0, 0.0)),
+        Point::from((-80.0, 0.0)),
+        ts(80),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), true, ts(90));
     assert_eq!(active_ws(&comp), "2");
 
     // 3. 3-finger swipe right switches back "2" -> "1".
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(100));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((120.0, 0.0)), ts(110));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((120.0, 0.0)),
+        Point::from((120.0, 0.0)),
+        ts(110),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(120));
     assert_eq!(active_ws(&comp), "1");
 
@@ -4019,7 +4056,12 @@ fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_deliver
     handle_pointer_motion_at(comp.state_mut(), Point::from((410.0, 310.0)), ts(125));
     client.roundtrip(&mut comp);
     handle_gesture_swipe_begin_raw(comp.state_mut(), 4, ts(130));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-140.0, 0.0)), ts(140));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-140.0, 0.0)),
+        Point::from((-140.0, 0.0)),
+        ts(140),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(150));
     client.roundtrip(&mut comp);
     assert_eq!(active_ws(&comp), "1");
@@ -4038,7 +4080,12 @@ fn configured_three_finger_swipe_cycles_workspaces_and_suppresses_client_deliver
     assert!(client.data.session_locked);
 
     handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(160));
-    handle_gesture_swipe_update_raw(comp.state_mut(), Point::from((-200.0, 0.0)), ts(170));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-200.0, 0.0)),
+        Point::from((-200.0, 0.0)),
+        ts(170),
+    );
     handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(180));
     assert_eq!(
         active_ws(&comp),
@@ -6599,5 +6646,215 @@ fn capslock_updates_current_led_state_and_pending_led_sync() {
         comp.state().current_led_state.caps,
         Some(true),
         "pressing CapsLock must set current_led_state.caps = Some(true)"
+    );
+}
+
+#[test]
+fn dnd_drop_focuses_validated_target_window_or_output_and_noops_when_locked() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1280, 720), 1.0, (1280, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win_a = client.spawn_mapped_window(&mut comp, None);
+    let wid_a = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("win_a mapped");
+    let _win_b = client.spawn_mapped_window(&mut comp, None);
+    let wid_b = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("win_b mapped");
+    assert_ne!(wid_a, wid_b);
+
+    let surf_a = comp
+        .state()
+        .mapped_windows
+        .get(&wid_a)
+        .and_then(|w| w.wl_surface())
+        .expect("win_a wl_surface");
+    let seat = comp.state().seat.clone();
+
+    // 1. Validated drop on unfocused window `win_a` focuses `win_a`.
+    let focus_a = PointerFocusTarget::Wayland(surf_a.clone());
+    DndGrabHandler::dropped(
+        comp.state_mut(),
+        Some(DndTarget::Pointer(&focus_a)),
+        true,
+        seat.clone(),
+        Point::from((200.0, 200.0)),
+    );
+    assert_eq!(
+        comp.state().core.derived_focused_window(),
+        Some(wid_a),
+        "validated DnD drop on a window surface must focus that window"
+    );
+
+    // 2. Unvalidated drop (e.g. browser tab tear-off) onto DP-2 focuses DP-2.
+    DndGrabHandler::dropped(
+        comp.state_mut(),
+        Some(DndTarget::Pointer(&focus_a)),
+        false,
+        seat.clone(),
+        Point::from((1600.0, 300.0)),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp2),
+        "unvalidated DnD drop onto another monitor must focus that monitor"
+    );
+
+    // 3. Validated drop with no target surface focuses the monitor under drop location.
+    DndGrabHandler::dropped(
+        comp.state_mut(),
+        None,
+        true,
+        seat.clone(),
+        Point::from((300.0, 300.0)),
+    );
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp1),
+        "DnD drop without target surface must focus the monitor at drop location"
+    );
+
+    // 4. While session-locked, DnD drop must NOT mutate focus or monitor.
+    let lock_mgr = client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .clone();
+    let lock = lock_mgr.lock(&client.qh, ());
+    client.roundtrip(&mut comp);
+    assert!(client.data.session_locked);
+
+    let surf_b = comp
+        .state()
+        .mapped_windows
+        .get(&wid_b)
+        .and_then(|w| w.wl_surface())
+        .expect("win_b wl_surface");
+    let focus_b = PointerFocusTarget::Wayland(surf_b);
+    DndGrabHandler::dropped(
+        comp.state_mut(),
+        Some(DndTarget::Pointer(&focus_b)),
+        true,
+        seat.clone(),
+        Point::from((1600.0, 300.0)),
+    );
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(wid_a));
+
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
+}
+
+#[test]
+fn swipe_uses_unaccelerated_delta_for_binding_threshold_and_accelerated_for_client() {
+    let mut cfg = Config::default();
+    cfg.theme.border_width = 0;
+    cfg.gestures.swipe_threshold = 100.0;
+    cfg.gestures.swipes = vec![SwipeBinding {
+        fingers: 3,
+        direction: SwipeDirection::Left,
+        action: ShellAction::Core(CoreAction::FocusWorkspaceNext),
+    }];
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mid = comp.add_output("DP-1", (1280, 720), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _win = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    let gestures = client
+        .data
+        .pointer_gestures
+        .as_ref()
+        .expect("zwp_pointer_gestures_v1")
+        .clone();
+    let pointer = client.data.pointer.as_ref().expect("wl_pointer").clone();
+    let _swipe = gestures.get_swipe_gesture(&pointer, &client.qh, ());
+    client.roundtrip(&mut comp);
+
+    handle_pointer_motion_at(comp.state_mut(), Point::from((400.0, 300.0)), ts(10));
+    client.roundtrip(&mut comp);
+
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "2".to_string(),
+        })
+        .unwrap();
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+
+    let active_ws = |c: &HeadlessCompositor| -> String {
+        let ws = c.state().core.monitors[mid].active_workspace;
+        c.state().core.workspaces[ws].name.clone()
+    };
+    assert_eq!(active_ws(&comp), "1");
+
+    // 1. Compositor-bound 3-finger swipe: accelerated delta exceeds threshold (-150),
+    //    but unaccelerated delta (-40) is below 100 -> must NOT trigger yet.
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 3, ts(20));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-150.0, 0.0)),
+        Point::from((-40.0, 0.0)),
+        ts(30),
+    );
+    assert_eq!(
+        active_ws(&comp),
+        "1",
+        "binding threshold must use unaccelerated delta, not accelerated delta"
+    );
+
+    // Next update pushes unaccelerated sum to -110 (>= 100) even though accelerated is tiny.
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-5.0, 0.0)),
+        Point::from((-70.0, 0.0)),
+        ts(40),
+    );
+    assert_eq!(
+        active_ws(&comp),
+        "2",
+        "crossing threshold in unaccelerated deltas must trigger swipe binding"
+    );
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(50));
+
+    // 2. Unbound 4-finger swipe: Wayland client must receive the accelerated delta.
+    comp.state_mut()
+        .apply_core_action(CoreAction::FocusWorkspace {
+            name: "1".to_string(),
+        })
+        .unwrap();
+    handle_pointer_motion_at(comp.state_mut(), Point::from((410.0, 310.0)), ts(60));
+    client.roundtrip(&mut comp);
+
+    handle_gesture_swipe_begin_raw(comp.state_mut(), 4, ts(70));
+    handle_gesture_swipe_update_raw(
+        comp.state_mut(),
+        Point::from((-32.5, 14.0)),
+        Point::from((-10.0, 4.0)),
+        ts(80),
+    );
+    handle_gesture_swipe_end_raw(comp.state_mut(), false, ts(90));
+    client.roundtrip(&mut comp);
+
+    assert_eq!(client.data.swipe_begins, vec![4]);
+    assert_eq!(client.data.swipe_updates.len(), 1);
+    assert!(
+        (client.data.swipe_updates[0].0 - (-32.5)).abs() < 1e-2
+            && (client.data.swipe_updates[0].1 - 14.0).abs() < 1e-2,
+        "client must receive accelerated swipe delta, got {:?}",
+        client.data.swipe_updates[0]
     );
 }

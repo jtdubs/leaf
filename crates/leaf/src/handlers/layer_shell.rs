@@ -8,7 +8,8 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
+    KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+    WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::PopupSurface;
 use tracing::{debug, warn};
@@ -56,6 +57,7 @@ impl WlrLayerShellHandler for LeafState {
                 monitor_id,
                 keyboard_interactivity: cached.keyboard_interactivity,
                 layer: cached.layer,
+                has_committed_buffer: false,
             },
         );
 
@@ -203,17 +205,29 @@ pub fn handle_surface_commit(
         )
     };
 
-    let (focus_meta_changed, prev_layer) = if let Some(meta) =
+    let (was_mapped, focus_meta_changed, prev_layer) = if let Some(meta) =
         state.layer_surface_to_monitor.get_mut(&surface.id())
     {
+        let was_mapped = meta.has_committed_buffer;
+        if buffer_commit == xdg_shell::BufferCommit::NewBuffer {
+            meta.has_committed_buffer = true;
+        }
         let prev = meta.layer;
         let changed = meta.keyboard_interactivity != cur_interactivity || meta.layer != cur_layer;
         meta.keyboard_interactivity = cur_interactivity;
         meta.layer = cur_layer;
-        (changed, prev)
+        (was_mapped, changed, prev)
     } else {
-        (true, cur_layer)
+        (false, true, cur_layer)
     };
+
+    let newly_mapped_on_demand = !was_mapped
+        && buffer_commit == xdg_shell::BufferCommit::NewBuffer
+        && cur_interactivity == KeyboardInteractivity::OnDemand
+        && !state.is_session_locked();
+    if newly_mapped_on_demand {
+        state.focus_arbiter.on_demand_layer_surface = Some(surface.clone());
+    }
 
     if !initial_configure_sent || force_focus_reevaluate {
         state.sync_surface_output(surface, Some(monitor_id));
@@ -221,7 +235,11 @@ pub fn handle_surface_commit(
     if !initial_configure_sent || force_focus_reevaluate || zone_or_geo_changed {
         state.sync_workarea_for_monitor(monitor_id);
     }
-    if !initial_configure_sent || force_focus_reevaluate || focus_meta_changed {
+    if !initial_configure_sent
+        || force_focus_reevaluate
+        || focus_meta_changed
+        || newly_mapped_on_demand
+    {
         state.reevaluate_focus();
     }
     if !state.is_session_locked() {

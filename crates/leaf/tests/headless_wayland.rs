@@ -2303,6 +2303,11 @@ fn layer_shell_on_demand_click_focus_and_input_region_passthrough() {
     panel_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::OnDemand);
     panel_wl.commit();
     panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    // Before committing a buffer, the `OnDemand` surface must not take keyboard focus yet.
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
     let (_panel_pool, panel_buf) = panel_client.create_shm_buffer(200, 60);
     panel_wl.attach(Some(&panel_buf), 0, 0);
     panel_wl.damage_buffer(0, 0, 200, 60);
@@ -2310,14 +2315,14 @@ fn layer_shell_on_demand_click_focus_and_input_region_passthrough() {
     panel_client.roundtrip(&mut comp);
     app_client.roundtrip(&mut comp);
 
-    // `OnDemand` must NOT steal keyboard focus before being clicked.
-    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
-    assert_eq!(panel_client.data.keyboard_focus, None);
+    // Newly mapped `OnDemand` layer surface receives initial keyboard focus on first buffer commit.
+    assert_eq!(panel_client.data.keyboard_focus.as_ref(), Some(&panel_wl));
+    assert_eq!(app_client.data.keyboard_focus, None);
 
-    // Click inside the `OnDemand` panel at (50, 30) -> panel gets keyboard focus.
+    // Click outside on the tiled window at (500, 500) -> tiled window regains keyboard focus.
     pointer::handle_pointer_motion_at(
         comp.state_mut(),
-        Point::from((50.0, 30.0)),
+        Point::from((500.0, 500.0)),
         InputTime::from_millis(1),
     );
     pointer::handle_pointer_button_raw(
@@ -2331,6 +2336,29 @@ fn layer_shell_on_demand_click_focus_and_input_region_passthrough() {
         pointer::BTN_LEFT,
         ButtonState::Released,
         InputTime::from_millis(3),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // Click inside the `OnDemand` panel at (50, 30) -> panel regains keyboard focus.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((50.0, 30.0)),
+        InputTime::from_millis(4),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(5),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(6),
     );
     panel_client.roundtrip(&mut comp);
     app_client.roundtrip(&mut comp);
@@ -12648,5 +12676,333 @@ fn hud_multimonitor_hotplug_cross_monitor_drag_grab_cancel_and_protocols() {
         comp.state().core.is_hud_window(wid_c)
             && comp.state().core.windows[wid_c].workspace.is_none(),
         "startup activation token must not yank a HUD window onto a workspace"
+    );
+}
+
+#[test]
+fn session_unlock_resets_idle_notifier_and_wakes_dpms_off_outputs() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let qh = client.queue.handle();
+
+    // Connect a `zwlr_output_power_management_v1` observer on DP-1.
+    let stream = comp.connect_client().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut pqueue = conn.new_event_queue::<OutputMgmtClientData>();
+    let pqh = pqueue.handle();
+    let mut pdata = OutputMgmtClientData::default();
+    let _registry = conn.display().get_registry(&pqh, ());
+    pump_output_mgmt(&mut comp, &conn, &mut pqueue, &mut pdata);
+    let power_mgr = pdata.wlr_power_manager.clone().unwrap();
+    let wl_out = pdata.wl_outputs.first().unwrap().clone();
+    let _power = power_mgr.get_output_power(&wl_out, &pqh, ());
+    pump_output_mgmt(&mut comp, &conn, &mut pqueue, &mut pdata);
+
+    // Register a short-timeout `ext_idle_notifier_v1` watcher.
+    let notifier = client.data.idle_notifier.clone().unwrap();
+    let seat = client.data.seat.clone().unwrap();
+    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+    client.roundtrip(&mut comp);
+
+    // Lock the session, turn both outputs DPMS-off, and wait for `idled`.
+    let lock_mgr = client.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&qh, ());
+    client.roundtrip(&mut comp);
+    assert!(client.data.lock_locked);
+
+    assert!(comp.state_mut().set_output_power("DP-1", false));
+    assert!(comp.state_mut().set_output_power("DP-2", false));
+    comp.state_mut().output_power_dirty = false;
+    pump_output_mgmt(&mut comp, &conn, &mut pqueue, &mut pdata);
+    assert!(!comp.state().is_output_powered_on("DP-1"));
+    assert!(!comp.state().is_output_powered_on("DP-2"));
+
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            client.roundtrip(&mut comp);
+            client.data.idle_events.contains(&"idled")
+        }),
+        "timed out waiting for idle notification to fire idled while locked"
+    );
+
+    // Unlocking must reset the idle notifier (`resumed`) and wake all DPMS-off outputs.
+    lock.unlock_and_destroy();
+    client.roundtrip(&mut comp);
+    pump_output_mgmt(&mut comp, &conn, &mut pqueue, &mut pdata);
+
+    assert!(comp.state().is_output_powered_on("DP-1"));
+    assert!(comp.state().is_output_powered_on("DP-2"));
+    assert!(
+        comp.state().output_power_dirty,
+        "unlock must flag output_power_dirty so DRM backend powers displays back on"
+    );
+    assert_eq!(
+        pdata.power_modes.last().copied(),
+        Some(ClientPowerMode::On),
+        "zwlr_output_power_v1 clients must observe Mode::On after session unlock"
+    );
+    assert_eq!(
+        client.data.idle_events.last().copied(),
+        Some("resumed"),
+        "session unlock must notify idle activity so ext_idle_notifier_v1 emits resumed"
+    );
+}
+
+#[test]
+fn newly_mapped_on_demand_layer_receives_initial_focus_without_restealing_and_yields_to_exclusive()
+{
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let mut panel_client = TestClient::connect(&mut comp);
+    let mut excl_client = TestClient::connect(&mut comp);
+
+    let (app_surface, _ax, _atl, _ad, _afs, _ap, _ab) =
+        app_client.create_mapped_toplevel(&mut comp, "foot", "term");
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+
+    // 1. Create an `OnDemand` layer surface; Stage 1 empty commit does not steal focus yet.
+    let qh_panel = panel_client.queue.handle();
+    let panel_wl = panel_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_panel, ());
+    let panel_layer = panel_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &panel_wl,
+            None,
+            ClientLayer::Top,
+            "launcher".to_string(),
+            &qh_panel,
+            (),
+        );
+    panel_layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+    panel_layer.set_size(300, 80);
+    panel_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::OnDemand);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // 2. First non-null buffer commit grants initial keyboard focus to `OnDemand` layer surface.
+    let (_pool1, buf1) = panel_client.create_shm_buffer(300, 80);
+    panel_wl.attach(Some(&buf1), 0, 0);
+    panel_wl.damage_buffer(0, 0, 300, 80);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(panel_client.data.keyboard_focus.as_ref(), Some(&panel_wl));
+    assert_eq!(app_client.data.keyboard_focus, None);
+
+    // 3. Click back onto the tiled window so focus leaves `panel_wl`.
+    pointer::handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((800.0, 600.0)),
+        InputTime::from_millis(10),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(11),
+    );
+    pointer::handle_pointer_button_raw(
+        comp.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(12),
+    );
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(app_client.data.keyboard_focus.as_ref(), Some(&app_surface));
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // 4. Subsequent frame commits on the already-mapped `OnDemand` surface MUST NOT re-steal focus.
+    let (_pool2, buf2) = panel_client.create_shm_buffer(300, 80);
+    panel_wl.attach(Some(&buf2), 0, 0);
+    panel_wl.damage_buffer(0, 0, 300, 80);
+    panel_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    app_client.roundtrip(&mut comp);
+    assert_eq!(
+        app_client.data.keyboard_focus.as_ref(),
+        Some(&app_surface),
+        "subsequent OnDemand frame commits must not re-steal focus after user clicked away"
+    );
+    assert_eq!(panel_client.data.keyboard_focus, None);
+
+    // 5. While an `Exclusive` layer surface is active, a newly mapped `OnDemand` surface must yield.
+    let qh_excl = excl_client.queue.handle();
+    let excl_wl = excl_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_excl, ());
+    let excl_layer = excl_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &excl_wl,
+            None,
+            ClientLayer::Overlay,
+            "excl-prompt".to_string(),
+            &qh_excl,
+            (),
+        );
+    excl_layer.set_anchor(LayerAnchor::Top);
+    excl_layer.set_size(400, 100);
+    excl_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::Exclusive);
+    excl_wl.commit();
+    excl_client.roundtrip(&mut comp);
+    let (_epool, ebuf) = excl_client.create_shm_buffer(400, 100);
+    excl_wl.attach(Some(&ebuf), 0, 0);
+    excl_wl.damage_buffer(0, 0, 400, 100);
+    excl_wl.commit();
+    excl_client.roundtrip(&mut comp);
+    assert_eq!(excl_client.data.keyboard_focus.as_ref(), Some(&excl_wl));
+
+    // Now map a second `OnDemand` surface — `Exclusive` must retain keyboard focus.
+    let panel2_wl = panel_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_panel, ());
+    let panel2_layer = panel_client
+        .data
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &panel2_wl,
+            None,
+            ClientLayer::Top,
+            "on-demand-2".to_string(),
+            &qh_panel,
+            (),
+        );
+    panel2_layer.set_anchor(LayerAnchor::Bottom);
+    panel2_layer.set_size(200, 50);
+    panel2_layer.set_keyboard_interactivity(ClientKeyboardInteractivity::OnDemand);
+    panel2_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    let (_p2pool, p2buf) = panel_client.create_shm_buffer(200, 50);
+    panel2_wl.attach(Some(&p2buf), 0, 0);
+    panel2_wl.damage_buffer(0, 0, 200, 50);
+    panel2_wl.commit();
+    panel_client.roundtrip(&mut comp);
+    excl_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        excl_client.data.keyboard_focus.as_ref(),
+        Some(&excl_wl),
+        "Exclusive layer surface must retain focus over newly mapped OnDemand layer surface"
+    );
+    assert_eq!(panel_client.data.keyboard_focus, None);
+}
+
+#[test]
+fn floating_toplevel_surface_offset_moves_floating_rect_even_with_active_popup() {
+    let mut cfg = Config::default();
+    cfg.general.inner_gap = 0;
+    cfg.general.outer_gap = 0;
+    cfg.theme.border_width = 0;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (tiled_wl, _tiled_xdg, _tiled_tl, _td, _tfs, _tp, _tb) =
+        client.create_mapped_toplevel(&mut comp, "tiled.app", "Tiled");
+    let tiled_wid = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("tiled window mapped");
+
+    let (float_wl, float_xdg, _float_tl, _fd, _ffs, _fp, _fb) =
+        client.create_mapped_toplevel(&mut comp, "float.app", "Float");
+    let float_wid = comp
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("second window mapped");
+    assert_ne!(float_wid, tiled_wid);
+
+    // Toggle the second window floating.
+    comp.state_mut()
+        .apply_core_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    client.roundtrip(&mut comp);
+    assert!(comp.state().core.windows[float_wid].floating);
+
+    // Open an active `xdg_popup` on `float_xdg` so `has_active_popups()` is `true`.
+    let qh = client.queue.handle();
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(10, 10, 20, 20);
+    let popup_wl = client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_wl, &qh, false);
+    let _popup = popup_xdg.get_popup(Some(&float_xdg), &positioner, &qh, ());
+    popup_wl.commit();
+    client.roundtrip(&mut comp);
+    let (_ppool, pbuf) = client.create_shm_buffer(120, 80);
+    popup_wl.attach(Some(&pbuf), 0, 0);
+    popup_wl.commit();
+    client.roundtrip(&mut comp);
+    assert!(
+        comp.state().has_active_popups(),
+        "popup must be active to verify buffer_delta runs even when has_active_popups() is true"
+    );
+
+    let before_rect = comp.state().core.windows[float_wid].floating_rect;
+    let tiled_before_rect = comp.state().core.windows[tiled_wid].floating_rect;
+
+    // Commit a `wl_surface.offset` (25, -15) on the floating toplevel.
+    let (_fpool2, fbuf2) = client.create_shm_buffer(before_rect.width, before_rect.height);
+    float_wl.attach(Some(&fbuf2), 0, 0);
+    float_wl.offset(25, -15);
+    float_wl.commit();
+    client.roundtrip(&mut comp);
+
+    let after_rect = comp.state().core.windows[float_wid].floating_rect;
+    assert_eq!(after_rect.x, before_rect.x + 25);
+    assert_eq!(after_rect.y, before_rect.y - 15);
+
+    // Commit an offset on the tiled window -> must NOT move or float it.
+    let (_tpool2, tbuf2) = client.create_shm_buffer(400, 400);
+    tiled_wl.attach(Some(&tbuf2), 0, 0);
+    tiled_wl.offset(40, 30);
+    tiled_wl.commit();
+    client.roundtrip(&mut comp);
+    assert!(!comp.state().core.windows[tiled_wid].floating);
+    assert_eq!(
+        comp.state().core.windows[tiled_wid].floating_rect,
+        tiled_before_rect
     );
 }

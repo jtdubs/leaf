@@ -97,7 +97,8 @@ pub fn handle_gesture_swipe_update<B: InputBackend>(
     state: &mut LeafState,
     event: B::GestureSwipeUpdateEvent,
 ) {
-    handle_gesture_swipe_update_raw(state, event.delta(), event.time());
+    let delta = event.delta();
+    handle_gesture_swipe_update_raw(state, delta, delta, event.time());
 }
 
 /// Handle a backend `InputEvent::GestureSwipeEnd` event.
@@ -185,14 +186,23 @@ pub fn handle_gesture_swipe_begin_raw(state: &mut LeafState, fingers: u32, time:
 }
 
 /// Process a swipe-update gesture delta (used by backends and headless tests).
+///
+/// `delta` is the pointer-accelerated delta forwarded to Wayland clients via
+/// `zwp_pointer_gesture_swipe_v1`; `delta_unaccelerated` is accumulated in
+/// compositor-level multi-finger swipe bindings (`ActiveSwipe`).
 pub fn handle_gesture_swipe_update_raw(
     state: &mut LeafState,
     delta: Point<f64, Logical>,
+    delta_unaccelerated: Point<f64, Logical>,
     time: InputTime,
 ) {
     state.reconcile_session_lock();
     state.notify_idle_activity();
-    if !delta.x.is_finite() || !delta.y.is_finite() {
+    if !delta.x.is_finite()
+        || !delta.y.is_finite()
+        || !delta_unaccelerated.x.is_finite()
+        || !delta_unaccelerated.y.is_finite()
+    {
         return;
     }
 
@@ -203,7 +213,9 @@ pub fn handle_gesture_swipe_update_raw(
 
     if let Some(active) = state.gestures.active_swipe.as_mut() {
         let threshold = state.config.gestures.swipe_threshold;
-        if let Some(direction) = active.update(delta.x, delta.y, threshold) {
+        if let Some(direction) =
+            active.update(delta_unaccelerated.x, delta_unaccelerated.y, threshold)
+        {
             let fingers = active.fingers;
             if let Some(action) = state
                 .config

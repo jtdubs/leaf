@@ -51,6 +51,7 @@ impl LibinputDeviceTracker {
         }
         if device.has_capability(libinput::DeviceCapability::Touch) {
             let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
+            apply_device_settings(&mut device, &effective);
             if let Some(ref output) = effective.map_to_output {
                 debug!(
                     "mapping touch device '{}' (sysname={}) to output '{}'",
@@ -61,19 +62,22 @@ impl LibinputDeviceTracker {
             }
             touch_output_map.insert(device.sysname().to_string(), effective.map_to_output);
         }
-        if device.has_capability(libinput::DeviceCapability::TabletTool)
-            && let Some((w, h)) = device.size()
-            && w > 0.0
-            && h > 0.0
-        {
-            debug!(
-                "recording tablet '{}' (sysname={}) physical size {:.1}x{:.1} mm",
-                device.name(),
-                device.sysname(),
-                w,
-                h
-            );
-            tablet_sizes.insert(device.sysname().to_string(), (w, h));
+        if device.has_capability(libinput::DeviceCapability::TabletTool) {
+            let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Tablet);
+            apply_device_settings(&mut device, &effective);
+            if let Some((w, h)) = device.size()
+                && w > 0.0
+                && h > 0.0
+            {
+                debug!(
+                    "recording tablet '{}' (sysname={}) physical size {:.1}x{:.1} mm",
+                    device.name(),
+                    device.sysname(),
+                    w,
+                    h
+                );
+                tablet_sizes.insert(device.sysname().to_string(), (w, h));
+            }
         }
         self.devices.push(device);
     }
@@ -104,8 +108,8 @@ impl LibinputDeviceTracker {
         }
     }
 
-    /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint and
-    /// touch devices (called on live `leafctl reload`).
+    /// Re-apply [`InputConfig`] to all currently attached pointer/touchpad/trackpoint,
+    /// touch, and tablet devices (called on live `leafctl reload`).
     pub fn apply_input_config(
         &mut self,
         input_cfg: &InputConfig,
@@ -130,6 +134,7 @@ impl LibinputDeviceTracker {
             }
             if device.has_capability(libinput::DeviceCapability::Touch) {
                 let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Touch);
+                apply_device_settings(device, &effective);
                 if let Some(ref output) = effective.map_to_output {
                     debug!(
                         "re-applying touch output mapping for '{}' (sysname={}) -> '{}'",
@@ -139,6 +144,10 @@ impl LibinputDeviceTracker {
                     );
                 }
                 touch_output_map.insert(device.sysname().to_string(), effective.map_to_output);
+            }
+            if device.has_capability(libinput::DeviceCapability::TabletTool) {
+                let effective = input_cfg.resolve_device(&device.name(), InputDeviceType::Tablet);
+                apply_device_settings(device, &effective);
             }
         }
     }
@@ -200,6 +209,7 @@ pub fn snapshot_libinput_device(device: &libinput::Device) -> InputDeviceSnapsho
             InputDeviceType::Trackpoint => "trackpoint",
             InputDeviceType::Pointer => "pointer",
             InputDeviceType::Touch => "touch",
+            InputDeviceType::Tablet => "tablet",
         }
     } else if has_touch {
         "touch"
@@ -241,6 +251,36 @@ fn is_trackpoint(device: &libinput::Device) -> bool {
 /// Every capability is checked before invoking its setter so unsupported properties on a
 /// given device are skipped cleanly without aborting remaining settings.
 pub fn apply_device_settings(device: &mut libinput::Device, cfg: &EffectiveDeviceConfig) {
+    let send_events_mode = if cfg.off {
+        libinput::SendEventsMode::DISABLED
+    } else if cfg.disabled_on_external_mouse {
+        libinput::SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE
+    } else {
+        libinput::SendEventsMode::ENABLED
+    };
+    if device.config_send_events_modes().contains(send_events_mode)
+        && let Err(err) = device.config_send_events_set_mode(send_events_mode)
+    {
+        warn!(
+            "failed to set send_events_mode={send_events_mode:?} on '{}': {err:?}",
+            device.name()
+        );
+    }
+
+    if device.config_calibration_has_matrix() {
+        const IDENTITY_MATRIX: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let matrix = cfg
+            .calibration_matrix
+            .or_else(|| device.config_calibration_default_matrix())
+            .unwrap_or(IDENTITY_MATRIX);
+        if let Err(err) = device.config_calibration_set_matrix(matrix) {
+            warn!(
+                "failed to set calibration_matrix={matrix:?} on '{}': {err:?}",
+                device.name()
+            );
+        }
+    }
+
     let has_tap = device.config_tap_finger_count() > 0;
     if has_tap {
         let tap = cfg

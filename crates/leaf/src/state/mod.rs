@@ -353,6 +353,7 @@ pub struct LayerSurfaceMeta {
     pub monitor_id: MonitorId,
     pub keyboard_interactivity: KeyboardInteractivity,
     pub layer: WlrLayer,
+    pub has_committed_buffer: bool,
 }
 
 #[derive(Debug, Default)]

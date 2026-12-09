@@ -17,7 +17,9 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, RegistrationToken};
 use leaf_config::Config;
 use smithay::backend::drm::{DrmEvent, DrmEventMetadata, DrmNode, NodeType};
-use smithay::backend::input::InputEvent;
+use smithay::backend::input::{
+    Event as BackendEvent, GestureSwipeUpdateEvent as BackendSwipeUpdateEvent, InputEvent,
+};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -27,14 +29,16 @@ use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::control::crtc;
 use smithay::reexports::input as libinput;
+use smithay::reexports::input::event::gesture::GestureEventCoordinates;
 use smithay::reexports::wayland_server::Display;
+use smithay::utils::Point;
 use tracing::{debug, error, info, warn};
 
 use crate::backend;
 use crate::backend::udev::drm::DrmManager;
 use crate::backend::udev::input::LibinputDeviceTracker;
 use crate::config_reload::{self, ConfigSource};
-use crate::input as leaf_input;
+use crate::input::{self as leaf_input, gestures};
 use crate::logging;
 use crate::render;
 use crate::state::LeafState;
@@ -128,6 +132,19 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 input_queue
                     .borrow_mut()
                     .push_back(UdevLoopEvent::InputDeviceRemoved(device));
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                let delta = BackendSwipeUpdateEvent::delta(&event);
+                let delta_unaccelerated = Point::from((
+                    GestureEventCoordinates::dx_unaccelerated(&event),
+                    GestureEventCoordinates::dy_unaccelerated(&event),
+                ));
+                gestures::handle_gesture_swipe_update_raw(
+                    state,
+                    delta,
+                    delta_unaccelerated,
+                    BackendEvent::time(&event),
+                );
             }
             other => {
                 leaf_input::handle_input_event(state, other, None);

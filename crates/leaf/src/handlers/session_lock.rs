@@ -88,6 +88,16 @@ impl SessionLockHandler for LeafState {
         self.keybinds.clear_suppressed();
         self.keybinds.quasi_active = false;
         self.clear_pointer_focus();
+        self.notify_idle_activity();
+        let powered_off_outputs: Vec<String> = self
+            .outputs
+            .values()
+            .map(Output::name)
+            .filter(|name| !self.is_output_powered_on(name))
+            .collect();
+        for name in powered_off_outputs {
+            self.set_output_power(&name, true);
+        }
         self.reevaluate_focus();
         self.reconcile_suspended_states();
 
