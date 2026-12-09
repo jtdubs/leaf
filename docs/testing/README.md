@@ -98,8 +98,8 @@ Every Wayland protocol registered in `crates/leaf/src/` is mapped below:
 
 ## Out of Scope (Not Yet Implemented / Explicit Non-Goals)
 
-- **Phase 11 Backlog**: HDR/color management (`wp_color_management_v1`), VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs, D-Bus desktop integration (`zbus`: `ScreenSaver`, `login1`, `locale1`, systemd transient scopes), AT-SPI.
-- **Upstream-Smithay-Blocked**: True DRM `PAGE_FLIP_ASYNC` tearing submission (`wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR — fallback is tested in `DRM-06`), `zwp_tablet_pad_v2`, X11 `WM_WINDOW_ROLE` extraction.
+- **Backlog**: VR DRM leasing (`wp_drm_lease_v1`), runtime virtual/headless outputs, toplevel tagging (`xdg_toplevel_tag_v1`), D-Bus desktop integration (`zbus`: `ScreenSaver`, `login1`, `locale1`, systemd transient scopes).
+- **Icebox (Deferred)**: HDR/color management (`wp_color_management_v1`), Wayland accessibility / AT-SPI, and upstream-Smithay-blocked items (true DRM `PAGE_FLIP_ASYNC` tearing submission — `wp_tearing_control_manager_v1` negotiates and safely falls back to VSync/VRR, tested in `DRM-06`; `zwp_tablet_pad_v2`; X11 `WM_WINDOW_ROLE` extraction; `ext_idle_notifier_v1` `new_with_filter`).
 - **Explicit Non-Goals**: Blur, drop shadows, rounded corners, window animations, compositor-forced opacity, minimize/maximize, cross-workspace sticky windows, focus wrap-around, multi-action macros.
 
 ---

@@ -101,8 +101,8 @@ This page lists what is implemented in `leaf` today across backends, Wayland pro
 
 ## Planned / Not Yet Implemented
 
-- **HDR / 10-bit+ color management:** `wp_color_management_v1` (Phase 11)
-- **VR DRM leasing:** `wp_drm_lease_v1` (Phase 11)
-- **Wayland accessibility** (Phase 11)
-- **Tablet pad rings/strips/express-keys:** `zwp_tablet_pad_v2` (deferred pending upstream Smithay support)
-- **DRM async page-flip submission:** `PAGE_FLIP_ASYNC` (pending upstream Smithay support)
+- **VR DRM leasing:** `wp_drm_lease_v1` (Backlog)
+- **HDR / 10-bit+ color management:** `wp_color_management_v1` (Icebox — deferred)
+- **Wayland accessibility** (Icebox — deferred)
+- **Tablet pad rings/strips/express-keys:** `zwp_tablet_pad_v2` (Icebox — pending upstream Smithay support)
+- **DRM async page-flip submission:** `PAGE_FLIP_ASYNC` (Icebox — pending upstream Smithay support)

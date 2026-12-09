@@ -208,16 +208,22 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ---
 
-## Phase 11: Long-Term / Next-Gen Explorations (Post-1.0) — **Backlog (P3)**
-**Goal:** Track high-complexity next-generation Wayland features and deferred upstream-Smithay items without blocking public releases.
+## Backlog
+In-scope capabilities ready to be scoped into upcoming phases as they are defined. Tagged with `[Priority · Size]`.
 
-- [ ] **HDR & Color Management (Deferred):** `wp_color_management_v1`, `wp_color_representation_v1`, 10-bit/16-bit scanout pipelines, and ICC profile support. *Intentionally deferred until the surrounding ecosystem matures: (1) upstream Smithay gains first-class color-managed/FP16 renderer primitives (avoiding a bespoke custom-shader pipeline on top of `GlesRenderer`), (2) the Linux DRM Color Pipeline API stabilizes across `amdgpu`/`i915`/`xe`/NVIDIA so color-managed compositing does not forfeit direct scanout and hardware overlay planes, and (3) client/driver HDR + VRR + multi-monitor support settles. Opt-in 10-bit SDR scanout (`Xrgb2101010`) is decoupled and can be pulled forward independently if needed.*
-- [ ] **VR DRM Leasing:** `wp_drm_lease_v1` *(available in pinned Smithay `DrmLeaseState` whenever prioritized)*.
-- [ ] **Headless / Virtual Outputs & Remote Desktop:** Runtime `create_output` virtual displays + headless renderer backend and `ext_transient_seat_v1` for headless `wayvnc` / Sunshine / Moonlight streaming.
-- [ ] **Toplevel Tagging (`xdg_toplevel_tag_v1`):** Wire pinned Smithay's `XdgToplevelTagManager` into `WindowMeta.tag`, expose `tag` matching in KDL `window-rule` blocks, and surface tags in `leafctl` window queries.
-- [ ] **Accessibility (Deferred):** AT-SPI / `accesskit` integration and Wayland-native assistive technology support. *Intentionally deferred until the Wayland accessibility ecosystem matures: (1) upstream Wayland-native accessibility protocols (e.g., Newton) are not yet finalized in `wayland-protocols` or supported in Smithay, and (2) screen-reader integration (Orca) currently relies on compositor-specific D-Bus keyboard-monitor interfaces and AT-SPI bridges that are still evolving alongside sandboxed Flatpak workflows. Standalone compositor features (such as XKB sticky/slow/bounce keys, screen magnification, or an Orca `org.freedesktop.a11y.KeyboardMonitor` D-Bus bridge) are decoupled and can be pulled forward independently if needed.*
-- [ ] **D-Bus Desktop Integration (`zbus`):** Introduce an optional/background `zbus` D-Bus bridge into `calloop` to support `org.freedesktop.ScreenSaver` idle inhibition (Steam, SDL games, Electron media apps), `org.freedesktop.login1` `LidClosed` + `PrepareForSleep` synchronization (booting docked with lid closed and preventing lid-state drift across suspend), `org.freedesktop.locale1` system XKB fallback, and `systemd1` transient `.scope` isolation for spawned apps (`systemd-oomd` protection).
-- [ ] **Deferred Upstream-Smithay Capabilities:** True `PAGE_FLIP_ASYNC` tearing, `zwp_tablet_pad_v2` express keys/rings/strips, `X11Surface` `WM_WINDOW_ROLE`, and `ext_idle_notifier_v1` `new_with_filter` (revisited when converging with upstream Smithay).
+- [ ] **`[P1 · M]` D-Bus Desktop Integration (`zbus`):** Introduce an optional/background `zbus` D-Bus bridge into `calloop` to support `org.freedesktop.ScreenSaver` idle inhibition (Steam, SDL games, Electron media apps), `org.freedesktop.login1` `LidClosed` + `PrepareForSleep` synchronization (booting docked with lid closed and preventing lid-state drift across suspend), `org.freedesktop.locale1` system XKB fallback, and `systemd1` transient `.scope` isolation for spawned apps (`systemd-oomd` protection).
+- [ ] **`[P2 · S]` Toplevel Tagging (`xdg_toplevel_tag_v1`):** Wire pinned Smithay's `XdgToplevelTagManager` into `WindowMeta.tag`, expose `tag` matching in KDL `window-rule` blocks, and surface tags in `leafctl` window queries.
+- [ ] **`[P2 · M]` VR DRM Leasing (`wp_drm_lease_v1`):** Lease `non-desktop` DRM connectors to VR runtimes (SteamVR, Monado) so wired VR headsets and games work when launched from `leaf` *(available in pinned Smithay `DrmLeaseState`)*.
+- [ ] **`[P2 · L]` Headless / Virtual Outputs & Remote Desktop:** Runtime `create_output` virtual displays + headless renderer backend and `ext_transient_seat_v1` for headless `wayvnc` / Sunshine / Moonlight streaming.
+
+---
+
+## Icebox (Deferred)
+In-scope for `leaf`, but explicitly deferred and not ready for execution until upstream dependencies or surrounding ecosystems mature.
+
+- [ ] **HDR & Color Management:** `wp_color_management_v1`, `wp_color_representation_v1`, 10-bit/16-bit scanout pipelines, and ICC profile support. *Intentionally deferred until the surrounding ecosystem matures: (1) upstream Smithay gains first-class color-managed/FP16 renderer primitives (avoiding a bespoke custom-shader pipeline on top of `GlesRenderer`), (2) the Linux DRM Color Pipeline API stabilizes across `amdgpu`/`i915`/`xe`/NVIDIA so color-managed compositing does not forfeit direct scanout and hardware overlay planes, and (3) client/driver HDR + VRR + multi-monitor support settles. Opt-in 10-bit SDR scanout (`Xrgb2101010`) is decoupled and can be pulled forward independently if needed.*
+- [ ] **Accessibility:** AT-SPI / `accesskit` integration and Wayland-native assistive technology support. *Intentionally deferred until the Wayland accessibility ecosystem matures: (1) upstream Wayland-native accessibility protocols (e.g., Newton) are not yet finalized in `wayland-protocols` or supported in Smithay, and (2) screen-reader integration (Orca) currently relies on compositor-specific D-Bus keyboard-monitor interfaces and AT-SPI bridges that are still evolving alongside sandboxed Flatpak workflows. Standalone compositor features (such as XKB sticky/slow/bounce keys, screen magnification, or an Orca `org.freedesktop.a11y.KeyboardMonitor` D-Bus bridge) are decoupled and can be pulled forward independently if needed.*
+- [ ] **Upstream-Smithay-Blocked Capabilities:** True `PAGE_FLIP_ASYNC` tearing, `zwp_tablet_pad_v2` express keys/rings/strips, `X11Surface` `WM_WINDOW_ROLE`, and `ext_idle_notifier_v1` `new_with_filter`. *Deferred until upstream Smithay adds support beyond the pinned revision and we converge with upstream.*
 
 ---
 
