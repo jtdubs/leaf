@@ -228,6 +228,22 @@ impl State {
         &self.one_shot_rules
     }
 
+    /// Resolve the first matching static window rule's `floating` override for `meta` without
+    /// consuming any one-shot rules.
+    #[must_use]
+    pub fn resolved_static_rule_floating(&self, meta: &WindowMeta) -> Option<bool> {
+        for (rule, compiled) in self
+            .static_rules
+            .iter()
+            .zip(self.compiled_static_rules.iter())
+        {
+            if compiled.matches(meta) && rule.action.floating.is_some() {
+                return rule.action.floating;
+            }
+        }
+        None
+    }
+
     /// Replace static window rules and pre-compile their regex matchers.
     pub fn set_static_rules(&mut self, rules: Vec<WindowRule>) {
         self.compiled_static_rules = rules
@@ -417,6 +433,7 @@ impl State {
                 floating: true,
                 hud_output: None,
                 explicit_workspace_rule,
+                explicit_floating_rule: resolved.floating,
                 urgent: false,
                 urgent_seq: None,
                 always_above: false,
@@ -471,6 +488,7 @@ impl State {
                 floating: true,
                 hud_output,
                 explicit_workspace_rule,
+                explicit_floating_rule: resolved.floating,
                 urgent: false,
                 urgent_seq: None,
                 always_above: false,
@@ -525,6 +543,7 @@ impl State {
             floating: is_floating,
             hud_output: None,
             explicit_workspace_rule,
+            explicit_floating_rule: resolved.floating,
             urgent: false,
             urgent_seq: None,
             always_above: false,

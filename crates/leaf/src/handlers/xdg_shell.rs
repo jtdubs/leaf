@@ -1,21 +1,26 @@
-//! `xdg-shell` (`xdg_toplevel`, `xdg_popup`) and `zxdg_decoration_manager_v1` handlers.
+//! `xdg-shell` (`xdg_toplevel`, `xdg_popup`), `zxdg_decoration_manager_v1`, and
+//! `org_kde_kwin_server_decoration_manager` handlers.
 
 use std::collections::HashSet;
 
 use leaf_core::{
     CoreAction, CoreEvent, Effect, NodeSelector, Rect, WindowId, WindowMeta, WindowType,
 };
-use smithay::desktop::{self, PopupKind};
+use smithay::desktop::{self, PopupKind, PopupManager};
 use smithay::input::Seat;
 use smithay::input::pointer::CursorIcon;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
+    self, OrgKdeKwinServerDecoration,
+};
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::{Client, Resource, WEnum};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::compositor;
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler};
 use smithay::wayland::shell::xdg::{
@@ -99,6 +104,7 @@ impl XdgShellHandler for LeafState {
         let constrained = compute_popup_geometry(self, &surface, positioner);
         surface.with_pending_state(|state| {
             state.geometry = constrained;
+            state.positioner = positioner;
         });
         surface.send_repositioned(token);
         if let Err(err) = surface.send_configure() {
@@ -404,7 +410,9 @@ fn validate_interactive_floating_grab(
     seat: &WlSeat,
     serial: Serial,
 ) -> Option<(WindowId, u32, Rect)> {
-    if state.is_session_locked() || state.pointer.grab.is_some() {
+    // Reject move/resize requests during an active DnD grab (works around GTK bug #7113
+    // where spurious `xdg_toplevel.move` requests can fire while dragging).
+    if state.is_session_locked() || state.pointer.grab.is_some() || state.dnd_grab_active {
         return None;
     }
     if Seat::<LeafState>::from_resource(seat).as_ref() != Some(&state.seat) {
@@ -459,16 +467,17 @@ impl XdgDecorationHandler for LeafState {
         }
     }
 
-    fn request_mode(
-        &mut self,
-        toplevel: ToplevelSurface,
-        _mode: zxdg_toplevel_decoration_v1::Mode,
-    ) {
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
+        // Honor the client's requested decoration mode while keeping `ServerSide` as the default
+        // in `new_decoration` and `unset_mode`. Forcing a different mode during window creation
+        // triggers an SDL2 bug (libsdl-org/SDL#8173) that leaves the window permanently hidden.
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            state.decoration_mode = Some(mode);
         });
+        // Per xdg-decoration-v1, `set_mode` requires a configure event even if the mode did not
+        // change; prior to the initial configure it will be included in the initial configure.
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            toplevel.send_configure();
         }
     }
 
@@ -476,12 +485,35 @@ impl XdgDecorationHandler for LeafState {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         });
+        // Per xdg-decoration-v1, `unset_mode` requires a configure event even when the mode is
+        // already `ServerSide`.
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            toplevel.send_configure();
         }
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
+}
+
+impl KdeDecorationHandler for LeafState {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decoration_state
+    }
+
+    fn new_decoration(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
+        decoration.mode(org_kde_kwin_server_decoration::Mode::Server);
+    }
+
+    fn request_mode(
+        &mut self,
+        _surface: &WlSurface,
+        decoration: &OrgKdeKwinServerDecoration,
+        mode: WEnum<org_kde_kwin_server_decoration::Mode>,
+    ) {
+        if let WEnum::Value(mode) = mode {
+            decoration.mode(mode);
+        }
+    }
 }
 
 impl XdgDialogHandler for LeafState {
@@ -574,11 +606,32 @@ pub fn handle_surface_commit(
         // Keep size hints synchronized on subsequent pending commits (e.g. before first buffer).
         state.sync_window_size_hints(win_id);
 
-        // Stage 2: First non-null buffer commit -> sync floating committed size before
-        // promoting to Active so the first visible frame and `activated=true` configure
-        // already match the client's committed geometry.
+        // Stage 2: First non-null buffer commit -> re-extract WindowMeta (catching GTK fixed-size
+        // dialogs that set min_size == max_size between Stage-1 and Stage-2), promote to floating
+        // if appropriate, and sync floating committed size before promoting to Active so the first
+        // visible frame and `activated=true` configure already match the client's committed
+        // geometry.
         if buffer_commit == BufferCommit::NewBuffer {
             state.pending_toplevels.remove(&surface_id);
+            let meta = extract_window_meta(state, &toplevel);
+            let is_dialog = matches!(meta.window_type, WindowType::Dialog | WindowType::Utility);
+            state.apply_core_event(CoreEvent::WindowMetaUpdated {
+                window_id: win_id,
+                meta: meta.clone(),
+            });
+            let should_promote_floating =
+                is_dialog
+                    && state.core.windows.get(win_id).is_some_and(|win| {
+                        !win.floating && win.explicit_floating_rule != Some(false)
+                    })
+                    && state.core.resolved_static_rule_floating(&meta) != Some(false);
+            if should_promote_floating
+                && let Err(err) = state.apply_core_action(CoreAction::ToggleFloating {
+                    target: Some(NodeSelector::Window(win_id)),
+                })
+            {
+                warn!("failed to promote fixed-size dialog to floating: {err}");
+            }
             state.sync_floating_committed_size(win_id);
             state.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
             toplevel_drag::on_toplevel_mapped(state, win_id, &surface_id);
@@ -624,7 +677,7 @@ pub fn handle_surface_commit(
     }
 
     // Forward updated `xdg_toplevel` min_size/max_size hints and committed floating content
-    // geometry into `leaf-core` on commit.
+    // geometry into `leaf-core` on commit, and update any reactive child popups.
     if let Some(&win_id) = state.surface_to_window.get(&surface_id)
         && matches!(
             state.mapped_windows.get(&win_id),
@@ -633,6 +686,7 @@ pub fn handle_surface_commit(
     {
         state.sync_window_size_hints(win_id);
         state.sync_floating_committed_size(win_id);
+        update_reactive_popups(state, surface);
     }
 
     // Initial configure for `xdg_popup` on its first commit.
@@ -737,6 +791,29 @@ pub(crate) fn constrain_popup_geometry(
     popup.with_pending_state(|pending| {
         pending.geometry = constrained;
     });
+}
+
+/// Re-unconstrain and reconfigure any reactive `xdg_popup`s anchored to `parent_surface`
+/// when the parent toplevel moves, resizes, or commits updated geometry.
+pub(crate) fn update_reactive_popups(state: &LeafState, parent_surface: &WlSurface) {
+    if !state.has_active_popups() {
+        return;
+    }
+    for (popup, _) in PopupManager::popups_for_surface(parent_surface) {
+        if let PopupKind::Xdg(popup) = popup {
+            let reactive_positioner = popup.with_pending_state(|pending| {
+                pending.positioner.reactive.then_some(pending.positioner)
+            });
+            if let Some(positioner) = reactive_positioner {
+                constrain_popup_geometry(state, &popup, positioner);
+                if popup.is_initial_configure_sent()
+                    && let Err(err) = popup.send_pending_configure()
+                {
+                    warn!("failed to reconfigure reactive xdg_popup: {err}");
+                }
+            }
+        }
+    }
 }
 
 /// Accumulate the toplevel-relative logical offset of `popup`'s immediate parent by walking

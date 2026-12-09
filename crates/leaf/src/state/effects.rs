@@ -40,6 +40,10 @@ impl LeafState {
                 | CoreAction::HudToggle
                 | CoreAction::HudToggleWindow { .. }
         );
+        let moved_floating_window = match action {
+            CoreAction::MoveFloating { window_id, .. } => Some(window_id),
+            _ => None,
+        };
         let outcome = self.core.apply_action(action)?;
         if may_remove_receptacle {
             self.solid_elements.prune_stale_receptacles(&self.core);
@@ -48,6 +52,13 @@ impl LeafState {
             pointer::cancel_grab_if_invalidated(self);
         }
         self.execute_effects(outcome.effects);
+        if outcome.changed
+            && let Some(win_id) = moved_floating_window
+            && let Some(ManagedWindow::Wayland(toplevel)) = self.mapped_windows.get(&win_id)
+        {
+            let surface = toplevel.wl_surface().clone();
+            xdg_shell::update_reactive_popups(self, &surface);
+        }
         Ok(outcome.changed)
     }
 
@@ -384,6 +395,7 @@ impl LeafState {
                         self.in_flight_configures.insert(id, serial);
                     }
                 }
+                xdg_shell::update_reactive_popups(self, toplevel.wl_surface());
             }
             ManagedWindow::X11(x11) => {
                 if needs_output_sync && let Some(surface) = x11.wl_surface() {

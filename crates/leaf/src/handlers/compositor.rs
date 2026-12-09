@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use calloop::Interest;
 use smithay::backend::renderer::utils;
 use smithay::desktop;
-use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -276,13 +276,37 @@ impl CompositorHandler for LeafState {
                         }
                     });
                 }
-                let is_cursor_surface = matches!(
+                let is_root_cursor_surface = matches!(
                     &self.cursor_status,
-                    CursorImageStatus::Surface(s) if s == surface || s == &root
+                    CursorImageStatus::Surface(s) if s == surface
                 ) || matches!(
                     &self.client_cursor_status,
-                    CursorImageStatus::Surface(s) if s == surface || s == &root
+                    CursorImageStatus::Surface(s) if s == surface
                 );
+                if is_root_cursor_surface {
+                    compositor::with_states(surface, |states| {
+                        if let Some(cursor_attrs) = states.data_map.get::<CursorImageSurfaceData>()
+                            && let Ok(mut attrs) = cursor_attrs.lock()
+                            && let Some(delta) = states
+                                .cached_state
+                                .get::<SurfaceAttributes>()
+                                .current()
+                                .buffer_delta
+                                .take()
+                        {
+                            attrs.hotspot -= delta;
+                        }
+                    });
+                }
+                let is_cursor_surface = is_root_cursor_surface
+                    || matches!(
+                        &self.cursor_status,
+                        CursorImageStatus::Surface(s) if s == &root
+                    )
+                    || matches!(
+                        &self.client_cursor_status,
+                        CursorImageStatus::Surface(s) if s == &root
+                    );
                 if is_cursor_surface || is_dnd_icon {
                     self.request_cursor_redraw();
                 } else if let Some(or_rect) =

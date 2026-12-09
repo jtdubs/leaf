@@ -39,6 +39,7 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager;
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
@@ -80,6 +81,7 @@ use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataCo
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::DataControlState;
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
+use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer as WlrLayer, WlrLayerShellState,
 };
@@ -373,6 +375,7 @@ pub struct LeafState {
     pub output_manager_state: OutputManagerState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    pub kde_decoration_state: KdeDecorationState,
     pub xdg_dialog_state: XdgDialogState,
     pub xdg_foreign_state: XdgForeignState,
     pub layer_shell_state: WlrLayerShellState,
@@ -623,6 +626,10 @@ impl LeafState {
             [xdg_toplevel::WmCapabilities::Fullscreen],
         );
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let kde_decoration_state = KdeDecorationState::new::<Self>(
+            &display_handle,
+            org_kde_kwin_server_decoration_manager::Mode::Server,
+        );
         let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<Self>(&display_handle);
         let layer_shell_state =
@@ -761,6 +768,7 @@ impl LeafState {
             output_manager_state,
             xdg_shell_state,
             xdg_decoration_state,
+            kde_decoration_state,
             xdg_dialog_state,
             xdg_foreign_state,
             layer_shell_state,

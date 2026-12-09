@@ -29,7 +29,7 @@ All batches preserve `AGENTS.md` non-negotiables (`leaf-core` 100% pure, zero-Sm
   - **Verification Tier**: Tier 3 (Bare-Metal TTY / Hardware Gate)
   - **Suggested Worktree Name**: `.worktrees/drm-gpu-hardening`
 
-- [ ] **Batch 2: KDE Server Decoration Protocol & Wayland Client Compatibility Quirks**
+- [x] **Batch 2: KDE Server Decoration Protocol & Wayland Client Compatibility Quirks**
   - **Scope & Primary Files**:
     - `crates/leaf/src/state/mod.rs`
     - `crates/leaf/src/handlers/xdg_shell.rs`
