@@ -18,14 +18,15 @@ use std::{env, mem};
 use calloop::{LoopHandle, RegistrationToken};
 use leaf_config::CursorConfig;
 use leaf_core::MonitorId;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::{Format, Fourcc};
 use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, VrrSupport,
 };
+use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::GpuManager;
@@ -34,7 +35,9 @@ use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
-use smithay::reexports::drm::control::{Device as ControlDevice, connector as drm_connector, crtc};
+use smithay::reexports::drm::control::{
+    Device as ControlDevice, Mode as DrmMode, connector as drm_connector, crtc,
+};
 use smithay::reexports::drm::{Device as DrmCapDevice, DriverCapability};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
@@ -64,7 +67,8 @@ use self::connector::{
 };
 use self::multigpu::{
     GpuRenderRoute, build_dmabuf_feedback_spec, dmabuf_import_node_order, elect_primary_gpu,
-    prime_linear_fallback_formats, select_gpu_render_route,
+    filter_intel_ccs_modifiers, invalid_modifier_fallback_formats, prime_linear_fallback_formats,
+    select_gpu_render_route,
 };
 
 /// Preferred scanout color formats in priority order (opaque formats first so primary-plane
@@ -101,12 +105,16 @@ impl SessionLockTag {
 pub struct DrmGpu {
     pub node: DrmNode,
     pub render_node: Option<DrmNode>,
-    pub drm: DrmDevice,
-    pub gbm: GbmDevice<DrmDeviceFd>,
+    // SAFETY: Rust drops struct fields in declaration order. `surfaces` (which hold
+    // `DrmCompositor`s and framebuffers), `allocator`, and `exporter` MUST be declared before
+    // `gbm` and `drm` so all GBM buffers and DRM framebuffers are released while the underlying
+    // `GbmDevice` and `DrmDevice` are still alive (Smithay #1102).
+    pub surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
     pub allocator: GbmAllocator<DrmDeviceFd>,
     pub exporter: GbmFramebufferExporter<DrmDeviceFd>,
+    pub gbm: GbmDevice<DrmDeviceFd>,
+    pub drm: DrmDevice,
     pub notifier_token: RegistrationToken,
-    pub surfaces: HashMap<crtc::Handle, DrmOutputSurface>,
     pub scanned_connectors: HashMap<String, ScannedConnector>,
     /// Per-surface `zwp_linux_dmabuf_v1` feedback tranches for windows displayed on this GPU's
     /// outputs (strictly anchored on `render_node.dev_id()`, never mismatched `cardN` dev IDs).
@@ -248,7 +256,7 @@ pub struct DrmManager {
 impl DrmManager {
     /// Create a new [`DrmManager`] anchored on `primary_gpu`.
     pub fn new(primary_gpu: DrmNode, cursor_config: &CursorConfig) -> Result<Self, Box<dyn Error>> {
-        let gpus = GpuManager::new(GbmGlesBackend::default())?;
+        let gpus = GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High))?;
         Ok(Self {
             primary_gpu,
             primary_render_node: None,
@@ -589,10 +597,12 @@ impl DrmManager {
     }
 
     /// Handle `UdevEvent::Removed` for `node`: tear down its surfaces, detach outputs,
-    /// re-elect `primary_gpu`/`primary_render_node` if needed, and refresh dmabuf feedback.
+    /// re-elect `primary_gpu`/`primary_render_node` if needed, close the DRM device FD via
+    /// `libseat`, and refresh dmabuf feedback.
     pub fn remove_device(
         &mut self,
         node: DrmNode,
+        session: &mut LibSeatSession,
         loop_handle: &LoopHandle<'static, LeafState>,
         state: &mut LeafState,
     ) {
@@ -601,6 +611,8 @@ impl DrmManager {
         };
         info!("removing DRM device {node}");
         loop_handle.remove(gpu.notifier_token);
+
+        let device_fd = gpu.drm.device_fd().device_fd();
 
         for (crtc, mut surface) in gpu.surfaces.drain() {
             let _ = surface.compositor.clear();
@@ -617,7 +629,10 @@ impl DrmManager {
 
         if let Some(rn) = gpu.render_node {
             self.gpus.as_mut().remove_node(&rn);
+            let _ = self.gpus.devices();
         }
+
+        drop(gpu);
 
         let old_primary_gpu = self.primary_gpu;
         let old_primary_rn = self.primary_render_node;
@@ -634,8 +649,9 @@ impl DrmManager {
 
         if self.primary_render_node != old_primary_rn {
             // Any surviving render-less DRM devices had their `DrmCompositor`s backed by the
-            // removed primary GPU's `GbmAllocator`; tear down their surfaces so
-            // `reconcile_outputs` rebuilds them cleanly against the newly elected primary GPU.
+            // removed primary GPU's `GbmAllocator` (which holds a clone of its `DrmDeviceFd`);
+            // tear down their surfaces before unwrapping `device_fd` so `reconcile_outputs`
+            // rebuilds them cleanly against the newly elected primary GPU.
             let renderless_nodes: Vec<DrmNode> = self
                 .devices
                 .iter()
@@ -658,7 +674,23 @@ impl DrmManager {
                     }
                 }
             }
+        }
 
+        match device_fd.try_into() {
+            Ok(fd) => {
+                if let Err(err) = session.close(fd) {
+                    warn!("libseat session.close failed for removed DRM device {node}: {err}");
+                }
+            }
+            Err(_) => {
+                warn!(
+                    "DRM device {node} still has live DeviceFd references after teardown; \
+                     deferring FD close until remaining references drop"
+                );
+            }
+        }
+
+        if self.primary_render_node != old_primary_rn {
             self.refresh_dmabuf_feedback(state);
 
             // Schedule redraws on surviving outputs so updated per-surface dmabuf feedback is pushed.
@@ -1093,17 +1125,6 @@ impl DrmManager {
             return;
         };
 
-        let drm_surface = match gpu.drm.create_surface(crtc, drm_mode, &[conn.handle]) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(
-                    "DrmDevice::create_surface failed for '{}' on crtc={crtc:?}: {err}",
-                    resolved.name
-                );
-                return;
-            }
-        };
-
         let (role, mode_source) = if let Some(ref source_name) = resolved.mirror_of {
             let static_source = OutputModeSource::Static {
                 size: (resolved.mode.width.max(1), resolved.mode.height.max(1)).into(),
@@ -1136,66 +1157,22 @@ impl DrmManager {
             )
         };
 
-        let compositor = match DrmCompositor::new(
-            mode_source.clone(),
-            drm_surface,
-            None,
-            compositor_allocator.clone(),
-            compositor_exporter.clone(),
-            SUPPORTED_COLOR_FORMATS.iter().copied(),
-            render_formats.clone(),
-            gpu.drm.cursor_size(),
-            Some(gpu.gbm.clone()),
+        let compositor = match create_drm_compositor_with_fallbacks(
+            gpu,
+            crtc,
+            drm_mode,
+            conn.handle,
+            &resolved.name,
+            mode_source,
+            compositor_allocator,
+            compositor_exporter,
+            render_formats,
+            is_renderless_prime,
         ) {
             Ok(c) => c,
-            Err(first_err) if is_renderless_prime => {
-                let linear_formats =
-                    prime_linear_fallback_formats(SUPPORTED_COLOR_FORMATS, &render_formats);
-                warn!(
-                    "DrmCompositor::new failed for render-less PRIME output '{}' ({first_err}); \
-                     retrying with linear modifier fallback",
-                    resolved.name
-                );
-                let retry_surface = match gpu.drm.create_surface(crtc, drm_mode, &[conn.handle]) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        error!(
-                            "DrmDevice::create_surface retry failed for '{}': {err}; rolling back output",
-                            resolved.name
-                        );
-                        if let OutputSurfaceRole::Independent { monitor_id } = role {
-                            state.remove_output(monitor_id);
-                        }
-                        return;
-                    }
-                };
-                match DrmCompositor::new(
-                    mode_source,
-                    retry_surface,
-                    None,
-                    compositor_allocator,
-                    compositor_exporter,
-                    SUPPORTED_COLOR_FORMATS.iter().copied(),
-                    linear_formats,
-                    gpu.drm.cursor_size(),
-                    Some(gpu.gbm.clone()),
-                ) {
-                    Ok(c) => c,
-                    Err(retry_err) => {
-                        error!(
-                            "DrmCompositor::new linear fallback failed for '{}': {retry_err}; rolling back output",
-                            resolved.name
-                        );
-                        if let OutputSurfaceRole::Independent { monitor_id } = role {
-                            state.remove_output(monitor_id);
-                        }
-                        return;
-                    }
-                }
-            }
             Err(err) => {
                 error!(
-                    "DrmCompositor::new failed for '{}': {err}; rolling back output",
+                    "failed to create DrmCompositor for '{}' (crtc={crtc:?}): {err}; rolling back output",
                     resolved.name
                 );
                 if let OutputSurfaceRole::Independent { monitor_id } = role {
@@ -1905,7 +1882,7 @@ impl DrmManager {
             }
         }
 
-        match GpuManager::new(GbmGlesBackend::default()) {
+        match GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High)) {
             Ok(fresh_gpus) => {
                 self.gpus = fresh_gpus;
             }
@@ -2078,70 +2055,22 @@ impl DrmManager {
                 },
             };
 
-            let drm_surface = match gpu.drm.create_surface(crtc, drm_mode, &[connector]) {
-                Ok(s) => s,
-                Err(err) => {
-                    error!(
-                        "DrmDevice::create_surface failed for '{connector_name}' during ContextLost recovery: {err}"
-                    );
-                    self.cleanup_removed_crtc_role(node, crtc, role, state);
-                    continue;
-                }
-            };
-
-            let mut compositor = match DrmCompositor::new(
-                mode_source.clone(),
-                drm_surface,
-                None,
-                compositor_allocator.clone(),
-                compositor_exporter.clone(),
-                SUPPORTED_COLOR_FORMATS.iter().copied(),
-                render_formats.clone(),
-                gpu.drm.cursor_size(),
-                Some(gpu.gbm.clone()),
+            let mut compositor = match create_drm_compositor_with_fallbacks(
+                gpu,
+                crtc,
+                drm_mode,
+                connector,
+                &connector_name,
+                mode_source,
+                compositor_allocator,
+                compositor_exporter,
+                render_formats,
+                is_renderless_prime,
             ) {
                 Ok(c) => c,
-                Err(first_err) if is_renderless_prime => {
-                    let linear_formats =
-                        prime_linear_fallback_formats(SUPPORTED_COLOR_FORMATS, &render_formats);
-                    warn!(
-                        "DrmCompositor::new failed for render-less PRIME '{connector_name}' during recovery ({first_err}); \
-                         retrying with linear modifier fallback"
-                    );
-                    let retry_surface = match gpu.drm.create_surface(crtc, drm_mode, &[connector]) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            error!(
-                                "DrmDevice::create_surface retry failed for '{connector_name}' during recovery: {err}"
-                            );
-                            self.cleanup_removed_crtc_role(node, crtc, role, state);
-                            continue;
-                        }
-                    };
-                    match DrmCompositor::new(
-                        mode_source,
-                        retry_surface,
-                        None,
-                        compositor_allocator,
-                        compositor_exporter,
-                        SUPPORTED_COLOR_FORMATS.iter().copied(),
-                        linear_formats,
-                        gpu.drm.cursor_size(),
-                        Some(gpu.gbm.clone()),
-                    ) {
-                        Ok(c) => c,
-                        Err(retry_err) => {
-                            error!(
-                                "DrmCompositor::new linear fallback failed for '{connector_name}' during recovery: {retry_err}"
-                            );
-                            self.cleanup_removed_crtc_role(node, crtc, role, state);
-                            continue;
-                        }
-                    }
-                }
                 Err(err) => {
                     error!(
-                        "DrmCompositor::new failed for '{connector_name}' during ContextLost recovery: {err}"
+                        "failed to rebuild DrmCompositor for '{connector_name}' during ContextLost recovery: {err}"
                     );
                     self.cleanup_removed_crtc_role(node, crtc, role, state);
                     continue;
@@ -2357,7 +2286,99 @@ impl DrmManager {
     }
 }
 
+/// Create a [`LeafDrmCompositor`] for `(crtc, connector)` using the progressive modifier fallback
+/// ladder:
+/// 1. `render_formats` with Intel CCS modifiers filtered out (to prevent display bandwidth
+///    exhaustion on multi-monitor Intel setups).
+/// 2. For render-less PRIME devices (`is_renderless_prime`), retry with
+///    [`prime_linear_fallback_formats`].
+/// 3. Universal [`Modifier::Invalid`](smithay::backend::allocator::Modifier::Invalid) fallback via
+///    [`invalid_modifier_fallback_formats`] when explicit modifier negotiation fails.
+#[allow(clippy::too_many_arguments)]
+fn create_drm_compositor_with_fallbacks(
+    gpu: &mut DrmGpu,
+    crtc: crtc::Handle,
+    drm_mode: DrmMode,
+    connector: drm_connector::Handle,
+    output_name: &str,
+    mode_source: OutputModeSource,
+    allocator: GbmAllocator<DrmDeviceFd>,
+    exporter: GbmFramebufferExporter<DrmDeviceFd>,
+    render_formats: Vec<Format>,
+    is_renderless_prime: bool,
+) -> Result<LeafDrmCompositor, Box<dyn Error>> {
+    let filtered_formats = filter_intel_ccs_modifiers(render_formats);
+
+    let drm_surface = gpu.drm.create_surface(crtc, drm_mode, &[connector])?;
+    let first_err = match DrmCompositor::new(
+        mode_source.clone(),
+        drm_surface,
+        None,
+        allocator.clone(),
+        exporter.clone(),
+        SUPPORTED_COLOR_FORMATS.iter().copied(),
+        filtered_formats.clone(),
+        gpu.drm.cursor_size(),
+        Some(gpu.gbm.clone()),
+    ) {
+        Ok(compositor) => return Ok(compositor),
+        Err(err) => err,
+    };
+
+    let mut last_err: Box<dyn Error> = Box::new(first_err);
+
+    if is_renderless_prime {
+        let linear_formats =
+            prime_linear_fallback_formats(SUPPORTED_COLOR_FORMATS, &filtered_formats);
+        warn!(
+            "DrmCompositor::new failed for render-less PRIME output '{output_name}' ({last_err}); \
+             retrying with linear modifier fallback"
+        );
+        let retry_surface = gpu.drm.create_surface(crtc, drm_mode, &[connector])?;
+        match DrmCompositor::new(
+            mode_source.clone(),
+            retry_surface,
+            None,
+            allocator.clone(),
+            exporter.clone(),
+            SUPPORTED_COLOR_FORMATS.iter().copied(),
+            linear_formats,
+            gpu.drm.cursor_size(),
+            Some(gpu.gbm.clone()),
+        ) {
+            Ok(compositor) => return Ok(compositor),
+            Err(err) => {
+                last_err = Box::new(err);
+            }
+        }
+    }
+
+    let invalid_formats =
+        invalid_modifier_fallback_formats(SUPPORTED_COLOR_FORMATS, &filtered_formats);
+    warn!(
+        "DrmCompositor::new failed for '{output_name}' ({last_err}); \
+         retrying with Modifier::Invalid fallback"
+    );
+    let invalid_surface = gpu.drm.create_surface(crtc, drm_mode, &[connector])?;
+    DrmCompositor::new(
+        mode_source,
+        invalid_surface,
+        None,
+        allocator,
+        exporter,
+        SUPPORTED_COLOR_FORMATS.iter().copied(),
+        invalid_formats,
+        gpu.drm.cursor_size(),
+        Some(gpu.gbm.clone()),
+    )
+    .map_err(Into::into)
+}
+
 /// Initialize an EGL display on `gbm` and register its hardware render node in `gpus`.
+///
+/// Software EGL renderers (e.g. `llvmpipe` on DisplayLink/`evdi`/`udl`/`simpledrm`) are
+/// explicitly rejected so the device falls back to `SecondaryRenderlessPrime` on the primary
+/// hardware GPU instead of slow software multi-GPU rendering.
 fn init_egl_render_node(
     gpus: &mut GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     gbm: &GbmDevice<DrmDeviceFd>,
@@ -2366,6 +2387,13 @@ fn init_egl_render_node(
     // SAFETY: `gbm` is a valid open `GbmDevice` whose lifetime exceeds EGL initialization.
     let display = unsafe { EGLDisplay::new(gbm.clone())? };
     let egl_device = EGLDevice::device_for_display(&display)?;
+    if egl_device.is_software() {
+        return Err(format!(
+            "rejecting software EGL renderer for DRM device {fallback_node}; \
+             falling back to render-less PRIME scanout"
+        )
+        .into());
+    }
     let render_node = egl_device
         .try_get_render_node()
         .ok()

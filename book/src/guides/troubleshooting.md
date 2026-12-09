@@ -34,6 +34,10 @@ Your host compositor intercepts <kbd>Mod4</kbd> before it reaches the nested `wi
 2. Verify `/usr/share/xdg-desktop-portal/leaf-portals.conf` is present.
 3. Check `systemctl --user status pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-wlr`.
 
+### High VRAM Usage on NVIDIA
+
+If `nvidia-smi` or `nvtop` shows `leaf` consuming ~500 MiB–1 GiB+ of VRAM, ensure the NVIDIA application profile setting `GLVidHeapReuseRatio = 0` is installed at `/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json` (bundled at `contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json` and installed automatically by packages and `just install`), then restart `leaf`. See [NVIDIA, HiDPI & Multi-GPU](hardware.md#high-vram-usage-glvidheapreuseratio--0) for details.
+
 ### Reporting a Bug
 
 When opening a [GitHub issue](https://github.com/jtdubs/leaf/issues/new/choose), please attach:

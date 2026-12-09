@@ -58,6 +58,7 @@ install -Dm644 assets/leaf.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/ap
 install -Dm644 contrib/leaf-portals.conf %{buildroot}%{_datadir}/xdg-desktop-portal/leaf-portals.conf
 install -Dm644 contrib/systemd/leaf-session.target %{buildroot}%{_userunitdir}/leaf-session.target
 install -Dm644 contrib/config.kdl %{buildroot}%{_sysconfdir}/leaf/config.kdl
+install -Dm644 contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json %{buildroot}%{_sysconfdir}/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json
 
 install -Dm644 target/release/completions/leafctl.bash %{buildroot}%{_datadir}/bash-completion/completions/leafctl
 install -Dm644 target/release/completions/_leafctl %{buildroot}%{_datadir}/zsh/site-functions/_leafctl
@@ -71,6 +72,7 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %license LICENSE
 %doc README.md CHANGELOG.md
 %config(noreplace) %{_sysconfdir}/leaf/config.kdl
+%config(noreplace) %{_sysconfdir}/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json
 %{_bindir}/leaf
 %{_bindir}/leafctl
 %{_datadir}/wayland-sessions/leaf.desktop

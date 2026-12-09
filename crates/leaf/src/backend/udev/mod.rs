@@ -309,7 +309,12 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                     match DrmNode::from_dev_id(device_id) {
                         Ok(node) => {
                             pending_added_devices.retain(|(n, _)| *n != node);
-                            drm_manager.remove_device(node, &event_loop.handle(), &mut state);
+                            drm_manager.remove_device(
+                                node,
+                                &mut session,
+                                &event_loop.handle(),
+                                &mut state,
+                            );
                         }
                         Err(err) => debug!("ignoring udev Removed for non-DRM node: {err}"),
                     }

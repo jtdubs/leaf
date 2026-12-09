@@ -185,6 +185,90 @@ pub fn prime_linear_fallback_formats(
     linear
 }
 
+/// Build a Linux kernel `fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_INTEL, val)` raw modifier value.
+const fn intel_fourcc_mod_code(val: u64) -> u64 {
+    (0x01u64 << 56) | val
+}
+
+// Kernel `drm_fourcc.h` Intel CCS (Color Control Surface) modifier codes.
+const I915_FORMAT_MOD_Y_TILED_CCS: u64 = intel_fourcc_mod_code(4);
+const I915_FORMAT_MOD_YF_TILED_CCS: u64 = intel_fourcc_mod_code(5);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS: u64 = intel_fourcc_mod_code(6);
+const I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS: u64 = intel_fourcc_mod_code(7);
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC: u64 = intel_fourcc_mod_code(8);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS: u64 = intel_fourcc_mod_code(10);
+const I915_FORMAT_MOD_4_TILED_DG2_MC_CCS: u64 = intel_fourcc_mod_code(11);
+const I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC: u64 = intel_fourcc_mod_code(12);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS: u64 = intel_fourcc_mod_code(13);
+const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = intel_fourcc_mod_code(14);
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = intel_fourcc_mod_code(15);
+const I915_FORMAT_MOD_4_TILED_LNL_CCS: u64 = intel_fourcc_mod_code(16);
+const I915_FORMAT_MOD_4_TILED_BMG_CCS: u64 = intel_fourcc_mod_code(17);
+
+/// Returns `true` if `modifier` is an Intel CCS (Color Control Surface) modifier.
+///
+/// Matches raw `u64::from(modifier)` against kernel `fourcc_mod_code(INTEL, ...)` constants so
+/// both named `drm-fourcc` variants and `Modifier::Unrecognized(u64)` codes for newer Intel
+/// generations (Gen12/DG2/MTL/LNL/BMG) are filtered consistently.
+#[must_use]
+pub fn is_intel_ccs_modifier(modifier: Modifier) -> bool {
+    matches!(
+        u64::from(modifier),
+        I915_FORMAT_MOD_Y_TILED_CCS
+            | I915_FORMAT_MOD_YF_TILED_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+            | I915_FORMAT_MOD_4_TILED_LNL_CCS
+            | I915_FORMAT_MOD_4_TILED_BMG_CCS
+    )
+}
+
+/// Filter out Intel CCS modifiers from `render_formats` because CCS increases display memory
+/// bandwidth and can cause multi-monitor modesets on Intel GPUs to fail.
+#[must_use]
+pub fn filter_intel_ccs_modifiers(render_formats: impl IntoIterator<Item = Format>) -> Vec<Format> {
+    render_formats
+        .into_iter()
+        .filter(|fmt| !is_intel_ccs_modifier(fmt.modifier))
+        .collect()
+}
+
+/// Build universal `Modifier::Invalid` fallback formats for `DrmCompositor::new` retries when
+/// explicit modifier negotiation fails.
+///
+/// Preserves any `Modifier::Invalid` formats already advertised in `render_formats` for
+/// `color_formats`, and synthesizes `Format { code, modifier: Modifier::Invalid }` for each
+/// `color_formats` entry if none were present.
+#[must_use]
+pub fn invalid_modifier_fallback_formats(
+    color_formats: &[Fourcc],
+    render_formats: &[Format],
+) -> Vec<Format> {
+    let mut invalid: Vec<Format> = render_formats
+        .iter()
+        .copied()
+        .filter(|fmt| color_formats.contains(&fmt.code) && fmt.modifier == Modifier::Invalid)
+        .collect();
+
+    if invalid.is_empty() {
+        for &code in color_formats {
+            invalid.push(Format {
+                code,
+                modifier: Modifier::Invalid,
+            });
+        }
+    }
+
+    invalid
+}
+
 /// Pure, inspectable specification of a single `zwp_linux_dmabuf_feedback_v1` preference tranche.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmabufTrancheSpec {
@@ -552,5 +636,123 @@ mod tests {
         assert_eq!(renderless_spec.main_device, rn0.dev_id());
         assert!(renderless_spec.tranches.is_empty());
         assert!(renderless_spec.build().is_ok());
+    }
+
+    #[test]
+    fn intel_ccs_modifier_filter_excludes_named_and_unrecognized_ccs_and_keeps_non_ccs() {
+        // Named drm-fourcc CCS variants must be recognized as CCS.
+        for named_ccs in [
+            Modifier::I915_y_tiled_ccs,
+            Modifier::I915_y_tiled_gen12_rc_ccs,
+            Modifier::I915_y_tiled_gen12_mc_ccs,
+        ] {
+            assert!(
+                is_intel_ccs_modifier(named_ccs),
+                "expected {named_ccs:?} to be classified as Intel CCS"
+            );
+        }
+
+        // All 13 kernel fourcc_mod_code(INTEL, ...) CCS modifiers (including newer Gen12/DG2/MTL/
+        // LNL/BMG codes that drm-fourcc 2.2.0 deserializes as Modifier::Unrecognized(u64)).
+        let all_ccs_raw = [
+            I915_FORMAT_MOD_Y_TILED_CCS,
+            I915_FORMAT_MOD_YF_TILED_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+            I915_FORMAT_MOD_4_TILED_LNL_CCS,
+            I915_FORMAT_MOD_4_TILED_BMG_CCS,
+        ];
+        for raw in all_ccs_raw {
+            assert!(
+                is_intel_ccs_modifier(Modifier::from(raw)),
+                "expected Modifier::from({raw:#x}) to be classified as Intel CCS"
+            );
+            assert!(
+                is_intel_ccs_modifier(Modifier::Unrecognized(raw)),
+                "expected Modifier::Unrecognized({raw:#x}) to be classified as Intel CCS"
+            );
+        }
+
+        // Non-CCS modifiers (Linear, Invalid, X/Y/Yf/4-tiled without CCS, non-Intel vendor) must be kept.
+        let non_ccs = [
+            Modifier::Linear,
+            Modifier::Invalid,
+            Modifier::I915_x_tiled,
+            Modifier::I915_y_tiled,
+            Modifier::from(intel_fourcc_mod_code(3)), // I915_FORMAT_MOD_Yf_TILED (non-CCS)
+            Modifier::from(intel_fourcc_mod_code(9)), // I915_FORMAT_MOD_4_TILED (non-CCS)
+            Modifier::Unrecognized((0x03u64 << 56) | 4), // NVIDIA vendor with val=4
+        ];
+        for modifier in non_ccs {
+            assert!(
+                !is_intel_ccs_modifier(modifier),
+                "expected non-CCS modifier {modifier:?} to be preserved"
+            );
+        }
+
+        let input: Vec<Format> = all_ccs_raw
+            .into_iter()
+            .map(Modifier::from)
+            .chain(non_ccs)
+            .map(|modifier| Format {
+                code: Fourcc::Xrgb8888,
+                modifier,
+            })
+            .collect();
+        let filtered = filter_intel_ccs_modifiers(input);
+        let expected: Vec<Format> = non_ccs
+            .into_iter()
+            .map(|modifier| Format {
+                code: Fourcc::Xrgb8888,
+                modifier,
+            })
+            .collect();
+        assert_eq!(filtered, expected);
+    }
+
+    #[test]
+    fn invalid_modifier_fallback_preserves_advertised_invalid_or_synthesizes_for_color_formats() {
+        let colors = [Fourcc::Xrgb8888, Fourcc::Argb8888];
+        let xrgb_linear = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        };
+        let xrgb_invalid = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Invalid,
+        };
+        let other_invalid = Format {
+            code: Fourcc::Abgr8888,
+            modifier: Modifier::Invalid,
+        };
+
+        // When render_formats already contains matching Modifier::Invalid entries, keep only those.
+        assert_eq!(
+            invalid_modifier_fallback_formats(&colors, &[xrgb_linear, xrgb_invalid, other_invalid]),
+            vec![xrgb_invalid]
+        );
+
+        // When no matching Modifier::Invalid entry is present, synthesize one per color format.
+        let synthesized = invalid_modifier_fallback_formats(&colors, &[xrgb_linear]);
+        assert_eq!(
+            synthesized,
+            vec![
+                Format {
+                    code: Fourcc::Xrgb8888,
+                    modifier: Modifier::Invalid,
+                },
+                Format {
+                    code: Fourcc::Argb8888,
+                    modifier: Modifier::Invalid,
+                },
+            ]
+        );
     }
 }

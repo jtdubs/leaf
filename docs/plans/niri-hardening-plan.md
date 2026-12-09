@@ -6,7 +6,7 @@ All batches preserve `AGENTS.md` non-negotiables (`leaf-core` 100% pure, zero-Sm
 
 ---
 
-- [ ] **Batch 1: DRM / GPU / NVIDIA Backend Hardening & VRAM Profile**
+- [x] **Batch 1: DRM / GPU / NVIDIA Backend Hardening & VRAM Profile**
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/drm/mod.rs`
     - `crates/leaf/src/backend/udev/mod.rs`

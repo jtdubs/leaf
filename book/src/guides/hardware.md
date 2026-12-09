@@ -28,6 +28,23 @@
 - **Flickering or out-of-order frames in Chromium/Electron/Alacritty:** Verify you are on NVIDIA driver 555+ and that `wp_linux_drm_syncobj_manager_v1` is active in `$XDG_RUNTIME_DIR/leaf.log`.
 - **Electron/Chromium apps launching under XWayland:** Pass `--ozone-platform=wayland` (or set `ELECTRON_OZONE_PLATFORM_HINT=auto`) for native Wayland + crisp fractional scaling.
 
+### High VRAM Usage (`GLVidHeapReuseRatio = 0`)
+
+NVIDIA's EGL driver retains freed compositor buffers in an internal heap pool by default, which can cause `leaf` to hold 500 MiB–1 GiB+ of VRAM on 4K displays (visible in `nvidia-smi` or `nvtop`) instead of ~100 MiB.
+
+`leaf` ships an NVIDIA application profile (`contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json`) that sets `GLVidHeapReuseRatio = 0` for the `leaf` process. Distribution packages (`.deb`, AUR, Fedora RPM) and `just install` install it automatically to:
+
+```text
+/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json
+```
+
+If you run `leaf` directly from a source build without `just install`, install the profile manually and restart `leaf`:
+
+```bash
+sudo install -Dm644 contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json \
+    /etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json
+```
+
 ---
 
 ## HiDPI, Fractional Scaling & XWayland

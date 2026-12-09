@@ -1082,6 +1082,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "temporary queue_frame failure (e.g. VT switch / EBUSY): {inner}"
                         );
+                        self.compositor.reset_buffer_ages();
                         outcome
                     }
                     SwapBuffersError::ContextLost(inner) => {
@@ -1222,6 +1223,7 @@ impl DrmOutputSurface {
                             output = %self.connector_name,
                             "temporary mirror queue_frame failure: {inner}"
                         );
+                        self.compositor.reset_buffer_ages();
                         outcome
                     }
                     SwapBuffersError::ContextLost(inner) => {

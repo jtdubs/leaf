@@ -47,7 +47,10 @@ monocle mode) with a declarative KDL configuration, a global workspace pool, \
 and the leafctl IPC CLI."""
 depends = "$auto, libegl1, libgles2"
 recommends = "xwayland, xdg-desktop-portal-wlr, xdg-desktop-portal-gtk"
-conf-files = ["/etc/leaf/config.kdl"]
+conf-files = [
+    "/etc/leaf/config.kdl",
+    "/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json",
+]
 assets = [
     ["target/release/leaf", "usr/bin/leaf", "755"],
     ["target/release/leafctl", "usr/bin/leafctl", "755"],
@@ -56,6 +59,7 @@ assets = [
     ["../../contrib/leaf-portals.conf", "usr/share/xdg-desktop-portal/leaf-portals.conf", "644"],
     ["../../contrib/systemd/leaf-session.target", "usr/lib/systemd/user/leaf-session.target", "644"],
     ["../../contrib/config.kdl", "etc/leaf/config.kdl", "644"],
+    ["../../contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json", "etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json", "644"],
     ["target/release/completions/leafctl.bash", "usr/share/bash-completion/completions/leafctl", "644"],
     ["target/release/completions/_leafctl", "usr/share/zsh/vendor-completions/_leafctl", "644"],
     ["target/release/completions/leafctl.fish", "usr/share/fish/vendor_completions.d/leafctl.fish", "644"],

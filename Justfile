@@ -99,6 +99,7 @@ install:
     $SUDO install -Dm644 contrib/leaf-portals.conf "${DESTDIR}/usr/share/xdg-desktop-portal/leaf-portals.conf"
     $SUDO install -Dm644 contrib/systemd/leaf-session.target "${DESTDIR}/usr/lib/systemd/user/leaf-session.target"
     $SUDO install -Dm644 contrib/config.kdl "${DESTDIR}/etc/leaf/config.kdl"
+    $SUDO install -Dm644 contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json "${DESTDIR}/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json"
 
     STAGE_DIR="$(mktemp -d)"
     trap 'rm -rf "$STAGE_DIR"' EXIT

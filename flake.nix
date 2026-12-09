@@ -56,6 +56,8 @@
               "$out/lib/systemd/user/leaf-session.target"
             install -Dm644 contrib/config.kdl \
               "$out/etc/leaf/config.kdl"
+            install -Dm644 contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json \
+              "$out/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json"
 
             installShellCompletion --cmd leafctl \
               --bash <("$out/bin/leafctl" completions bash) \

@@ -66,6 +66,7 @@ package() {
     install -Dm644 contrib/leaf-portals.conf "${pkgdir}/usr/share/xdg-desktop-portal/leaf-portals.conf"
     install -Dm644 contrib/systemd/leaf-session.target "${pkgdir}/usr/lib/systemd/user/leaf-session.target"
     install -Dm644 contrib/config.kdl "${pkgdir}/etc/leaf/config.kdl"
+    install -Dm644 contrib/nvidia/50-limit-free-buffer-pool-in-leaf.json "${pkgdir}/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json"
 
     install -Dm644 target/release/completions/leafctl.bash "${pkgdir}/usr/share/bash-completion/completions/leafctl"
     install -Dm644 target/release/completions/_leafctl "${pkgdir}/usr/share/zsh/site-functions/_leafctl"
