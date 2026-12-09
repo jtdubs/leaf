@@ -406,10 +406,40 @@ fn format_inputs(inputs: &InputsSnapshot) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    format!(
-        "keyboard:\n  active-layout: {} ({})\n  layouts:       {layouts}",
+    let mut out = format!(
+        "keyboard:\n  active-layout: {} ({})\n  layouts:       {layouts}\ndevices:",
         kb.active_layout_name, kb.active_layout_index
-    )
+    );
+    if inputs.devices.is_empty() {
+        out.push_str("\n  (none)");
+    } else {
+        let sys_w = inputs
+            .devices
+            .iter()
+            .map(|d| d.sysname.len())
+            .max()
+            .unwrap_or(0);
+        let kind_w = inputs
+            .devices
+            .iter()
+            .map(|d| d.kind.len())
+            .max()
+            .unwrap_or(0);
+        for dev in &inputs.devices {
+            let _ = write!(
+                out,
+                "\n  {:<sys_w$}  {:<kind_w$}  {:?}",
+                dev.sysname, dev.kind, dev.name
+            );
+            if let (Some(vid), Some(pid)) = (dev.vendor_id, dev.product_id) {
+                let _ = write!(out, "  ({vid:04x}:{pid:04x})");
+            }
+            if !dev.capabilities.is_empty() {
+                let _ = write!(out, "  [{}]", dev.capabilities.join(", "));
+            }
+        }
+    }
+    out
 }
 
 /// Format `leafctl version` output (client + optional running compositor version).
@@ -678,14 +708,25 @@ mod tests {
                 active_layout_name: "German".to_string(),
                 layouts: vec!["English (US)".to_string(), "German".to_string()],
             },
+            devices: vec![leaf_ipc::InputDeviceSnapshot {
+                sysname: "event3".to_string(),
+                name: "USB Optical Mouse".to_string(),
+                kind: "pointer".to_string(),
+                capabilities: vec!["pointer".to_string()],
+                vendor_id: Some(0x046d),
+                product_id: Some(0xc077),
+            }],
         });
         let human = format_response_data(&inputs_data, false).unwrap();
         assert!(human.contains("German (1)"));
         assert!(human.contains("[1] German *"));
+        assert!(human.contains("USB Optical Mouse"));
+        assert!(human.contains("046d:c077"));
         let json = format_response_data(&inputs_data, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["keyboard"]["active_layout_index"], 1);
         assert_eq!(parsed["keyboard"]["active_layout_name"], "German");
+        assert_eq!(parsed["devices"][0]["name"], "USB Optical Mouse");
 
         // Verify MonitorSnapshot.mirrors renders in both human and JSON output.
         let mut mon_snaps = leaf_ipc::snapshot_monitors(&state);

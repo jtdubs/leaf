@@ -7,6 +7,7 @@ use leaf_config::{
     AccelProfile, ClickMethod, EffectiveDeviceConfig, InputConfig, InputDeviceType, ScrollMethod,
     TapButtonMap,
 };
+use leaf_ipc::InputDeviceSnapshot;
 use smithay::reexports::input as libinput;
 use tracing::{debug, warn};
 
@@ -123,6 +124,71 @@ pub fn classify_device(device: &libinput::Device) -> InputDeviceType {
         InputDeviceType::Trackpoint
     } else {
         InputDeviceType::Pointer
+    }
+}
+
+/// Build an [`InputDeviceSnapshot`] describing a `libinput::Device` for `leafctl query inputs`.
+#[must_use]
+pub fn snapshot_libinput_device(device: &libinput::Device) -> InputDeviceSnapshot {
+    let mut capabilities = Vec::new();
+    let has_keyboard = device.has_capability(libinput::DeviceCapability::Keyboard);
+    let has_pointer = device.has_capability(libinput::DeviceCapability::Pointer);
+    let has_touch = device.has_capability(libinput::DeviceCapability::Touch);
+    let has_tablet_tool = device.has_capability(libinput::DeviceCapability::TabletTool);
+    let has_tablet_pad = device.has_capability(libinput::DeviceCapability::TabletPad);
+    let has_gesture = device.has_capability(libinput::DeviceCapability::Gesture);
+    let has_switch = device.has_capability(libinput::DeviceCapability::Switch);
+
+    if has_keyboard {
+        capabilities.push("keyboard".to_string());
+    }
+    if has_pointer {
+        capabilities.push("pointer".to_string());
+    }
+    if has_touch {
+        capabilities.push("touch".to_string());
+    }
+    if has_tablet_tool {
+        capabilities.push("tablet-tool".to_string());
+    }
+    if has_tablet_pad {
+        capabilities.push("tablet-pad".to_string());
+    }
+    if has_gesture {
+        capabilities.push("gesture".to_string());
+    }
+    if has_switch {
+        capabilities.push("switch".to_string());
+    }
+
+    let kind = if has_pointer {
+        match classify_device(device) {
+            InputDeviceType::Touchpad => "touchpad",
+            InputDeviceType::Trackpoint => "trackpoint",
+            InputDeviceType::Pointer => "pointer",
+            InputDeviceType::Touch => "touch",
+        }
+    } else if has_touch {
+        "touch"
+    } else if has_tablet_tool || has_tablet_pad {
+        "tablet"
+    } else if has_keyboard {
+        "keyboard"
+    } else if has_switch {
+        "switch"
+    } else {
+        "other"
+    };
+
+    let vendor = device.id_vendor();
+    let product = device.id_product();
+    InputDeviceSnapshot {
+        sysname: device.sysname().to_string(),
+        name: device.name().to_string(),
+        kind: kind.to_string(),
+        capabilities,
+        vendor_id: (vendor != 0).then_some(vendor),
+        product_id: (product != 0).then_some(product),
     }
 }
 

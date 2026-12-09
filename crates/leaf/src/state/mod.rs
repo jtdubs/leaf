@@ -28,7 +28,7 @@ use leaf_core::{
     CoreAction, CoreEvent, LayoutMode, MonitorId, Rect, State, WindowId, WorkspaceId,
     WorkspaceLayout, compute_layout,
 };
-use leaf_ipc::IpcEvent;
+use leaf_ipc::{InputDeviceSnapshot, IpcEvent};
 use smithay::backend::allocator::Format;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmDeviceFd;
@@ -507,6 +507,8 @@ pub struct LeafState {
     pub virtual_pointer: VirtualPointerState,
     pub pointer: PointerState,
     pub gestures: GestureState,
+    /// Attached `libinput` input devices reported by `leafctl query inputs`.
+    pub input_devices: Vec<InputDeviceSnapshot>,
     /// Bounded ring of recent `(client_id, serial)` pairs delivered via pointer button or
     /// forwarded keyboard events, used to validate `xdg_popup.grab` serials.
     pub recent_input_serials: VecDeque<(ClientId, Serial)>,
@@ -851,6 +853,7 @@ impl LeafState {
             virtual_pointer: VirtualPointerState::default(),
             pointer: PointerState::default(),
             gestures: GestureState::default(),
+            input_devices: Vec::new(),
             recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
             interactive_resize_active: false,
             in_flight_configures: HashMap::new(),

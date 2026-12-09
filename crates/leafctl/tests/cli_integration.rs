@@ -1198,6 +1198,24 @@ fn query_inputs_human_and_json_output() {
             active_layout_name: "German".to_string(),
             layouts: vec!["English (US)".to_string(), "German".to_string()],
         },
+        devices: vec![
+            leaf_ipc::InputDeviceSnapshot {
+                sysname: "event3".to_string(),
+                name: "Logitech G Pro".to_string(),
+                kind: "pointer".to_string(),
+                capabilities: vec!["pointer".to_string()],
+                vendor_id: Some(0x046d),
+                product_id: Some(0xc088),
+            },
+            leaf_ipc::InputDeviceSnapshot {
+                sysname: "event5".to_string(),
+                name: "Keychron Q1".to_string(),
+                kind: "keyboard".to_string(),
+                capabilities: vec!["keyboard".to_string()],
+                vendor_id: Some(0x3434),
+                product_id: Some(0x0100),
+            },
+        ],
     };
     let server_snapshot = expected.clone();
     let listener = UnixListener::bind(&socket).expect("bind mock socket");
@@ -1234,7 +1252,11 @@ fn query_inputs_human_and_json_output() {
         human_stdout.contains("keyboard:")
             && human_stdout.contains("active-layout: German (1)")
             && human_stdout.contains("English (US)")
-            && human_stdout.contains("German"),
+            && human_stdout.contains("German")
+            && human_stdout.contains("devices:")
+            && human_stdout.contains("Logitech G Pro")
+            && human_stdout.contains("046d:c088")
+            && human_stdout.contains("Keychron Q1"),
         "unexpected human output:\n{human_stdout}"
     );
 

@@ -13,11 +13,11 @@ pub use protocol::{
     encode_line, execute_query,
 };
 pub use snapshot::{
-    FocusedSnapshot, InputsSnapshot, KeybindEntrySnapshot, KeybindModeSnapshot, KeybindsSnapshot,
-    KeyboardInputSnapshot, MonitorSnapshot, PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot,
-    TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot, WindowSnapshot,
-    WorkspaceSnapshot, snapshot_focused, snapshot_monitors, snapshot_rules, snapshot_tree,
-    snapshot_windows, snapshot_workspaces,
+    FocusedSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
+    KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, MonitorSnapshot,
+    PreselectSnapshot, RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot,
+    TreeSplitChildSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot, snapshot_focused,
+    snapshot_monitors, snapshot_rules, snapshot_tree, snapshot_windows, snapshot_workspaces,
 };
 
 /// Cargo package version (SemVer).

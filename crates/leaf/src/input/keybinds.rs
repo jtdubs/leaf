@@ -345,11 +345,16 @@ pub fn switch_xkb_layout(state: &mut LeafState, target: XkbLayoutTarget) -> Resu
     })
 }
 
-/// Build a shell-populated [`InputsSnapshot`] reporting the active XKB keyboard layout.
+/// Build a shell-populated [`InputsSnapshot`] reporting the active XKB keyboard layout and
+/// attached `libinput` devices.
 #[must_use]
 pub fn snapshot_inputs(state: &mut LeafState) -> InputsSnapshot {
+    let devices = state.input_devices.clone();
     let Some(keyboard) = state.seat.get_keyboard() else {
-        return InputsSnapshot::default();
+        return InputsSnapshot {
+            devices,
+            ..InputsSnapshot::default()
+        };
     };
     let keyboard_snap = keyboard.with_xkb_state(state, |xkb_ctx| {
         let xkb = xkb_ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
@@ -367,6 +372,7 @@ pub fn snapshot_inputs(state: &mut LeafState) -> InputsSnapshot {
     });
     InputsSnapshot {
         keyboard: keyboard_snap,
+        devices,
     }
 }
 

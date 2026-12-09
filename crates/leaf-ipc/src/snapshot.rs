@@ -147,10 +147,29 @@ pub struct KeyboardInputSnapshot {
     pub layouts: Vec<String>,
 }
 
-/// Snapshot of shell-level input state (currently active keyboard XKB layout).
+/// Snapshot of an attached `libinput` input device (keyboard, pointer, touchpad, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDeviceSnapshot {
+    pub sysname: String,
+    pub name: String,
+    /// Primary classified device kind (`"keyboard"`, `"pointer"`, `"touchpad"`, `"trackpoint"`,
+    /// `"touch"`, `"tablet"`, `"switch"`, or `"other"`).
+    pub kind: String,
+    /// All advertised `libinput` capabilities (e.g. `["keyboard", "pointer"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<u32>,
+}
+
+/// Snapshot of shell-level input state (active keyboard XKB layout and attached input devices).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InputsSnapshot {
     pub keyboard: KeyboardInputSnapshot,
+    #[serde(default)]
+    pub devices: Vec<InputDeviceSnapshot>,
 }
 
 /// Snapshot of compositor or CLI version and optional VCS commit metadata.

@@ -341,6 +341,12 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                             .tablet_seat()
                             .add_wp_tablet(&state.display_handle, &desc);
                     }
+                    let snap = input::snapshot_libinput_device(&device);
+                    state.input_devices.retain(|d| d.sysname != snap.sysname);
+                    state.input_devices.push(snap);
+                    state
+                        .input_devices
+                        .sort_by(|a, b| a.sysname.cmp(&b.sysname));
                     device_tracker.on_device_added(
                         device,
                         &state.config.input,
@@ -362,6 +368,8 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                             tablet_seat.clear_tools();
                         }
                     }
+                    let removed_sysname = device.sysname();
+                    state.input_devices.retain(|d| d.sysname != removed_sysname);
                     device_tracker.on_device_removed(
                         &device,
                         &mut state.pointer.device_scroll_factors,
