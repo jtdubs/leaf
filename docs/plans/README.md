@@ -6,5 +6,6 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
+| [dbus-integration-plan.md](dbus-integration-plan.md) | Backlog (`P1 · M`): D-Bus Desktop Integration (`zbus`) | Planned (ready for `/orchestrate`) |
 
 
