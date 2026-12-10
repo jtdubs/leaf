@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Breaking Changes
+- **Output Configuration Split**: Replaced the legacy `output` KDL block with connector-matched `output-port` and EDID-matched `output-device` (supporting friendly names resolved first by `workspace ... output=` and `mirror`).
+
+### Added
+- **Virtual Outputs & Headless Backend**: Added declarative `output-virtual` configuration, runtime `leafctl output create`/`destroy` commands, an offscreen virtual output engine for DRM and `winit`, and a standalone `--backend headless` compositor backend for remote streaming and CI/testing.
+- **VR DRM Leasing (`wp_drm_lease_v1`)**: Added non-desktop connector detection, leased CRTC reservation, and full `wp_drm_lease_v1` lifecycle support for VR headsets.
+- **D-Bus Desktop Integration (`zbus`)**: Added a feature-gated D-Bus worker bridge with `systemd1` transient scope isolation for spawned apps, `locale1` XKB layout fallback, `org.freedesktop.ScreenSaver` idle inhibition, and `login1` lid/suspend reconciliation.
+- **Toplevel Tagging (`xdg_toplevel_tag_v1`)**: Added `xdg_toplevel_tag_v1` window tag tracking, declarative window-rule matching, and `leafctl` query support.
+- **KDE Server Decorations**: Added `org_kde_kwin_server_decoration_manager` protocol support alongside client compatibility fixes for cross-toolkit Wayland apps.
+- **Input & Wayland Polish**: Added keyboard LED synchronization, non-Latin keybind fallback, high-resolution scroll detents, output/input transforms, process resource limits, and refinements across session unlock, DnD drop, `OnDemand` layer focus, floating offsets, gestures, and `libinput` modes.
+
+### Fixed
+- **DRM, Multi-GPU & NVIDIA Hardening**: Hardened DRM/GPU teardown, EGL context priority, CCS modifier filtering, cross-GPU scanout, HDR/gamma reset, VBlank throttling, session hygiene, and added an NVIDIA application profile (`50-limit-free-buffer-pool-in-leaf.json`) to limit VRAM buffer-pool bloat.
+
 ## [0.3.0] - 2026-12-09
 
 ### Breaking Changes
