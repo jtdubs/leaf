@@ -22,6 +22,7 @@ general {
     quasi-modifier "Mod4"            // Hold to enter `quasi-mode` (or "none" to disable)
     quasi-mode "layout"              // Mode entered while `quasi-modifier` is held
     automatic-scheme "longest-side"  // or "spiral"
+    monocle-cycle-axis "both"        // "both", "horizontal", "vertical", or "none"
     smart-borders #true
     smart-gaps #true
     inner-gap 0

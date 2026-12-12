@@ -189,7 +189,7 @@ Rendering and input hit-testing follow a strict layer stack per monitor (bottom 
 1. **Background & Bottom `wlr-layer-shell`** (`swaybg`)
 2. **Tiled / Monocle Layer**:
    - In **`Tiled`** mode: all non-receptacle leaves receive their partitioned rects (minus inner/outer gaps; `smart_gaps` and `smart_borders` activate when **total leaf count == 1**). Integer partition arithmetic guarantees the sum of child spans equals the parent span with zero rounding drift; emitted `ConfigureWindow` sizes are clamped to `>= 1x1` (and effective gaps clamped if `workarea` is too small) so `xdg_toplevel.configure(0, ...)` is never sent.
-   - In **`Monocle`** mode: the derived focused tiled window fills the entire monitor `workarea` (no gaps, optional borderless), while the underlying tiling tree is preserved intact. `focus next`/`prev` cycles through tiled windows and skips receptacles.
+   - In **`Monocle`** mode: the derived focused tiled window fills the entire monitor `workarea` (no gaps, optional borderless), while the underlying tiling tree is preserved intact. `focus next`/`prev` cycles through tiled windows and skips receptacles; cardinal `focus <dir>` on the tiled layer also cycles according to `general.monocle_cycle_axis` (`"both"` [default: `east`/`south` → next, `west`/`north` → prev], `"horizontal"`, `"vertical"`, or `"none"`), while floating windows retain 2D spatial navigation.
 3. **Floating Layer**:
    - Independent z-ordered stack of floating windows (`floating: Vec<WindowId>`).
    - Supports pointer move/resize with `floating_modifier` (`Mod4` + left/right drag).

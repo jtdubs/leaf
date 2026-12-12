@@ -34,7 +34,8 @@ mod tests {
     use std::path::PathBuf;
 
     use leaf_core::{
-        AutomaticScheme, CoreAction, Direction, FocusDirection, LayoutSelection, Point, WindowType,
+        AutomaticScheme, CoreAction, Direction, FocusDirection, LayoutSelection, MonocleCycleAxis,
+        Point, WindowType,
     };
     use leaf_ipc::ShellAction;
     use miette::Report;
@@ -93,6 +94,7 @@ mod tests {
         assert!(!cfg.general.focus_follows_mouse);
         assert_eq!(cfg.general.floating_modifier, Modifier::Super);
         assert_eq!(cfg.general.automatic_scheme, AutomaticScheme::LongestSide);
+        assert_eq!(cfg.general.monocle_cycle_axis, MonocleCycleAxis::Both);
         assert!(cfg.general.smart_borders);
         assert!(cfg.general.smart_gaps);
         assert_eq!(cfg.general.inner_gap, 0);
@@ -110,6 +112,7 @@ mod tests {
         let core_cfg = cfg.to_core_config();
         assert_eq!(core_cfg.border_width, 2);
         assert_eq!(core_cfg.automatic_scheme, AutomaticScheme::LongestSide);
+        assert_eq!(core_cfg.monocle_cycle_axis, MonocleCycleAxis::Both);
         assert!(core_cfg.smart_gaps);
         assert!(core_cfg.smart_borders);
 

@@ -84,6 +84,36 @@ pub enum AutomaticScheme {
     Spiral,
 }
 
+/// Which cardinal navigation axes cycle tiled windows in [`LayoutMode::Monocle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonocleCycleAxis {
+    /// Both horizontal (`west`/`east`) and vertical (`north`/`south`) cycle tiled windows.
+    #[default]
+    Both,
+    /// Only horizontal (`west`/`east`) cycles tiled windows; vertical is a no-op.
+    Horizontal,
+    /// Only vertical (`north`/`south`) cycles tiled windows; horizontal is a no-op.
+    Vertical,
+    /// Directional focus is a no-op in monocle mode (use `focus next`/`prev` or `focus-mru`).
+    None,
+}
+
+impl MonocleCycleAxis {
+    /// Map a cardinal [`Direction`] to a monocle cycle step (`Some(true)` = next,
+    /// `Some(false)` = prev), or `None` if `dir` does not cycle under this policy.
+    #[must_use]
+    pub const fn cycle_forward(self, dir: Direction) -> Option<bool> {
+        match (self, dir) {
+            (Self::Both | Self::Horizontal, Direction::East)
+            | (Self::Both | Self::Vertical, Direction::South) => Some(true),
+            (Self::Both | Self::Horizontal, Direction::West)
+            | (Self::Both | Self::Vertical, Direction::North) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// Clockwise rotation angle for subtree rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RotationAngle {
@@ -219,6 +249,9 @@ pub struct WindowMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreConfig {
     pub automatic_scheme: AutomaticScheme,
+    /// Which cardinal navigation axes cycle tiled windows in [`LayoutMode::Monocle`].
+    #[serde(default)]
+    pub monocle_cycle_axis: MonocleCycleAxis,
     pub inner_gap: i32,
     pub outer_gap: i32,
     pub border_width: i32,
@@ -241,6 +274,7 @@ impl Default for CoreConfig {
     fn default() -> Self {
         Self {
             automatic_scheme: AutomaticScheme::LongestSide,
+            monocle_cycle_axis: MonocleCycleAxis::Both,
             inner_gap: 0,
             outer_gap: 0,
             border_width: 2,

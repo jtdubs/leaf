@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use leaf_core::{AutomaticScheme, CoreConfig, Point, Size, WindowRule};
+use leaf_core::{AutomaticScheme, CoreConfig, MonocleCycleAxis, Point, Size, WindowRule};
 use leaf_ipc::ShellAction;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -236,6 +236,8 @@ pub struct GeneralConfig {
     /// Named mode entered while [`quasi_modifier`](Self::quasi_modifier) is held (defaults to `"layout"`).
     pub quasi_mode: String,
     pub automatic_scheme: AutomaticScheme,
+    /// Which cardinal navigation axes cycle tiled windows in `Monocle` mode.
+    pub monocle_cycle_axis: MonocleCycleAxis,
     pub smart_borders: bool,
     pub smart_gaps: bool,
     pub inner_gap: i32,
@@ -259,6 +261,7 @@ impl Default for GeneralConfig {
             quasi_modifier: None,
             quasi_mode: "layout".to_string(),
             automatic_scheme: AutomaticScheme::LongestSide,
+            monocle_cycle_axis: MonocleCycleAxis::Both,
             smart_borders: true,
             smart_gaps: true,
             inner_gap: 0,
@@ -1340,6 +1343,7 @@ impl Config {
     pub fn to_core_config(&self) -> CoreConfig {
         CoreConfig {
             automatic_scheme: self.general.automatic_scheme,
+            monocle_cycle_axis: self.general.monocle_cycle_axis,
             inner_gap: self.general.inner_gap,
             outer_gap: self.general.outer_gap,
             border_width: self.theme.border_width,
@@ -1371,6 +1375,7 @@ general {
     quasi-modifier "Mod4"
     quasi-mode "layout"
     automatic-scheme "longest-side"
+    monocle-cycle-axis "both"
     smart-borders #true
     smart-gaps #true
     inner-gap 0

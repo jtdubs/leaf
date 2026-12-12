@@ -45,8 +45,8 @@ pub use state::{ActionOutcome, State};
 pub use tree::{LeafContent, Node, NodeKind, SplitChild, TiledTarget};
 pub use types::{
     AutomaticScheme, CoreConfig, Direction, DropPlacement, FlipAxis, FocusDirection, FocusTarget,
-    LayoutMode, LayoutSelection, Mark, MonitorTarget, RotationAngle, SplitAxis, SwapTarget,
-    VisualAnchor, WindowMeta, WindowType,
+    LayoutMode, LayoutSelection, Mark, MonitorTarget, MonocleCycleAxis, RotationAngle, SplitAxis,
+    SwapTarget, VisualAnchor, WindowMeta, WindowType,
 };
 pub use window::{Window, WindowLifecycle};
 pub use workspace::Workspace;

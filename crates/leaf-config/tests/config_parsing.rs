@@ -9,7 +9,7 @@ use leaf_config::{
 };
 use leaf_core::{
     AutomaticScheme, CoreAction, Direction, FlipAxis, FocusDirection, LayoutSelection,
-    MonitorTarget, Point, RotationAngle, Size, SwapTarget, WindowType,
+    MonitorTarget, MonocleCycleAxis, Point, RotationAngle, Size, SwapTarget, WindowType,
 };
 use leaf_ipc::{ShellAction, XkbLayoutTarget};
 
@@ -32,6 +32,7 @@ fn parses_all_top_level_blocks_and_options() {
             quasi-modifier "Super"
             quasi-mode "layout"
             automatic-scheme "spiral"
+            monocle-cycle-axis "horizontal"
             smart-borders #true
             smart-gaps #true
             inner-gap 12
@@ -132,6 +133,7 @@ fn parses_all_top_level_blocks_and_options() {
     assert_eq!(cfg.general.quasi_modifier, Some(Modifier::Super));
     assert_eq!(cfg.general.quasi_mode, "layout");
     assert_eq!(cfg.general.automatic_scheme, AutomaticScheme::Spiral);
+    assert_eq!(cfg.general.monocle_cycle_axis, MonocleCycleAxis::Horizontal);
     assert!(cfg.general.smart_borders);
     assert!(cfg.general.smart_gaps);
     assert_eq!(cfg.general.inner_gap, 12);
@@ -359,6 +361,7 @@ fn rejects_unknown_nodes_properties_and_type_mismatches() {
             floating-modifier "NotAMod"
             quasi-modifier "Bogus"
             automatic-scheme "diagonal"
+            monocle-cycle-axis "diagonal"
             inner-gap "not-an-int"
             focus-follows-mouse 42
             background "not-a-color"
@@ -438,6 +441,26 @@ fn rejects_unknown_nodes_properties_and_type_mismatches() {
     assert!(msgs.iter().any(|m| m.contains("unknown-out")));
     assert!(msgs.iter().any(|m| m.contains("unknown-action")));
     assert!(msgs.iter().any(|m| m.contains("invalid rotation angle")));
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown monocle-cycle-axis"))
+    );
+}
+
+#[test]
+fn parses_all_monocle_cycle_axis_variants() {
+    for (raw, expected) in [
+        ("both", MonocleCycleAxis::Both),
+        ("horizontal", MonocleCycleAxis::Horizontal),
+        ("vertical", MonocleCycleAxis::Vertical),
+        ("none", MonocleCycleAxis::None),
+    ] {
+        let kdl = format!("general {{ monocle-cycle-axis \"{raw}\" }}");
+        let cfg = parse_and_validate("monocle.kdl", &kdl)
+            .unwrap_or_else(|e| panic!("expected monocle-cycle-axis '{raw}' to parse: {e:?}"));
+        assert_eq!(cfg.general.monocle_cycle_axis, expected);
+        assert_eq!(cfg.to_core_config().monocle_cycle_axis, expected);
+    }
 }
 
 #[test]

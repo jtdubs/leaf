@@ -4,9 +4,10 @@
 use leaf_core::{
     AutomaticScheme, CoreAction, CoreConfig, CoreError, CoreEvent, CoreIpcEvent, Direction,
     DropPlacement, Effect, FlipAxis, FloatingReorder, FocusDirection, FocusTarget, LayoutMode,
-    LayoutSelection, LeafContent, MIN_RATIO, MonitorTarget, NodeKind, NodeSelector, Rect,
-    RotationAngle, RuleAction, RuleMatcher, Size, SplitAxis, SplitDividerUpdate, State, SwapTarget,
-    WindowLifecycle, WindowMeta, WindowRule, WindowType, compute_layout,
+    LayoutSelection, LeafContent, MIN_RATIO, MonitorTarget, MonocleCycleAxis, NodeKind,
+    NodeSelector, Rect, RotationAngle, RuleAction, RuleMatcher, Size, SplitAxis,
+    SplitDividerUpdate, State, SwapTarget, WindowLifecycle, WindowMeta, WindowRule, WindowType,
+    compute_layout,
 };
 
 fn setup_single_monitor() -> (State, leaf_core::MonitorId) {
@@ -482,6 +483,162 @@ fn one_shot_target_receptacle_rule_and_monocle_skips_receptacles() {
         })
         .unwrap();
     assert_eq!(state.derived_focused_window(), Some(w2));
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn monocle_cycle_axis_controls_cardinal_focus() {
+    let (mut state, mid) = setup_single_monitor();
+    let w1 = map_active_window(&mut state, "a");
+    let w2 = map_active_window(&mut state, "b");
+    let w3 = map_active_window(&mut state, "c");
+    // Add a receptacle to ensure monocle cardinal cycling skips it.
+    state.apply_action(CoreAction::InsertReceptacle).unwrap();
+    state
+        .apply_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap();
+
+    // Focus w1 explicitly to establish deterministic order [w1, w2, w3].
+    let w1_nid = state.window_node(w1).unwrap();
+    let ws_id = state.monitors[mid].active_workspace;
+    state.workspaces[ws_id].focused_target = Some(FocusTarget::TiledNode(w1_nid));
+
+    // Default (`Both`): East/South advance, West/North retreat, wrapping around and skipping receptacles.
+    assert_eq!(state.config.monocle_cycle_axis, MonocleCycleAxis::Both);
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::South,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::North,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // Elevated Split target in monocle anchors on its derived monocle window (w2 -> w3).
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Parent,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+
+    // `Horizontal`: East/West cycle; North/South are no-ops.
+    state.config.monocle_cycle_axis = MonocleCycleAxis::Horizontal;
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::South,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::North,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+
+    // `Vertical`: South/North cycle; East/West are no-ops.
+    state.config.monocle_cycle_axis = MonocleCycleAxis::Vertical;
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::South,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w2));
+
+    // `None`: all cardinal directions are no-ops, while explicit Next/Prev still cycle.
+    state.config.monocle_cycle_axis = MonocleCycleAxis::None;
+    for dir in [
+        FocusDirection::North,
+        FocusDirection::South,
+        FocusDirection::East,
+        FocusDirection::West,
+    ] {
+        state
+            .apply_action(CoreAction::Focus { direction: dir })
+            .unwrap();
+        assert_eq!(state.derived_focused_window(), Some(w2));
+    }
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::Next,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(w3));
+
+    // Floating windows on a monocle workspace keep 2D spatial navigation even when `None`.
+    let f1 = map_active_window(&mut state, "float-left");
+    state
+        .apply_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    state.windows[f1].floating_rect = Rect::new(100, 100, 300, 200);
+    let f2 = map_active_window(&mut state, "float-right");
+    state
+        .apply_action(CoreAction::ToggleFloating { target: None })
+        .unwrap();
+    state.windows[f2].floating_rect = Rect::new(600, 100, 300, 200);
+    assert_eq!(state.derived_focused_window(), Some(f2));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::West,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(f1));
+    state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap();
+    assert_eq!(state.derived_focused_window(), Some(f2));
+
     state.check_invariants().unwrap();
 }
 

@@ -710,7 +710,13 @@ impl State {
                 self.focus_window_in_workspace(ws_id, next_wid)
             }
             Some(FocusTarget::TiledNode(cur_nid)) => {
-                self.focus_cycle_tiled(ws_id, Some(cur_nid), forward)
+                let anchor = if self.nodes.get(cur_nid).is_some_and(Node::is_split) {
+                    self.derived_window_for_node(ws_id, cur_nid)
+                        .and_then(|wid| self.window_node(wid))
+                } else {
+                    Some(cur_nid)
+                };
+                self.focus_cycle_tiled(ws_id, anchor, forward)
             }
             Some(FocusTarget::TiledSlice { parent, start, end }) => {
                 let anchor = self
@@ -783,8 +789,22 @@ impl State {
         let Some(ws) = self.workspaces.get(ws_id) else {
             return false;
         };
+        let is_monocle = ws.layout == LayoutMode::Monocle;
         let target_depth = ws.navigation_depth;
         let focused = ws.focused_target;
+
+        if is_monocle
+            && matches!(
+                focused,
+                Some(FocusTarget::TiledNode(_) | FocusTarget::TiledSlice { .. })
+            )
+        {
+            return self
+                .config
+                .monocle_cycle_axis
+                .cycle_forward(dir)
+                .is_some_and(|forward| self.focus_cycle(ws_id, forward));
+        }
 
         if let Some(depth) = target_depth
             && let Some(target @ (FocusTarget::TiledNode(_) | FocusTarget::TiledSlice { .. })) =

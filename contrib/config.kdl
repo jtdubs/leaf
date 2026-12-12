@@ -9,6 +9,7 @@ general {
     quasi-modifier "Mod4"
     quasi-mode "layout"
     automatic-scheme "longest-side"
+    monocle-cycle-axis "both"
     smart-borders #true
     smart-gaps #true
     inner-gap 0

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use kdl::KdlNode;
 use leaf_core::{
-    AutomaticScheme, InhibitIdleRule, Point, Rect, RuleAction, RuleMatcher, WindowBorder,
-    WindowRule,
+    AutomaticScheme, InhibitIdleRule, MonocleCycleAxis, Point, Rect, RuleAction, RuleMatcher,
+    WindowBorder, WindowRule,
 };
 use miette::SourceSpan;
 
@@ -107,6 +107,22 @@ pub(super) fn parse_general(node: &KdlNode, general: &mut GeneralConfig, ctx: &m
                             "invalid automatic-scheme",
                             span,
                             "expected \"longest-side\" or \"spiral\"",
+                        ),
+                    }
+                }
+            }
+            "monocle-cycle-axis" => {
+                if let Some((s, span)) = expect_single_str(child, ctx) {
+                    match s {
+                        "both" => general.monocle_cycle_axis = MonocleCycleAxis::Both,
+                        "horizontal" => general.monocle_cycle_axis = MonocleCycleAxis::Horizontal,
+                        "vertical" => general.monocle_cycle_axis = MonocleCycleAxis::Vertical,
+                        "none" => general.monocle_cycle_axis = MonocleCycleAxis::None,
+                        _ => ctx.error_with_help(
+                            format!("unknown monocle-cycle-axis '{s}'"),
+                            "invalid monocle-cycle-axis",
+                            span,
+                            "expected \"both\", \"horizontal\", \"vertical\", or \"none\"",
                         ),
                     }
                 }
