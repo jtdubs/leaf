@@ -110,7 +110,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 ### Internationalization & Rich Input
 - [x] **Input Methods / IME (`zwp_text_input_v3` + `zwp_input_method_v2`):** Full `fcitx5` / `ibus` support for CJK input, emoji pickers, and compose workflows, including IME popup placement and keyboard-grab coordination with compositor keybinds.
 - [x] **Touchscreen & Touchpad Gestures (`wl_touch`, `zwp_pointer_gestures_v1`):** Wire `InputEvent::Touch*` to `wl_touch` surfaces; forward pinch/hold/swipe gestures to clients (browser/PDF pinch-to-zoom) and support configurable compositor swipe bindings (e.g. 3-finger workspace switching).
-- [x] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool events (`zwp_tablet_v2` / `zwp_tablet_tool_v2`) through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++). *(Note: `zwp_tablet_pad_v2` express-key pads/rings/strips are deferred until upstream Smithay adds pad support beyond pinned rev `73a71f65`.)*
+- [x] **Graphics Tablets (`zwp_tablet_v2`):** Wire `libinput` tablet tool events (`zwp_tablet_v2` / `zwp_tablet_tool_v2`) through `TabletSeatHandler` for Wacom/stylus apps (Krita, Xournal++). *(Note: `zwp_tablet_pad_v2` express-key pads/rings/strips are deferred until upstream Smithay adds pad support beyond pinned rev `908eee48`.)*
 
 ### Modern Wayland & Flatpak Protocols
 - [x] **`xdg_foreign_v2` & `xdg_dialog_v1`:** Proper cross-process modal dialog parenting (Flatpak file pickers, portals) and modal dialog hints.
@@ -136,7 +136,7 @@ The roadmap is structured to prove out the pure canonical alternating N-ary tili
 
 ### Zero-Copy Capture & Gaming Protocols
 - [x] **GPU-accelerated screen capture:** Implement `wlr-export-dmabuf-v1` and `ext-image-copy-capture-v1` to avoid CPU readback overhead during 4K OBS/WebRTC screen sharing.
-- [x] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`. *(Note: DRM `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip support beyond pinned rev `73a71f65`; protocol negotiation, config gating, fullscreen eligibility, and capability probing are complete and safely fall back to VSync/VRR scanout.)*
+- [x] **Gaming & frame pacing:** Implement `wp_tearing_control_v1` (opt-in tearing for low-latency fullscreen gaming) and `wp_fifo_v1` / `wp_commit_timing_v1`. *(Note: DRM `AtomicCommitFlags::PAGE_FLIP_ASYNC` / `PageFlipFlags::ASYNC` submission awaits upstream Smithay `DrmCompositor` async-flip support beyond pinned rev `908eee48`; protocol negotiation, config gating, fullscreen eligibility, and capability probing are complete and safely fall back to VSync/VRR scanout.)*
 
 ### Remote Desktop, Automation & Expanded Packaging
 - [x] **Virtual input (`zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`):** Enable `wayvnc`, `wtype`, `espanso`, and `deskflow`/`input-leap` KVM sharing.

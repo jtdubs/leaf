@@ -129,6 +129,7 @@ jobs:
             "./usr/share/xdg-desktop-portal/leaf-portals.conf" \
             "./usr/lib/systemd/user/leaf-session.target" \
             "./etc/leaf/config.kdl" \
+            "./etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json" \
             "./usr/share/bash-completion/completions/leafctl" \
             "./usr/share/zsh/vendor-completions/_leafctl" \
             "./usr/share/fish/vendor_completions.d/leafctl.fish" \
@@ -146,3 +147,4 @@ jobs:
           trap 'rm -rf "$CTRL_DIR"' EXIT
           dpkg-deb --control "$DEB_FILE" "$CTRL_DIR"
           grep -Fxq "/etc/leaf/config.kdl" "$CTRL_DIR/conffiles"
+          grep -Fxq "/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json" "$CTRL_DIR/conffiles"

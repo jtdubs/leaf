@@ -32,7 +32,10 @@ optdepends=(
     'mako: Wayland notification daemon'
     'wl-clipboard: Wayland clipboard utilities'
 )
-backup=('etc/leaf/config.kdl')
+backup=(
+    'etc/leaf/config.kdl'
+    'etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-leaf.json'
+)
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 

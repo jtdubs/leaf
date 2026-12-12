@@ -19,11 +19,6 @@ Hold `Mod4` for quick everyday chords, or latch into a modifier-free Layout mode
 > [!WARNING]
 > **Early-Stage / Experimental:** `leaf` is a single-maintainer project, **not** production-ready software. It is actively used and tested primarily on two machines (an NVIDIA RTX 4070 Ti 4K desktop and a HiDPI laptop). Many hardware features and protocols (such as touchscreens, graphics tablets, multi-GPU docks, and other GPU/distro combinations) are implemented on a best-effort basis with limited or no real-hardware testing. Expect rough edges—bug reports with logs are welcome! See the [Protocol & Hardware Matrix](https://jtdubs.github.io/leaf/reference/protocols.html) and [docs/roadmap.md](docs/roadmap.md).
 
-<!--
-Hero preview clip: once uploaded to the rolling `docs-media` release or GitHub attachment,
-embed the README highlight clip / preview image here.
--->
-
 ---
 
 ## Why `leaf`?
