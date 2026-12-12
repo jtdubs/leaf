@@ -242,13 +242,8 @@ pub fn compute_workspace_layout(
         if ws.layout == LayoutMode::Monocle
             && let Some(monocle_wid) = state.derived_monocle_window(ws_id)
         {
-            let default_monocle_border = if state.config.smart_borders {
-                0
-            } else {
-                state.config.border_width.max(0)
-            };
-            let monocle_border = state.resolve_window_border(monocle_wid, default_monocle_border);
-            let content_rect = workarea.inset_clamped(monocle_border);
+            let (content_rect, monocle_border) =
+                state.monocle_window_geometry(monocle_wid, workarea);
             layout.monocle_window = Some(MonocleLayout {
                 window_id: monocle_wid,
                 content_rect,

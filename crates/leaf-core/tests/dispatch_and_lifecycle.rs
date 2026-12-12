@@ -643,6 +643,78 @@ fn monocle_cycle_axis_controls_cardinal_focus() {
 }
 
 #[test]
+fn monocle_keeps_all_tiled_windows_configured_at_monocle_size() {
+    let (mut state, mid) = setup_single_monitor();
+    let workarea = state.monitors[mid].workarea;
+    let w1 = map_active_window(&mut state, "a");
+    let w2 = map_active_window(&mut state, "b");
+
+    // In Tiled mode, both windows are narrower than the full workarea.
+    let tiled_layout = compute_layout(&state, mid).unwrap();
+    assert_eq!(tiled_layout.leaves.len(), 2);
+    for leaf in &tiled_layout.leaves {
+        assert!(leaf.content_rect.width < workarea.width);
+    }
+
+    // Enter Monocle: both w1 and w2 must be configured to the monocle rect (smart_borders => 0).
+    let enter_effects = state
+        .apply_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .unwrap()
+        .effects;
+    for wid in [w1, w2] {
+        let rect = enter_effects.iter().find_map(|e| match *e {
+            Effect::ConfigureWindow { id, rect, .. } if id == wid => Some(rect),
+            _ => None,
+        });
+        assert_eq!(
+            rect,
+            Some(workarea),
+            "entering monocle must configure every tiled window to monocle workarea"
+        );
+    }
+
+    // Cycle focus in Monocle: both windows remain configured at full monocle size (no tiled resize).
+    let cycle_effects = state
+        .apply_action(CoreAction::Focus {
+            direction: FocusDirection::East,
+        })
+        .unwrap()
+        .effects;
+    for wid in [w1, w2] {
+        let rect = cycle_effects.iter().find_map(|e| match *e {
+            Effect::ConfigureWindow { id, rect, .. } if id == wid => Some(rect),
+            _ => None,
+        });
+        assert_eq!(
+            rect,
+            Some(workarea),
+            "cycling in monocle must keep both focused and unfocused tiled windows at monocle size"
+        );
+    }
+
+    // Exit Monocle back to Tiled: both windows return to their tiled rects.
+    let exit_effects = state
+        .apply_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Tiled,
+        })
+        .unwrap()
+        .effects;
+    for wid in [w1, w2] {
+        let rect = exit_effects.iter().find_map(|e| match *e {
+            Effect::ConfigureWindow { id, rect, .. } if id == wid => Some(rect),
+            _ => None,
+        });
+        assert!(
+            rect.is_some_and(|r| r.width < workarea.width),
+            "exiting monocle must restore tiled rects"
+        );
+    }
+    state.check_invariants().unwrap();
+}
+
+#[test]
 fn layout_smart_gaps_smart_borders_dividers_and_tiny_workarea_clamping() {
     let mut state = State::new(CoreConfig {
         automatic_scheme: AutomaticScheme::Spiral,

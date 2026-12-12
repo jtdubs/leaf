@@ -3570,6 +3570,18 @@ impl State {
         })
     }
 
+    /// Resolve the monocle `(content_rect, border_width)` for a tiled window `wid` on `workarea`.
+    pub(crate) fn monocle_window_geometry(&self, wid: WindowId, workarea: Rect) -> (Rect, i32) {
+        let default_monocle_border = if self.config.smart_borders {
+            0
+        } else {
+            self.config.border_width.max(0)
+        };
+        let border_width = self.resolve_window_border(wid, default_monocle_border);
+        let content_rect = workarea.inset_clamped(border_width);
+        (content_rect, border_width)
+    }
+
     pub(crate) fn emit_workspace_configures(&self, ws_id: WorkspaceId, effects: &mut Vec<Effect>) {
         let (geometry, workarea) = self
             .monitor_for_workspace(ws_id)
@@ -3592,10 +3604,10 @@ impl State {
                 let rect = if fullscreen {
                     layout.fullscreen.map_or(geometry, |(_, r)| r)
                 } else if is_monocle {
-                    layout
-                        .monocle_window
-                        .filter(|m| m.window_id == wid)
-                        .map_or(leaf.content_rect, |m| m.content_rect)
+                    // Keep every tiled window on a Monocle workspace configured at its monocle
+                    // rect so cycling between monocled windows does not resize-flicker between
+                    // tiled and monocle dimensions.
+                    self.monocle_window_geometry(wid, workarea).0
                 } else {
                     leaf.content_rect
                 };
