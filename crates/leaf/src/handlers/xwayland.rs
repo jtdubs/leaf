@@ -24,7 +24,7 @@ use smithay::wayland::selection::{SelectionTarget, data_device, primary_selectio
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::settings::Value as XSettingsValue;
 use smithay::xwayland::xwm::{
-    Reorder, ResizeEdge as X11ResizeEdge, WmWindowProperty, WmWindowType, XwmId,
+    Reorder, ResizeEdge as X11ResizeEdge, WmInputModel, WmWindowProperty, WmWindowType, XwmId,
 };
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 use tracing::{debug, error, info, warn};
@@ -759,6 +759,13 @@ impl XwmHandler for LeafState {
             .as_deref()
             .and_then(|raw| desktop_protocols::consume_startup_activation_token(self, raw));
         let (win_id, pending_effects) = self.core.on_window_pending_in_workspace(meta, startup_ws);
+        // ICCCM §4.1.7 "No Input" windows (`WM_HINTS.input = False` without `WM_TAKE_FOCUS`)
+        // never accept keyboard focus and must not steal focus on initial map.
+        if window.input_model() == WmInputModel::None
+            && let Some(win) = self.core.windows.get_mut(win_id)
+        {
+            win.focus_on_activate = false;
+        }
         self.solid_elements.prune_stale_receptacles(&self.core);
         self.mapped_windows
             .insert(win_id, ManagedWindow::X11(Box::new(window.clone())));
@@ -1236,6 +1243,13 @@ impl XwmHandler for LeafState {
         _timestamp: u32,
         _currently_active_window: Option<X11Surface>,
     ) {
+        if window.input_model() == WmInputModel::None {
+            debug!(
+                xid = window.window_id(),
+                "ignoring X11 active_window_request for ICCCM No-Input window"
+            );
+            return;
+        }
         let _ = activate_x11_window_by_xid(self, window.window_id());
     }
 

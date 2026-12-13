@@ -1244,3 +1244,143 @@ window-rule {
 
     compositor.state_mut().xwayland_enabled = false;
 }
+
+#[test]
+fn xwayland_no_input_window_does_not_steal_focus_while_globally_active_does() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_no_input_window_does_not_steal_focus_while_globally_active_does: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    let wm_protocols_atom = conn
+        .intern_atom(false, b"WM_PROTOCOLS")
+        .expect("intern WM_PROTOCOLS")
+        .reply()
+        .expect("WM_PROTOCOLS reply")
+        .atom;
+    let wm_take_focus_atom = conn
+        .intern_atom(false, b"WM_TAKE_FOCUS")
+        .expect("intern WM_TAKE_FOCUS")
+        .reply()
+        .expect("WM_TAKE_FOCUS reply")
+        .atom;
+
+    let spawn_win = |title: &str, input_hint: Option<bool>, take_focus: bool| -> u32 {
+        let xid = conn.generate_id().expect("alloc xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            xid,
+            root,
+            0,
+            0,
+            400,
+            300,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create_window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .expect("set WM_NAME");
+        if let Some(accepts_input) = input_hint {
+            // ICCCM WM_HINTS (9 u32s): flags = InputHint (1<<0), input = 0 or 1.
+            let mut wm_hints = [0u32; 9];
+            wm_hints[0] = 1;
+            wm_hints[1] = u32::from(accepts_input);
+            conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &wm_hints,
+            )
+            .expect("set WM_HINTS");
+        }
+        if take_focus {
+            conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                wm_protocols_atom,
+                AtomEnum::ATOM,
+                &[wm_take_focus_atom],
+            )
+            .expect("set WM_PROTOCOLS");
+        }
+        conn.map_window(xid).expect("map_window");
+        conn.flush().expect("flush");
+        xid
+    };
+
+    let wait_mapped = |comp: &mut HeadlessCompositor, xid: u32| -> leaf_core::WindowId {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if let Some(&wid) = comp.state().x11_window_to_window.get(&xid) {
+                return wid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for X11 window {xid:#x} to map");
+    };
+
+    // 1. Normal passive window takes initial focus.
+    let normal_xid = spawn_win("Normal", None, false);
+    let normal_wid = wait_mapped(&mut compositor, normal_xid);
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(normal_wid)
+    );
+
+    // 2. ICCCM No-Input window (`input = false`, no `WM_TAKE_FOCUS`) maps without stealing focus.
+    let no_input_xid = spawn_win("NoInputStub", Some(false), false);
+    let _no_input_wid = wait_mapped(&mut compositor, no_input_xid);
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(normal_wid),
+        "ICCCM No-Input X11 window must not steal focus on map"
+    );
+
+    // 3. ICCCM Globally Active window (`input = false`, WITH `WM_TAKE_FOCUS`, e.g. Wine) DOES take focus.
+    let wine_like_xid = spawn_win("GloballyActive", Some(false), true);
+    let wine_like_wid = wait_mapped(&mut compositor, wine_like_xid);
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(wine_like_wid),
+        "ICCCM Globally Active X11 window (WM_TAKE_FOCUS) must still receive focus on map"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
