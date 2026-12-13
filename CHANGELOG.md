@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Added
+- **Monocle Directional Cycling (`general.monocle-cycle-axis`)**: Added `general { monocle-cycle-axis "both" | "horizontal" | "vertical" | "none" }` (default `"both"`), so cardinal `focus-direction` keys cycle predictably through tiled windows in monocle mode (skipping receptacles and anchoring elevated split targets cleanly) while keeping 2D spatial navigation for floating windows.
+
+### Fixed
+- **Flicker-Free Monocle Switching**: Kept all tiled windows on a monocle workspace configured at their monocle rect (restoring tiled rects on exit to tiled mode), eliminating resize flicker when cycling between monocled windows.
+
 ## [0.4.0] - 2026-12-09
 
 ### Breaking Changes

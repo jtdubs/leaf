@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
@@ -87,6 +87,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Sat Dec 12 2026 jtdubs <jtdubs@gmail.com> - 0.5.0-1
+- Release 0.5.0: configurable monocle directional focus cycling (general.monocle-cycle-axis), flicker-free monocle window switching, and docs/packaging/CI cleanup.
+
 * Wed Dec 09 2026 jtdubs <jtdubs@gmail.com> - 0.4.0-1
 - Release 0.4.0: output-port/output-device config split, virtual outputs & --backend headless, wp_drm_lease_v1 VR leasing, D-Bus integration (systemd1/locale1/ScreenSaver/login1), xdg_toplevel_tag_v1, KDE server decorations, input polish, and DRM/NVIDIA hardening.
 

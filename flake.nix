@@ -31,7 +31,7 @@
 
         leafPackage = pkgs.rustPlatform.buildRustPackage {
           pname = "leaf";
-          version = "0.4.0";
+          version = "0.5.0";
           src = self;
 
           cargoLock = {
