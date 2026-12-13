@@ -11,7 +11,8 @@ use std::{io, iter, thread};
 use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::XWaylandScale;
 use leaf_core::{
-    CoreAction, CoreEvent, FloatingReorder, NodeSelector, Rect, WindowId, WindowMeta, WindowType,
+    CoreAction, CoreEvent, FloatingReorder, NodeSelector, Rect, Size as CoreSize, WindowId,
+    WindowMeta, WindowType,
 };
 use smithay::input::pointer::CursorIcon;
 use smithay::output::Output;
@@ -765,8 +766,8 @@ impl XwmHandler for LeafState {
         if let Some(wl_surface) = window.wl_surface() {
             self.surface_to_window.insert(wl_surface.id(), win_id);
         }
-        self.sync_window_size_hints(win_id);
         self.execute_effects(pending_effects);
+        self.sync_window_size_hints(win_id);
         self.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
 
         // Honor initial `_NET_WM_STATE_ABOVE` if requested before map.
@@ -1021,6 +1022,18 @@ impl XwmHandler for LeafState {
             if prev_rect != Some(new_rect) {
                 self.request_redraw_for_rect(new_rect);
             }
+            return;
+        }
+
+        if !self.interactive_resize_active
+            && geometry.size.w > 0
+            && geometry.size.h > 0
+            && let Some(&win_id) = self.x11_window_to_window.get(&window.window_id())
+        {
+            self.apply_core_event(CoreEvent::FloatingSizeCommitted {
+                window_id: win_id,
+                content_size: CoreSize::new(geometry.size.w, geometry.size.h),
+            });
         }
     }
 

@@ -210,22 +210,14 @@ impl State {
             .is_some_and(|ws| ws.floating != old_order)
     }
 
-    /// Resize a floating window's edge (`dir`) by `delta_px` logical pixels, clamping against
-    /// client `min_size`/`max_size` content bounds plus `2 * effective_border_width`.
-    /// Returns `false` if the window is not floating or the clamped `floating_rect` is unchanged.
-    pub(crate) fn resize_floating_edge(
-        &mut self,
-        wid: WindowId,
-        dir: Direction,
-        delta_px: i32,
-    ) -> bool {
+    /// Compute outer floating frame `(min_w, max_w, min_h, max_h)` bounds from `wid`'s client
+    /// content size hints plus its effective floating border (`0` on an axis means unconstrained).
+    #[must_use]
+    pub(crate) fn floating_size_hint_frame_bounds(&self, wid: WindowId) -> (i32, i32, i32, i32) {
         let border2 = self.effective_floating_border_width(wid).saturating_mul(2);
-        let Some(win) = self.windows.get_mut(wid) else {
-            return false;
+        let Some(win) = self.windows.get(wid) else {
+            return (0, 0, 0, 0);
         };
-        if !win.floating {
-            return false;
-        }
         let min_content_w = win.min_size.map_or(0, |s| s.width).max(0);
         let max_content_w = win.max_size.map_or(0, |s| s.width).max(0);
         let min_content_h = win.min_size.map_or(0, |s| s.height).max(0);
@@ -251,6 +243,56 @@ impl State {
         } else {
             0
         };
+        (min_w, max_w, min_h, max_h)
+    }
+
+    /// Clamp a floating, non-fullscreen window's `floating_rect` to its current client size hints
+    /// while preserving its center. Returns `true` if `floating_rect` changed.
+    pub(crate) fn clamp_floating_rect_to_size_hints(&mut self, wid: WindowId) -> bool {
+        let is_floating_non_fs = self.windows.get(wid).is_some_and(|win| {
+            win.floating
+                && win.floating_rect.width > 0
+                && win.floating_rect.height > 0
+                && !win
+                    .workspace
+                    .and_then(|ws_id| self.workspaces.get(ws_id))
+                    .is_some_and(|ws| ws.fullscreen == Some(wid))
+        });
+        if !is_floating_non_fs {
+            return false;
+        }
+        let (min_w, max_w, min_h, max_h) = self.floating_size_hint_frame_bounds(wid);
+        let Some(win) = self.windows.get_mut(wid) else {
+            return false;
+        };
+        let old = win.floating_rect;
+        let new_w = geometry::clamp_dim(old.width, min_w, max_w);
+        let new_h = geometry::clamp_dim(old.height, min_h, max_h);
+        if new_w == old.width && new_h == old.height {
+            return false;
+        }
+        let new_x = old.x.saturating_add((old.width - new_w) / 2);
+        let new_y = old.y.saturating_add((old.height - new_h) / 2);
+        win.floating_rect = Rect::new(new_x, new_y, new_w, new_h);
+        true
+    }
+
+    /// Resize a floating window's edge (`dir`) by `delta_px` logical pixels, clamping against
+    /// client `min_size`/`max_size` content bounds plus `2 * effective_border_width`.
+    /// Returns `false` if the window is not floating or the clamped `floating_rect` is unchanged.
+    pub(crate) fn resize_floating_edge(
+        &mut self,
+        wid: WindowId,
+        dir: Direction,
+        delta_px: i32,
+    ) -> bool {
+        let (min_w, max_w, min_h, max_h) = self.floating_size_hint_frame_bounds(wid);
+        let Some(win) = self.windows.get_mut(wid) else {
+            return false;
+        };
+        if !win.floating {
+            return false;
+        }
 
         let old_rect = win.floating_rect;
         let r = &mut win.floating_rect;

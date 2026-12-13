@@ -1101,3 +1101,146 @@ fn xwayland_hidpi_offscreen_render_pixel_assertion_at_1_5x_and_2x() {
         compositor.state_mut().xwayland_enabled = false;
     }
 }
+
+#[test]
+fn xwayland_fixed_size_floating_windows_match_borders_and_geometry() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_fixed_size_floating_windows_match_borders_and_geometry: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let cfg = parse_and_validate(
+        "x11-fixed-float.kdl",
+        r#"
+general {
+    default-floating-size width=800 height=600
+}
+theme {
+    border-width 2
+}
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+"#,
+    )
+    .expect("parse config");
+
+    let mut compositor = HeadlessCompositor::new(cfg);
+    compositor.add_output("DP-1", (2560, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    // Create two fixed-size X11 windows: one smaller than 800x600 (650x375 splash)
+    // and one wider than 800x600 (1280x540).
+    let spawn_fixed = |w: u16, h: u16, title: &str| -> u32 {
+        let xid = conn.generate_id().expect("alloc xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            xid,
+            root,
+            0,
+            0,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create_window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .expect("set WM_NAME");
+        // ICCCM WM_SIZE_HINTS (18 u32s): flags = PMinSize (1<<4) | PMaxSize (1<<5) = 0x30.
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 4) | (1 << 5);
+        hints[5] = u32::from(w);
+        hints[6] = u32::from(h);
+        hints[7] = u32::from(w);
+        hints[8] = u32::from(h);
+        conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        )
+        .expect("set WM_NORMAL_HINTS");
+        conn.map_window(xid).expect("map_window");
+        conn.flush().expect("flush");
+        xid
+    };
+
+    let splash_xid = spawn_fixed(650, 375, "SplashScreen");
+    let wide_xid = spawn_fixed(1280, 540, "FixedWide");
+
+    let map_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < map_deadline {
+        compositor.dispatch();
+        let splash_ok = compositor
+            .state()
+            .x11_window_to_window
+            .get(&splash_xid)
+            .and_then(|&wid| compositor.state().core.windows.get(wid))
+            .is_some_and(|w| w.floating_rect.width == 654 && w.floating_rect.height == 379);
+        let wide_ok = compositor
+            .state()
+            .x11_window_to_window
+            .get(&wide_xid)
+            .and_then(|&wid| compositor.state().core.windows.get(wid))
+            .is_some_and(|w| w.floating_rect.width == 1284 && w.floating_rect.height == 544);
+        if splash_ok && wide_ok {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let splash_wid = *compositor
+        .state()
+        .x11_window_to_window
+        .get(&splash_xid)
+        .expect("splash window mapped");
+    let splash_win = &compositor.state().core.windows[splash_wid];
+    assert!(splash_win.floating);
+    assert_eq!(splash_win.floating_rect.width, 654);
+    assert_eq!(splash_win.floating_rect.height, 379);
+
+    let wide_wid = *compositor
+        .state()
+        .x11_window_to_window
+        .get(&wide_xid)
+        .expect("wide window mapped");
+    let wide_win = &compositor.state().core.windows[wide_wid];
+    assert!(wide_win.floating);
+    assert_eq!(wide_win.floating_rect.width, 1284);
+    assert_eq!(wide_win.floating_rect.height, 544);
+
+    compositor.state_mut().xwayland_enabled = false;
+}

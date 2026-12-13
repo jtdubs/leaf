@@ -3914,3 +3914,92 @@ fn virtual_monitor_connect_metadata_and_hotplug_workspace_preservation() {
 
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn window_size_hints_changed_clamps_floating_rect_and_preserves_center() {
+    let mut state = State::new(CoreConfig {
+        border_width: 2,
+        default_floating_size: Size::new(800, 600),
+        ..Default::default()
+    });
+    let workarea = Rect::new(0, 0, 2560, 1080);
+    let (mid, _) = state.on_monitor_added("DP-1".into(), workarea, workarea);
+
+    let (wid, _) = state.on_window_pending(WindowMeta {
+        app_id: Some("splash".into()),
+        window_type: WindowType::Splash,
+        ..Default::default()
+    });
+    state
+        .apply(CoreEvent::WindowActivated { window_id: wid })
+        .unwrap();
+    state
+        .apply(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    assert!(state.windows[wid].floating);
+    let initial = state.windows[wid].floating_rect;
+    assert_eq!(initial, Rect::new(880, 240, 800, 600));
+
+    // Fixed size smaller than default (650x375 content -> 654x379 outer with 2px border).
+    let eff = state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: wid,
+        min_size: Some(Size::new(650, 375)),
+        max_size: Some(Size::new(650, 375)),
+    });
+    let clamped_small = state.windows[wid].floating_rect;
+    assert_eq!(clamped_small.width, 654);
+    assert_eq!(clamped_small.height, 379);
+    // Center preserved within 1px integer rounding.
+    assert!(
+        (clamped_small.x + clamped_small.width / 2 - (initial.x + initial.width / 2)).abs() <= 1
+    );
+    assert!(
+        (clamped_small.y + clamped_small.height / 2 - (initial.y + initial.height / 2)).abs() <= 1
+    );
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow { id, rect, tiled: false, fullscreen: false, .. }
+            if *id == wid && rect.width == 650 && rect.height == 375
+    )));
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged { window_id }) if *window_id == wid
+    )));
+    assert!(
+        eff.iter()
+            .any(|e| matches!(e, Effect::RequestRedraw { monitor_id } if *monitor_id == mid))
+    );
+
+    // Fixed size wider than default (1280x540 content -> 1284x544 outer).
+    let eff_wide = state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: wid,
+        min_size: Some(Size::new(1280, 540)),
+        max_size: Some(Size::new(1280, 540)),
+    });
+    let clamped_wide = state.windows[wid].floating_rect;
+    assert_eq!(clamped_wide.width, 1284);
+    assert_eq!(clamped_wide.height, 544);
+    assert!(eff_wide.iter().any(|e| matches!(
+        e,
+        Effect::ConfigureWindow { id, rect, .. }
+            if *id == wid && rect.width == 1280 && rect.height == 540
+    )));
+
+    // Fullscreen floating window is NOT clamped by WindowSizeHintsChanged.
+    state
+        .apply(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .unwrap();
+    let eff_fs = state.apply_event(CoreEvent::WindowSizeHintsChanged {
+        window_id: wid,
+        min_size: Some(Size::new(160, 20)),
+        max_size: Some(Size::new(160, 20)),
+    });
+    assert!(eff_fs.is_empty());
+    assert_eq!(state.windows[wid].floating_rect, clamped_wide);
+
+    state.check_invariants().unwrap();
+}

@@ -1039,6 +1039,31 @@ impl State {
                     win.min_size = norm_min;
                     win.max_size = norm_max;
                 }
+                if self.clamp_floating_rect_to_size_hints(window_id) {
+                    self.bump_layout_generation();
+                    effects.push(Effect::EmitIpcEvent(CoreIpcEvent::WindowChanged {
+                        window_id,
+                    }));
+                    let ws_opt = self.windows.get(window_id).and_then(|w| w.workspace);
+                    if let Some(ws_id) = ws_opt {
+                        self.emit_workspace_configures(ws_id, &mut effects);
+                        if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                            effects.push(Effect::RequestRedraw { monitor_id: mid });
+                        }
+                    } else if self.is_hud_window(window_id) {
+                        if self.hud_visible
+                            && let Some(hmid) = self.effective_hud_monitor(window_id)
+                        {
+                            self.emit_hud_configure(window_id, hmid, &mut effects);
+                            effects.push(Effect::RequestRedraw { monitor_id: hmid });
+                        }
+                    } else if self.active_ring_window() == Some(window_id)
+                        && let Some(rmid) = self.ring_monitor
+                    {
+                        self.emit_ring_configure(window_id, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
+                }
             }
             CoreEvent::FloatingSizeCommitted {
                 window_id,
