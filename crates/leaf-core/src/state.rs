@@ -442,6 +442,7 @@ impl State {
         let start_in_ring = resolved.ring == Some(true);
         let start_in_hud = !start_in_ring && resolved.hud == Some(true);
         let explicit_workspace_rule = resolved.workspace.is_some();
+        let explicit_floating_rect_rule = resolved.floating_rect.is_some();
         let focus_on_activate = resolved.focus.unwrap_or(true);
         let fullscreen_on_activate = resolved.fullscreen.unwrap_or(false);
 
@@ -456,6 +457,7 @@ impl State {
                 hud_output: None,
                 explicit_workspace_rule,
                 explicit_floating_rule: resolved.floating,
+                explicit_floating_rect_rule,
                 urgent: false,
                 urgent_seq: None,
                 always_above: false,
@@ -511,6 +513,7 @@ impl State {
                 hud_output,
                 explicit_workspace_rule,
                 explicit_floating_rule: resolved.floating,
+                explicit_floating_rect_rule,
                 urgent: false,
                 urgent_seq: None,
                 always_above: false,
@@ -566,6 +569,7 @@ impl State {
             hud_output: None,
             explicit_workspace_rule,
             explicit_floating_rule: resolved.floating,
+            explicit_floating_rect_rule,
             urgent: false,
             urgent_seq: None,
             always_above: false,

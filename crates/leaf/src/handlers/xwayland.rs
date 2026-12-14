@@ -186,6 +186,25 @@ pub fn x11_configure_request_to_local_floating_rect(
     Rect::new(local_x, local_y, frame_w, frame_h)
 }
 
+/// Convert an X11 window's initial global logical `(global_x, global_y)` into a workspace-local
+/// floating frame [`Rect`] keeping `current_frame`'s size and clamping the origin so the window
+/// stays within `workarea`.
+#[must_use]
+pub fn x11_initial_floating_rect(
+    current_frame: Rect,
+    workarea: Rect,
+    border_width: i32,
+    global_x: i32,
+    global_y: i32,
+) -> Rect {
+    let border = border_width.max(0);
+    let max_x = workarea.width.saturating_sub(current_frame.width).max(0);
+    let max_y = workarea.height.saturating_sub(current_frame.height).max(0);
+    let local_x = (global_x - workarea.x - border).clamp(0, max_x);
+    let local_y = (global_y - workarea.y - border).clamp(0, max_y);
+    Rect::new(local_x, local_y, current_frame.width, current_frame.height)
+}
+
 /// Computed X11 DPI and scaling hints derived from an effective XWayland `client_scale`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XWaylandDpiSettings {
@@ -744,6 +763,7 @@ impl XwmHandler for LeafState {
             return;
         }
 
+        let initial_geo = window.last_configure();
         let meta = extract_x11_window_meta(self, &window);
         debug!(
             xid,
@@ -775,6 +795,33 @@ impl XwmHandler for LeafState {
         }
         self.execute_effects(pending_effects);
         self.sync_window_size_hints(win_id);
+        if (initial_geo.loc.x != 0 || initial_geo.loc.y != 0)
+            && let Some((current_frame, workarea)) = self.core.windows.get(win_id).and_then(|win| {
+                (win.floating && win.workspace.is_some() && !win.explicit_floating_rect_rule)
+                    .then_some(win.floating_rect)
+                    .and_then(|rect| {
+                        self.core
+                            .monitor_for_window(win_id)
+                            .and_then(|mid| self.core.monitors.get(mid))
+                            .map(|mon| (rect, mon.workarea))
+                    })
+            })
+        {
+            let border = self.core.effective_floating_border_width(win_id);
+            let positioned = x11_initial_floating_rect(
+                current_frame,
+                workarea,
+                border,
+                initial_geo.loc.x,
+                initial_geo.loc.y,
+            );
+            if positioned != current_frame {
+                let _ = self.apply_core_action(CoreAction::SetFloatingRect {
+                    window_id: win_id,
+                    rect: positioned,
+                });
+            }
+        }
         self.apply_core_event(CoreEvent::WindowActivated { window_id: win_id });
 
         // Honor initial `_NET_WM_STATE_ABOVE` if requested before map.
@@ -1046,9 +1093,28 @@ impl XwmHandler for LeafState {
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if window.is_override_redirect() {
+            if property == WmWindowProperty::Opacity {
+                let xid = window.window_id();
+                let rect = self
+                    .override_redirect_rects
+                    .get(&xid)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let geo = window.last_configure();
+                        Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h)
+                    });
+                self.request_redraw_for_rect(rect);
+            }
             return;
         }
         match property {
+            WmWindowProperty::Opacity => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id())
+                    && let Some(mid) = self.core.monitor_for_window(win_id)
+                {
+                    self.redraw_requested.insert(mid);
+                }
+            }
             WmWindowProperty::Hints => {
                 if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
                     let meta = extract_x11_window_meta(self, &window);

@@ -1384,3 +1384,347 @@ fn xwayland_no_input_window_does_not_steal_focus_while_globally_active_does() {
 
     compositor.state_mut().xwayland_enabled = false;
 }
+
+#[test]
+fn xwayland_floating_window_honors_initial_position_and_clamps_to_workarea() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_floating_window_honors_initial_position_and_clamps_to_workarea: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let cfg = parse_and_validate(
+        "x11-initial-pos.kdl",
+        r#"
+general {
+    default-floating-size width=800 height=600
+}
+theme {
+    border-width 2
+}
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+"#,
+    )
+    .expect("parse config");
+
+    let mut compositor = HeadlessCompositor::new(cfg);
+    compositor.add_output("DP-1", (2560, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    let spawn_fixed_at = |x: i16, y: i16, w: u16, h: u16, title: &str| -> u32 {
+        let xid = conn.generate_id().expect("alloc xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            xid,
+            root,
+            x,
+            y,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create_window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .expect("set WM_NAME");
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 4) | (1 << 5);
+        hints[5] = u32::from(w);
+        hints[6] = u32::from(h);
+        hints[7] = u32::from(w);
+        hints[8] = u32::from(h);
+        conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        )
+        .expect("set WM_NORMAL_HINTS");
+        conn.map_window(xid).expect("map_window");
+        conn.flush().expect("flush");
+        xid
+    };
+
+    let wait_mapped = |comp: &mut HeadlessCompositor, xid: u32| -> leaf_core::WindowId {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if let Some(&wid) = comp.state().x11_window_to_window.get(&xid) {
+                return wid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for X11 window {xid:#x} to map");
+    };
+
+    // 1. Positioned popup menu (e.g. tray menu at (1892, 40), 133x148) honors requested origin.
+    let menu_xid = spawn_fixed_at(1892, 40, 133, 148, "TrayMenu");
+    let menu_wid = wait_mapped(&mut compositor, menu_xid);
+    assert_eq!(
+        compositor.state().core.windows[menu_wid].floating_rect,
+        Rect::new(1890, 38, 137, 152)
+    );
+
+    // 2. Unpositioned (0, 0) dialog remains centered on the 2560x1080 workarea.
+    let centered_xid = spawn_fixed_at(0, 0, 650, 375, "CenteredSplash");
+    let centered_wid = wait_mapped(&mut compositor, centered_xid);
+    let centered = compositor.state().core.windows[centered_wid].floating_rect;
+    assert_eq!(centered.width, 654);
+    assert_eq!(centered.height, 379);
+    assert!((centered.x + centered.width / 2 - 1280).abs() <= 1);
+    assert!((centered.y + centered.height / 2 - 540).abs() <= 1);
+
+    // 3. Off-edge positioned window clamps cleanly inside workarea.
+    let clamped_xid = spawn_fixed_at(2500, 1000, 133, 148, "EdgeMenu");
+    let clamped_wid = wait_mapped(&mut compositor, clamped_xid);
+    assert_eq!(
+        compositor.state().core.windows[clamped_wid].floating_rect,
+        Rect::new(2560 - 137, 1080 - 152, 137, 152)
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen() {
+    use leaf::render;
+    use leaf_config::Color;
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::gles::GlesRenderbuffer;
+    use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
+    use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateGCAux, CreateWindowAux, PropMode, Rectangle as X11Rect,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut renderer = common::create_offscreen_renderer();
+
+    let (phys_w, phys_h) = (400_i32, 300_i32);
+    let mut cfg = leaf_config::Config::default();
+    cfg.general.background = Color::from_rgba(0x10, 0x20, 0x30, 0xFF);
+
+    let mut compositor = HeadlessCompositor::new(cfg);
+    let mid = compositor.add_output("HEADLESS-1", (phys_w, phys_h), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (x11_conn, screen_num) =
+        RustConnection::connect(Some(&format!(":{display_num}"))).expect("connect X11 client");
+    let screen = &x11_conn.setup().roots[screen_num];
+    let opacity_atom = x11_conn
+        .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
+        .expect("intern _NET_WM_WINDOW_OPACITY")
+        .reply()
+        .expect("opacity atom reply")
+        .atom;
+
+    let xid = x11_conn.generate_id().expect("alloc xid");
+    let gc = x11_conn.generate_id().expect("alloc gc");
+    x11_conn
+        .create_window(
+            COPY_DEPTH_FROM_PARENT,
+            xid,
+            screen.root,
+            100,
+            50,
+            40,
+            40,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(screen.white_pixel),
+        )
+        .expect("create OR window");
+    // Set _NET_WM_WINDOW_OPACITY = 0 (like xembedsniproxy's invisible tray container).
+    x11_conn
+        .change_property32(
+            PropMode::REPLACE,
+            xid,
+            opacity_atom,
+            AtomEnum::CARDINAL,
+            &[0u32],
+        )
+        .expect("set 0 opacity");
+    x11_conn
+        .create_gc(gc, xid, &CreateGCAux::new().foreground(screen.white_pixel))
+        .expect("create GC");
+    x11_conn.map_window(xid).expect("map OR window");
+    x11_conn
+        .poly_fill_rectangle(
+            xid,
+            gc,
+            &[X11Rect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 40,
+            }],
+        )
+        .expect("paint OR window");
+    x11_conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        let ready = compositor
+            .state()
+            .override_redirect_windows
+            .iter()
+            .find(|w| w.window_id() == xid)
+            .and_then(|w| w.wl_surface())
+            .is_some_and(|surface| {
+                smithay::wayland::compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                        .is_some_and(|d| d.lock().unwrap().buffer_size().is_some())
+                })
+            });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let sample_center = |comp: &mut HeadlessCompositor,
+                         rend: &mut smithay::backend::renderer::gles::GlesRenderer|
+     -> [u8; 4] {
+        let layout = compute_layout(&comp.state().core, mid).unwrap();
+        let elements = render::assemble_output_elements(rend, comp.state_mut(), mid, Some(&layout));
+        let fb_size: Size<i32, Buffer> = (phys_w, phys_h).into();
+        let mut rbo: GlesRenderbuffer = rend
+            .create_buffer(Fourcc::Abgr8888, fb_size)
+            .expect("create offscreen renderbuffer");
+        let mut target = rend.bind(&mut rbo).expect("bind offscreen renderbuffer");
+        let mut tracker = OutputDamageTracker::new(
+            Size::<i32, Physical>::from((phys_w, phys_h)),
+            1.0,
+            Transform::Normal,
+        );
+        tracker
+            .render_output(
+                rend,
+                &mut target,
+                0,
+                &elements,
+                [
+                    0x10 as f32 / 255.0,
+                    0x20 as f32 / 255.0,
+                    0x30 as f32 / 255.0,
+                    1.0,
+                ],
+            )
+            .expect("render offscreen frame");
+        let mapping = rend
+            .copy_framebuffer(&target, Rectangle::from_size(fb_size), Fourcc::Abgr8888)
+            .expect("copy framebuffer");
+        let pixels = rend.map_texture(&mapping).expect("map texture");
+        let idx = ((70 * phys_w + 120) * 4) as usize;
+        [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ]
+    };
+
+    // With _NET_WM_WINDOW_OPACITY = 0, the OR window must be completely invisible (background shows through).
+    let px_zero = sample_center(&mut compositor, &mut renderer);
+    assert_eq!(
+        px_zero,
+        [0x10, 0x20, 0x30, 0xFF],
+        "0-opacity OR window must not render over background, got {px_zero:?}"
+    );
+
+    // Updating _NET_WM_WINDOW_OPACITY to u32::MAX makes the OR window render solid white.
+    x11_conn
+        .change_property32(
+            PropMode::REPLACE,
+            xid,
+            opacity_atom,
+            AtomEnum::CARDINAL,
+            &[u32::MAX],
+        )
+        .expect("set full opacity");
+    x11_conn.flush().expect("flush");
+    let op_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < op_deadline {
+        compositor.dispatch();
+        let opaque = compositor
+            .state()
+            .override_redirect_windows
+            .iter()
+            .find(|w| w.window_id() == xid)
+            .is_some_and(|w| w.opacity() == Some(u32::MAX));
+        if opaque {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let px_full = sample_center(&mut compositor, &mut renderer);
+    assert_eq!(
+        px_full,
+        [0xFF, 0xFF, 0xFF, 0xFF],
+        "full-opacity OR window must render solid white, got {px_full:?}"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}

@@ -1730,6 +1730,14 @@ fn push_window_elements<R>(
         return;
     }
 
+    let alpha = match window {
+        ManagedWindow::X11(x11) => x11_surface_alpha(x11.opacity()),
+        ManagedWindow::Wayland(_) => 1.0,
+    };
+    if alpha <= 0.0 {
+        return;
+    }
+
     let geo_loc = if window.is_x11() {
         Point::from((0, 0))
     } else {
@@ -1742,7 +1750,7 @@ fn push_window_elements<R>(
         &surface,
         render_loc,
         Scale::from(scale),
-        1.0,
+        alpha,
         Kind::ScanoutCandidate,
     );
 
@@ -1752,6 +1760,12 @@ fn push_window_elements<R>(
             out.push(LeafRenderElement::CroppedSurface(cropped));
         }
     }
+}
+
+/// Normalize an X11 `_NET_WM_WINDOW_OPACITY` cardinal (`0..=u32::MAX`) to `[0.0, 1.0]`.
+#[must_use]
+fn x11_surface_alpha(opacity: Option<u32>) -> f32 {
+    opacity.map_or(1.0, |raw| (f64::from(raw) / f64::from(u32::MAX)) as f32)
 }
 
 /// Emit unclipped render elements for mapped X11 override-redirect windows (menus, tooltips,
@@ -1769,6 +1783,10 @@ fn push_override_redirect_elements<R>(
     let output_origin = (monitor_geometry.x, monitor_geometry.y);
     for x11 in state.override_redirect_windows.iter().rev() {
         if !x11.alive() || !x11.is_mapped() {
+            continue;
+        }
+        let alpha = x11_surface_alpha(x11.opacity());
+        if alpha <= 0.0 {
             continue;
         }
         let geo = x11.last_configure();
@@ -1789,7 +1807,7 @@ fn push_override_redirect_elements<R>(
                 &surface,
                 render_loc,
                 Scale::from(scale),
-                1.0,
+                alpha,
                 Kind::ScanoutCandidate,
             );
         for elem in surface_elements {

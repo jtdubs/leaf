@@ -35,6 +35,9 @@ pub struct Window {
     /// Explicit `floating` override from a matched `window-rule` at Stage 1, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_floating_rule: Option<bool>,
+    /// True when a `window-rule` explicitly assigned `floating-rect` at Stage 1.
+    #[serde(default)]
+    pub explicit_floating_rect_rule: bool,
     /// True when the window has an active urgency hint (always `false` on the derived focused window).
     pub urgent: bool,
     /// Monotonic sequence assigned when `urgent` transitions to `true` (cleared when urgency clears).
