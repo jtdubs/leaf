@@ -542,7 +542,7 @@ fn hit_test_override_redirect(
     pos: Point<f64, Logical>,
 ) -> Option<HitTestResult> {
     for x11 in state.override_redirect_windows.iter().rev() {
-        if !x11.alive() || !x11.is_mapped() {
+        if !x11.alive() || !x11.is_mapped() || x11.opacity() == Some(0) {
             continue;
         }
         let Some(surface) = x11.wl_surface() else {

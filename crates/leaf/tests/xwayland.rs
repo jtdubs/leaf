@@ -1520,13 +1520,14 @@ window-rule {
 
 #[test]
 fn xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen() {
+    use leaf::input::pointer;
     use leaf::render;
     use leaf_config::Color;
     use smithay::backend::allocator::Fourcc;
     use smithay::backend::renderer::damage::OutputDamageTracker;
     use smithay::backend::renderer::gles::GlesRenderbuffer;
     use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
-    use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+    use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
     use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::{
@@ -1685,7 +1686,13 @@ fn xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen() {
         ]
     };
 
-    // With _NET_WM_WINDOW_OPACITY = 0, the OR window must be completely invisible (background shows through).
+    // With _NET_WM_WINDOW_OPACITY = 0, the OR window must be completely invisible (background shows through)
+    // and must not intercept pointer hit-testing (e.g. xembedsniproxy's invisible container over Waybar).
+    let hit_zero = pointer::hit_test(compositor.state(), Point::from((120.0, 70.0)));
+    assert!(
+        hit_zero.as_ref().is_none_or(|h| h.surface.is_none()),
+        "0-opacity OR window must not intercept pointer hit-testing, got {hit_zero:?}"
+    );
     let px_zero = sample_center(&mut compositor, &mut renderer);
     assert_eq!(
         px_zero,
@@ -1719,6 +1726,12 @@ fn xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let hit_opaque = pointer::hit_test(compositor.state(), Point::from((120.0, 70.0)))
+        .expect("full-opacity OR window must be hit-testable");
+    assert!(
+        matches!(hit_opaque.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == xid),
+        "full-opacity OR window hit-test must target X11 OR surface"
+    );
     let px_full = sample_center(&mut compositor, &mut renderer);
     assert_eq!(
         px_full,
