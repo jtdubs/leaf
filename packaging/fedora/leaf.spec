@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.5.0
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
@@ -87,6 +87,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Mon Dec 14 2026 jtdubs <jtdubs@gmail.com> - 0.5.1-1
+- Release leaf 0.5.1 (XWayland floating sizing, opacity, focus, and cursor fixes)
+
 * Sat Dec 12 2026 jtdubs <jtdubs@gmail.com> - 0.5.0-1
 - Release 0.5.0: configurable monocle directional focus cycling (general.monocle-cycle-axis), flicker-free monocle window switching, and docs/packaging/CI cleanup.
 

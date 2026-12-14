@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Fixed
+- **Floating Size-Hint Clamping & X11 Geometry Sync**: Clamped floating window frames to client `min_size`/`max_size` hints (preserving window center) on `WindowSizeHintsChanged`, ordered initial XWayland size-hint sync after pending map effects, and reconciled managed floating X11 sizes from `ConfigureNotify` so fixed-size dialogs and splash screens always get exact flush borders.
+- **ICCCM No-Input Focus Handling**: Prevented ICCCM §4.1.7 No-Input X11 windows (`WM_HINTS.input = False` without `WM_TAKE_FOCUS`) from stealing focus on map or `_NET_ACTIVE_WINDOW` requests, while preserving focus for Globally Active (`WM_TAKE_FOCUS`) X11 apps such as Wine/Proton.
+- **X11 Window Opacity & Invisible Override-Redirect Hit-Testing**: Honored `_NET_WM_WINDOW_OPACITY` when rendering X11 managed and override-redirect windows (skipping rendering and pointer hit-testing for `0`-opacity override-redirect helper containers such as `xembedsniproxy` over Waybar) and scheduled redraws on opacity property changes.
+- **Initial X11 Floating Window Positioning**: Honored non-`(0, 0)` initial positions requested by floating X11 windows (such as tray context menus) clamped inside the hosting monitor's workarea, while keeping unpositioned dialogs centered and respecting explicit `floating-rect` window rules.
+- **XWayland Cursor Synchronization**: Synchronized `X11Wm` root cursor, `XSETTINGS` (`Gtk/CursorThemeName`, `Gtk/CursorThemeSize`), and root-window `RESOURCE_MANAGER` (`Xcursor.theme`, `Xcursor.size`) at the effective XWayland scale on startup, output scale changes, and live cursor config reloads.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
