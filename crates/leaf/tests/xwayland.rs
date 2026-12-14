@@ -888,6 +888,32 @@ fn xwayland_hidpi_scale_updates_on_output_change_and_config_reload() {
     assert!((client_scale(&compositor) - 1.5).abs() < f64::EPSILON);
     wait_for_resource_manager_dpi(&mut compositor, display_num, 144);
 
+    // Live config reload to `cursor { theme "Adwaita"; size 32 }` at 1.5x -> Xcursor.size = 48.
+    let cfg_cursor = parse_and_validate(
+        "reload-cursor.kdl",
+        "xwayland { scale 1.5 }\ncursor { theme \"Adwaita\"\nsize 32 }",
+    )
+    .expect("parse cursor reload config");
+    config_reload::apply_config(compositor.state_mut(), cfg_cursor)
+        .expect("apply cursor reload config");
+    let cursor_deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_rm = String::new();
+    while Instant::now() < cursor_deadline {
+        compositor.dispatch();
+        if let Some(rm) = read_x11_resource_manager(display_num) {
+            last_rm = rm;
+            if last_rm.contains("Xcursor.size:\t48") && last_rm.contains("Xcursor.theme:\tAdwaita")
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        last_rm.contains("Xcursor.size:\t48") && last_rm.contains("Xcursor.theme:\tAdwaita"),
+        "expected Xcursor.size=48 and Xcursor.theme=Adwaita in RESOURCE_MANAGER, got: {last_rm:?}"
+    );
+
     compositor.state_mut().xwayland_enabled = false;
 }
 

@@ -260,7 +260,7 @@ pub fn apply_config(state: &mut LeafState, new_config: Config) -> Result<(), Str
             old_xwayland_enabled, state.config.xwayland.enabled
         );
     }
-    xwayland::sync_xwayland_scale_and_dpi(state, false);
+    xwayland::sync_xwayland_scale_and_dpi(state, cursor_theme_changed);
 
     // 4. Reconcile output mirror overrides and mark backend output, input, and cursor
     //    reconciliation dirty so DRM/libinput/winit backends apply updated connector,

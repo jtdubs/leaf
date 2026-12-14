@@ -355,6 +355,48 @@ fn load_from_theme(
     None
 }
 
+/// Load the raw RGBA pixels, `(width, height)`, and `(xhot, yhot)` for `CursorIcon::Default`
+/// at `scale` from `CursorConfig` (for `X11Wm::set_cursor`).
+#[must_use]
+pub fn load_x11_default_cursor(
+    config: &CursorConfig,
+    scale: f64,
+) -> Option<(Vec<u8>, u16, u16, u16, u16)> {
+    let base_size = resolve_base_size(config);
+    let target_px = (f64::from(base_size) * sanitize_scale(scale))
+        .round()
+        .clamp(8.0, 256.0) as u32;
+    let search_paths = collect_search_paths();
+    let candidate_themes = candidate_theme_names(config);
+    let (theme, _) = find_first_usable_theme(&candidate_themes, &search_paths)?;
+
+    for name in icon_name_candidates(CursorIcon::Default) {
+        let Some(path) = theme.load_icon(name) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(images) = parser::parse_xcursor(&bytes) else {
+            continue;
+        };
+        if let Some(best) = select_best_image(&images, target_px) {
+            let w = u16::try_from(best.width).ok()?;
+            let h = u16::try_from(best.height).ok()?;
+            let hx = u16::try_from(best.xhot)
+                .unwrap_or(0)
+                .min(w.saturating_sub(1));
+            let hy = u16::try_from(best.yhot)
+                .unwrap_or(0)
+                .min(h.saturating_sub(1));
+            if w > 0 && h > 0 && best.pixels_rgba.len() >= usize::from(w) * usize::from(h) * 4 {
+                return Some((best.pixels_rgba.clone(), w, h, hx, hy));
+            }
+        }
+    }
+    None
+}
+
 /// Build the ordered list of CSS and legacy X11 cursor icon names to probe for `icon`.
 fn icon_name_candidates(icon: CursorIcon) -> Vec<&'static str> {
     let mut candidates: Vec<&'static str> = Vec::with_capacity(12);

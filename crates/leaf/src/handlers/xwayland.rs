@@ -35,6 +35,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::config_reload;
 use crate::handlers::{desktop_protocols, pointer_constraints};
 use crate::input::pointer::{self, PointerGrab};
+use crate::render::cursor;
 use crate::state::{KeyboardFocusTarget, LeafState, ManagedWindow};
 
 /// Maximum consecutive XWayland crash-respawns before giving up until a clean startup.
@@ -271,29 +272,65 @@ pub fn compute_xsettings_dpi(scale: f64) -> XWaylandDpiSettings {
     }
 }
 
-/// Update or insert `Xft.dpi:\t<dpi>` in an X11 root-window `RESOURCE_MANAGER` string while
-/// preserving all unrelated keys, values, and comments verbatim.
+/// Payload sent to the background `leaf-x11-xrdb` worker thread to update X11 root-window
+/// `RESOURCE_MANAGER` properties (`Xft.dpi`, `Xcursor.size`, and optional `Xcursor.theme`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11ResourceManagerUpdate {
+    pub display_number: u32,
+    pub dpi: u32,
+    pub cursor_theme: Option<String>,
+    pub cursor_size: u32,
+}
+
+/// Update or insert `Xft.dpi`, `Xcursor.size`, and (when `Some`) `Xcursor.theme` in an X11
+/// root-window `RESOURCE_MANAGER` string while preserving unrelated keys and comments verbatim.
 #[must_use]
-pub fn merge_resource_manager_xft_dpi(existing: &str, dpi: u32) -> String {
-    let mut out = String::with_capacity(existing.len() + 24);
-    let mut replaced = false;
+pub fn merge_resource_manager_xwayland_props(
+    existing: &str,
+    dpi: u32,
+    cursor_theme: Option<&str>,
+    cursor_size: u32,
+) -> String {
+    let mut out = String::with_capacity(existing.len() + 64);
+    let mut replaced_dpi = false;
+    let mut replaced_cursor_size = false;
+    let mut replaced_cursor_theme = false;
+
     for line in existing.lines() {
-        let trimmed = line.trim_start();
-        let is_xft_dpi = trimmed
-            .split_once(':')
-            .is_some_and(|(key, _)| key.trim() == "Xft.dpi");
-        if is_xft_dpi {
-            if !replaced {
-                out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
-                replaced = true;
+        let key = line.trim_start().split_once(':').map(|(k, _)| k.trim());
+        match key {
+            Some("Xft.dpi") => {
+                if !replaced_dpi {
+                    out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
+                    replaced_dpi = true;
+                }
             }
-        } else {
-            out.push_str(line);
-            out.push('\n');
+            Some("Xcursor.size") => {
+                if !replaced_cursor_size {
+                    out.push_str(&format!("Xcursor.size:\t{cursor_size}\n"));
+                    replaced_cursor_size = true;
+                }
+            }
+            Some("Xcursor.theme") if cursor_theme.is_some() => {
+                if !replaced_cursor_theme && let Some(theme) = cursor_theme {
+                    out.push_str(&format!("Xcursor.theme:\t{theme}\n"));
+                    replaced_cursor_theme = true;
+                }
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
     }
-    if !replaced {
+    if !replaced_dpi {
         out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
+    }
+    if !replaced_cursor_size {
+        out.push_str(&format!("Xcursor.size:\t{cursor_size}\n"));
+    }
+    if !replaced_cursor_theme && let Some(theme) = cursor_theme {
+        out.push_str(&format!("Xcursor.theme:\t{theme}\n"));
     }
     out
 }
@@ -310,29 +347,28 @@ pub fn compute_effective_xwayland_scale(state: &LeafState) -> f64 {
     )
 }
 
-/// Enqueue an asynchronous root-window `RESOURCE_MANAGER` `Xft.dpi` update on a dedicated
-/// background thread so the main Wayland `calloop` thread can never deadlock waiting on
-/// synchronous X11 replies from `Xwayland`.
-fn enqueue_x11_resource_manager_dpi(state: &mut LeafState, display_number: u32, dpi: u32) {
+/// Enqueue an asynchronous root-window `RESOURCE_MANAGER` update on a dedicated background thread
+/// so the main Wayland `calloop` thread can never deadlock waiting on synchronous X11 replies.
+fn enqueue_x11_resource_manager_update(state: &mut LeafState, update: X11ResourceManagerUpdate) {
     if let Some(ref tx) = state.xwayland_xrdb_tx
-        && tx.send((display_number, dpi)).is_ok()
+        && tx.send(update.clone()).is_ok()
     {
         return;
     }
 
-    let (tx, rx) = mpsc::channel::<(u32, u32)>();
+    let (tx, rx) = mpsc::channel::<X11ResourceManagerUpdate>();
     if let Err(err) = thread::Builder::new()
         .name("leaf-x11-xrdb".into())
         .spawn(move || {
             while let Ok(mut latest) = rx.recv() {
-                // Coalesce rapid scale/output updates to the latest `(display_number, dpi)`.
+                // Coalesce rapid scale/output/cursor updates to the latest payload.
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
                 }
-                let (display_num, target_dpi) = latest;
-                if let Err(err) = apply_resource_manager_dpi(display_num, target_dpi) {
+                if let Err(err) = apply_resource_manager_update(&latest) {
                     debug!(
-                        "best-effort X11 RESOURCE_MANAGER update for :{display_num} (Xft.dpi={target_dpi}) failed: {err}"
+                        "best-effort X11 RESOURCE_MANAGER update for :{} (Xft.dpi={}, Xcursor.size={}) failed: {err}",
+                        latest.display_number, latest.dpi, latest.cursor_size
                     );
                 }
             }
@@ -342,12 +378,12 @@ fn enqueue_x11_resource_manager_dpi(state: &mut LeafState, display_number: u32, 
         return;
     }
 
-    let _ = tx.send((display_number, dpi));
+    let _ = tx.send(update);
     state.xwayland_xrdb_tx = Some(tx);
 }
 
-fn apply_resource_manager_dpi(display_number: u32, dpi: u32) -> Result<(), String> {
-    let display_name = format!(":{display_number}");
+fn apply_resource_manager_update(update: &X11ResourceManagerUpdate) -> Result<(), String> {
+    let display_name = format!(":{}", update.display_number);
     let (conn, screen_num) = x11rb::connect(Some(&display_name))
         .map_err(|err| format!("failed to connect to X11 {display_name}: {err}"))?;
     let root = conn.setup().roots[screen_num].root;
@@ -364,7 +400,12 @@ fn apply_resource_manager_dpi(display_number: u32, dpi: u32) -> Result<(), Strin
         .reply()
         .map_err(|err| format!("get_property(RESOURCE_MANAGER) reply failed: {err}"))?;
     let existing = String::from_utf8_lossy(&reply.value);
-    let updated = merge_resource_manager_xft_dpi(&existing, dpi);
+    let updated = merge_resource_manager_xwayland_props(
+        &existing,
+        update.dpi,
+        update.cursor_theme.as_deref(),
+        update.cursor_size,
+    );
     conn.change_property8(
         PropMode::REPLACE,
         root,
@@ -438,8 +479,14 @@ pub fn sync_xwayland_scale_and_dpi(state: &mut LeafState, force: bool) {
     }
 
     let dpi = compute_xsettings_dpi(new_scale);
+    let (cursor_theme, base_cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
+    let x11_cursor_size = (f64::from(base_cursor_size) * new_scale)
+        .round()
+        .clamp(8.0, 256.0) as u32;
+    let root_cursor = cursor::load_x11_default_cursor(&state.config.cursor, new_scale);
+
     if let Some(xwm) = state.xwm.as_mut() {
-        let settings = [
+        let mut settings = vec![
             ("Xft/DPI".to_string(), XSettingsValue::Integer(dpi.xft_dpi)),
             (
                 "Gdk/WindowScalingFactor".to_string(),
@@ -449,16 +496,39 @@ pub fn sync_xwayland_scale_and_dpi(state: &mut LeafState, force: bool) {
                 "Gdk/UnscaledDPI".to_string(),
                 XSettingsValue::Integer(dpi.gdk_unscaled_dpi),
             ),
+            (
+                "Gtk/CursorThemeSize".to_string(),
+                XSettingsValue::Integer(x11_cursor_size as i32),
+            ),
         ];
+        if let Some(ref theme) = cursor_theme {
+            settings.push((
+                "Gtk/CursorThemeName".to_string(),
+                XSettingsValue::String(theme.clone()),
+            ));
+        }
         if let Err(err) = xwm.set_xsettings(settings.into_iter()) {
             warn!("failed to update XWayland XSETTINGS for scale {new_scale}: {err}");
+        }
+        if let Some((pixels, w, h, hx, hy)) = root_cursor
+            && let Err(err) = xwm.set_cursor(&pixels, (w, h).into(), (hx, hy).into())
+        {
+            warn!("failed to update XWayland root cursor for scale {new_scale}: {err}");
         }
     }
 
     if let Some(display_number) = state.xwayland_display
         && state.xwayland_status == XWaylandStatus::Running
     {
-        enqueue_x11_resource_manager_dpi(state, display_number, dpi.resource_dpi);
+        enqueue_x11_resource_manager_update(
+            state,
+            X11ResourceManagerUpdate {
+                display_number,
+                dpi: dpi.resource_dpi,
+                cursor_theme,
+                cursor_size: x11_cursor_size,
+            },
+        );
     }
 
     if force {
@@ -1926,22 +1996,25 @@ mod tests {
     }
 
     #[test]
-    fn merge_resource_manager_xft_dpi_preserves_unrelated_keys() {
-        assert_eq!(merge_resource_manager_xft_dpi("", 144), "Xft.dpi:\t144\n");
-
-        let existing = "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\n";
-        let merged = merge_resource_manager_xft_dpi(existing, 192);
+    fn merge_resource_manager_xwayland_props_preserves_unrelated_keys() {
         assert_eq!(
-            merged,
-            "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\nXft.dpi:\t192\n"
+            merge_resource_manager_xwayland_props("", 144, Some("Adwaita"), 36),
+            "Xft.dpi:\t144\nXcursor.size:\t36\nXcursor.theme:\tAdwaita\n"
         );
 
-        // Replaces in-place and deduplicates duplicate Xft.dpi entries.
-        let with_dup = "Xcursor.size: 24\nXft.dpi: 96\nXft.antialias: 1\n  Xft.dpi :\t120\n";
-        let replaced = merge_resource_manager_xft_dpi(with_dup, 144);
+        let existing = "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\n";
+        let merged = merge_resource_manager_xwayland_props(existing, 192, None, 48);
+        assert_eq!(
+            merged,
+            "! comment\nXcursor.theme:\tAdwaita\n*background:\t#161920\nXft.dpi:\t192\nXcursor.size:\t48\n"
+        );
+
+        // Replaces in-place and deduplicates duplicate Xft.dpi / Xcursor.size / Xcursor.theme entries.
+        let with_dup = "Xcursor.size: 16\nXft.dpi: 96\nXft.antialias: 1\n  Xft.dpi :\t120\nXcursor.theme: Old\nXcursor.size: 24\n";
+        let replaced = merge_resource_manager_xwayland_props(with_dup, 144, Some("Yaru"), 36);
         assert_eq!(
             replaced,
-            "Xcursor.size: 24\nXft.dpi:\t144\nXft.antialias: 1\n"
+            "Xcursor.size:\t36\nXft.dpi:\t144\nXft.antialias: 1\nXcursor.theme:\tYaru\n"
         );
     }
 

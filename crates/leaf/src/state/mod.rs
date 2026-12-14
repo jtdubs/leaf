@@ -477,7 +477,7 @@ pub struct LeafState {
     pub xwayland_respawn_attempts: u32,
     pub xwayland_effective_scale: f64,
     pub xwayland_primary_output: Option<String>,
-    pub xwayland_xrdb_tx: Option<Sender<(u32, u32)>>,
+    pub xwayland_xrdb_tx: Option<Sender<xwayland::X11ResourceManagerUpdate>>,
     pub override_redirect_windows: Vec<X11Surface>,
     /// Last-known global logical bounding rect per X11 override-redirect window ID (`xid`),
     /// used to scope move/resize/unmap redraws to affected monitors (including vacated ones).
