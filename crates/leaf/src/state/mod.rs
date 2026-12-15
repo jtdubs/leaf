@@ -39,7 +39,7 @@ use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
-use smithay::reexports::drm::control::crtc;
+use smithay::reexports::drm::control::{connector, crtc};
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager;
@@ -437,6 +437,10 @@ pub struct LeafState {
     pub drm_lease_nodes: HashMap<DrmNode, DrmLeaseNodeEntry>,
     /// `true` while the bare-metal `libseat`/DRM session is paused (VT switched away).
     pub drm_session_paused: bool,
+    /// Set when `org.freedesktop.login1` reports `PrepareForSleep(false)` so the `udev` backend
+    /// can perform full DRM surface/buffer/VBlank/connector/gamma-LUT recovery even when systemd
+    /// resumes directly onto `leaf`'s active VT without a `libseat` pause/activate cycle.
+    pub pending_system_resume: bool,
     /// Shared reference to the live `udev` [`DrmManager`] so `DrmLeaseHandler::lease_request`
     /// and `SessionLockHandler::unlock` can inspect DRM devices synchronously without holding a
     /// borrow across `display.dispatch_clients`.
@@ -864,6 +868,7 @@ impl LeafState {
             drm_syncobj_state: None,
             drm_lease_nodes: HashMap::new(),
             drm_session_paused: false,
+            pending_system_resume: false,
             drm_lease_backend: None,
             fractional_scale_manager_state,
             viewporter_state,
@@ -1041,6 +1046,12 @@ impl LeafState {
                         self.last_known_lid_closed
                     );
                 }
+            }
+            DbusEvent::SystemResumed => {
+                debug!(
+                    "received org.freedesktop.login1 PrepareForSleep(false); scheduling DRM resume recovery"
+                );
+                self.pending_system_resume = true;
             }
         }
     }
@@ -1492,6 +1503,21 @@ impl LeafState {
             .active_leases
             .iter()
             .flat_map(DrmLease::crtcs)
+            .copied()
+            .collect()
+    }
+
+    /// Return the set of DRM connector handles currently occupied by active `wp_drm_lease_v1`
+    /// leases on `node`.
+    #[must_use]
+    pub fn leased_connectors_for_node(&self, node: DrmNode) -> HashSet<connector::Handle> {
+        let Some(entry) = self.drm_lease_nodes.get(&node) else {
+            return HashSet::new();
+        };
+        entry
+            .active_leases
+            .iter()
+            .flat_map(DrmLease::connectors)
             .copied()
             .collect()
     }

@@ -30,6 +30,12 @@ pub enum DbusEvent {
         closed: bool,
         reason: LidStateReason,
     },
+    /// System resumed from sleep (`org.freedesktop.login1.Manager.PrepareForSleep(false)`).
+    ///
+    /// Emitted unconditionally on resume even when `LidClosed` is unavailable (e.g. desktops) so
+    /// the bare-metal DRM backend can recover surface/buffer/VBlank/gamma state when systemd
+    /// resumes directly onto `leaf`'s active VT without a `libseat` pause/activate cycle.
+    SystemResumed,
 }
 
 /// Commands sent non-blockingly from the compositor main thread to the background D-Bus worker.
@@ -681,5 +687,22 @@ mod tests {
                 .contains_key("eDP-1"),
             "late Startup(false) must not clobber live libinput state or dispatch lid_open"
         );
+    }
+
+    #[test]
+    fn system_resumed_event_sets_pending_flag_and_is_safe_noop_on_headless() {
+        use super::DbusEvent;
+
+        let mut config = Config::default();
+        config.xwayland.enabled = false;
+        let mut comp = HeadlessCompositor::new(config);
+
+        assert!(!comp.state().pending_system_resume);
+        comp.state_mut().handle_dbus_event(DbusEvent::SystemResumed);
+        assert!(comp.state().pending_system_resume);
+
+        // Dispatching on a non-udev (headless) compositor must remain a safe no-op.
+        comp.dispatch();
+        assert!(comp.state().running);
     }
 }

@@ -26,7 +26,7 @@ use smithay::backend::allocator::{Format, Fourcc};
 use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
-    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, VrrSupport,
+    DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmNode, VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
@@ -39,8 +39,8 @@ use smithay::backend::session::libseat::LibSeatSession;
 use smithay::output::OutputModeSource;
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::{
-    AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, connector as drm_connector, crtc,
-    property,
+    AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, ResourceHandle,
+    connector as drm_connector, crtc, property,
 };
 use smithay::reexports::drm::{Device as DrmCapDevice, DriverCapability};
 use smithay::reexports::rustix::fs::OFlags;
@@ -131,6 +131,125 @@ pub struct DrmGpu {
     /// Whether the kernel DRM driver advertises asynchronous page-flip support
     /// (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` or `DRM_CAP_ASYNC_PAGE_FLIP`).
     pub async_page_flip_capable: bool,
+    /// Per-GPU bounded backoff state for `DrmEvent::Error` VBlank recovery so persistent hardware
+    /// errors never busy-spin.
+    pub error_backoff: DrmErrorBackoff,
+}
+
+/// Maximum immediate `DrmEvent::Error` recovery attempts allowed within [`DRM_ERROR_WINDOW`]
+/// before entering cooldown.
+const DRM_ERROR_MAX_ATTEMPTS: u32 = 5;
+/// Sliding window for counting consecutive `DrmEvent::Error` recovery attempts.
+const DRM_ERROR_WINDOW: Duration = Duration::from_secs(30);
+/// Base backoff duration between `DrmEvent::Error` recovery attempts (doubles per attempt, capped
+/// at [`DRM_ERROR_MAX_BACKOFF`]).
+const DRM_ERROR_BASE_BACKOFF: Duration = Duration::from_millis(50);
+/// Maximum per-attempt backoff duration for `DrmEvent::Error` recovery.
+const DRM_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Cooldown duration once [`DRM_ERROR_MAX_ATTEMPTS`] are exhausted within [`DRM_ERROR_WINDOW`].
+const DRM_ERROR_CAP_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Decision returned by [`DrmErrorBackoff::on_drm_error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmErrorDecision {
+    /// Session is paused (VT-switch race); ignore without mutating state or scheduling redraws.
+    IgnorePaused,
+    /// Proceed with immediate surface reset and redraw re-queueing.
+    RecoverNow { attempt: u32 },
+    /// Recovery is rate-limited; reset wedged VBlank state and defer redraw retry until `retry_at`.
+    Backoff { retry_at: Instant },
+}
+
+/// Per-GPU bounded backoff state machine for `DrmEvent::Error` recovery.
+///
+/// Ensures a transient DRM page-flip/access error immediately unwedges `VBlankState` and
+/// re-queues redraws, while persistent hardware errors back off exponentially and never busy-spin.
+#[derive(Debug, Clone, Default)]
+pub struct DrmErrorBackoff {
+    attempts_in_window: u32,
+    window_start: Option<Instant>,
+    next_allowed_at: Option<Instant>,
+    backoff_until: Option<Instant>,
+}
+
+impl DrmErrorBackoff {
+    /// Active backoff deadline until which redraws for this GPU should be deferred.
+    #[must_use]
+    pub const fn retry_at(&self) -> Option<Instant> {
+        self.backoff_until
+    }
+
+    /// Returns `true` if redraws on this GPU are currently deferred by backoff at `now`.
+    #[must_use]
+    pub fn is_backed_off(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    /// Clear `backoff_until` once `now` has reached or passed the deadline.
+    pub fn clear_elapsed_backoff(&mut self, now: Instant) {
+        if self.backoff_until.is_some_and(|until| now >= until) {
+            self.backoff_until = None;
+        }
+    }
+
+    /// Record an incoming `DrmEvent::Error` at `now` and decide whether to recover immediately,
+    /// ignore because the session is paused, or defer retries under backoff.
+    pub fn on_drm_error(&mut self, session_paused: bool, now: Instant) -> DrmErrorDecision {
+        if session_paused {
+            return DrmErrorDecision::IgnorePaused;
+        }
+
+        if let Some(until) = self.next_allowed_at
+            && now < until
+        {
+            self.backoff_until = Some(until);
+            return DrmErrorDecision::Backoff { retry_at: until };
+        }
+
+        if let Some(start) = self.window_start
+            && now.saturating_duration_since(start) >= DRM_ERROR_WINDOW
+        {
+            self.attempts_in_window = 0;
+            self.window_start = None;
+        }
+
+        if self.attempts_in_window >= DRM_ERROR_MAX_ATTEMPTS {
+            let until = now + DRM_ERROR_CAP_COOLDOWN;
+            self.next_allowed_at = Some(until);
+            self.backoff_until = Some(until);
+            self.attempts_in_window = 0;
+            self.window_start = None;
+            return DrmErrorDecision::Backoff { retry_at: until };
+        }
+
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.attempts_in_window = self.attempts_in_window.saturating_add(1);
+        let shift = self.attempts_in_window.saturating_sub(1);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let delay = DRM_ERROR_BASE_BACKOFF
+            .saturating_mul(mult)
+            .min(DRM_ERROR_MAX_BACKOFF);
+        self.next_allowed_at = Some(now + delay);
+        self.backoff_until = None;
+        DrmErrorDecision::RecoverNow {
+            attempt: self.attempts_in_window,
+        }
+    }
+
+    /// Record a successful `DrmEvent::VBlank`, clearing any prior error streak and backoff.
+    pub fn on_vblank(&mut self) {
+        self.reset();
+    }
+
+    /// Clear all error counters and backoff timers (e.g. on VT activate or system resume).
+    pub fn reset(&mut self) {
+        self.attempts_in_window = 0;
+        self.window_start = None;
+        self.next_allowed_at = None;
+        self.backoff_until = None;
+    }
 }
 
 /// Maximum full GPU/EGL recovery attempts allowed within [`GPU_RECOVERY_WINDOW`] before
@@ -375,6 +494,7 @@ impl DrmManager {
             scanned_connectors,
             surface_dmabuf_feedback: None,
             async_page_flip_capable,
+            error_backoff: DrmErrorBackoff::default(),
         };
         self.devices.insert(node, gpu);
 
@@ -1447,12 +1567,27 @@ impl DrmManager {
 
     /// Resume all DRM devices (called on `SessionEvent::ActivateSession` during VT switch back),
     /// reset compositor state/buffers, reset connector HDR/Colorspace state, re-scan connectors,
-    /// mark active gamma LUTs dirty for post-redraw upload, and schedule full redraws.
+    /// blank any unmanaged `disable #true` connectors left lit by another VT, mark active gamma
+    /// LUTs dirty for post-redraw upload, and schedule full redraws.
     pub fn activate(&mut self, state: &mut LeafState) {
+        self.recover_after_activation(state, true);
+    }
+
+    /// Perform full DRM surface/buffer/VBlank/connector/gamma-LUT recovery after system resume
+    /// (`org.freedesktop.login1` `PrepareForSleep(false)`) when resuming directly onto `leaf`'s
+    /// active VT without a `libseat` `PauseSession`/`ActivateSession` cycle.
+    pub fn on_system_resumed(&mut self, state: &mut LeafState) {
+        self.recover_after_activation(state, false);
+    }
+
+    /// Shared recovery path for VT activation (`call_drm_activate == true`) and direct S3 resume
+    /// on the active VT (`call_drm_activate == false`).
+    fn recover_after_activation(&mut self, state: &mut LeafState, call_drm_activate: bool) {
         self.gpu_recovery.reset();
         let mut rescanned: Vec<(DrmNode, HashMap<String, ScannedConnector>)> = Vec::new();
         for (&node, gpu) in &mut self.devices {
-            if let Err(err) = gpu.drm.activate(false) {
+            gpu.error_backoff.reset();
+            if call_drm_activate && let Err(err) = gpu.drm.activate(false) {
                 error!("DrmDevice::activate failed for {node}: {err}");
                 continue;
             }
@@ -1487,7 +1622,7 @@ impl DrmManager {
                     }
                 } else if let Err(err) = surface.compositor.clear() {
                     debug!(
-                        "re-applying DPMS Off on '{}' after VT activate returned: {err}",
+                        "re-applying DPMS Off on '{}' after DRM resume returned: {err}",
                         surface.connector_name
                     );
                 }
@@ -1508,14 +1643,17 @@ impl DrmManager {
 
         state.output_config_dirty = false;
         self.reconcile_outputs(state);
-        state.drm_session_paused = false;
+        self.disable_unmanaged_disabled_connectors(state);
+        if call_drm_activate {
+            state.drm_session_paused = false;
+        }
         if !state.is_session_locked() {
             for (&node, gpu) in &self.devices {
                 drm_lease::reconcile_and_resume_node(state, node, &gpu.scanned_connectors);
             }
         }
         // Mark active LUTs dirty so the post-`flush_redraws` pass in `run_udev` uploads them
-        // once CRTCs have committed their post-VT-switch modeset.
+        // once CRTCs have committed their post-activation/resume modeset.
         state.gamma_control_state.mark_active_luts_dirty();
         for (&node, gpu) in &self.devices {
             for (&crtc, surface) in &gpu.surfaces {
@@ -1532,9 +1670,78 @@ impl DrmManager {
                 }
             }
         }
-        self.virtual_outputs.resume();
+        if call_drm_activate {
+            self.virtual_outputs.resume();
+        }
         for mid in state.active_virtual_monitor_ids() {
             state.redraw_requested.insert(mid);
+        }
+    }
+
+    /// Blank any connected desktop connector configured as disabled (`disable #true` or runtime
+    /// override) that has no active `DrmCompositor` surface and is not leased out, yet still has
+    /// an active CRTC in kernel KMS state (e.g., left lit by `fbcon` or a greeter on another VT).
+    fn disable_unmanaged_disabled_connectors(&mut self, state: &LeafState) {
+        for (&node, gpu) in &mut self.devices {
+            let active_surface_connectors: HashSet<drm_connector::Handle> =
+                gpu.surfaces.values().map(|s| s.connector).collect();
+            let active_surface_crtcs: HashSet<crtc::Handle> =
+                gpu.surfaces.keys().copied().collect();
+            let leased_connectors = state.leased_connectors_for_node(node);
+            let leased_crtcs = state.leased_crtcs_for_node(node);
+
+            let targets = select_disabled_connector_crtcs(
+                &gpu.scanned_connectors,
+                &active_surface_connectors,
+                &active_surface_crtcs,
+                &leased_connectors,
+                &leased_crtcs,
+                |conn| {
+                    let make = output_config::non_empty_metadata(&conn.physical_properties.make);
+                    let model = output_config::non_empty_metadata(&conn.physical_properties.model);
+                    let serial =
+                        output_config::non_empty_metadata(&conn.physical_properties.serial_number);
+                    let cfg = leaf_config::resolve_output_config(
+                        &state.config.outputs,
+                        &conn.name,
+                        make,
+                        model,
+                        serial,
+                        false,
+                    );
+                    let device_name = cfg.and_then(|c| c.device_name());
+                    let wlr = state.wlr_output_overrides.get(&conn.name);
+                    let enabled = device_name
+                        .and_then(|dev| state.output_enabled_overrides.get(dev))
+                        .or_else(|| state.output_enabled_overrides.get(&conn.name))
+                        .copied()
+                        .or_else(|| wlr.map(|o| o.enabled))
+                        .unwrap_or_else(|| cfg.is_none_or(|c| c.enabled));
+                    !enabled
+                },
+            );
+
+            for target in targets {
+                match disable_connector_crtc(&gpu.drm, &target) {
+                    Ok(()) => {
+                        info!(
+                            output = %target.connector_name,
+                            crtc = ?target.crtc,
+                            "blanked unmanaged disabled connector CRTC after VT activation/resume"
+                        );
+                        if let Some(conn) = gpu.scanned_connectors.get_mut(&target.connector_name) {
+                            conn.current_crtc = None;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            output = %target.connector_name,
+                            crtc = ?target.crtc,
+                            "failed to blank unmanaged disabled connector CRTC: {err}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1668,7 +1875,60 @@ impl DrmManager {
                 self.deliver_vblank(node, crtc, metadata, state, elapsed);
             }
             DrmEvent::Error(err) => {
-                error!("DRM device {node} error event: {err}");
+                if state.drm_session_paused {
+                    debug!("ignoring DRM error event on {node} while session is paused: {err}");
+                    return;
+                }
+                let now = Instant::now();
+                let Some(gpu) = self.devices.get_mut(&node) else {
+                    error!("DRM device {node} error event (untracked device): {err}");
+                    return;
+                };
+                let decision = gpu.error_backoff.on_drm_error(false, now);
+                let is_device_wide = matches!(err, DrmError::Access(_) | DrmError::DeviceInactive);
+                match decision {
+                    DrmErrorDecision::IgnorePaused => return,
+                    DrmErrorDecision::RecoverNow { attempt } => {
+                        error!(
+                            %node,
+                            attempt,
+                            "DRM device error event ({err}); resetting affected CRTC surfaces and re-queueing redraws"
+                        );
+                    }
+                    DrmErrorDecision::Backoff { retry_at } => {
+                        warn!(
+                            %node,
+                            retry_in_ms = retry_at.saturating_duration_since(now).as_millis(),
+                            "DRM device error event ({err}); resetting wedged VBlank state and deferring redraw retry"
+                        );
+                    }
+                }
+                for (&crtc, surface) in &mut gpu.surfaces {
+                    let is_waiting = surface.vblank_state != VBlankState::Idle;
+                    if !is_waiting && !is_device_wide {
+                        continue;
+                    }
+                    surface.vblank_state.reset();
+                    surface.vblank_throttle.cancel(&self.loop_handle);
+                    if let Err(reset_err) = surface.compositor.reset_state() {
+                        debug!(
+                            output = %surface.connector_name,
+                            "DrmCompositor::reset_state during DRM error recovery returned: {reset_err}"
+                        );
+                    }
+                    surface.compositor.reset_buffers();
+                    surface.mirror_cache = None;
+                    if surface.dpms_on {
+                        match surface.role {
+                            OutputSurfaceRole::Independent { monitor_id } => {
+                                state.redraw_requested.insert(monitor_id);
+                            }
+                            OutputSurfaceRole::Mirror { .. } => {
+                                self.mirror_redraw_pending.insert((node, crtc));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1705,7 +1965,10 @@ impl DrmManager {
         let redraw_target = self
             .devices
             .get_mut(&node)
-            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+            .and_then(|gpu| {
+                gpu.error_backoff.on_vblank();
+                gpu.surfaces.get_mut(&crtc)
+            })
             .and_then(|surface| {
                 let needs_redraw = surface.on_vblank(state, metadata, elapsed);
                 (needs_redraw && surface.dpms_on).then(|| surface.monitor_id())
@@ -1737,14 +2000,56 @@ impl DrmManager {
         }
     }
 
-    /// Remaining wait duration until an active `ContextLost` backoff deadline expires, or `None`
-    /// if no recovery backoff is currently active. Returns `Some(Duration::ZERO)` once the
-    /// deadline has elapsed so the caller wakes immediately to retry.
+    /// Remaining wait duration until an active `ContextLost` or per-GPU `DrmEvent::Error`
+    /// backoff deadline expires, or `None` if no recovery backoff blocks pending redraws.
+    /// Returns `Some(Duration::ZERO)` once a deadline has elapsed so the caller wakes immediately
+    /// to retry.
     #[must_use]
-    pub fn context_lost_retry_timeout(&self, now: Instant) -> Option<Duration> {
-        self.gpu_recovery
-            .retry_at()
-            .map(|retry_at| retry_at.saturating_duration_since(now))
+    pub fn recovery_retry_timeout(&self, state: &LeafState, now: Instant) -> Option<Duration> {
+        if let Some(retry_at) = self.gpu_recovery.retry_at() {
+            return Some(retry_at.saturating_duration_since(now));
+        }
+
+        let mut has_unbacked_redraw = false;
+        let mut min_backoff: Option<Duration> = None;
+
+        for &mid in &state.redraw_requested {
+            if self.virtual_outputs.is_active(mid) {
+                continue;
+            }
+            let Some(&(node, _)) = self.monitor_to_crtc.get(&mid) else {
+                continue;
+            };
+            if let Some(retry_at) = self
+                .devices
+                .get(&node)
+                .and_then(|gpu| gpu.error_backoff.retry_at())
+            {
+                let wait = retry_at.saturating_duration_since(now);
+                min_backoff = Some(min_backoff.map_or(wait, |cur| cur.min(wait)));
+            } else {
+                has_unbacked_redraw = true;
+            }
+        }
+
+        for &(node, _) in &self.mirror_redraw_pending {
+            if let Some(retry_at) = self
+                .devices
+                .get(&node)
+                .and_then(|gpu| gpu.error_backoff.retry_at())
+            {
+                let wait = retry_at.saturating_duration_since(now);
+                min_backoff = Some(min_backoff.map_or(wait, |cur| cur.min(wait)));
+            } else {
+                has_unbacked_redraw = true;
+            }
+        }
+
+        if has_unbacked_redraw {
+            None
+        } else {
+            min_backoff
+        }
     }
 
     /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
@@ -1752,6 +2057,7 @@ impl DrmManager {
     /// Mirror CRTCs are only enqueued when their source monitor actually rendered non-empty
     /// damage or when session-lock state transitions.
     pub fn flush_redraws(&mut self, state: &mut LeafState, elapsed: Duration) {
+        let now = Instant::now();
         let lock_tag = SessionLockTag::from_state(&state.session_lock);
         if lock_tag != self.last_session_lock {
             self.last_session_lock = lock_tag;
@@ -1770,7 +2076,7 @@ impl DrmManager {
         if self
             .gpu_recovery
             .retry_at()
-            .is_some_and(|retry_at| retry_at > Instant::now())
+            .is_some_and(|retry_at| retry_at > now)
         {
             return;
         }
@@ -1794,6 +2100,13 @@ impl DrmManager {
                 let Some(&(node, crtc)) = self.monitor_to_crtc.get(&mid) else {
                     continue;
                 };
+                if let Some(gpu) = self.devices.get_mut(&node) {
+                    if gpu.error_backoff.is_backed_off(now) {
+                        state.redraw_requested.insert(mid);
+                        continue;
+                    }
+                    gpu.error_backoff.clear_elapsed_backoff(now);
+                }
                 let should_render = self
                     .devices
                     .get_mut(&node)
@@ -1827,6 +2140,13 @@ impl DrmManager {
                 .extend(self.mirror_redraw_pending.drain());
             for idx in 0..self.mirror_redraw_scratch.len() {
                 let (node, crtc) = self.mirror_redraw_scratch[idx];
+                if let Some(gpu) = self.devices.get_mut(&node) {
+                    if gpu.error_backoff.is_backed_off(now) {
+                        self.mirror_redraw_pending.insert((node, crtc));
+                        continue;
+                    }
+                    gpu.error_backoff.clear_elapsed_backoff(now);
+                }
                 let should_render = self
                     .devices
                     .get_mut(&node)
@@ -2730,6 +3050,113 @@ fn reset_connector_hdr_and_colorspace(
     }
 }
 
+/// Candidate unmanaged disabled connector and its currently attached kernel KMS CRTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisabledConnectorCrtcTarget {
+    connector_name: String,
+    connector: drm_connector::Handle,
+    crtc: crtc::Handle,
+}
+
+/// Select connected desktop connectors configured as disabled that have no active `DrmCompositor`
+/// surface, are not leased out via `wp_drm_lease_v1`, and still have an attached CRTC in kernel
+/// KMS state not owned by any active surface or DRM lease.
+#[must_use]
+fn select_disabled_connector_crtcs(
+    scanned_connectors: &HashMap<String, ScannedConnector>,
+    active_surface_connectors: &HashSet<drm_connector::Handle>,
+    active_surface_crtcs: &HashSet<crtc::Handle>,
+    leased_connectors: &HashSet<drm_connector::Handle>,
+    leased_crtcs: &HashSet<crtc::Handle>,
+    is_connector_disabled: impl Fn(&ScannedConnector) -> bool,
+) -> Vec<DisabledConnectorCrtcTarget> {
+    let mut targets: Vec<DisabledConnectorCrtcTarget> = scanned_connectors
+        .values()
+        .filter_map(|conn| {
+            if conn.non_desktop || !is_connector_disabled(conn) {
+                return None;
+            }
+            if active_surface_connectors.contains(&conn.handle)
+                || leased_connectors.contains(&conn.handle)
+            {
+                return None;
+            }
+            let crtc = conn.current_crtc?;
+            if active_surface_crtcs.contains(&crtc) || leased_crtcs.contains(&crtc) {
+                return None;
+            }
+            Some(DisabledConnectorCrtcTarget {
+                connector_name: conn.name.clone(),
+                connector: conn.handle,
+                crtc,
+            })
+        })
+        .collect();
+    targets.sort_by(|a, b| a.connector_name.cmp(&b.connector_name));
+    targets
+}
+
+/// Look up a DRM object property handle by name.
+fn find_drm_property<T: ResourceHandle>(
+    drm: &DrmDevice,
+    handle: T,
+    prop_name: &str,
+) -> Option<property::Handle> {
+    let props = drm.get_properties(handle).ok()?;
+    for &prop_handle in props.as_props_and_values().0 {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            continue;
+        };
+        if info.name().to_str() == Ok(prop_name) {
+            return Some(prop_handle);
+        }
+    }
+    None
+}
+
+/// Blank an unmanaged disabled connector's CRTC via atomic KMS (detaching all planes currently
+/// bound to that CRTC to avoid kernel `drm_atomic_crtc_check` `-EINVAL`) or legacy `set_crtc`.
+fn disable_connector_crtc(
+    drm: &DrmDevice,
+    target: &DisabledConnectorCrtcTarget,
+) -> Result<(), Box<dyn Error>> {
+    if drm.is_atomic() {
+        let mut req = AtomicModeReq::new();
+        if let Some(conn_crtc_prop) = find_drm_property(drm, target.connector, "CRTC_ID") {
+            req.add_property(
+                target.connector,
+                conn_crtc_prop,
+                property::Value::CRTC(None),
+            );
+        }
+        if let Some(active_prop) = find_drm_property(drm, target.crtc, "ACTIVE") {
+            req.add_property(target.crtc, active_prop, property::Value::Boolean(false));
+        }
+        if let Some(mode_id_prop) = find_drm_property(drm, target.crtc, "MODE_ID") {
+            req.add_property(target.crtc, mode_id_prop, property::Value::Blob(0));
+        }
+        // Detach every plane currently bound to `target.crtc` (e.g., an `fbcon` primary plane
+        // left attached after a VT switch) so `drm_atomic_crtc_check` does not fail with -EINVAL.
+        if let Ok(planes) = drm.plane_handles() {
+            for plane in planes {
+                if drm.get_plane(plane).ok().and_then(|p| p.crtc()) != Some(target.crtc) {
+                    continue;
+                }
+                if let Some(plane_crtc_prop) = find_drm_property(drm, plane, "CRTC_ID") {
+                    req.add_property(plane, plane_crtc_prop, property::Value::CRTC(None));
+                }
+                if let Some(plane_fb_prop) = find_drm_property(drm, plane, "FB_ID") {
+                    req.add_property(plane, plane_fb_prop, property::Value::Framebuffer(None));
+                }
+            }
+        }
+        drm.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)?;
+    } else {
+        drm.set_crtc(target.crtc, None, (0, 0), &[], None)?;
+    }
+    Ok(())
+}
+
 /// Re-insert the failed and all remaining unvisited redraw targets back into `pending` when
 /// `ContextLost` recovery was rate-limited by backoff or failed before rebuilding surfaces.
 /// When full recovery succeeded (`ContextLostRecovery::Recovered`), rebuilt active CRTCs were
@@ -2878,5 +3305,160 @@ mod tests {
         pending.clear();
         requeue_remaining_on_backoff(ContextLostRecovery::Recovered, &scratch[1..], &mut pending);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn drm_error_backoff_guards_paused_session_backs_off_and_resets_on_vblank() {
+        let mut backoff = DrmErrorBackoff::default();
+        let t0 = Instant::now();
+
+        // Paused session (VT switch race) is ignored without mutating backoff state.
+        assert_eq!(
+            backoff.on_drm_error(true, t0),
+            DrmErrorDecision::IgnorePaused
+        );
+        assert_eq!(backoff.retry_at(), None);
+        assert!(!backoff.is_backed_off(t0));
+
+        // First active-session error recovers immediately and arms 50ms next-allowed window.
+        assert_eq!(
+            backoff.on_drm_error(false, t0),
+            DrmErrorDecision::RecoverNow { attempt: 1 }
+        );
+        assert_eq!(backoff.retry_at(), None);
+
+        // Immediate follow-up error within 50ms enters backoff instead of busy-spinning.
+        let t_soon = t0 + Duration::from_millis(10);
+        assert_eq!(
+            backoff.on_drm_error(false, t_soon),
+            DrmErrorDecision::Backoff {
+                retry_at: t0 + DRM_ERROR_BASE_BACKOFF
+            }
+        );
+        assert!(backoff.is_backed_off(t_soon));
+        assert_eq!(backoff.retry_at(), Some(t0 + DRM_ERROR_BASE_BACKOFF));
+
+        // Once the deadline elapses, `clear_elapsed_backoff` clears `backoff_until` and attempt 2
+        // proceeds with doubled (100ms) window.
+        let t1 = t0 + DRM_ERROR_BASE_BACKOFF;
+        assert!(!backoff.is_backed_off(t1));
+        backoff.clear_elapsed_backoff(t1);
+        assert_eq!(backoff.retry_at(), None);
+        assert_eq!(
+            backoff.on_drm_error(false, t1),
+            DrmErrorDecision::RecoverNow { attempt: 2 }
+        );
+
+        // Exhaust remaining attempts (3, 4, 5) to trigger the cap cooldown.
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(
+            backoff.on_drm_error(false, t2),
+            DrmErrorDecision::RecoverNow { attempt: 3 }
+        );
+        let t3 = t2 + Duration::from_millis(200);
+        assert_eq!(
+            backoff.on_drm_error(false, t3),
+            DrmErrorDecision::RecoverNow { attempt: 4 }
+        );
+        let t4 = t3 + Duration::from_millis(400);
+        assert_eq!(
+            backoff.on_drm_error(false, t4),
+            DrmErrorDecision::RecoverNow { attempt: 5 }
+        );
+        let t5 = t4 + Duration::from_millis(800);
+        assert_eq!(
+            backoff.on_drm_error(false, t5),
+            DrmErrorDecision::Backoff {
+                retry_at: t5 + DRM_ERROR_CAP_COOLDOWN
+            }
+        );
+        assert!(backoff.is_backed_off(t5 + Duration::from_secs(1)));
+
+        // A successful VBlank immediately resets both backoff and attempt count.
+        backoff.on_vblank();
+        assert_eq!(backoff.retry_at(), None);
+        assert!(!backoff.is_backed_off(t5 + Duration::from_secs(1)));
+        assert_eq!(
+            backoff.on_drm_error(false, t5 + Duration::from_secs(1)),
+            DrmErrorDecision::RecoverNow { attempt: 1 }
+        );
+    }
+
+    #[test]
+    fn select_disabled_connector_crtcs_filters_active_leased_and_enabled_connectors() {
+        use std::num::NonZeroU32;
+
+        use smithay::output::{PhysicalProperties, Subpixel};
+
+        let make_conn = |id: u32, name: &str, current_crtc: Option<u32>, non_desktop: bool| {
+            let handle = drm_connector::Handle::from(NonZeroU32::new(id).unwrap());
+            let crtc = current_crtc.map(|c| crtc::Handle::from(NonZeroU32::new(c).unwrap()));
+            ScannedConnector {
+                handle,
+                name: name.to_string(),
+                modes: Vec::new(),
+                physical_properties: PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Unknown".into(),
+                    model: "Unknown".into(),
+                    serial_number: "Unknown".into(),
+                },
+                current_crtc: crtc,
+                possible_crtcs: Vec::new(),
+                vrr_capable: false,
+                content_type_prop: None,
+                non_desktop,
+            }
+        };
+
+        let mut scanned = HashMap::new();
+        // 1. Disabled connector with an unmanaged attached CRTC -> MUST be selected.
+        scanned.insert("DP-1".into(), make_conn(1, "DP-1", Some(10), false));
+        // 2. Disabled connector with no attached CRTC -> skipped.
+        scanned.insert("DP-2".into(), make_conn(2, "DP-2", None, false));
+        // 3. Enabled connector with an attached CRTC -> skipped.
+        scanned.insert("DP-3".into(), make_conn(3, "DP-3", Some(30), false));
+        // 4. Disabled connector that still has an active surface -> skipped.
+        scanned.insert("HDMI-A-1".into(), make_conn(4, "HDMI-A-1", Some(40), false));
+        // 5. Disabled connector whose CRTC is shared with an active surface -> skipped.
+        scanned.insert("HDMI-A-2".into(), make_conn(5, "HDMI-A-2", Some(50), false));
+        // 6. Leased connector -> skipped.
+        scanned.insert("DP-4".into(), make_conn(6, "DP-4", Some(60), false));
+        // 7. Disabled connector whose CRTC is leased -> skipped.
+        scanned.insert("DP-5".into(), make_conn(7, "DP-5", Some(70), false));
+        // 8. Non-desktop HMD connector -> skipped.
+        scanned.insert("DP-6".into(), make_conn(8, "DP-6", Some(80), true));
+
+        let active_connectors =
+            HashSet::from([drm_connector::Handle::from(NonZeroU32::new(4).unwrap())]);
+        let active_crtcs = HashSet::from([
+            crtc::Handle::from(NonZeroU32::new(40).unwrap()),
+            crtc::Handle::from(NonZeroU32::new(50).unwrap()),
+        ]);
+        let leased_connectors =
+            HashSet::from([drm_connector::Handle::from(NonZeroU32::new(6).unwrap())]);
+        let leased_crtcs = HashSet::from([
+            crtc::Handle::from(NonZeroU32::new(60).unwrap()),
+            crtc::Handle::from(NonZeroU32::new(70).unwrap()),
+        ]);
+
+        let targets = select_disabled_connector_crtcs(
+            &scanned,
+            &active_connectors,
+            &active_crtcs,
+            &leased_connectors,
+            &leased_crtcs,
+            |conn| conn.name != "DP-3",
+        );
+
+        assert_eq!(
+            targets,
+            vec![DisabledConnectorCrtcTarget {
+                connector_name: "DP-1".into(),
+                connector: drm_connector::Handle::from(NonZeroU32::new(1).unwrap()),
+                crtc: crtc::Handle::from(NonZeroU32::new(10).unwrap()),
+            }]
+        );
     }
 }

@@ -261,7 +261,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 has_non_virtual_redraws
                     || has_unarmed_virtual_redraws
                     || !dm.mirror_redraw_pending.is_empty(),
-                dm.context_lost_retry_timeout(Instant::now()),
+                dm.recovery_retry_timeout(&state, Instant::now()),
             )
         };
         let dispatch_timeout = compute_udev_dispatch_timeout(
@@ -520,6 +520,22 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             drm_manager
                 .borrow_mut()
                 .rebuild_cursor_cache(&state.config.cursor);
+        }
+
+        // Recover DRM surfaces, connectors, and gamma LUTs after system resume
+        // (`org.freedesktop.login1` `PrepareForSleep(false)`) when resuming directly onto our
+        // active VT without a `libseat` `PauseSession`/`ActivateSession` cycle.
+        if state.pending_system_resume {
+            state.pending_system_resume = false;
+            if session_active {
+                info!("system resumed on active VT; running DRM resume recovery");
+                drm_manager.borrow_mut().on_system_resumed(&mut state);
+                fallback_topology_dirty = true;
+            } else {
+                debug!(
+                    "system resumed while session is paused; deferring DRM recovery to ActivateSession"
+                );
+            }
         }
 
         // Reconcile outputs on live reload or `OutputEnable` / `OutputDisable` (e.g. lid switch)

@@ -151,8 +151,31 @@ pub(super) async fn setup_login1<'a>(
     }
 }
 
-/// Consume a pre-subscribed `org.freedesktop.login1.Manager.PrepareForSleep` signal stream and
-/// re-query `LidClosed` whenever the system resumes (`PrepareForSleep(false)`).
+/// Action to take for an incoming `org.freedesktop.login1.Manager.PrepareForSleep(start)` signal.
+#[cfg(any(feature = "dbus", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepareForSleepAction {
+    /// Entering sleep (`start == true`): do not emit resume events.
+    EnteringSleep,
+    /// System resumed (`start == false`): immediately emit [`DbusEvent::SystemResumed`] and
+    /// re-query `LidClosed`.
+    Resumed,
+}
+
+/// Classify a `PrepareForSleep(start)` signal into its compositor action.
+#[cfg(any(feature = "dbus", test))]
+#[must_use]
+pub(crate) const fn classify_prepare_for_sleep(start: bool) -> PrepareForSleepAction {
+    if start {
+        PrepareForSleepAction::EnteringSleep
+    } else {
+        PrepareForSleepAction::Resumed
+    }
+}
+
+/// Consume a pre-subscribed `org.freedesktop.login1.Manager.PrepareForSleep` signal stream,
+/// emitting [`DbusEvent::SystemResumed`] and re-querying `LidClosed` whenever the system resumes
+/// (`PrepareForSleep(false)`).
 #[cfg(feature = "dbus")]
 pub(super) async fn watch_prepare_for_sleep(
     proxy: Login1ManagerProxy<'_>,
@@ -163,20 +186,31 @@ pub(super) async fn watch_prepare_for_sleep(
         let Ok(args) = signal.args() else {
             continue;
         };
-        if args.start {
-            debug!("org.freedesktop.login1 PrepareForSleep(true): entering sleep");
-            continue;
-        }
-        debug!("org.freedesktop.login1 PrepareForSleep(false): resumed, re-querying LidClosed");
-        match proxy.lid_closed().await {
-            Ok(closed) => {
-                let _ = event_tx.send(DbusEvent::Login1LidState {
-                    closed,
-                    reason: LidStateReason::Resume,
-                });
+        match classify_prepare_for_sleep(args.start) {
+            PrepareForSleepAction::EnteringSleep => {
+                debug!("org.freedesktop.login1 PrepareForSleep(true): entering sleep");
+                continue;
             }
-            Err(err) => {
-                warn!("failed to re-query org.freedesktop.login1 LidClosed after resume: {err}");
+            PrepareForSleepAction::Resumed => {
+                debug!(
+                    "org.freedesktop.login1 PrepareForSleep(false): resumed, notifying compositor and re-querying LidClosed"
+                );
+                // Emit `SystemResumed` immediately so DRM resume recovery does not wait on (or
+                // fail if) `LidClosed` is slow or unavailable on desktops.
+                let _ = event_tx.send(DbusEvent::SystemResumed);
+                match proxy.lid_closed().await {
+                    Ok(closed) => {
+                        let _ = event_tx.send(DbusEvent::Login1LidState {
+                            closed,
+                            reason: LidStateReason::Resume,
+                        });
+                    }
+                    Err(err) => {
+                        warn!(
+                            "failed to re-query org.freedesktop.login1 LidClosed after resume: {err}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -268,5 +302,17 @@ mod tests {
             Some(false)
         );
         assert_eq!(closed_state, Some(false));
+    }
+
+    #[test]
+    fn prepare_for_sleep_classification_distinguishes_sleep_and_resume() {
+        assert_eq!(
+            classify_prepare_for_sleep(true),
+            PrepareForSleepAction::EnteringSleep
+        );
+        assert_eq!(
+            classify_prepare_for_sleep(false),
+            PrepareForSleepAction::Resumed
+        );
     }
 }

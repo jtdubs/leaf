@@ -105,19 +105,19 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ### Actionable Gaps
 
-- [ ] **DRM-1: `DrmEvent::Error` only logs and can permanently wedge `vblank_state`**
+- [x] **DRM-1: `DrmEvent::Error` only logs and can permanently wedge `vblank_state`**
   - **Source:** `niri` / `Smithay` DRM page-flip error recovery (`EACCES` on VT-switch races, `EBUSY`/`EINVAL` on hotplug/suspend-resume, NVIDIA GSP timeouts).
   - **Location:** `crates/leaf/src/backend/udev/drm/mod.rs:1670-1672` (`handle_drm_event`).
   - **Root Cause:** `DrmEvent::Error(err)` only logs `error!(...)`. If a CRTC on `node` had `queue_frame()` succeed (`vblank_state.on_frame_queued()`) and the kernel delivers a DRM error instead of `DrmEvent::VBlank(crtc)`, `vblank_state` remains stuck waiting for a VBlank that will never arrive, freezing output updates until a VT switch or DPMS cycle.
   - **Fix Direction:** On `DrmEvent::Error` (at least for `DrmError::Access` / page-flip failures), reset `vblank_state` (and `compositor.reset_state()` / `reset_buffers()` as appropriate) for active CRTCs on `node` and re-queue redraws (with backoff / session-active guard so it doesn't spin).
 
-- [ ] **DRM-2: System resume (`login1` `PrepareForSleep(false)`) without VT switch skips DRM recovery**
+- [x] **DRM-2: System resume (`login1` `PrepareForSleep(false)`) without VT switch skips DRM recovery**
   - **Source:** `niri#3384`, `niri#2236`, Smithay NVIDIA S3 resume issues (black screen, stale buffers/textures, lost gamma LUTs, wedged VBlank state when resuming directly on the active VT without a `libseat` `PauseSession`/`ActivateSession` cycle).
   - **Location:** `crates/leaf/src/dbus/login1.rs:159-175` and `crates/leaf/src/backend/udev/drm/mod.rs:1451-1539`.
   - **Root Cause:** `leaf` already subscribes to `org.freedesktop.login1.Manager.PrepareForSleep(bool)`, but currently only re-queries `LidClosed` on `PrepareForSleep(false)`. If systemd suspends/resumes without switching VTs, `DrmManager::activate()` never runs.
   - **Fix Direction:** Surface a `SystemResumed` event from `login1` on `PrepareForSleep(false)` so the udev backend resets active DRM surface state/buffers (`reset_state()` + `reset_buffers()` + `vblank_state.reset()`), re-scans connectors, marks gamma LUTs dirty, and schedules redraws.
 
-- [ ] **DRM-3 (Minor): `DrmDevice::activate(false)` can leave user-disabled connectors lit after VT switch**
+- [x] **DRM-3 (Minor): `DrmDevice::activate(false)` can leave user-disabled connectors lit after VT switch**
   - **Source:** `niri#4306` / `Smithay` VT-switch modeset handling.
   - **Location:** `crates/leaf/src/backend/udev/drm/mod.rs:1455`.
   - **Root Cause:** `gpu.drm.activate(false)` intentionally avoids blindly disabling all connectors (which can trigger NVIDIA startup/modeset failures), but if another VT/display manager enabled a connector that `leaf` has configured as `disable #true` (no `DrmCompositor` surface), that CRTC can remain lit with stale console/login pixels after switching back.
@@ -184,7 +184,7 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ---
 
-## Summary Rollup (16 Items)
+## Summary Rollup (17 Items)
 
 | Priority | IDs | Theme |
 | :--- | :--- | :--- |
