@@ -1147,6 +1147,20 @@ impl LeafState {
         }
     }
 
+    /// Deterministically pick any live [`LockSurface`] (lowest `output.name()`) when the
+    /// focused output lacks one, if the session is locked by a live lock client.
+    #[must_use]
+    pub fn fallback_lock_surface(&self) -> Option<&LockSurface> {
+        match &self.session_lock {
+            SessionLockState::Locked { lock, surfaces } if lock.is_alive() => surfaces
+                .iter()
+                .filter(|(_, ls)| ls.alive())
+                .min_by(|(a, _), (b, _)| a.name().cmp(&b.name()))
+                .map(|(_, ls)| ls),
+            _ => None,
+        }
+    }
+
     /// Return the number of active `ext-session-lock-v1` surfaces registered on the current lock.
     #[must_use]
     pub fn lock_surface_count(&self) -> usize {

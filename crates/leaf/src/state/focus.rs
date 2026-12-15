@@ -169,8 +169,10 @@ impl LeafState {
         self.update_idle_inhibit_state();
 
         let target = if self.is_session_locked() {
-            // Suppress all layer-shell & popup focus while locked; route keyboard strictly to
-            // the focused output's lock surface (or `None` when missing / `LockedClientDied`).
+            // Suppress all layer-shell & popup focus while locked; route keyboard to the
+            // focused output's lock surface, falling back deterministically to any live lock
+            // surface if the focused output lacks one (or `None` when none exist /
+            // `LockedClientDied`).
             self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
             self.focus_arbiter.on_demand_layer_surface = None;
@@ -179,6 +181,7 @@ impl LeafState {
                 .focused_monitor
                 .and_then(|mid| self.outputs.get(&mid))
                 .and_then(|output| self.lock_surface_for_output(output))
+                .or_else(|| self.fallback_lock_surface())
                 .map(|ls| ls.wl_surface().clone());
             self.focus_arbiter
                 .session_lock_surface

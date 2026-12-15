@@ -2967,6 +2967,133 @@ fn session_lock_lifecycle_focus_routing_and_concurrent_rejection() {
 }
 
 #[test]
+fn session_lock_focus_falls_back_to_alive_lock_surface_when_focused_output_lacks_one() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let _dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+    assert_eq!(
+        comp.state().core.focused_monitor,
+        Some(dp1),
+        "DP-1 must be the focused monitor"
+    );
+
+    let mut app_client = TestClient::connect(&mut comp);
+    let _app_win = app_client.create_mapped_toplevel(&mut comp, "app.terminal", "Terminal");
+
+    let mut lock_client = TestClient::connect(&mut comp);
+    let qh_lock = lock_client.queue.handle();
+    let lock = lock_client
+        .data
+        .session_lock_manager
+        .as_ref()
+        .unwrap()
+        .lock(&qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+    assert!(lock_client.data.lock_locked);
+    assert_eq!(
+        lock_client.data.outputs.len(),
+        2,
+        "lock client must see both outputs"
+    );
+
+    // Attach a lock surface ONLY on DP-2 (secondary output), leaving focused DP-1 without one.
+    let lock_wl_dp2 = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_lock, ());
+    let wl_out_dp2 = lock_client.data.outputs[1].clone();
+    let _lock_surface_dp2 = lock.get_lock_surface(&lock_wl_dp2, &wl_out_dp2, &qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+    let (_pool2, buf2) = lock_client.create_shm_buffer(1920, 1080);
+    lock_wl_dp2.attach(Some(&buf2), 0, 0);
+    lock_wl_dp2.commit();
+    lock_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        lock_client.data.keyboard_focus.as_ref(),
+        Some(&lock_wl_dp2),
+        "reevaluate_focus must fall back to DP-2's alive lock surface when focused DP-1 lacks one"
+    );
+
+    // Typing a key must reach the fallback lock surface so the user can enter their password.
+    lock_client.data.keyboard_keys.clear();
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::from(30u32 + 8), // KEY_A
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    );
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::from(30u32 + 8),
+        KeyState::Released,
+        InputTime::from_millis(20),
+    );
+    lock_client.roundtrip(&mut comp);
+    assert_eq!(
+        lock_client.data.keyboard_keys,
+        vec![
+            (30, wl_keyboard::KeyState::Pressed),
+            (30, wl_keyboard::KeyState::Released),
+        ],
+        "fallback lock surface must receive typed keystrokes"
+    );
+
+    // Once focused DP-1 attaches its own lock surface, focus prefers DP-1.
+    let lock_wl_dp1 = lock_client
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh_lock, ());
+    let wl_out_dp1 = lock_client.data.outputs[0].clone();
+    let lock_surface_dp1 = lock.get_lock_surface(&lock_wl_dp1, &wl_out_dp1, &qh_lock, ());
+    lock_client.roundtrip(&mut comp);
+    let (_pool1, buf1) = lock_client.create_shm_buffer(1920, 1080);
+    lock_wl_dp1.attach(Some(&buf1), 0, 0);
+    lock_wl_dp1.commit();
+    lock_client.roundtrip(&mut comp);
+
+    assert_eq!(
+        lock_client.data.keyboard_focus.as_ref(),
+        Some(&lock_wl_dp1),
+        "focused output's lock surface must take priority once attached"
+    );
+
+    // Destroying DP-1's lock surface falls back to DP-2's live lock surface.
+    lock_surface_dp1.destroy();
+    lock_wl_dp1.destroy();
+    lock_client.roundtrip(&mut comp);
+    comp.state_mut().reevaluate_focus();
+    lock_client.roundtrip(&mut comp);
+    assert_eq!(
+        lock_client.data.keyboard_focus.as_ref(),
+        Some(&lock_wl_dp2),
+        "focus must fall back to DP-2 when DP-1's lock surface is destroyed"
+    );
+
+    // `LockedClientDied` must still resolve keyboard focus to `None`.
+    comp.state_mut().session_lock = SessionLockState::LockedClientDied;
+    comp.state_mut().reevaluate_focus();
+    lock_client.roundtrip(&mut comp);
+    assert_eq!(
+        lock_client.data.keyboard_focus, None,
+        "LockedClientDied must keep keyboard focus None"
+    );
+    assert!(
+        comp.state()
+            .seat
+            .get_keyboard()
+            .expect("seat keyboard")
+            .current_focus()
+            .is_none(),
+        "seat keyboard current_focus must be None under LockedClientDied"
+    );
+}
+
+#[test]
 fn session_lock_keybinds_pointer_grab_and_ipc_security() {
     let mut cfg = Config::default();
     let default_mode = cfg.modes.get_mut("default").unwrap();

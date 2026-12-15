@@ -137,19 +137,19 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ### Actionable Gaps
 
-- [ ] **INP-1: IME-forwarded key releases dropped after grab ends → stuck repeating keys**
+- [x] **INP-1: IME-forwarded key releases dropped after grab ends → stuck repeating keys**
   - **Source:** `niri#4737` (*IME passed-through key releases after ungrab dropped*, e.g. `Tab`/`Enter`/`Esc` in `fcitx5` closing a text field mid-keypress).
   - **Location:** `crates/leaf/src/handlers/virtual_input.rs:236-261` (`VirtualKeyboardHandler::process_virtual_keyboard_event`).
   - **Root Cause:** While the IME holds `zwp_input_method_keyboard_grab_v2`, `leaf` forwards the virtual keyboard's `KeyState::Pressed` via `keyboard.input_forward_bypassing_grab(...)`, which does not register `keycode` under `device.source()` in Smithay's per-source pressed-keys table. If the app closes the text field and the IME ungrabs *before* `KeyState::Released` arrives, `grab_client` is now `None`, so the release falls through to `keyboard.input_from_source(device.source(), ...)` — which drops the unmatched release, leaving the key permanently stuck in the focused client.
   - **Fix Direction:** Track keycodes pressed via the IME grab-bypass path (per virtual keyboard device) and forward their matching `KeyState::Released` via `input_forward_bypassing_grab` even after the IME ungrabs (and synthesize releases if the virtual keyboard device disconnects).
 
-- [ ] **INP-2: IME virtual-keyboard `Modifiers` events bounce back to IME grab instead of reaching focused client**
+- [x] **INP-2: IME virtual-keyboard `Modifiers` events bounce back to IME grab instead of reaching focused client**
   - **Source:** `niri#4826` (virtual keyboard modifiers dropped when `fcitx5`/`fcitx5-rime` forwards combos like `Ctrl+S`).
   - **Location:** `crates/leaf/src/handlers/virtual_input.rs:276-301` (`VirtualKeyboardSpecialEvent::Modifiers`).
   - **Root Cause:** `leaf` already has a grab-loop guard for `InputEvent::Keyboard` (`virtual_input.rs:239-253`), but `VirtualKeyboardSpecialEvent::Modifiers` calls `xkb_ctx.set_modifier_mask(...)` unconditionally. When `grab_client == device.client()`, Smithay dispatches the modifier update through the active `InputMethodKeyboardGrab` (back to the IME) instead of the focused client, so the focused app receives the key without the modifier.
   - **Fix Direction:** When `grab_client == device.client()`, forward the modifier update bypassing the IME grab so the focused client sees the virtual keyboard's modifiers alongside the forwarded key.
 
-- [ ] **INP-3: Session-lock keyboard focus becomes `None` if focused monitor lacks a lock surface**
+- [x] **INP-3: Session-lock keyboard focus becomes `None` if focused monitor lacks a lock surface**
   - **Source:** `sway#6131` / multi-monitor lock-screen unresponsiveness.
   - **Location:** `crates/leaf/src/state/focus.rs:177-186` (`reevaluate_focus`).
   - **Root Cause:** While locked, `session_lock_surface` only checks `self.core.focused_monitor -> output -> lock_surface_for_output(output)`. If the focused monitor is disconnected, disabled, or slow to attach its lock surface while another output has a live lock surface, keyboard focus stays `None` and the user cannot type their password to unlock.

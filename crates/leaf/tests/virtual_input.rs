@@ -79,6 +79,7 @@ struct VirtualInputClientData {
 
     // IME keyboard grab events
     ime_grab_keys: Vec<(u32, wl_keyboard::KeyState)>,
+    ime_grab_modifiers: Vec<(u32, u32, u32, u32)>,
 
     // Pointer events received on `wl_pointer`
     pointer_enter_count: usize,
@@ -384,13 +385,26 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for VirtualInputClientData {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_input_method_keyboard_grab_v2::Event::Key {
-            key,
-            state: WEnum::Value(key_state),
-            ..
-        } = event
-        {
-            state.ime_grab_keys.push((key, key_state));
+        match event {
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                state.ime_grab_keys.push((key, key_state));
+            }
+            zwp_input_method_keyboard_grab_v2::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state
+                    .ime_grab_modifiers
+                    .push((mods_depressed, mods_latched, mods_locked, group));
+            }
+            _ => {}
         }
     }
 }
@@ -1267,5 +1281,210 @@ fn virtual_keyboard_session_lock_gates_custom_keymap_and_raw_modifiers() {
             mods_before.layout_effective,
         ),
         "virtual keyboard raw Modifiers must be ignored while session is locked"
+    );
+}
+
+#[test]
+fn virtual_keyboard_ime_bypass_release_after_ungrab_and_disconnect() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut target = ClientHarness::connect(&mut comp);
+    let _win = target.map_toplevel(&mut comp, 800, 600);
+    target.data.key_events.clear();
+
+    let mut ime = ClientHarness::connect(&mut comp);
+    let ime_mgr = ime.data.input_method_manager.clone().unwrap();
+    let vk_mgr = ime.data.virtual_keyboard_manager.clone().unwrap();
+    let seat = ime.data.seat.clone().unwrap();
+
+    let input_method = ime_mgr.get_input_method(&seat, &ime.qh(), ());
+    let grab = input_method.grab_keyboard(&ime.qh(), ());
+    let vkbd = vk_mgr.create_virtual_keyboard(&seat, &ime.qh(), ());
+    let dummy_fd = temp_mem_file("ime-vk-ungrab", &[]);
+    vkbd.keymap(KeymapFormat::NoKeymap as u32, dummy_fd.as_fd(), 0);
+    ime.roundtrip(&mut comp);
+    assert!(comp.state().seat.input_method().keyboard_grabbed());
+
+    // 1. Press KEY_TAB (evdev 15) via IME virtual keyboard while IME holds the grab,
+    //    then release the IME grab BEFORE sending KeyState::Released.
+    vkbd.key(10, 15, 1);
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+    assert_eq!(
+        target.data.key_events,
+        vec![(15, wl_keyboard::KeyState::Pressed)],
+        "focused client must receive grab-bypassed press"
+    );
+
+    grab.release();
+    ime.roundtrip(&mut comp);
+    assert!(
+        !comp.state().seat.input_method().keyboard_grabbed(),
+        "IME grab must be inactive after release"
+    );
+
+    vkbd.key(20, 15, 0);
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+    assert_eq!(
+        target.data.key_events,
+        vec![
+            (15, wl_keyboard::KeyState::Pressed),
+            (15, wl_keyboard::KeyState::Released),
+        ],
+        "release after IME ungrab must still reach focused client (no stuck repeating key)"
+    );
+
+    // 2. Press KEY_ENTER (evdev 28) via IME virtual keyboard while IME holds the grab,
+    //    then destroy the virtual keyboard without sending release -> must synthesize Released.
+    target.data.key_events.clear();
+    let _grab2 = input_method.grab_keyboard(&ime.qh(), ());
+    ime.roundtrip(&mut comp);
+    assert!(comp.state().seat.input_method().keyboard_grabbed());
+
+    vkbd.key(30, 28, 1);
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+    assert_eq!(
+        target.data.key_events,
+        vec![(28, wl_keyboard::KeyState::Pressed)]
+    );
+
+    vkbd.destroy();
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+    assert_eq!(
+        target.data.key_events,
+        vec![
+            (28, wl_keyboard::KeyState::Pressed),
+            (28, wl_keyboard::KeyState::Released),
+        ],
+        "destroying IME virtual keyboard while grab-bypassed key is held must synthesize Released"
+    );
+
+    // 3. Session lock clears tracked bypassed keys so a DeviceRemoved arriving while locked
+    //    cannot synthesize a spurious Released event to the lock surface.
+    let vkbd2 = vk_mgr.create_virtual_keyboard(&seat, &ime.qh(), ());
+    let dummy_fd2 = temp_mem_file("ime-vk-lock", &[]);
+    vkbd2.keymap(KeymapFormat::NoKeymap as u32, dummy_fd2.as_fd(), 0);
+    vkbd2.key(40, 30, 1); // KEY_A held via bypass
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+
+    let mut locker = ClientHarness::connect(&mut comp);
+    let lock_mgr = locker.data.session_lock_manager.clone().unwrap();
+    let lock = lock_mgr.lock(&locker.qh(), ());
+    let lock_wl = locker
+        .data
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&locker.qh(), ());
+    let dp1 = locker.output_by_name("DP-1");
+    let _lock_surface = lock.get_lock_surface(&lock_wl, &dp1, &locker.qh(), ());
+    locker.roundtrip(&mut comp);
+    let (_lpool, lbuf) =
+        create_shm_buffer(locker.data.shm.as_ref().unwrap(), &locker.qh(), 1920, 1080);
+    lock_wl.attach(Some(&lbuf), 0, 0);
+    lock_wl.commit();
+    locker.roundtrip(&mut comp);
+    locker.data.key_events.clear();
+
+    vkbd2.destroy();
+    ime.roundtrip(&mut comp);
+    locker.roundtrip(&mut comp);
+    assert!(
+        locker.data.key_events.is_empty(),
+        "destroying IME virtual keyboard while locked must not synthesize Released to lock surface (got {:?})",
+        locker.data.key_events
+    );
+}
+
+#[test]
+fn virtual_keyboard_ime_grab_bypass_forwards_modifiers_when_xkb_unchanged() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut target = ClientHarness::connect(&mut comp);
+    let _win = target.map_toplevel(&mut comp, 800, 600);
+    target.data.key_events.clear();
+    target.data.modifier_events.clear();
+
+    let mut ime = ClientHarness::connect(&mut comp);
+    let ime_mgr = ime.data.input_method_manager.clone().unwrap();
+    let vk_mgr = ime.data.virtual_keyboard_manager.clone().unwrap();
+    let seat = ime.data.seat.clone().unwrap();
+
+    let input_method = ime_mgr.get_input_method(&seat, &ime.qh(), ());
+    let _grab = input_method.grab_keyboard(&ime.qh(), ());
+    let vkbd = vk_mgr.create_virtual_keyboard(&seat, &ime.qh(), ());
+    let dummy_fd = temp_mem_file("ime-vk-mods", &[]);
+    vkbd.keymap(KeymapFormat::NoKeymap as u32, dummy_fd.as_fd(), 0);
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+    target.data.modifier_events.clear();
+    ime.data.ime_grab_modifiers.clear();
+
+    // Physical Left Ctrl (evdev 29 -> XKB keycode 37) is depressed while IME holds the grab:
+    // `xkb.state` now has Ctrl depressed (mask 4), routed to `InputMethodKeyboardGrab` rather
+    // than `target` (which still has mods = 0).
+    keybinds::handle_key_event(
+        comp.state_mut(),
+        Keycode::from(29u32 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    );
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+
+    let ctrl_mask = comp
+        .state()
+        .seat
+        .get_keyboard()
+        .expect("seat keyboard")
+        .modifier_state()
+        .serialized
+        .depressed;
+    assert_ne!(
+        ctrl_mask, 0,
+        "physical Ctrl must depress modifier mask in xkb state"
+    );
+    assert!(
+        target.data.modifier_events.is_empty(),
+        "grabbed physical Ctrl must not be delivered directly to focused client before IME forwards"
+    );
+
+    // IME forwards Ctrl+S via its virtual keyboard (`Modifiers(ctrl_mask)` + `KEY_S = 31`).
+    // Even though `xkb.state` already has `ctrl_mask` depressed, `target` must receive
+    // `wl_keyboard.modifiers(ctrl_mask)` and `ime` must NOT receive it bounced back.
+    ime.data.ime_grab_modifiers.clear();
+    vkbd.modifiers(ctrl_mask, 0, 0, 0);
+    vkbd.key(20, 31, 1);
+    vkbd.key(30, 31, 0);
+    ime.roundtrip(&mut comp);
+    target.roundtrip(&mut comp);
+
+    assert!(
+        target
+            .data
+            .modifier_events
+            .iter()
+            .any(|&(dep, _, _, _)| dep == ctrl_mask),
+        "focused client must receive wl_keyboard.modifiers(Ctrl) forwarded by IME virtual keyboard (got {:?})",
+        target.data.modifier_events
+    );
+    assert_eq!(
+        target.data.key_events,
+        vec![
+            (31, wl_keyboard::KeyState::Pressed),
+            (31, wl_keyboard::KeyState::Released),
+        ],
+        "focused client must receive forwarded KEY_S press and release"
+    );
+    assert!(
+        ime.data.ime_grab_modifiers.is_empty(),
+        "IME virtual keyboard modifiers must not bounce back to the IME grab (got {:?})",
+        ime.data.ime_grab_modifiers
     );
 }

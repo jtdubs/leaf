@@ -38,7 +38,7 @@ Operational batch plan remediating all actionable findings from [upstream-tracke
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit` + `cargo test --test client_quirks`).
   - **Suggested Worktree Name**: `.worktrees/wayland-protocol-quirks`
 
-- [ ] **Batch 2: Input, IME Virtual-Keyboard Grab Bypass & Session-Lock Focus Fallback**
+- [x] **Batch 2: Input, IME Virtual-Keyboard Grab Bypass & Session-Lock Focus Fallback**
   - **Audit IDs Covered**: `INP-1`, `INP-2`, `INP-3`
   - **Scope & Primary Files**:
     - `crates/leaf/src/state/mod.rs` + `crates/leaf/src/handlers/virtual_input.rs`:

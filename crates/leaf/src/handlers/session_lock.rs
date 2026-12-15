@@ -38,6 +38,7 @@ impl SessionLockHandler for LeafState {
         // release any IME keyboard grab, deactivate keyboard shortcuts inhibitors, and clear
         // all non-lock focus tiers.
         self.cancel_all_input_grabs();
+        self.virtual_keyboard.clear_bypassed_grab_pressed_keys();
         if self.seat.input_method().keyboard_grabbed()
             && let Some(keyboard) = self.seat.get_keyboard()
         {

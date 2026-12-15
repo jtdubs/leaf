@@ -11,10 +11,10 @@ use std::sync::PoisonError;
 
 use leaf_core::Rect;
 use smithay::backend::input::{
-    AbsolutePositionEvent, ButtonState, Event, InputEvent, InputTime, KeyboardKeyEvent,
+    AbsolutePositionEvent, ButtonState, Event, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
     PointerButtonEvent,
 };
-use smithay::input::keyboard::{KeymapFile, Layout};
+use smithay::input::keyboard::{KeyboardTarget, Keycode, KeymapFile, Layout};
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Point, SERIAL_COUNTER};
 use smithay::wayland::input_method::InputMethodSeat;
@@ -45,6 +45,10 @@ pub struct VirtualKeyboardState {
     /// `zwp_virtual_keyboard_v1.modifiers` by `no_keymap` virtual keyboards so those
     /// bits can be reconciled cleanly on `DeviceRemoved`.
     no_keymap_modifiers: HashMap<VirtualKeyboardDevice, (u32, u32, u32)>,
+    /// Keycodes currently pressed via the IME grab-bypass path (`input_forward_bypassing_grab`)
+    /// per virtual keyboard device, so matching releases are forwarded via the bypass path even
+    /// if the IME ungrabs mid-keypress and synthesized as released if the device disconnects.
+    bypassed_grab_pressed_keys: HashMap<VirtualKeyboardDevice, HashSet<Keycode>>,
 }
 
 /// Bookkeeping for active `zwlr_virtual_pointer_v1` devices so any buttons held down
@@ -67,6 +71,12 @@ impl VirtualKeyboardState {
     #[must_use]
     pub const fn has_active_custom_keymap(&self) -> bool {
         self.active_custom_keymap_device.is_some()
+    }
+
+    /// Clear tracked IME grab-bypass pressed keys (e.g. when entering session lock so a
+    /// `DeviceRemoved` arriving while locked cannot synthesize releases to the lock surface).
+    pub fn clear_bypassed_grab_pressed_keys(&mut self) {
+        self.bypassed_grab_pressed_keys.clear();
     }
 }
 
@@ -205,8 +215,29 @@ impl VirtualKeyboardHandler for LeafState {
             }
             InputEvent::DeviceRemoved { device } => {
                 debug!("virtual keyboard removed");
+                self.reconcile_session_lock();
+                let bypassed_keys = self
+                    .virtual_keyboard
+                    .bypassed_grab_pressed_keys
+                    .remove(&device);
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.release_source(self, device.source());
+                    if !self.is_session_locked()
+                        && let Some(keys) = bypassed_keys
+                    {
+                        let time = InputTime::from_millis(0);
+                        for keycode in keys {
+                            let serial = SERIAL_COUNTER.next_serial();
+                            keyboard.input_forward_bypassing_grab(
+                                self,
+                                keycode,
+                                KeyState::Released,
+                                serial,
+                                time,
+                                true,
+                            );
+                        }
+                    }
                 }
                 if self.virtual_keyboard.active_custom_keymap_device.as_ref() == Some(&device) {
                     restore_seat_keymap_if_virtual(self);
@@ -236,11 +267,39 @@ impl VirtualKeyboardHandler for LeafState {
                 // IME grab loop guard: if the virtual keyboard belongs to the client currently
                 // holding the `zwp_input_method_keyboard_grab_v2` grab (e.g. fcitx5 forwarding
                 // an unhandled key), bypass the grab so we never bounce the key back into the IME.
+                // Also forward `Released` via the bypass path for any key previously pressed via
+                // bypass, even if the IME ungrabbed mid-keypress.
                 let grab_client = self.seat.input_method().keyboard_grab_client();
-                if !self.is_session_locked()
+                let is_ime_grab_owner = !self.is_session_locked()
                     && grab_client.is_some()
-                    && grab_client == device.client()
-                {
+                    && grab_client == device.client();
+                let was_bypassed_release = if key_state == KeyState::Released {
+                    let mut removed = false;
+                    if let Some(keys) = self
+                        .virtual_keyboard
+                        .bypassed_grab_pressed_keys
+                        .get_mut(&device)
+                    {
+                        removed = keys.remove(&keycode);
+                        if keys.is_empty() {
+                            self.virtual_keyboard
+                                .bypassed_grab_pressed_keys
+                                .remove(&device);
+                        }
+                    }
+                    removed
+                } else {
+                    false
+                };
+
+                if is_ime_grab_owner || (!self.is_session_locked() && was_bypassed_release) {
+                    if key_state == KeyState::Pressed {
+                        self.virtual_keyboard
+                            .bypassed_grab_pressed_keys
+                            .entry(device)
+                            .or_default()
+                            .insert(keycode);
+                    }
                     let serial = SERIAL_COUNTER.next_serial();
                     keyboard
                         .input_forward_bypassing_grab(self, keycode, key_state, serial, time, true);
@@ -287,6 +346,9 @@ impl VirtualKeyboardHandler for LeafState {
                 self.notify_idle_activity();
                 ensure_virtual_keymap_active(self, &device, false);
 
+                let grab_client = self.seat.input_method().keyboard_grab_client();
+                let is_ime_grab_owner = grab_client.is_some() && grab_client == device.client();
+
                 if device.keymap().is_none() {
                     self.virtual_keyboard
                         .no_keymap_modifiers
@@ -294,9 +356,29 @@ impl VirtualKeyboardHandler for LeafState {
                 }
 
                 if let Some(keyboard) = self.seat.get_keyboard() {
+                    let prev_mods = keyboard.modifier_state().serialized;
                     keyboard.with_xkb_state(self, |mut xkb_ctx| {
                         xkb_ctx.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
                     });
+                    // Smithay's `with_xkb_state` dispatches `focus.modifiers(...)` directly to
+                    // `internal.focus` only when `update_mask` detects a state change. When a
+                    // physical modifier (e.g. Ctrl) is already depressed in `xkb.state` (having
+                    // been routed to `InputMethodKeyboardGrab` rather than `focus`), the IME's
+                    // virtual keyboard sending `Modifiers(Ctrl)` sees `mods_changed == false`, so
+                    // forward the modifier state explicitly to `current_focus()`.
+                    if is_ime_grab_owner
+                        && keyboard.modifier_state().serialized == prev_mods
+                        && let Some(focus) = keyboard.current_focus()
+                    {
+                        let seat = self.seat.clone();
+                        KeyboardTarget::modifiers(
+                            &focus,
+                            &seat,
+                            self,
+                            keyboard.modifier_state(),
+                            SERIAL_COUNTER.next_serial(),
+                        );
+                    }
                 }
             }
             _ => {}
