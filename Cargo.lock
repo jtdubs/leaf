@@ -1145,7 +1145,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leaf"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-config"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "kdl",
  "leaf-core",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proptest",
  "regex",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-ipc"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "leaf-core",
  "serde",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "leafctl"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "clap_complete",

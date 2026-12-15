@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Fixed
+- **DRM Error Recovery, S3 Resume & VT Return**: Added automatic DRM commit/page-flip error recovery, handled `systemd-logind` `PrepareForSleep(false)` S3 resume reconciliation, and disabled unmanaged/stale CRTCs when returning to the compositor VT.
+- **XWayland Override-Redirect Focus, Stacking & XShape Hit-Testing**: Supported keyboard focus and restoration for focusable X11 override-redirect popups, synchronized internal X11 stacking order with `leaf`'s layer order, fixed click-through pointer hit-testing for `XShapeInput` empty-input-region override-redirect overlays, sent ICCCM `ConfigureNotify` for floating/fullscreen configure requests, and synchronized post-map `WM_HINTS` and `WM_PROTOCOLS`.
+- **IME Virtual-Keyboard Grab & Session-Lock Focus**: Prevented IME virtual-keyboard events from bypassing active grabs and fixed session-lock focus fallback behavior.
+- **Wayland Protocol Quirks & Client Coordinate Math**: Fixed `xdg-shell`, drag-and-drop, and `wlr-layer-shell` client quirks along with pointer/touch/tablet surface coordinate math.
+
 ## [0.5.1] - 2026-12-14
 
 ### Fixed
