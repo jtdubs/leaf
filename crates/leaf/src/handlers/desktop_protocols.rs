@@ -122,19 +122,19 @@ pub(crate) fn activate_mapped_window_focus(state: &mut LeafState, window_id: Win
             let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
         }
 
-        // Release any OnDemand layer-shell focus so the activated window takes keyboard focus.
-        state.focus_arbiter.on_demand_layer_surface = None;
+        // Release any OnDemand layer-shell or X11 OR focus so the activated window takes keyboard focus.
+        state.focus_arbiter.clear_ephemeral_focus();
         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
         state.reevaluate_focus();
     } else if state.core.is_in_ring(window_id) {
         state.dismiss_popup_grabs_without_reevaluate();
-        state.focus_arbiter.on_demand_layer_surface = None;
+        state.focus_arbiter.clear_ephemeral_focus();
         let effects = state.core.activate_ring_window(window_id);
         state.execute_effects(effects);
         state.reevaluate_focus();
     } else if state.core.is_hud_window(window_id) {
         state.dismiss_popup_grabs_without_reevaluate();
-        state.focus_arbiter.on_demand_layer_surface = None;
+        state.focus_arbiter.clear_ephemeral_focus();
         let effects = state.core.activate_hud_window(window_id);
         state.execute_effects(effects);
         state.reevaluate_focus();
@@ -303,7 +303,7 @@ impl XdgActivationHandler for LeafState {
                 .and_then(|w| w.workspace);
             if active_ws.is_some() && win_ws_active == active_ws {
                 self.dismiss_popup_grabs_without_reevaluate();
-                self.focus_arbiter.on_demand_layer_surface = None;
+                self.focus_arbiter.clear_ephemeral_focus();
                 self.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
                 self.reevaluate_focus();
             }

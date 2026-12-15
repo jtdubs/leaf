@@ -486,6 +486,9 @@ pub struct LeafState {
     /// Last-known global logical bounding rect per X11 override-redirect window ID (`xid`),
     /// used to scope move/resize/unmap redraws to affected monitors (including vacated ones).
     pub override_redirect_rects: HashMap<u32, Rect>,
+    /// Cached last-synced bottom-to-top X11 window stacking order (`X11Surface::window_id()`),
+    /// used to skip redundant `X11Wm::update_stacking_order_upwards` roundtrips.
+    pub last_x11_stacking_order: Vec<u32>,
 
     // Idle inhibition & queued capture frames
     pub idle_inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
@@ -897,6 +900,7 @@ impl LeafState {
             xwayland_xrdb_tx: None,
             override_redirect_windows: Vec::new(),
             override_redirect_rects: HashMap::new(),
+            last_x11_stacking_order: Vec::new(),
             idle_inhibiting_surfaces: HashMap::new(),
             pending_screencopies: Vec::new(),
             pending_export_dmabufs: Vec::new(),
@@ -1237,6 +1241,7 @@ impl LeafState {
             self.focus_arbiter.session_lock_surface = None;
             self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
+            self.focus_arbiter.or_keyboard_focus_stack.clear();
             self.focus_arbiter.on_demand_layer_surface = None;
             self.cancel_all_input_grabs();
             if self.seat.input_method().keyboard_grabbed()

@@ -47,6 +47,7 @@ impl SessionLockHandler for LeafState {
         shortcuts_inhibit::deactivate_active_inhibitor(self);
         self.dismiss_popup_grabs_without_reevaluate();
         self.focus_arbiter.exclusive_layer_surface = None;
+        self.focus_arbiter.or_keyboard_focus_stack.clear();
         self.focus_arbiter.on_demand_layer_surface = None;
         self.focus_arbiter.session_lock_surface = None;
         self.cancel_keybind_repeat();

@@ -30,13 +30,13 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
     2. A floating X11 window that is currently fullscreen (`ws.fullscreen == Some(win_id)`) still takes the `is_floating` branch, mutating `floating_rect` underneath fullscreen instead of re-asserting the fullscreen slot rect via `window.configure(slot)`.
   - **Fix Direction:** Treat `ws.fullscreen == Some(win_id)` in the non-floating (slot-locked) branch, and whenever a floating `ConfigureRequest` does not emit a new `ConfigureWindow` configure, send a synthetic `ConfigureNotify` (`window.configure(None)`).
 
-- [ ] **X11-3: Override-redirect popups cannot receive keyboard input when a Wayland window has focus**
+- [x] **X11-3: Override-redirect popups cannot receive keyboard input when a Wayland window has focus**
   - **Source:** `sway` `or_wants_focus` + *"pass focus to previous unmanaged surface on unmap"* (X11 tray menus opened from Waybar, `dmenu`/`rofi` X11, Wine/Java/Steam popups opened while a Wayland client holds keyboard focus).
   - **Location:** `crates/leaf/src/input/pointer/hit_test.rs:539-580`, `crates/leaf/src/state/focus.rs:204-216`.
   - **Root Cause:** XWayland only delivers keystrokes to X11 clients when *some* XWayland surface holds Wayland `wl_keyboard` focus. Because OR windows never acquire keyboard focus in `leaf`, keyboard navigation (`Esc`, arrows, typing) in an X11 OR popup fails whenever a Wayland surface had focus.
   - **Fix Direction:** Track an OR keyboard-focus override stack (gated on `or_wants_focus`: non-tooltip/dnd/notification OR windows with `input_model != None`) in the focus arbiter, restoring previous focus on OR unmap/destroy.
 
-- [ ] **X11-4: X11 internal stacking order diverges from `leaf`'s visual stacking order**
+- [x] **X11-4: X11 internal stacking order diverges from `leaf`'s visual stacking order**
   - **Source:** `sway#7608`, `sway#7974` (XWayland uses X11's internal stacking order for `QueryPointer`, X11 grabs, XDND drop-target routing, and sibling-relative OR stacking).
   - **Location:** `crates/leaf/src/state/effects.rs:438-443`.
   - **Root Cause:** `leaf` only calls `xwm.raise_window(...)` when `cfg.activated` is true. `FloatingReorder::Below`/`Bottom`, `_NET_WM_STATE_ABOVE`, or monocle/fullscreen occlusion while a Wayland window is focused leave X11's internal stacking stale.

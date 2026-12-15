@@ -25,10 +25,9 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 
 use crate::handlers::pointer_constraints::{self, ActiveConstraint};
-use crate::handlers::shortcuts_inhibit;
-use crate::handlers::toplevel_drag;
+use crate::handlers::{shortcuts_inhibit, toplevel_drag, xwayland};
 use crate::input::keybinds;
-use crate::state::LeafState;
+use crate::state::{LeafState, PointerFocusTarget};
 
 pub(crate) use self::clamp::{
     clamp_pointer_to_outputs, clamp_pointer_to_outputs_from, rect_contains_f64,
@@ -423,8 +422,7 @@ fn handle_pointer_motion_inner(
                 if prev_hovered_window != Some(wid) {
                     if state.core.derived_focused_window() != Some(wid) {
                         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-                    } else if state.focus_arbiter.on_demand_layer_surface.is_some() {
-                        state.focus_arbiter.on_demand_layer_surface = None;
+                    } else if state.focus_arbiter.clear_ephemeral_focus() {
                         state.reevaluate_focus();
                     }
                 }
@@ -436,9 +434,7 @@ fn handle_pointer_motion_inner(
                 && state.core.focused_monitor != Some(mid)
                 && let Some(mon_name) = state.core.monitors.get(mid).map(|m| m.output_name.clone())
             {
-                if state.focus_arbiter.on_demand_layer_surface.is_some() {
-                    state.focus_arbiter.on_demand_layer_surface = None;
-                }
+                state.focus_arbiter.clear_ephemeral_focus();
                 let _ = state.apply_core_action(CoreAction::FocusMonitor {
                     target: MonitorTarget::Name(mon_name),
                 });
@@ -698,12 +694,13 @@ pub fn handle_pointer_button_raw(
         // 3. Normal click-to-focus.
         if let Some(hit) = hit {
             if let Some((layer_surface, _layer, interactivity)) = hit.layer_surface {
+                let had_or = !state.focus_arbiter.or_keyboard_focus_stack.is_empty();
+                state.focus_arbiter.or_keyboard_focus_stack.clear();
                 if interactivity == KeyboardInteractivity::OnDemand {
                     state.focus_arbiter.on_demand_layer_surface = Some(layer_surface);
                     state.reevaluate_focus();
                 } else {
-                    if state.focus_arbiter.on_demand_layer_surface.is_some() {
-                        state.focus_arbiter.on_demand_layer_surface = None;
+                    if state.focus_arbiter.on_demand_layer_surface.take().is_some() || had_or {
                         state.reevaluate_focus();
                     }
                     if state.core.focused_monitor != Some(hit.monitor_id)
@@ -718,9 +715,15 @@ pub fn handle_pointer_button_raw(
                         });
                     }
                 }
+            } else if let Some((PointerFocusTarget::X11(x11), _)) = hit.surface.as_ref()
+                && x11.is_override_redirect()
+            {
+                if xwayland::or_wants_focus(x11) {
+                    state.focus_arbiter.push_or_keyboard_focus((**x11).clone());
+                    state.reevaluate_focus();
+                }
             } else {
-                if state.focus_arbiter.on_demand_layer_surface.is_some() {
-                    state.focus_arbiter.on_demand_layer_surface = None;
+                if state.focus_arbiter.clear_ephemeral_focus() {
                     state.reevaluate_focus();
                 }
                 if let Some(wid) = hit.window_id {

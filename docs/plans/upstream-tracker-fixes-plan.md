@@ -82,7 +82,7 @@ Operational batch plan remediating all actionable findings from [upstream-tracke
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit` + `cargo test --test xwayland`).
   - **Suggested Worktree Name**: `.worktrees/xwayland-input-configure`
 
-- [ ] **Batch 4: XWayland Override-Redirect Keyboard Focus & Internal Stacking Order Sync**
+- [x] **Batch 4: XWayland Override-Redirect Keyboard Focus & Internal Stacking Order Sync**
   - **Audit IDs Covered**: `X11-3`, `X11-4`
   - **Scope & Primary Files**:
     - `crates/leaf/src/state/focus.rs` + `crates/leaf/src/handlers/xwayland.rs`:

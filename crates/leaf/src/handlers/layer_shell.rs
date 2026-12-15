@@ -226,6 +226,7 @@ pub fn handle_surface_commit(
         && cur_interactivity == KeyboardInteractivity::OnDemand
         && !state.is_session_locked();
     if newly_mapped_on_demand {
+        state.focus_arbiter.or_keyboard_focus_stack.clear();
         state.focus_arbiter.on_demand_layer_surface = Some(surface.clone());
     }
 

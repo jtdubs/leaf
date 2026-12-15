@@ -476,7 +476,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Lea
                 let ws_opt = win.workspace;
 
                 state.dismiss_popup_grabs_without_reevaluate();
-                state.focus_arbiter.on_demand_layer_surface = None;
+                state.focus_arbiter.clear_ephemeral_focus();
                 if let Some(ws_id) = ws_opt {
                     if state.core.monitor_for_workspace(ws_id).is_none()
                         && let Some(ws_name) =

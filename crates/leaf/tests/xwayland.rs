@@ -2328,3 +2328,602 @@ fn xwayland_post_map_wm_hints_and_protocols_update_focus_on_activate() {
 
     compositor.state_mut().xwayland_enabled = false;
 }
+
+#[test]
+fn xwayland_or_popup_keyboard_focus_and_restore() {
+    use leaf::KeyboardFocusTarget;
+    use leaf::input::pointer;
+    use leaf::state::SessionLockState;
+    use smithay::backend::input::{ButtonState, InputTime};
+    use smithay::utils::Point;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_or_popup_keyboard_focus_and_restore: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    // 1. Map a native Wayland toplevel that holds tiling & keyboard focus.
+    let mut wl_client = common::SimpleTestClient::connect(&mut compositor);
+    let _wl_win = wl_client.spawn_mapped_window(&mut compositor, "wayland-app", "Wayland Main");
+    let wl_wid = compositor
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("Wayland toplevel must be focused in leaf-core");
+    let wl_surface = compositor
+        .state()
+        .mapped_windows
+        .get(&wl_wid)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("Wayland toplevel wl_surface");
+    let current_kbd_focus = |comp: &HeadlessCompositor| {
+        comp.state()
+            .seat
+            .get_keyboard()
+            .and_then(|kbd| kbd.current_focus())
+    };
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone())),
+        "Wayland toplevel must initially hold keyboard focus"
+    );
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    let wm_window_type_atom = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
+        .expect("intern _NET_WM_WINDOW_TYPE")
+        .reply()
+        .expect("reply")
+        .atom;
+    let tooltip_atom = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")
+        .expect("intern _NET_WM_WINDOW_TYPE_TOOLTIP")
+        .reply()
+        .expect("reply")
+        .atom;
+    let popup_menu_atom = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")
+        .expect("intern _NET_WM_WINDOW_TYPE_POPUP_MENU")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    let wait_or_mapped = |comp: &mut HeadlessCompositor, target_xid: u32| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if comp
+                .state()
+                .override_redirect_windows
+                .iter()
+                .any(|w| w.window_id() == target_xid && w.is_mapped())
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for OR window {target_xid} to map");
+    };
+
+    // 2. Non-focusable OR Tooltip must NOT steal keyboard focus from the Wayland toplevel.
+    let tooltip_xid = conn.generate_id().expect("alloc tooltip xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        tooltip_xid,
+        root,
+        100,
+        100,
+        200,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().override_redirect(1),
+    )
+    .expect("create OR tooltip");
+    conn.change_property32(
+        PropMode::REPLACE,
+        tooltip_xid,
+        wm_window_type_atom,
+        AtomEnum::ATOM,
+        &[tooltip_atom],
+    )
+    .expect("set tooltip type");
+    conn.map_window(tooltip_xid).expect("map tooltip");
+    conn.flush().expect("flush");
+    wait_or_mapped(&mut compositor, tooltip_xid);
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty(),
+        "OR tooltip must not enter or_keyboard_focus_stack"
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone())),
+        "OR tooltip must not steal keyboard focus"
+    );
+
+    // 3. OR window with `WmInputModel::None` must NOT steal keyboard focus.
+    let no_input_xid = conn.generate_id().expect("alloc no_input xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        no_input_xid,
+        root,
+        120,
+        180,
+        200,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().override_redirect(1),
+    )
+    .expect("create no-input OR window");
+    let mut wm_hints = [0u32; 9];
+    wm_hints[0] = 1; // InputHint
+    wm_hints[1] = 0; // input = false
+    conn.change_property32(
+        PropMode::REPLACE,
+        no_input_xid,
+        AtomEnum::WM_HINTS,
+        AtomEnum::WM_HINTS,
+        &wm_hints,
+    )
+    .expect("set WM_HINTS.input = false");
+    conn.map_window(no_input_xid).expect("map no-input OR");
+    conn.flush().expect("flush");
+    wait_or_mapped(&mut compositor, no_input_xid);
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty(),
+        "WmInputModel::None OR window must not enter or_keyboard_focus_stack"
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone()))
+    );
+
+    // 4. Focusable OR popup menu acquires keyboard focus without changing `leaf-core`'s focus.
+    let menu_xid = conn.generate_id().expect("alloc menu xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        menu_xid,
+        root,
+        300,
+        200,
+        240,
+        180,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE),
+    )
+    .expect("create OR popup menu");
+    conn.change_property32(
+        PropMode::REPLACE,
+        menu_xid,
+        wm_window_type_atom,
+        AtomEnum::ATOM,
+        &[popup_menu_atom],
+    )
+    .expect("set popup_menu type");
+    conn.map_window(menu_xid).expect("map OR menu");
+    conn.flush().expect("flush");
+    wait_or_mapped(&mut compositor, menu_xid);
+
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(wl_wid),
+        "mapping an OR popup must not change leaf-core's focused tiling window"
+    );
+    assert!(
+        matches!(
+            current_kbd_focus(&compositor),
+            Some(KeyboardFocusTarget::X11(ref x11)) if x11.window_id() == menu_xid
+        ),
+        "focusable OR popup must hold Wayland/X11 keyboard focus, got {:?}",
+        current_kbd_focus(&compositor)
+    );
+
+    // 5. Clicking on the Wayland window clears `or_keyboard_focus_stack` and restores focus,
+    //    and clicking back on the OR menu re-pushes it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if compositor
+            .state()
+            .override_redirect_windows
+            .iter()
+            .any(|w| w.window_id() == menu_xid && w.wl_surface().is_some())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    compositor.state_mut().pointer.location = Point::from((50.0, 50.0));
+    pointer::handle_pointer_button_raw(
+        compositor.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(100),
+    );
+    pointer::handle_pointer_button_raw(
+        compositor.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(110),
+    );
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty(),
+        "clicking a non-OR window must clear or_keyboard_focus_stack"
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone()))
+    );
+
+    compositor.state_mut().pointer.location = Point::from((350.0, 250.0));
+    pointer::handle_pointer_button_raw(
+        compositor.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Pressed,
+        InputTime::from_millis(120),
+    );
+    pointer::handle_pointer_button_raw(
+        compositor.state_mut(),
+        pointer::BTN_LEFT,
+        ButtonState::Released,
+        InputTime::from_millis(130),
+    );
+    assert!(
+        matches!(
+            current_kbd_focus(&compositor),
+            Some(KeyboardFocusTarget::X11(ref x11)) if x11.window_id() == menu_xid
+        ),
+        "clicking a focusable OR popup must re-push it onto or_keyboard_focus_stack"
+    );
+
+    // 6. Unmapping the OR popup restores keyboard focus to the Wayland toplevel.
+    conn.unmap_window(menu_xid).expect("unmap OR menu");
+    conn.flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty()
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone())),
+        "unmapping OR popup must restore keyboard focus to the Wayland toplevel"
+    );
+
+    // 7. While session-locked, mapping a focusable OR popup must never acquire keyboard focus.
+    compositor.state_mut().session_lock = SessionLockState::LockedClientDied;
+    compositor.state_mut().reevaluate_focus();
+    assert_eq!(current_kbd_focus(&compositor), None);
+
+    conn.map_window(menu_xid)
+        .expect("remap OR menu while locked");
+    conn.flush().expect("flush");
+    wait_or_mapped(&mut compositor, menu_xid);
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty(),
+        "OR popup mapped while session-locked must not enter or_keyboard_focus_stack"
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        None,
+        "OR popup must never acquire keyboard focus while session-locked"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_internal_stacking_order_sync() {
+    use leaf_core::LayoutSelection;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode, StackMode,
+        WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!("skipping xwayland_internal_stacking_order_sync: /usr/bin/Xwayland not found");
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    // Map a native Wayland window so we can keep focus on a Wayland client while
+    // verifying X11 stacking synchronization.
+    let mut wl_client = common::SimpleTestClient::connect(&mut compositor);
+    let _wl_win = wl_client.spawn_mapped_window(&mut compositor, "wayland-focus", "Wayland Focus");
+    let wl_wid = compositor
+        .state()
+        .core
+        .derived_focused_window()
+        .expect("Wayland toplevel must map");
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+    let stacking_atom = conn
+        .intern_atom(false, b"_NET_CLIENT_LIST_STACKING")
+        .expect("intern _NET_CLIENT_LIST_STACKING")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    let read_stacking = || -> Vec<u32> {
+        let reply = conn
+            .get_property(false, root, stacking_atom, AtomEnum::WINDOW, 0, 64)
+            .expect("get _NET_CLIENT_LIST_STACKING")
+            .reply()
+            .expect("reply");
+        reply.value32().map(Iterator::collect).unwrap_or_default()
+    };
+
+    let wait_stacking =
+        |comp: &mut HeadlessCompositor, pred: &dyn Fn(&[u32]) -> bool, desc: &str| {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                comp.dispatch();
+                let list = read_stacking();
+                if pred(&list) {
+                    return list;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let final_list = read_stacking();
+            panic!("timed out waiting for _NET_CLIENT_LIST_STACKING ({desc}); got {final_list:?}");
+        };
+
+    let spawn_x11 = |comp: &mut HeadlessCompositor, floating: bool| -> (u32, leaf_core::WindowId) {
+        let xid = conn.generate_id().expect("alloc xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            xid,
+            root,
+            100,
+            100,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create_window");
+        if floating {
+            let mut hints = [0u32; 18];
+            hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+            hints[5] = 300;
+            hints[6] = 200;
+            hints[7] = 300;
+            hints[8] = 200;
+            conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .expect("set fixed WM_NORMAL_HINTS");
+        }
+        conn.map_window(xid).expect("map_window");
+        conn.flush().expect("flush");
+
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if let Some(&wid) = comp.state().x11_window_to_window.get(&xid) {
+                return (xid, wid);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for X11 window {xid} to map");
+    };
+
+    let (t1_xid, t1_wid) = spawn_x11(&mut compositor, false);
+    let (t2_xid, t2_wid) = spawn_x11(&mut compositor, false);
+    let (f1_xid, _f1_wid) = spawn_x11(&mut compositor, true);
+    let (f2_xid, f2_wid) = spawn_x11(&mut compositor, true);
+
+    // Focus the native Wayland window so X11 stacking sync is exercised without X11 focus.
+    compositor
+        .state_mut()
+        .apply_core_event(CoreEvent::PointerFocusWindow { window_id: wl_wid });
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(wl_wid)
+    );
+
+    let pos_of = |list: &[u32], xid: u32| list.iter().position(|&id| id == xid);
+
+    // Initial order: tiled windows below floating windows, and f1 below f2.
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (
+                    pos_of(list, t1_xid),
+                    pos_of(list, t2_xid),
+                    pos_of(list, f1_xid),
+                    pos_of(list, f2_xid),
+                ),
+                (Some(pt1), Some(pt2), Some(pf1), Some(pf2))
+                    if pt1 < pf1 && pt2 < pf1 && pf1 < pf2
+            )
+        },
+        "tiled below floating and f1 below f2",
+    );
+
+    // 1. FloatingReorder::Bottom via X11 ConfigureRequest (while Wayland window stays focused):
+    //    move f2 below f1.
+    conn.configure_window(
+        f2_xid,
+        &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+    )
+    .expect("reorder f2 to bottom");
+    conn.flush().expect("flush");
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (pos_of(list, f2_xid), pos_of(list, f1_xid)),
+                (Some(pf2), Some(pf1)) if pf2 < pf1
+            )
+        },
+        "f2 below f1 after ConfigureRequest BELOW",
+    );
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(wl_wid)
+    );
+
+    // 2. `_NET_WM_STATE_ABOVE` on f2 raises f2 above normal floating f1.
+    compositor
+        .state_mut()
+        .apply_core_event(CoreEvent::WindowAboveChanged {
+            window_id: f2_wid,
+            above: true,
+        });
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (pos_of(list, f1_xid), pos_of(list, f2_xid)),
+                (Some(pf1), Some(pf2)) if pf1 < pf2
+            )
+        },
+        "always-above f2 above normal floating f1",
+    );
+
+    // 3. Monocle occlusion: active monocle tiled window must sit above non-active monocle window.
+    compositor
+        .state_mut()
+        .apply_core_event(CoreEvent::PointerFocusWindow { window_id: t1_wid });
+    compositor
+        .state_mut()
+        .apply_core_action(CoreAction::SetLayout {
+            selection: LayoutSelection::Monocle,
+        })
+        .expect("enter monocle");
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (pos_of(list, t2_xid), pos_of(list, t1_xid)),
+                (Some(pt2), Some(pt1)) if pt2 < pt1
+            )
+        },
+        "non-active monocle t2 below active monocle t1",
+    );
+
+    compositor
+        .state_mut()
+        .apply_core_event(CoreEvent::PointerFocusWindow { window_id: t2_wid });
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (pos_of(list, t1_xid), pos_of(list, t2_xid)),
+                (Some(pt1), Some(pt2)) if pt1 < pt2
+            )
+        },
+        "non-active monocle t1 below active monocle t2",
+    );
+
+    // 4. Fullscreen occlusion: fullscreen t1 must sit above all normal & always-above floating X11 windows.
+    compositor
+        .state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(t1_wid)),
+        })
+        .expect("fullscreen t1");
+    wait_stacking(
+        &mut compositor,
+        &|list| {
+            matches!(
+                (
+                    pos_of(list, f1_xid),
+                    pos_of(list, f2_xid),
+                    pos_of(list, t1_xid),
+                ),
+                (Some(pf1), Some(pf2), Some(pt1)) if pf1 < pt1 && pf2 < pt1
+            )
+        },
+        "fullscreen t1 above floating f1 and always-above f2",
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}

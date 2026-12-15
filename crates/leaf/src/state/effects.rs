@@ -1,7 +1,10 @@
 //! `leaf-core` action/event dispatch, `Effect` execution, and interactive-resize configure coalescing.
 
+use std::collections::HashSet;
+
 use leaf_core::{
-    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, Rect, Size as CoreSize, WindowId,
+    CoreAction, CoreError, CoreEvent, CoreIpcEvent, Effect, LeafContent, MonitorId, Rect,
+    Size as CoreSize, WindowId,
 };
 use leaf_ipc::IpcEvent;
 use smithay::desktop::utils as desktop_utils;
@@ -12,6 +15,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::{Configure, SurfaceCachedState, ToplevelSurface};
+use smithay::xwayland::X11Surface;
 use tracing::warn;
 
 use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
@@ -108,7 +112,7 @@ impl LeafState {
                     }
                 }
                 Effect::ReevaluateFocus => {
-                    self.focus_arbiter.on_demand_layer_surface = None;
+                    self.focus_arbiter.clear_ephemeral_focus();
                     self.reevaluate_focus();
                 }
                 Effect::EmitIpcEvent(event) => {
@@ -122,6 +126,7 @@ impl LeafState {
                             sync_toplevels = true;
                         }
                         CoreIpcEvent::FocusChanged { workspace_id, .. } => {
+                            self.focus_arbiter.or_keyboard_focus_stack.clear();
                             sync_toplevels = true;
                             if self.last_ext_workspace_focus != *workspace_id {
                                 self.last_ext_workspace_focus = *workspace_id;
@@ -144,6 +149,163 @@ impl LeafState {
         }
         self.reconcile_suspended_states();
         self.update_idle_inhibit_state();
+        self.sync_x11_stacking_order();
+    }
+
+    /// Synchronize X11's internal window stacking order (`_NET_CLIENT_LIST_STACKING` and X11
+    /// sibling stacking) with `leaf`'s authoritative visual z-order (bottom → top).
+    ///
+    /// Hidden, off-workspace, and non-active monocle mapped X11 windows are explicitly placed at
+    /// the bottom of the slice so Smithay lowers them below active visible windows.
+    pub(crate) fn sync_x11_stacking_order(&mut self) {
+        if self.xwm.is_none() {
+            return;
+        }
+
+        let mut all_x11: Vec<(WindowId, u32)> = self
+            .mapped_windows
+            .iter()
+            .filter_map(|(&wid, win)| match win {
+                ManagedWindow::X11(x11) if x11.alive() && x11.is_mapped() => {
+                    Some((wid, x11.window_id()))
+                }
+                _ => None,
+            })
+            .collect();
+        if all_x11.is_empty() {
+            self.last_x11_stacking_order.clear();
+            return;
+        }
+        all_x11.sort_by_key(|&(_, xid)| xid);
+
+        let focused_monitor = self.core.focused_monitor;
+        let mut monitor_ids: Vec<(MonitorId, String)> = self
+            .core
+            .monitors
+            .iter()
+            .map(|(mid, m)| (mid, m.output_name.clone()))
+            .collect();
+        monitor_ids.sort_by(|(a_id, a_name), (b_id, b_name)| {
+            let a_focused = Some(*a_id) == focused_monitor;
+            let b_focused = Some(*b_id) == focused_monitor;
+            a_focused.cmp(&b_focused).then_with(|| a_name.cmp(b_name))
+        });
+
+        let mut visible_tiled = Vec::new();
+        let mut visible_normal_floating = Vec::new();
+        let mut visible_above_floating = Vec::new();
+        let mut visible_fullscreen = Vec::new();
+        let mut visible_above_fullscreen = Vec::new();
+        let mut seen = HashSet::new();
+
+        let is_mapped_x11 = |wid: WindowId| -> bool {
+            matches!(
+                self.mapped_windows.get(&wid),
+                Some(ManagedWindow::X11(x11)) if x11.alive() && x11.is_mapped()
+            )
+        };
+
+        for (mid, _) in monitor_ids {
+            let Some(layout) = self.cached_layout(mid) else {
+                continue;
+            };
+            let fs_wid = layout.fullscreen.map(|(wid, _)| wid);
+
+            // Active visible tiled windows (including the active monocle window).
+            if let Some(monocle) = layout.monocle_window {
+                let wid = monocle.window_id;
+                if fs_wid != Some(wid) && is_mapped_x11(wid) && seen.insert(wid) {
+                    visible_tiled.push(wid);
+                }
+            } else {
+                for leaf in &layout.leaves {
+                    if let LeafContent::Window(wid) = leaf.content
+                        && fs_wid != Some(wid)
+                        && is_mapped_x11(wid)
+                        && seen.insert(wid)
+                    {
+                        visible_tiled.push(wid);
+                    }
+                }
+            }
+
+            // Normal floating windows followed by always-on-top (`above`) floating windows.
+            for fl in &layout.floating {
+                let wid = fl.window_id;
+                if fl.above_fullscreen || fs_wid == Some(wid) {
+                    continue;
+                }
+                if is_mapped_x11(wid) && seen.insert(wid) {
+                    let is_above = self.core.windows.get(wid).is_some_and(|w| w.always_above);
+                    if is_above {
+                        visible_above_floating.push(wid);
+                    } else {
+                        visible_normal_floating.push(wid);
+                    }
+                }
+            }
+
+            // Fullscreen window.
+            if let Some(wid) = fs_wid
+                && is_mapped_x11(wid)
+                && seen.insert(wid)
+            {
+                visible_fullscreen.push(wid);
+            }
+
+            // Above-fullscreen floating windows (fullscreen transient dialogs & active Ring).
+            for fl in &layout.floating {
+                let wid = fl.window_id;
+                if !fl.above_fullscreen {
+                    continue;
+                }
+                if is_mapped_x11(wid) && seen.insert(wid) {
+                    visible_above_fullscreen.push(wid);
+                }
+            }
+        }
+
+        // Hidden / off-workspace / non-active monocle mapped X11 windows sit at the bottom.
+        let mut ordered_wids = Vec::with_capacity(all_x11.len());
+        for (wid, _) in &all_x11 {
+            if !seen.contains(wid) {
+                ordered_wids.push(*wid);
+            }
+        }
+        ordered_wids.extend(visible_tiled);
+        ordered_wids.extend(visible_normal_floating);
+        ordered_wids.extend(visible_above_floating);
+        ordered_wids.extend(visible_fullscreen);
+        ordered_wids.extend(visible_above_fullscreen);
+
+        let xids: Vec<u32> = ordered_wids
+            .iter()
+            .filter_map(|wid| match self.mapped_windows.get(wid) {
+                Some(ManagedWindow::X11(x11)) => Some(x11.window_id()),
+                _ => None,
+            })
+            .collect();
+
+        if xids == self.last_x11_stacking_order {
+            return;
+        }
+
+        if let Some(xwm) = self.xwm.as_mut() {
+            let surfaces: Vec<&X11Surface> = ordered_wids
+                .iter()
+                .filter_map(|wid| match self.mapped_windows.get(wid) {
+                    Some(ManagedWindow::X11(x11)) => Some(x11.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            match xwm.update_stacking_order_upwards(surfaces.iter().copied()) {
+                Ok(()) => self.last_x11_stacking_order = xids,
+                Err(err) => {
+                    self.last_x11_stacking_order.clear();
+                    warn!("failed to sync X11 stacking order: {err}");
+                }
+            }
+        }
     }
 
     /// Forward committed client `(min_size, max_size)` hints for `win_id` into `leaf-core`
@@ -434,12 +596,6 @@ impl LeafState {
                         "failed to clear X11 demands_attention state for {}: {err}",
                         x11.window_id()
                     );
-                }
-                if cfg.activated
-                    && x11.is_mapped()
-                    && let Some(xwm) = self.xwm.as_mut()
-                {
-                    let _ = xwm.raise_window(x11.as_ref());
                 }
             }
         }

@@ -680,6 +680,37 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
     Ok(display_number)
 }
 
+/// Determine whether an X11 override-redirect window wants keyboard focus based on its
+/// ICCCM input model, opacity, and EWMH `_NET_WM_WINDOW_TYPE` (matching `sway`'s
+/// `or_wants_focus` policy).
+#[must_use]
+pub(crate) fn or_window_wants_focus(
+    input_model: WmInputModel,
+    opacity: Option<u32>,
+    window_type: Option<WmWindowType>,
+) -> bool {
+    if input_model == WmInputModel::None || opacity == Some(0) {
+        return false;
+    }
+    !matches!(
+        window_type,
+        Some(
+            WmWindowType::Tooltip
+                | WmWindowType::Dnd
+                | WmWindowType::Notification
+                | WmWindowType::Splash
+                | WmWindowType::Desktop
+                | WmWindowType::Dock
+        )
+    )
+}
+
+/// Determine whether an [`X11Surface`] override-redirect window wants keyboard focus.
+#[must_use]
+pub(crate) fn or_wants_focus(window: &X11Surface) -> bool {
+    or_window_wants_focus(window.input_model(), window.opacity(), window.window_type())
+}
+
 /// Remove all XWayland runtime state and cleanly unmap any managed X11 windows from `leaf-core`.
 fn cleanup_xwayland_state(state: &mut LeafState) {
     state.xwm = None;
@@ -689,10 +720,16 @@ fn cleanup_xwayland_state(state: &mut LeafState) {
     state.xwayland_primary_output = None;
     state.override_redirect_windows.clear();
     state.override_redirect_rects.clear();
+    state.last_x11_stacking_order.clear();
+    let had_or_focus = !state.focus_arbiter.or_keyboard_focus_stack.is_empty();
+    state.focus_arbiter.or_keyboard_focus_stack.clear();
 
     let x11_windows: Vec<(u32, WindowId)> = state.x11_window_to_window.drain().collect();
     for (_xid, win_id) in x11_windows {
         state.cleanup_unmapped_window(win_id);
+    }
+    if had_or_focus {
+        state.reevaluate_focus();
     }
     request_redraw_all(state);
 }
@@ -751,6 +788,7 @@ fn request_redraw_all(state: &mut LeafState) {
 fn unmap_managed_x11_window(state: &mut LeafState, x11_window_id: u32) {
     if let Some(win_id) = state.x11_window_to_window.remove(&x11_window_id) {
         state.cleanup_unmapped_window(win_id);
+        state.sync_x11_stacking_order();
     }
 }
 
@@ -781,6 +819,9 @@ impl XWaylandShellHandler for LeafState {
                 self.request_redraw_for_rect(prev_rect);
             }
             self.request_redraw_for_rect(rect);
+            if !self.focus_arbiter.or_keyboard_focus_stack.is_empty() {
+                self.reevaluate_focus();
+            }
             return;
         }
 
@@ -791,6 +832,7 @@ impl XWaylandShellHandler for LeafState {
             let host_monitor = self.core.monitor_for_window(win_id);
             self.sync_surface_output(&wl_surface, host_monitor);
             self.reevaluate_focus();
+            self.sync_x11_stacking_order();
 
             if let Some(mid) = host_monitor {
                 self.redraw_requested.insert(mid);
@@ -840,6 +882,7 @@ impl XwmHandler for LeafState {
                     (rect.width, rect.height).into(),
                 ));
             }
+            self.sync_x11_stacking_order();
             return;
         }
 
@@ -943,6 +986,11 @@ impl XwmHandler for LeafState {
         }
     }
 
+    fn map_window_notify(&mut self, _xwm: XwmId, _window: X11Surface) {
+        self.last_x11_stacking_order.clear();
+        self.sync_x11_stacking_order();
+    }
+
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let xid = window.window_id();
         if !self
@@ -968,6 +1016,10 @@ impl XwmHandler for LeafState {
             self.request_redraw_for_rect(prev_rect);
         }
         self.request_redraw_for_rect(rect);
+        if !self.is_session_locked() && or_wants_focus(&window) {
+            self.focus_arbiter.push_or_keyboard_focus(window);
+            self.reevaluate_focus();
+        }
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -983,6 +1035,9 @@ impl XwmHandler for LeafState {
             }
             if prev_rect != Some(cur_rect) {
                 self.request_redraw_for_rect(cur_rect);
+            }
+            if self.focus_arbiter.remove_or_keyboard_focus(xid) {
+                self.reevaluate_focus();
             }
             return;
         }
@@ -1006,6 +1061,9 @@ impl XwmHandler for LeafState {
             if prev_rect != Some(cur_rect) {
                 self.request_redraw_for_rect(cur_rect);
             }
+        }
+        if self.focus_arbiter.remove_or_keyboard_focus(xid) {
+            self.reevaluate_focus();
         }
         unmap_managed_x11_window(self, xid);
     }
@@ -1200,6 +1258,19 @@ impl XwmHandler for LeafState {
                         Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h)
                     });
                 self.request_redraw_for_rect(rect);
+            }
+            if matches!(
+                property,
+                WmWindowProperty::Opacity
+                    | WmWindowProperty::Hints
+                    | WmWindowProperty::Protocols
+                    | WmWindowProperty::WindowType
+            ) && !or_wants_focus(&window)
+                && self
+                    .focus_arbiter
+                    .remove_or_keyboard_focus(window.window_id())
+            {
+                self.reevaluate_focus();
             }
             return;
         }
@@ -1618,20 +1689,20 @@ pub(crate) fn activate_x11_window_by_xid(state: &mut LeafState, xid: u32) -> boo
             let _ = state.apply_core_action(CoreAction::FocusWorkspace { name: ws_name });
         }
 
-        state.focus_arbiter.on_demand_layer_surface = None;
+        state.focus_arbiter.clear_ephemeral_focus();
         state.dismiss_popup_grabs_without_reevaluate();
         state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: win_id });
         state.reevaluate_focus();
         true
     } else if state.core.is_in_ring(win_id) {
-        state.focus_arbiter.on_demand_layer_surface = None;
+        state.focus_arbiter.clear_ephemeral_focus();
         state.dismiss_popup_grabs_without_reevaluate();
         let effects = state.core.activate_ring_window(win_id);
         state.execute_effects(effects);
         state.reevaluate_focus();
         true
     } else if state.core.is_hud_window(win_id) {
-        state.focus_arbiter.on_demand_layer_surface = None;
+        state.focus_arbiter.clear_ephemeral_focus();
         state.dismiss_popup_grabs_without_reevaluate();
         let effects = state.core.activate_hud_window(win_id);
         state.execute_effects(effects);
@@ -1759,6 +1830,7 @@ pub(crate) fn apply_x11_floating_reorder(
         window_id: win_id,
         reorder: core_reorder,
     });
+    state.sync_x11_stacking_order();
     true
 }
 
@@ -2496,5 +2568,62 @@ mod tests {
 
         let init_max = x11_initial_floating_rect(current, neg_workarea, 4, i32::MAX, i32::MAX);
         assert_eq!(init_max, Rect::new(1520, 780, 400, 300));
+    }
+
+    #[test]
+    fn or_window_wants_focus_policy() {
+        for model in [
+            WmInputModel::Passive,
+            WmInputModel::LocallyActive,
+            WmInputModel::GloballyActive,
+        ] {
+            for win_type in [
+                None,
+                Some(WmWindowType::PopupMenu),
+                Some(WmWindowType::DropdownMenu),
+                Some(WmWindowType::Combo),
+                Some(WmWindowType::Menu),
+                Some(WmWindowType::Dialog),
+                Some(WmWindowType::Normal),
+                Some(WmWindowType::Utility),
+                Some(WmWindowType::Toolbar),
+            ] {
+                assert!(
+                    or_window_wants_focus(model, None, win_type),
+                    "expected focusable for model={model:?}, type={win_type:?}"
+                );
+                assert!(
+                    or_window_wants_focus(model, Some(u32::MAX), win_type),
+                    "expected focusable with full opacity for model={model:?}, type={win_type:?}"
+                );
+                assert!(
+                    !or_window_wants_focus(model, Some(0), win_type),
+                    "zero-opacity OR window must never want focus"
+                );
+            }
+        }
+
+        // `WmInputModel::None` must never want focus regardless of type/opacity.
+        assert!(!or_window_wants_focus(WmInputModel::None, None, None));
+        assert!(!or_window_wants_focus(
+            WmInputModel::None,
+            Some(u32::MAX),
+            Some(WmWindowType::PopupMenu)
+        ));
+
+        // Non-interactive overlay window types must never steal keyboard focus.
+        for blocked_type in [
+            WmWindowType::Tooltip,
+            WmWindowType::Dnd,
+            WmWindowType::Notification,
+            WmWindowType::Splash,
+            WmWindowType::Desktop,
+            WmWindowType::Dock,
+        ] {
+            assert!(
+                !or_window_wants_focus(WmInputModel::Passive, None, Some(blocked_type)),
+                "OR window of type {blocked_type:?} must not want keyboard focus"
+            );
+        }
     }
 }

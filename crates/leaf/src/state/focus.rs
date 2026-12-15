@@ -84,13 +84,15 @@ impl From<X11Surface> for PointerFocusTarget {
 /// 1. Active `ext-session-lock-v1` lock surface
 /// 2. Active `xdg_popup` keyboard grab (top of `popup_grab_stack`)
 /// 3. Highest-layer `wlr-layer-shell` surface with `Exclusive` interactivity
-/// 4. Focused `wlr-layer-shell` surface with `OnDemand` interactivity
-/// 5. `leaf-core`'s derived `focused_window`
+/// 4. Topmost alive, mapped X11 override-redirect window wanting keyboard focus
+/// 5. Focused `wlr-layer-shell` surface with `OnDemand` interactivity
+/// 6. `leaf-core`'s derived `focused_window`
 #[derive(Debug, Clone, Default)]
 pub struct ShellFocusArbiter {
     pub session_lock_surface: Option<WlSurface>,
     pub popup_grab_stack: Vec<GrabbedPopup>,
     pub exclusive_layer_surface: Option<WlSurface>,
+    pub or_keyboard_focus_stack: Vec<X11Surface>,
     pub on_demand_layer_surface: Option<WlSurface>,
 }
 
@@ -103,6 +105,42 @@ impl ShellFocusArbiter {
             .map(|entry| entry.popup.wl_surface().clone())
     }
 
+    /// Return the topmost alive X11 override-redirect window wanting keyboard focus.
+    #[must_use]
+    pub fn top_or_keyboard_focus(&self) -> Option<X11Surface> {
+        self.or_keyboard_focus_stack
+            .iter()
+            .rev()
+            .find(|w| w.alive())
+            .cloned()
+    }
+
+    /// Push (or promote to top) an X11 override-redirect window onto the OR keyboard focus stack.
+    pub fn push_or_keyboard_focus(&mut self, window: X11Surface) {
+        let xid = window.window_id();
+        self.or_keyboard_focus_stack
+            .retain(|w| w.window_id() != xid);
+        self.or_keyboard_focus_stack.push(window);
+    }
+
+    /// Remove an X11 override-redirect window from the OR keyboard focus stack by XID.
+    /// Returns `true` if a matching entry was removed.
+    pub fn remove_or_keyboard_focus(&mut self, xid: u32) -> bool {
+        let before = self.or_keyboard_focus_stack.len();
+        self.or_keyboard_focus_stack
+            .retain(|w| w.window_id() != xid);
+        self.or_keyboard_focus_stack.len() != before
+    }
+
+    /// Clear both `on_demand_layer_surface` and `or_keyboard_focus_stack`.
+    /// Returns `true` if either had an active target.
+    pub fn clear_ephemeral_focus(&mut self) -> bool {
+        let had_on_demand = self.on_demand_layer_surface.take().is_some();
+        let had_or = !self.or_keyboard_focus_stack.is_empty();
+        self.or_keyboard_focus_stack.clear();
+        had_on_demand || had_or
+    }
+
     /// Resolve the effective keyboard focus target from all shell tiers.
     #[must_use]
     pub fn resolve(
@@ -113,8 +151,16 @@ impl ShellFocusArbiter {
             .clone()
             .or_else(|| self.top_popup_grab_surface())
             .or_else(|| self.exclusive_layer_surface.clone())
-            .or_else(|| self.on_demand_layer_surface.clone())
             .map(KeyboardFocusTarget::Wayland)
+            .or_else(|| {
+                self.top_or_keyboard_focus()
+                    .map(|or| KeyboardFocusTarget::X11(Box::new(or)))
+            })
+            .or_else(|| {
+                self.on_demand_layer_surface
+                    .clone()
+                    .map(KeyboardFocusTarget::Wayland)
+            })
             .or(core_focused_target)
     }
 }
@@ -175,6 +221,7 @@ impl LeafState {
             // `LockedClientDied`).
             self.dismiss_popup_grabs_without_reevaluate();
             self.focus_arbiter.exclusive_layer_surface = None;
+            self.focus_arbiter.or_keyboard_focus_stack.clear();
             self.focus_arbiter.on_demand_layer_surface = None;
             self.focus_arbiter.session_lock_surface = self
                 .core
@@ -202,6 +249,14 @@ impl LeafState {
                     self.dismiss_popup_grabs_without_reevaluate();
                 }
             }
+            self.focus_arbiter.or_keyboard_focus_stack.retain(|w| {
+                w.alive()
+                    && xwayland::or_wants_focus(w)
+                    && self
+                        .override_redirect_windows
+                        .iter()
+                        .any(|or| or.window_id() == w.window_id())
+            });
             self.sync_layer_focus_arbiter();
 
             let core_focused_target = self
