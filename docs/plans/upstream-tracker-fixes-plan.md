@@ -6,7 +6,7 @@ Operational batch plan remediating all actionable findings from [upstream-tracke
 
 ## Batch Sequence
 
-- [ ] **Batch 1: Wayland Protocol Quirks & Saturating Client Coordinate Math**
+- [x] **Batch 1: Wayland Protocol Quirks & Saturating Client Coordinate Math**
   - **Audit IDs Covered**: `WL-1`, `WL-2`, `WL-3`, `WL-4`, `WL-5`, `ROB-1`
   - **Scope & Primary Files**:
     - `crates/leaf/src/handlers/xdg_shell.rs` + `crates/leaf/src/state/mod.rs`:

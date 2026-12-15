@@ -35,7 +35,7 @@ use smithay::wayland::text_input::TextInputSeat;
 use smithay::xwayland::xwm::XwmOfferData;
 use tracing::{debug, warn};
 
-use crate::handlers::toplevel_drag;
+use crate::handlers::{pointer_constraints, toplevel_drag};
 use crate::input::pointer;
 use crate::state::{DndIcon, KeyboardFocusTarget, LeafState, PointerFocusTarget, root_surface_of};
 
@@ -555,6 +555,11 @@ impl WaylandDndGrabHandler for LeafState {
             source.cancel();
             return;
         }
+        if self.pointer.grab.is_some() {
+            debug!("rejecting wl_data_device.start_drag while compositor pointer grab is active");
+            source.cancel();
+            return;
+        }
 
         let attach_dnd_icon = |state: &mut Self, icon: Option<WlSurface>| {
             state.dnd_icon = icon.map(|surface| {
@@ -589,6 +594,8 @@ impl WaylandDndGrabHandler for LeafState {
                     return;
                 };
 
+                self.dismiss_popup_grabs();
+                pointer_constraints::deactivate_active_constraint(self, false);
                 pointer.set_grab(
                     self,
                     DnDGrab::new_pointer(&self.display_handle, start_data, source, seat),
@@ -611,11 +618,14 @@ impl WaylandDndGrabHandler for LeafState {
                     return;
                 };
 
+                self.dismiss_popup_grabs();
+                pointer_constraints::deactivate_active_constraint(self, false);
                 touch.set_grab(
                     self,
                     DnDGrab::new_touch(&self.display_handle, start_data, source, seat),
                     serial,
                 );
+                self.dnd_grab_active = true;
                 attach_dnd_icon(self, icon);
             }
         }

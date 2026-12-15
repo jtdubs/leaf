@@ -46,6 +46,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
@@ -343,6 +344,9 @@ pub struct PendingToplevel {
     /// (and cleared on `unset_fullscreen`) so the window enters fullscreen on its initial
     /// configure.
     pub initial_fullscreen: bool,
+    /// Optional target `wl_output` requested alongside `initial_fullscreen` (cleared on
+    /// `unset_fullscreen`).
+    pub initial_fullscreen_output: Option<WlOutput>,
 }
 
 /// Queued window configure parameters held during interactive resize coalescing.

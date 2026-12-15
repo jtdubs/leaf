@@ -235,6 +235,9 @@ pub fn handle_surface_commit(
     if !initial_configure_sent || force_focus_reevaluate || zone_or_geo_changed {
         state.sync_workarea_for_monitor(monitor_id);
     }
+    if zone_or_geo_changed {
+        xdg_shell::update_reactive_popups(state, surface);
+    }
     if !initial_configure_sent
         || force_focus_reevaluate
         || focus_meta_changed

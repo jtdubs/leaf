@@ -58,19 +58,19 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ### Actionable Gaps
 
-- [ ] **WL-1: `maximize_request` / `unmaximize_request` send `configure` before initial commit**
+- [x] **WL-1: `maximize_request` / `unmaximize_request` send `configure` before initial commit**
   - **Source:** `xdg-shell` spec / `niri` / `Smithay` (Chromium, Qt, GTK, and SDL clients call `set_maximized` during window creation before the initial empty `wl_surface.commit`).
   - **Location:** `crates/leaf/src/handlers/xdg_shell.rs:316-318` (`unmaximize_request`) and inherited Smithay default `XdgShellHandler::maximize_request` (which calls `surface.send_configure()` unconditionally).
   - **Root Cause:** Sending `configure` before the initial commit violates `xdg-shell`, delivers a premature `0×0` configure, and causes Stage 1 (`is_remap = toplevel.is_initial_configure_sent()` at `xdg_shell.rs:561`) to misclassify the initial map as a remap. (`XdgDecorationHandler::request_mode`/`unset_mode` and `fullscreen_request` already guard against this.)
   - **Fix Direction:** Override `maximize_request` and guard both `maximize_request` and `unmaximize_request` with `if surface.is_initial_configure_sent() { surface.send_configure(); }`.
 
-- [ ] **WL-2: `xdg_toplevel.move` / `resize` allowed on fullscreen floating Wayland windows**
+- [x] **WL-2: `xdg_toplevel.move` / `resize` allowed on fullscreen floating Wayland windows**
   - **Source:** `sway` / `niri` fullscreen invariants (same class of bug as X11-2).
   - **Location:** `crates/leaf/src/handlers/xdg_shell.rs:437-442` (`validate_interactive_floating_grab`).
   - **Root Cause:** Checks `if !win.floating` without checking `ws.fullscreen == Some(win_id)`. A floating window that entered fullscreen can still initiate an interactive move/resize grab (whereas `compositor.rs:246-252` already checks `is_floating_non_fs` for `buffer_delta`).
   - **Fix Direction:** Reject interactive move/resize grabs when `win_id` is currently fullscreen on its workspace.
 
-- [ ] **WL-3: `wl_data_device.start_drag` missing grab/constraint/popup cleanup & touch `dnd_grab_active` flag**
+- [x] **WL-3: `wl_data_device.start_drag` missing grab/constraint/popup cleanup & touch `dnd_grab_active` flag**
   - **Source:** `niri` / `sway` DnD grab & cursor-stuck fixes (Firefox tab drag, GTK #7113).
   - **Location:** `crates/leaf/src/handlers/seat.rs:538-622` (`WaylandDndGrabHandler::dnd_requested`).
   - **Root Cause:**
@@ -79,13 +79,13 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
     3. `GrabType::Touch` (`seat.rs:604-620`) never sets `self.dnd_grab_active = true`, bypassing the GTK #7113 guard during touch drags.
   - **Fix Direction:** Reject `start_drag` when `self.pointer.grab.is_some()`, dismiss popup grabs and deactivate pointer constraints on accepted drags, and set `self.dnd_grab_active = true` on `GrabType::Touch` as well.
 
-- [ ] **WL-4: Layer-shell geometry changes do not reconfigure reactive child `xdg_popup`s**
+- [x] **WL-4: Layer-shell geometry changes do not reconfigure reactive child `xdg_popup`s**
   - **Source:** `niri` layer-shell popup fixes (Waybar / Quickshell / `sfwbar` popups near monitor edges).
   - **Location:** `crates/leaf/src/handlers/layer_shell.rs:182-206` (`handle_surface_commit`).
   - **Root Cause:** When a layer surface moves or resizes (`prev_geo != new_geo`), `xdg_shell::update_reactive_popups(state, surface)` is never called.
   - **Fix Direction:** Call `xdg_shell::update_reactive_popups(state, surface)` when `zone_or_geo_changed` is true.
 
-- [ ] **WL-5 (Minor): `xdg_toplevel.set_fullscreen(output)` ignores client-requested `WlOutput`**
+- [x] **WL-5 (Minor): `xdg_toplevel.set_fullscreen(output)` ignores client-requested `WlOutput`**
   - **Source:** `sway` / `niri` multi-monitor fullscreen (`mpv --fs-screen`, LibreOffice Impress, games targeting a specific output).
   - **Location:** `crates/leaf/src/handlers/xdg_shell.rs:246-279` (`fullscreen_request`).
   - **Root Cause:** `_output: Option<WlOutput>` is ignored; window always fullscreens on its current workspace/monitor.
@@ -168,7 +168,7 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ### Actionable Gaps
 
-- [ ] **ROB-1 (Minor): Unchecked `i32` subtraction/addition on client-supplied X11 & popup coordinates**
+- [x] **ROB-1 (Minor): Unchecked `i32` subtraction/addition on client-supplied X11 & popup coordinates**
   - **Source:** `niri` / `Smithay` arithmetic-overflow panic fixes on extreme/uninitialized client coordinates.
   - **Location:** `crates/leaf/src/handlers/xwayland.rs:173-174, 204-205` (`gx - workarea.x - border`), `crates/leaf/src/handlers/xdg_shell.rs:850, 872-875` (`offset += ...`, `mon_geom.x - win_rect.x - parent_offset.x`).
   - **Root Cause:** Client-controlled X11 `ConfigureRequest` / initial coordinates or nested `xdg_popup` geometry (`i32::MIN`/`i32::MAX`) can overflow in debug builds (or wrap in release builds), whereas adjacent size math in the same functions already uses `saturating_add`/`saturating_sub`.

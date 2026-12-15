@@ -9,6 +9,7 @@ use leaf_core::{
 use smithay::desktop::{self, PopupKind, PopupManager};
 use smithay::input::Seat;
 use smithay::input::pointer::CursorIcon;
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{self, XdgToplevel};
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
@@ -59,6 +60,7 @@ impl XdgShellHandler for LeafState {
                 surface,
                 core_window_id: None,
                 initial_fullscreen: false,
+                initial_fullscreen_output: None,
             },
         );
     }
@@ -243,17 +245,28 @@ impl XdgShellHandler for LeafState {
         }
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         let surface_id = surface.wl_surface().id();
         let Some(&win_id) = self.surface_to_window.get(&surface_id) else {
             if let Some(pending) = self.pending_toplevels.get_mut(&surface_id) {
                 pending.initial_fullscreen = true;
+                pending.initial_fullscreen_output = output;
             }
             return;
         };
         if self.is_session_locked() {
             surface.send_configure();
             return;
+        }
+        let mut effects = Vec::new();
+        if let Some(target_ws_name) =
+            fullscreen_target_workspace_name(self, win_id, output.as_ref())
+            && let Ok(move_effects) = self.core.apply(CoreAction::MoveToWorkspace {
+                name: target_ws_name,
+                target: Some(NodeSelector::Window(win_id)),
+            })
+        {
+            effects.extend(move_effects);
         }
         let already_fs = self
             .core
@@ -262,15 +275,18 @@ impl XdgShellHandler for LeafState {
             .and_then(|w| w.workspace)
             .and_then(|ws| self.core.workspaces.get(ws))
             .is_some_and(|ws| ws.fullscreen == Some(win_id));
-        let mut sent_configure = false;
         if !already_fs
-            && let Ok(effects) = self.core.apply(CoreAction::ToggleFullscreen {
+            && let Ok(fs_effects) = self.core.apply(CoreAction::ToggleFullscreen {
                 target: Some(NodeSelector::Window(win_id)),
             })
         {
-            sent_configure = effects
-                .iter()
-                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
+            effects.extend(fs_effects);
+        }
+        dedup_configure_window_effects(&mut effects);
+        let sent_configure = effects
+            .iter()
+            .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id));
+        if !effects.is_empty() {
             self.execute_effects(effects);
         }
         if !sent_configure {
@@ -283,6 +299,7 @@ impl XdgShellHandler for LeafState {
         let Some(&win_id) = self.surface_to_window.get(&surface_id) else {
             if let Some(pending) = self.pending_toplevels.get_mut(&surface_id) {
                 pending.initial_fullscreen = false;
+                pending.initial_fullscreen_output = None;
             }
             return;
         };
@@ -313,8 +330,16 @@ impl XdgShellHandler for LeafState {
         }
     }
 
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        surface.send_configure();
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
@@ -436,10 +461,36 @@ fn validate_interactive_floating_grab(
     };
     let &win_id = state.surface_to_window.get(&surface.wl_surface().id())?;
     let win = state.core.windows.get(win_id)?;
-    if !win.floating {
+    let is_fullscreen = win
+        .workspace
+        .and_then(|ws| state.core.workspaces.get(ws))
+        .is_some_and(|ws| ws.fullscreen == Some(win_id));
+    if !win.floating || is_fullscreen {
         return None;
     }
     Some((win_id, button, win.floating_rect))
+}
+
+/// Resolve an optional client-requested `wl_output` into the target monitor's active workspace
+/// name, returning `Some(name)` only when `win_id` is not already on that monitor.
+fn fullscreen_target_workspace_name(
+    state: &LeafState,
+    win_id: WindowId,
+    output: Option<&WlOutput>,
+) -> Option<String> {
+    let wl_out = output?;
+    let target_out = Output::from_resource(wl_out)?;
+    let (&target_mid, _) = state.outputs.iter().find(|(_, o)| **o == target_out)?;
+    let win_ws = state.core.windows.get(win_id)?.workspace?;
+    if state.core.monitor_for_workspace(win_ws) == Some(target_mid) {
+        return None;
+    }
+    state
+        .core
+        .monitors
+        .get(target_mid)
+        .and_then(|m| state.core.workspaces.get(m.active_workspace))
+        .map(|ws| ws.name.clone())
 }
 
 /// Read the committed `(min_size, max_size)` hints from an `xdg_toplevel`'s `SurfaceCachedState`.
@@ -548,10 +599,15 @@ pub fn handle_surface_commit(
 ) {
     let surface_id = surface.id();
 
-    if let Some((toplevel, existing_win_id, want_initial_fs)) = state
-        .pending_toplevels
-        .get(&surface_id)
-        .map(|p| (p.surface.clone(), p.core_window_id, p.initial_fullscreen))
+    if let Some((toplevel, existing_win_id, want_initial_fs, initial_fs_output)) =
+        state.pending_toplevels.get(&surface_id).map(|p| {
+            (
+                p.surface.clone(),
+                p.core_window_id,
+                p.initial_fullscreen,
+                p.initial_fullscreen_output.clone(),
+            )
+        })
     {
         // Stage 1: Initial empty commit (or re-map commit) -> register Pending window and send
         // initial configure.
@@ -578,6 +634,7 @@ pub fn handle_surface_commit(
             if let Some(pending) = state.pending_toplevels.get_mut(&surface_id) {
                 pending.core_window_id = Some(win_id);
                 pending.initial_fullscreen = false;
+                pending.initial_fullscreen_output = None;
             }
             state
                 .mapped_windows
@@ -586,6 +643,16 @@ pub fn handle_surface_commit(
             state.sync_window_size_hints(win_id);
 
             if want_initial_fs {
+                if let Some(target_ws_name) =
+                    fullscreen_target_workspace_name(state, win_id, initial_fs_output.as_ref())
+                    && let Ok(move_effects) = state.core.apply(CoreAction::MoveToWorkspace {
+                        name: target_ws_name,
+                        target: Some(NodeSelector::Window(win_id)),
+                    })
+                {
+                    effects.extend(move_effects);
+                    dedup_configure_window_effects(&mut effects);
+                }
                 let already_fs = state
                     .core
                     .windows
@@ -681,6 +748,7 @@ pub fn handle_surface_commit(
                     surface: toplevel,
                     core_window_id: None,
                     initial_fullscreen: false,
+                    initial_fullscreen_output: None,
                 },
             );
         }
@@ -838,7 +906,7 @@ pub(crate) fn update_reactive_popups(state: &LeafState, parent_surface: &WlSurfa
 /// Accumulate the toplevel-relative logical offset of `popup`'s immediate parent by walking
 /// any enclosing `xdg_popup` chain up to the root toplevel or layer surface.
 fn parent_popup_offset(state: &LeafState, popup: &PopupSurface) -> Point<i32, Logical> {
-    let mut offset = Point::from((0, 0));
+    let mut offset: Point<i32, Logical> = Point::from((0, 0));
     let mut current_parent = popup.get_parent_surface();
     for _ in 0..32 {
         let Some(parent_surface) = current_parent else {
@@ -847,7 +915,9 @@ fn parent_popup_offset(state: &LeafState, popup: &PopupSurface) -> Point<i32, Lo
         let Some(PopupKind::Xdg(parent_popup)) = state.popups.find_popup(&parent_surface) else {
             break;
         };
-        offset += parent_popup.with_pending_state(|s| s.geometry.loc);
+        let parent_loc = parent_popup.with_pending_state(|s| s.geometry.loc);
+        offset.x = offset.x.saturating_add(parent_loc.x);
+        offset.y = offset.y.saturating_add(parent_loc.y);
         current_parent = parent_popup.get_parent_surface();
     }
     offset
@@ -870,8 +940,14 @@ fn compute_popup_geometry(
         let parent_offset = parent_popup_offset(state, popup);
         let target: Rectangle<i32, Logical> = Rectangle::new(
             (
-                mon_geom.x - win_rect.x - parent_offset.x,
-                mon_geom.y - win_rect.y - parent_offset.y,
+                mon_geom
+                    .x
+                    .saturating_sub(win_rect.x)
+                    .saturating_sub(parent_offset.x),
+                mon_geom
+                    .y
+                    .saturating_sub(win_rect.y)
+                    .saturating_sub(parent_offset.y),
             )
                 .into(),
             (mon_geom.width, mon_geom.height).into(),

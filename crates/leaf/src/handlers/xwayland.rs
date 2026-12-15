@@ -170,8 +170,12 @@ pub fn x11_configure_request_to_local_floating_rect(
     h: Option<u32>,
 ) -> Rect {
     let border = border_width.max(0);
-    let local_x = x.map_or(current_local_frame.x, |gx| gx - workarea.x - border);
-    let local_y = y.map_or(current_local_frame.y, |gy| gy - workarea.y - border);
+    let local_x = x.map_or(current_local_frame.x, |gx| {
+        gx.saturating_sub(workarea.x).saturating_sub(border)
+    });
+    let local_y = y.map_or(current_local_frame.y, |gy| {
+        gy.saturating_sub(workarea.y).saturating_sub(border)
+    });
     let frame_w = w.map_or(current_local_frame.width, |gw| {
         i32::try_from(gw)
             .unwrap_or(i32::MAX)
@@ -201,8 +205,14 @@ pub fn x11_initial_floating_rect(
     let border = border_width.max(0);
     let max_x = workarea.width.saturating_sub(current_frame.width).max(0);
     let max_y = workarea.height.saturating_sub(current_frame.height).max(0);
-    let local_x = (global_x - workarea.x - border).clamp(0, max_x);
-    let local_y = (global_y - workarea.y - border).clamp(0, max_y);
+    let local_x = global_x
+        .saturating_sub(workarea.x)
+        .saturating_sub(border)
+        .clamp(0, max_x);
+    let local_y = global_y
+        .saturating_sub(workarea.y)
+        .saturating_sub(border)
+        .clamp(0, max_y);
     Rect::new(local_x, local_y, current_frame.width, current_frame.height)
 }
 
@@ -2421,5 +2431,44 @@ mod tests {
             Reorder::Bottom
         ));
         assert_eq!(order(&comp), vec![f2, f1, f3]);
+    }
+
+    #[test]
+    fn x11_floating_rect_helpers_saturate_extreme_coordinates() {
+        let current = Rect::new(100, 100, 400, 300);
+        let workarea = Rect::new(1920, 40, 1920, 1040);
+
+        let min_cfg = x11_configure_request_to_local_floating_rect(
+            current,
+            workarea,
+            4,
+            Some(i32::MIN),
+            Some(i32::MIN),
+            Some(u32::MAX),
+            Some(u32::MAX),
+        );
+        assert_eq!(min_cfg.x, i32::MIN);
+        assert_eq!(min_cfg.y, i32::MIN);
+        assert_eq!(min_cfg.width, i32::MAX);
+        assert_eq!(min_cfg.height, i32::MAX);
+
+        let neg_workarea = Rect::new(-1920, -1080, 1920, 1080);
+        let max_cfg = x11_configure_request_to_local_floating_rect(
+            current,
+            neg_workarea,
+            0,
+            Some(i32::MAX),
+            Some(i32::MAX),
+            Some(100),
+            Some(100),
+        );
+        assert_eq!(max_cfg.x, i32::MAX);
+        assert_eq!(max_cfg.y, i32::MAX);
+
+        let init_min = x11_initial_floating_rect(current, workarea, 4, i32::MIN, i32::MIN);
+        assert_eq!(init_min, Rect::new(0, 0, 400, 300));
+
+        let init_max = x11_initial_floating_rect(current, neg_workarea, 4, i32::MAX, i32::MAX);
+        assert_eq!(init_max, Rect::new(1520, 780, 400, 300));
     }
 }
