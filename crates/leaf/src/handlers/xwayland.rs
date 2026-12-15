@@ -11,7 +11,7 @@ use std::{io, iter, thread};
 use calloop::timer::{TimeoutAction, Timer};
 use leaf_config::XWaylandScale;
 use leaf_core::{
-    CoreAction, CoreEvent, FloatingReorder, NodeSelector, Rect, Size as CoreSize, WindowId,
+    CoreAction, CoreEvent, Effect, FloatingReorder, NodeSelector, Rect, Size as CoreSize, WindowId,
     WindowMeta, WindowType,
 };
 use smithay::input::pointer::CursorIcon;
@@ -1027,8 +1027,16 @@ impl XwmHandler for LeafState {
                 .windows
                 .get(win_id)
                 .is_some_and(|win| win.floating);
+            let is_fullscreen = self
+                .core
+                .windows
+                .get(win_id)
+                .and_then(|w| w.workspace)
+                .and_then(|ws| self.core.workspaces.get(ws))
+                .is_some_and(|ws| ws.fullscreen == Some(win_id));
 
-            if is_floating {
+            if is_floating && !is_fullscreen {
+                let mut sent_configure = false;
                 if x.is_some() || y.is_some() || w.is_some() || h.is_some() {
                     let current_local = self
                         .core
@@ -1065,13 +1073,21 @@ impl XwmHandler for LeafState {
                             h,
                         ),
                     };
-                    let _ = self.apply_core_action(CoreAction::SetFloatingRect {
+                    if let Ok(effects) = self.core.apply(CoreAction::SetFloatingRect {
                         window_id: win_id,
                         rect: new_rect,
-                    });
+                    }) {
+                        sent_configure = effects.iter().any(
+                            |e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == win_id),
+                        );
+                        self.execute_effects(effects);
+                    }
                 }
                 if let Some(reorder) = reorder {
                     let _ = apply_x11_floating_reorder(self, xid, reorder);
+                }
+                if !sent_configure {
+                    let _ = window.configure(None);
                 }
             } else {
                 // Tiled/fullscreen windows stay locked to their compositor-assigned slot;
@@ -1197,6 +1213,9 @@ impl XwmHandler for LeafState {
             }
             WmWindowProperty::Hints => {
                 if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
+                    if let Some(win) = self.core.windows.get_mut(win_id) {
+                        win.focus_on_activate = window.input_model() != WmInputModel::None;
+                    }
                     let meta = extract_x11_window_meta(self, &window);
                     self.apply_core_event(CoreEvent::WindowMetaUpdated {
                         window_id: win_id,
@@ -1208,6 +1227,13 @@ impl XwmHandler for LeafState {
                         window_id: win_id,
                         urgent,
                     });
+                }
+            }
+            WmWindowProperty::Protocols => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id())
+                    && let Some(win) = self.core.windows.get_mut(win_id)
+                {
+                    win.focus_on_activate = window.input_model() != WmInputModel::None;
                 }
             }
             WmWindowProperty::StartupId => {

@@ -16,13 +16,13 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
 
 ### Actionable Gaps
 
-- [ ] **X11-1: XShape click-through override-redirect windows eat pointer input**
+- [x] **X11-1: XShape click-through override-redirect windows eat pointer input**
   - **Source:** `sway` / `Smithay` XWayland input-region handling (X11 OSDs, overlays, shadow windows, Discord/Steam/Zoom click-through helpers set an empty `XShapeInput` region, which XWayland translates to an empty `wl_surface.set_input_region`).
   - **Location:** `crates/leaf/src/input/pointer/hit_test.rs:554-578` (`hit_test_override_redirect`).
   - **Root Cause:** After `utils::under_from_surface_tree(...)` rejects a point via `wl_surface` input region, `hit_test_override_redirect` unconditionally falls back to `rect_contains_f64(global_rect, pos)`. Any non-0-opacity OR window with an empty input region blocks pointer events.
   - **Fix Direction:** Only use the `global_rect` fallback when the surface has no committed buffer yet; when a buffer is attached, trust `under_from_surface_tree`.
 
-- [ ] **X11-2: Missing ICCCM §4.1.5 synthetic `ConfigureNotify` on floating & fullscreen-floating `ConfigureRequest`**
+- [x] **X11-2: Missing ICCCM §4.1.5 synthetic `ConfigureNotify` on floating & fullscreen-floating `ConfigureRequest`**
   - **Source:** `sway` / `cosmic-comp#3096`, `cosmic-comp#2368` (Wine/Proton, Java, and GTK X11 clients stall or desync when a `ConfigureRequest` produces no `ConfigureNotify`).
   - **Location:** `crates/leaf/src/handlers/xwayland.rs:1014-1078` (`configure_request`).
   - **Root Cause:**
@@ -42,7 +42,7 @@ Running log of real, verified gaps in `leaf` discovered by mining closed bug rep
   - **Root Cause:** `leaf` only calls `xwm.raise_window(...)` when `cfg.activated` is true. `FloatingReorder::Below`/`Bottom`, `_NET_WM_STATE_ABOVE`, or monocle/fullscreen occlusion while a Wayland window is focused leave X11's internal stacking stale.
   - **Fix Direction:** Sync X11 stacking order (`update_stacking_order_upwards` / `update_stacking_order_downwards`) whenever floating z-order or visible X11 stacking changes.
 
-- [ ] **X11-5 (Minor): Post-map `WM_HINTS.input` changes do not update `focus_on_activate`**
+- [x] **X11-5 (Minor): Post-map `WM_HINTS.input` changes do not update `focus_on_activate`**
   - **Location:** `crates/leaf/src/handlers/xwayland.rs:854-858`, `crates/leaf/src/handlers/xwayland.rs:1188-1202`.
   - **Root Cause:** `WmInputModel::None` is checked on `map_window_request`, but `property_notify(WmWindowProperty::Hints)` does not refresh `win.focus_on_activate`.
   - **Fix Direction:** Re-sync `win.focus_on_activate` from `window.input_model() != WmInputModel::None` on `WmWindowProperty::Hints` (and `Protocols` if exposed).

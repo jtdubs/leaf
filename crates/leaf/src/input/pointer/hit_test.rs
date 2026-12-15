@@ -4,10 +4,12 @@
 use std::rc::Rc;
 
 use leaf_core::{LeafContent, MonitorId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::utils;
 use smithay::desktop::{self, PopupManager, WindowSurfaceType};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
+use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 
 use crate::handlers::input_method;
@@ -566,15 +568,27 @@ fn hit_test_override_redirect(
                 layer_surface: None,
             });
         }
-        let global_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
-        if rect_contains_f64(global_rect, pos) {
-            return Some(HitTestResult {
-                monitor_id,
-                window_id: None,
-                surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), origin)),
-                is_popup: true,
-                layer_surface: None,
-            });
+        // Once XWayland has committed a buffer to the OR surface, trust
+        // `under_from_surface_tree` so XShape empty-input-region overlays stay click-through.
+        // Only fall back to the bounding rect before the first buffer commit.
+        let has_committed_buffer = compositor::with_states(&surface, |states| {
+            states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| data.lock().ok())
+                .is_some_and(|data| data.buffer().is_some() || data.surface_size().is_some())
+        });
+        if !has_committed_buffer {
+            let global_rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
+            if rect_contains_f64(global_rect, pos) {
+                return Some(HitTestResult {
+                    monitor_id,
+                    window_id: None,
+                    surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), origin)),
+                    is_popup: true,
+                    layer_surface: None,
+                });
+            }
         }
     }
     None

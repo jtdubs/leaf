@@ -1767,3 +1767,564 @@ fn xwayland_zero_opacity_override_redirect_is_not_rendered_offscreen() {
 
     compositor.state_mut().xwayland_enabled = false;
 }
+
+#[test]
+fn xwayland_xshape_empty_input_region_or_window_is_click_through() {
+    use leaf::input::pointer;
+    use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+    use smithay::utils::Point;
+    use smithay::wayland::compositor;
+    use x11rb::COPY_DEPTH_FROM_PARENT;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
+    use x11rb::protocol::xproto::{
+        ClipOrdering, ConnectionExt as _, CreateGCAux, CreateWindowAux, Rectangle as X11Rect,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_xshape_empty_input_region_or_window_is_click_through: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("HEADLESS-1", (800, 600), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (x11_conn, screen_num) =
+        RustConnection::connect(Some(&format!(":{display_num}"))).expect("connect X11 client");
+    let screen = &x11_conn.setup().roots[screen_num];
+    let _ = shape::query_version(&x11_conn)
+        .expect("query SHAPE version")
+        .reply()
+        .expect("SHAPE extension must be supported by Xwayland");
+
+    // 1. Map a managed X11 window underneath that tiles to fill the 800x600 output.
+    let under_xid = x11_conn.generate_id().expect("alloc under xid");
+    let under_gc = x11_conn.generate_id().expect("alloc under gc");
+    x11_conn
+        .create_window(
+            COPY_DEPTH_FROM_PARENT,
+            under_xid,
+            screen.root,
+            0,
+            0,
+            400,
+            300,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(screen.black_pixel),
+        )
+        .expect("create underlying window");
+    x11_conn
+        .create_gc(
+            under_gc,
+            under_xid,
+            &CreateGCAux::new().foreground(screen.black_pixel),
+        )
+        .expect("create under GC");
+    x11_conn.map_window(under_xid).expect("map under window");
+    x11_conn.flush().expect("flush");
+
+    let mut under_wid = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(&wid) = compositor.state().x11_window_to_window.get(&under_xid) {
+            under_wid = Some(wid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let under_wid = under_wid.expect("underlying X11 window must map");
+
+    // 2. Map an override-redirect overlay at (100, 100) 100x100 with a painted buffer.
+    let or_xid = x11_conn.generate_id().expect("alloc OR xid");
+    let or_gc = x11_conn.generate_id().expect("alloc OR gc");
+    x11_conn
+        .create_window(
+            COPY_DEPTH_FROM_PARENT,
+            or_xid,
+            screen.root,
+            100,
+            100,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(screen.white_pixel),
+        )
+        .expect("create OR window");
+    x11_conn
+        .create_gc(
+            or_gc,
+            or_xid,
+            &CreateGCAux::new().foreground(screen.white_pixel),
+        )
+        .expect("create OR GC");
+    x11_conn.map_window(or_xid).expect("map OR window");
+    x11_conn
+        .poly_fill_rectangle(
+            or_xid,
+            or_gc,
+            &[X11Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            }],
+        )
+        .expect("paint OR window");
+    x11_conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        let ready = compositor
+            .state()
+            .override_redirect_windows
+            .iter()
+            .find(|w| w.window_id() == or_xid)
+            .and_then(|w| w.wl_surface())
+            .is_some_and(|surface| {
+                compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .is_some_and(|d| d.lock().unwrap().buffer_size().is_some())
+                })
+            });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // With a normal input region, the OR overlay receives pointer hits at (150, 150).
+    let hit_normal = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+        .expect("OR overlay with normal input region must be hit");
+    assert!(hit_normal.is_popup);
+    assert!(
+        matches!(hit_normal.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == or_xid),
+        "expected OR surface hit before empty XShapeInput, got {hit_normal:?}"
+    );
+
+    // 3. Apply an empty XShapeInput region (click-through overlay).
+    x11_conn
+        .shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            or_xid,
+            0,
+            0,
+            &[],
+        )
+        .expect("set empty XShapeInput");
+    x11_conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut passed_through = false;
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+            && hit.window_id == Some(under_wid)
+            && !hit.is_popup
+        {
+            passed_through = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        passed_through,
+        "OR window with empty XShapeInput must be click-through to the window underneath"
+    );
+
+    // 4. Restoring a non-empty XShapeInput region makes the OR window hit-testable again.
+    x11_conn
+        .shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            or_xid,
+            0,
+            0,
+            &[X11Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            }],
+        )
+        .expect("restore XShapeInput");
+    x11_conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut restored_hit = false;
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+            && hit.is_popup
+            && matches!(hit.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == or_xid)
+        {
+            restored_hit = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        restored_hit,
+        "OR window with restored XShapeInput must receive pointer hits again"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_floating_and_fullscreen_configure_request_sends_configure_notify() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::Event as X11Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+        EventMask, PropMode, StackMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_floating_and_fullscreen_configure_request_sends_configure_notify: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let cfg = parse_and_validate(
+        "x11-configure-notify.kdl",
+        r#"
+theme {
+    border-width 2
+}
+window-rule {
+    match window-type="dialog"
+    floating #true
+}
+"#,
+    )
+    .expect("parse config");
+
+    let mut compositor = HeadlessCompositor::new(cfg);
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    let xid = conn.generate_id().expect("alloc xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        xid,
+        root,
+        200,
+        150,
+        400,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+    )
+    .expect("create floating X11 window");
+    let mut hints = [0u32; 18];
+    hints[0] = (1 << 4) | (1 << 5);
+    hints[5] = 400;
+    hints[6] = 300;
+    hints[7] = 400;
+    hints[8] = 300;
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &hints,
+    )
+    .expect("set fixed WM_NORMAL_HINTS");
+    conn.map_window(xid).expect("map_window");
+    conn.flush().expect("flush");
+
+    let mut wid = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(&id) = compositor.state().x11_window_to_window.get(&xid) {
+            wid = Some(id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let wid = wid.expect("floating X11 window must map");
+    assert!(compositor.state().core.windows[wid].floating);
+
+    // Drain initial ConfigureNotify events from mapping.
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < drain_deadline {
+        compositor.dispatch();
+        while let Ok(Some(_)) = conn.poll_for_event() {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let wait_configure_notify = |comp: &mut HeadlessCompositor| -> Option<ConfigureNotifyEvent> {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            comp.dispatch();
+            while let Ok(Some(ev)) = conn.poll_for_event() {
+                if let X11Event::ConfigureNotify(cfg_ev) = ev
+                    && cfg_ev.window == xid
+                {
+                    return Some(cfg_ev);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        None
+    };
+
+    // 1. Reorder-only ConfigureRequest on a floating window must receive synthetic ConfigureNotify.
+    conn.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+        .expect("send reorder-only ConfigureRequest");
+    conn.flush().expect("flush");
+    let reorder_notify = wait_configure_notify(&mut compositor)
+        .expect("reorder-only ConfigureRequest must produce synthetic ConfigureNotify");
+    assert_eq!(reorder_notify.width, 400);
+    assert_eq!(reorder_notify.height, 300);
+
+    // 2. No-op geometry ConfigureRequest (same rect) must also receive synthetic ConfigureNotify.
+    let cur_rect = compositor.state().core.windows[wid].floating_rect;
+    let border = compositor.state().core.effective_floating_border_width(wid);
+    conn.configure_window(
+        xid,
+        &ConfigureWindowAux::new()
+            .x(cur_rect.x + border)
+            .y(cur_rect.y + border)
+            .width(u32::try_from(cur_rect.width - 2 * border).unwrap())
+            .height(u32::try_from(cur_rect.height - 2 * border).unwrap()),
+    )
+    .expect("send no-op geometry ConfigureRequest");
+    conn.flush().expect("flush");
+    let noop_notify = wait_configure_notify(&mut compositor)
+        .expect("no-op ConfigureRequest must produce synthetic ConfigureNotify");
+    assert_eq!(noop_notify.width, 400);
+    assert_eq!(noop_notify.height, 300);
+
+    // 3. Fullscreen floating window ConfigureRequest must not mutate floating_rect and must
+    //    re-assert the fullscreen slot rect via ConfigureNotify.
+    let saved_floating_rect = compositor.state().core.windows[wid].floating_rect;
+    compositor
+        .state_mut()
+        .apply_core_action(CoreAction::ToggleFullscreen {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .expect("enter fullscreen");
+    let fs_enter_notify = wait_configure_notify(&mut compositor)
+        .expect("entering fullscreen must send ConfigureNotify");
+    assert_eq!(fs_enter_notify.width, 1920);
+    assert_eq!(fs_enter_notify.height, 1080);
+
+    conn.configure_window(
+        xid,
+        &ConfigureWindowAux::new().x(50).y(60).width(320).height(240),
+    )
+    .expect("send ConfigureRequest while fullscreen");
+    conn.flush().expect("flush");
+    let fs_reassert = wait_configure_notify(&mut compositor)
+        .expect("fullscreen ConfigureRequest must re-assert fullscreen slot via ConfigureNotify");
+    assert_eq!(fs_reassert.x, 0);
+    assert_eq!(fs_reassert.y, 0);
+    assert_eq!(fs_reassert.width, 1920);
+    assert_eq!(fs_reassert.height, 1080);
+    assert_eq!(
+        compositor.state().core.windows[wid].floating_rect,
+        saved_floating_rect,
+        "ConfigureRequest while fullscreen must not mutate floating_rect"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}
+
+#[test]
+fn xwayland_post_map_wm_hints_and_protocols_update_focus_on_activate() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_post_map_wm_hints_and_protocols_update_focus_on_activate: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+
+    let wm_protocols_atom = conn
+        .intern_atom(false, b"WM_PROTOCOLS")
+        .expect("intern WM_PROTOCOLS")
+        .reply()
+        .expect("WM_PROTOCOLS reply")
+        .atom;
+    let wm_take_focus_atom = conn
+        .intern_atom(false, b"WM_TAKE_FOCUS")
+        .expect("intern WM_TAKE_FOCUS")
+        .reply()
+        .expect("WM_TAKE_FOCUS reply")
+        .atom;
+
+    let xid = conn.generate_id().expect("alloc xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        xid,
+        root,
+        0,
+        0,
+        400,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .expect("create_window");
+    conn.map_window(xid).expect("map_window");
+    conn.flush().expect("flush");
+
+    let mut wid = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        compositor.dispatch();
+        if let Some(&id) = compositor.state().x11_window_to_window.get(&xid) {
+            wid = Some(id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let wid = wid.expect("X11 window must map");
+    assert!(
+        compositor.state().core.windows[wid].focus_on_activate,
+        "default Passive X11 window starts with focus_on_activate = true"
+    );
+
+    let wait_focus_on_activate = |comp: &mut HeadlessCompositor, expected: bool| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if comp.state().core.windows[wid].focus_on_activate == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            comp.state().core.windows[wid].focus_on_activate,
+            expected,
+            "timed out waiting for focus_on_activate == {expected}"
+        );
+    };
+
+    // 1. Setting WM_HINTS.input = false without WM_TAKE_FOCUS switches to WmInputModel::None.
+    let mut wm_hints = [0u32; 9];
+    wm_hints[0] = 1; // InputHint
+    wm_hints[1] = 0; // input = false
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        AtomEnum::WM_HINTS,
+        AtomEnum::WM_HINTS,
+        &wm_hints,
+    )
+    .expect("set WM_HINTS.input = false");
+    conn.flush().expect("flush");
+    wait_focus_on_activate(&mut compositor, false);
+
+    // 2. Adding WM_TAKE_FOCUS to WM_PROTOCOLS switches to WmInputModel::GloballyActive.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        wm_protocols_atom,
+        AtomEnum::ATOM,
+        &[wm_take_focus_atom],
+    )
+    .expect("add WM_TAKE_FOCUS to WM_PROTOCOLS");
+    conn.flush().expect("flush");
+    wait_focus_on_activate(&mut compositor, true);
+
+    // 3. Removing WM_TAKE_FOCUS from WM_PROTOCOLS returns to WmInputModel::None.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        wm_protocols_atom,
+        AtomEnum::ATOM,
+        &[],
+    )
+    .expect("clear WM_PROTOCOLS");
+    conn.flush().expect("flush");
+    wait_focus_on_activate(&mut compositor, false);
+
+    // 4. Setting WM_HINTS.input = true returns to WmInputModel::Passive.
+    wm_hints[1] = 1;
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        AtomEnum::WM_HINTS,
+        AtomEnum::WM_HINTS,
+        &wm_hints,
+    )
+    .expect("set WM_HINTS.input = true");
+    conn.flush().expect("flush");
+    wait_focus_on_activate(&mut compositor, true);
+
+    compositor.state_mut().xwayland_enabled = false;
+}

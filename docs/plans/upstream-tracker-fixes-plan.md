@@ -61,7 +61,7 @@ Operational batch plan remediating all actionable findings from [upstream-tracke
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (`just presubmit` + `cargo test --test virtual_input` + session-lock test target).
   - **Suggested Worktree Name**: `.worktrees/input-ime-lock-fixes`
 
-- [ ] **Batch 3: XWayland Hit-Testing, ICCCM `ConfigureNotify` & Post-Map `WM_HINTS` Sync**
+- [x] **Batch 3: XWayland Hit-Testing, ICCCM `ConfigureNotify` & Post-Map `WM_HINTS` Sync**
   - **Audit IDs Covered**: `X11-1`, `X11-2`, `X11-5`
   - **Scope & Primary Files**:
     - `crates/leaf/src/input/pointer/hit_test.rs`:
