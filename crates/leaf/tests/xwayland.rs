@@ -1773,7 +1773,7 @@ fn xwayland_xshape_empty_input_region_or_window_is_click_through() {
     use leaf::input::pointer;
     use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
     use smithay::utils::Point;
-    use smithay::wayland::compositor;
+    use smithay::wayland::compositor::{self, RegionAttributes, SurfaceAttributes};
     use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
@@ -1926,74 +1926,128 @@ fn xwayland_xshape_empty_input_region_or_window_is_click_through() {
         "expected OR surface hit before empty XShapeInput, got {hit_normal:?}"
     );
 
-    // 3. Apply an empty XShapeInput region (click-through overlay).
-    x11_conn
-        .shape_rectangles(
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            or_xid,
-            0,
-            0,
-            &[],
-        )
-        .expect("set empty XShapeInput");
-    x11_conn.flush().expect("flush");
+    let or_surface = compositor
+        .state()
+        .override_redirect_windows
+        .iter()
+        .find(|w| w.window_id() == or_xid)
+        .and_then(|w| w.wl_surface())
+        .expect("OR window must have a wl_surface");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut passed_through = false;
-    while Instant::now() < deadline {
-        compositor.dispatch();
-        if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
-            && hit.window_id == Some(under_wid)
-            && !hit.is_popup
-        {
-            passed_through = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // 3. Verify `hit_test_override_redirect` directly with an empty `wl_surface` input region
+    //    (always runs, including on older Xwayland < 24.1.0 such as Ubuntu 24.04's 23.2.6).
+    compositor::with_states(&or_surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .input_region = Some(RegionAttributes { rects: vec![] });
+    });
+    let hit_through = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+        .expect("click-through must hit underlying window");
+    assert_eq!(
+        hit_through.window_id,
+        Some(under_wid),
+        "OR window with empty input_region must be click-through to the window underneath, got {hit_through:?}"
+    );
+    assert!(!hit_through.is_popup);
+
+    // Restore the default input region and verify the OR window is hit-testable again.
+    compositor::with_states(&or_surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .input_region = None;
+    });
+    let hit_restored = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+        .expect("OR window with restored input_region must be hit");
+    assert!(hit_restored.is_popup);
     assert!(
-        passed_through,
-        "OR window with empty XShapeInput must be click-through to the window underneath"
+        matches!(hit_restored.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == or_xid),
+        "OR window with restored input_region must receive pointer hits again, got {hit_restored:?}"
     );
 
-    // 4. Restoring a non-empty XShapeInput region makes the OR window hit-testable again.
-    x11_conn
-        .shape_rectangles(
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            or_xid,
-            0,
-            0,
-            &[X11Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            }],
-        )
-        .expect("restore XShapeInput");
-    x11_conn.flush().expect("flush");
+    // 4. End-to-end X11 `XShapeInput` -> Xwayland -> `wl_surface.set_input_region` check.
+    //    Xwayland 24.1.0 (X.Org vendor release `12401000`) added forwarding of X11 `XShapeInput`
+    //    regions to `wl_surface.set_input_region`; older releases advertise SHAPE but never send
+    //    `set_input_region` to the Wayland compositor.
+    const XWAYLAND_INPUT_SHAPE_RELEASE: u32 = 12_401_000;
+    if x11_conn.setup().release_number >= XWAYLAND_INPUT_SHAPE_RELEASE {
+        // Apply an empty XShapeInput region (click-through overlay).
+        x11_conn
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                or_xid,
+                0,
+                0,
+                &[],
+            )
+            .expect("set empty XShapeInput");
+        x11_conn.flush().expect("flush");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut restored_hit = false;
-    while Instant::now() < deadline {
-        compositor.dispatch();
-        if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
-            && hit.is_popup
-            && matches!(hit.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == or_xid)
-        {
-            restored_hit = true;
-            break;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut passed_through = false;
+        while Instant::now() < deadline {
+            compositor.dispatch();
+            if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+                && hit.window_id == Some(under_wid)
+                && !hit.is_popup
+            {
+                passed_through = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            passed_through,
+            "OR window with empty XShapeInput must be click-through to the window underneath"
+        );
+
+        // Restoring a non-empty XShapeInput region makes the OR window hit-testable again.
+        x11_conn
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                or_xid,
+                0,
+                0,
+                &[X11Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                }],
+            )
+            .expect("restore XShapeInput");
+        x11_conn.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut restored_hit = false;
+        while Instant::now() < deadline {
+            compositor.dispatch();
+            if let Some(hit) = pointer::hit_test(compositor.state(), Point::from((150.0, 150.0)))
+                && hit.is_popup
+                && matches!(hit.surface, Some((PointerFocusTarget::X11(ref s), _)) if s.window_id() == or_xid)
+            {
+                restored_hit = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            restored_hit,
+            "OR window with restored XShapeInput must receive pointer hits again"
+        );
+    } else {
+        eprintln!(
+            "skipping end-to-end XShapeInput check: Xwayland release_number {} < {XWAYLAND_INPUT_SHAPE_RELEASE} (24.1.0)",
+            x11_conn.setup().release_number
+        );
     }
-    assert!(
-        restored_hit,
-        "OR window with restored XShapeInput must receive pointer hits again"
-    );
 
     compositor.state_mut().xwayland_enabled = false;
 }
