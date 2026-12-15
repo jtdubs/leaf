@@ -2146,21 +2146,27 @@ window-rule {
     let wid = wid.expect("floating X11 window must map");
     assert!(compositor.state().core.windows[wid].floating);
 
-    // Drain initial ConfigureNotify events from mapping.
-    let drain_deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < drain_deadline {
-        compositor.dispatch();
-        while let Ok(Some(_)) = conn.poll_for_event() {}
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let drain_x11_events = |comp: &mut HeadlessCompositor| {
+        for _ in 0..5 {
+            comp.dispatch();
+            if let Ok(cookie) = conn.get_input_focus() {
+                let _ = cookie.reply();
+            }
+            while let Ok(Some(_)) = conn.poll_for_event() {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
 
-    let wait_configure_notify = |comp: &mut HeadlessCompositor| -> Option<ConfigureNotifyEvent> {
+    let wait_configure_notify_matching = |comp: &mut HeadlessCompositor,
+                                          pred: fn(&ConfigureNotifyEvent) -> bool|
+     -> Option<ConfigureNotifyEvent> {
         let dl = Instant::now() + Duration::from_secs(3);
         while Instant::now() < dl {
             comp.dispatch();
             while let Ok(Some(ev)) = conn.poll_for_event() {
                 if let X11Event::ConfigureNotify(cfg_ev) = ev
                     && cfg_ev.window == xid
+                    && pred(&cfg_ev)
                 {
                     return Some(cfg_ev);
                 }
@@ -2170,14 +2176,20 @@ window-rule {
         None
     };
 
+    // Wait for initial map ConfigureNotify to settle, then drain any trailing events.
+    let _ =
+        wait_configure_notify_matching(&mut compositor, |ev| ev.width == 400 && ev.height == 300);
+    drain_x11_events(&mut compositor);
+
     // 1. Reorder-only ConfigureRequest on a floating window must receive synthetic ConfigureNotify.
     conn.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
         .expect("send reorder-only ConfigureRequest");
     conn.flush().expect("flush");
-    let reorder_notify = wait_configure_notify(&mut compositor)
+    let reorder_notify = wait_configure_notify_matching(&mut compositor, |_| true)
         .expect("reorder-only ConfigureRequest must produce synthetic ConfigureNotify");
     assert_eq!(reorder_notify.width, 400);
     assert_eq!(reorder_notify.height, 300);
+    drain_x11_events(&mut compositor);
 
     // 2. No-op geometry ConfigureRequest (same rect) must also receive synthetic ConfigureNotify.
     let cur_rect = compositor.state().core.windows[wid].floating_rect;
@@ -2192,10 +2204,11 @@ window-rule {
     )
     .expect("send no-op geometry ConfigureRequest");
     conn.flush().expect("flush");
-    let noop_notify = wait_configure_notify(&mut compositor)
+    let noop_notify = wait_configure_notify_matching(&mut compositor, |_| true)
         .expect("no-op ConfigureRequest must produce synthetic ConfigureNotify");
     assert_eq!(noop_notify.width, 400);
     assert_eq!(noop_notify.height, 300);
+    drain_x11_events(&mut compositor);
 
     // 3. Fullscreen floating window ConfigureRequest must not mutate floating_rect and must
     //    re-assert the fullscreen slot rect via ConfigureNotify.
@@ -2206,10 +2219,12 @@ window-rule {
             target: Some(NodeSelector::Window(wid)),
         })
         .expect("enter fullscreen");
-    let fs_enter_notify = wait_configure_notify(&mut compositor)
-        .expect("entering fullscreen must send ConfigureNotify");
+    let fs_enter_notify =
+        wait_configure_notify_matching(&mut compositor, |ev| ev.width == 1920 && ev.height == 1080)
+            .expect("entering fullscreen must send 1920x1080 ConfigureNotify");
     assert_eq!(fs_enter_notify.width, 1920);
     assert_eq!(fs_enter_notify.height, 1080);
+    drain_x11_events(&mut compositor);
 
     conn.configure_window(
         xid,
@@ -2217,7 +2232,7 @@ window-rule {
     )
     .expect("send ConfigureRequest while fullscreen");
     conn.flush().expect("flush");
-    let fs_reassert = wait_configure_notify(&mut compositor)
+    let fs_reassert = wait_configure_notify_matching(&mut compositor, |_| true)
         .expect("fullscreen ConfigureRequest must re-assert fullscreen slot via ConfigureNotify");
     assert_eq!(fs_reassert.x, 0);
     assert_eq!(fs_reassert.y, 0);

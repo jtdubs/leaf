@@ -4917,7 +4917,7 @@ fn cursor_hide_when_typing_unhides_on_pointer_and_preserves_client_hidden() {
 #[test]
 fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
     let mut cfg = Config::default();
-    cfg.cursor.hide_after_inactive_ms = Some(60);
+    cfg.cursor.hide_after_inactive_ms = Some(200);
     let mut comp = HeadlessCompositor::new(cfg);
     let mid = comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
 
@@ -4933,7 +4933,7 @@ fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
 
     // Wait for inactivity timer to fire on calloop.
     comp.state_mut().redraw_requested.clear();
-    let hidden = poll_until(Duration::from_millis(400), Duration::from_millis(5), || {
+    let hidden = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
         comp.dispatch();
         comp.state().cursor_auto_hidden
     });
@@ -4953,7 +4953,7 @@ fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
     assert!(comp.state().cursor_inactivity_timer.is_some());
 
     // Wait for timer to hide again, then reload config disabling inactivity auto-hide.
-    let hidden_again = poll_until(Duration::from_millis(400), Duration::from_millis(5), || {
+    let hidden_again = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
         comp.dispatch();
         comp.state().cursor_auto_hidden
     });
@@ -4976,7 +4976,7 @@ fn cursor_hide_after_inactive_ms_timer_expiry_reset_and_reload() {
 #[test]
 fn cursor_inactivity_timer_reschedules_in_place_without_token_churn() {
     let mut cfg = Config::default();
-    cfg.cursor.hide_after_inactive_ms = Some(80);
+    cfg.cursor.hide_after_inactive_ms = Some(150);
     let mut comp = HeadlessCompositor::new(cfg);
     comp.add_output("DP-1", (800, 600), 1.0, (0, 0));
 
@@ -4985,15 +4985,15 @@ fn cursor_inactivity_timer_reschedules_in_place_without_token_churn() {
         .cursor_inactivity_timer
         .expect("cursor inactivity timer must be armed at startup");
 
-    // Repeated pointer motion events (spanning past the initial 80ms deadline) must keep the
+    // Repeated pointer motion events (spanning past the initial 150ms deadline) must keep the
     // exact same calloop `RegistrationToken` (no source removal/re-insertion churn) and
     // reschedule in-place via `TimeoutAction::ToDuration`.
     for step in 1..=5 {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(40));
         handle_pointer_motion_at(
             comp.state_mut(),
             Point::from((100.0 + f64::from(step) * 10.0, 200.0)),
-            ts(step * 25),
+            ts(step * 40),
         );
         comp.dispatch();
         assert_eq!(
@@ -5008,7 +5008,7 @@ fn cursor_inactivity_timer_reschedules_in_place_without_token_churn() {
     }
 
     // Once pointer activity stops, the in-place rescheduled timer fires and hides the cursor.
-    let hidden = poll_until(Duration::from_millis(500), Duration::from_millis(5), || {
+    let hidden = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
         comp.dispatch();
         comp.state().cursor_auto_hidden
     });

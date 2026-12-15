@@ -195,7 +195,11 @@ pub fn ipc_roundtrip(
     for _ in 0..8 {
         comp.dispatch();
     }
-    let mut reader = BufReader::new(stream.try_clone().expect("failed to clone IPC stream"));
+    let cloned = stream.try_clone().expect("failed to clone IPC stream");
+    cloned
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("failed to set IPC read timeout");
+    let mut reader = BufReader::new(cloned);
     let mut line = String::new();
     reader
         .read_line(&mut line)

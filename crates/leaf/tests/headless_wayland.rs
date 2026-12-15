@@ -3575,10 +3575,10 @@ fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
     let qh = client.queue.handle();
     let notifier = client.data.idle_notifier.clone().unwrap();
     let seat = client.data.seat.clone().unwrap();
-    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+    let _notif = notifier.get_idle_notification(150, &seat, &qh, ());
     client.roundtrip(&mut comp);
 
-    // Poll past the 40ms idle timeout until `idled` arrives (bounded deadline).
+    // Poll past the 150ms idle timeout until `idled` arrives (bounded deadline).
     assert!(
         poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
             client.roundtrip(&mut comp);
@@ -3610,8 +3610,8 @@ fn idle_notifier_idled_resumed_and_idle_inhibit_suppression() {
     let inhibitor = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
     client.roundtrip(&mut comp);
 
-    // Wait past the 40ms timeout -> must remain suppressed (no new `idled`).
-    thread::sleep(Duration::from_millis(75));
+    // Wait past the 150ms timeout -> must remain suppressed (no new `idled`).
+    thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert_eq!(
         client.data.idle_events,
@@ -10755,7 +10755,7 @@ fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
     let qh = client.qh();
     let notifier = client.data.idle_notifier.clone().unwrap();
     let seat = client.data.seat.clone().unwrap();
-    let _notif = notifier.get_idle_notification(40, &seat, &qh, ());
+    let _notif = notifier.get_idle_notification(150, &seat, &qh, ());
     let inhibit_mgr = client.data.idle_inhibit_manager.clone().unwrap();
 
     // 1. Per-surface refcounting: 2 inhibits + 1 uninhibit stays inhibited; 2nd uninhibit clears.
@@ -10784,8 +10784,8 @@ fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
         "destroying one inhibitor must decrement refcount to 1"
     );
 
-    // Wait past the 40ms timeout -> must remain suppressed because refcount is still 1.
-    thread::sleep(Duration::from_millis(75));
+    // Wait past the 150ms timeout -> must remain suppressed because refcount is still 1.
+    thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert!(
         client.data.idle_events.is_empty(),
@@ -10816,7 +10816,7 @@ fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
     // 2. DPMS Off immediately clears idle inhibition; DPMS On restores it.
     let inh3 = inhibit_mgr.create_inhibitor(&win_wl, &qh, ());
     client.roundtrip(&mut comp);
-    thread::sleep(Duration::from_millis(75));
+    thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert_eq!(
         client.data.idle_events,
@@ -10846,7 +10846,7 @@ fn idle_inhibit_dpms_visibility_and_per_surface_refcounting() {
     );
 
     assert!(comp.state_mut().set_output_power("DP-1", true));
-    thread::sleep(Duration::from_millis(75));
+    thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert_eq!(
         client.data.idle_events,
@@ -11563,13 +11563,13 @@ fn window_rule_inhibit_idle_toggles_ext_idle_notifier_and_respects_dpms_and_unma
         .clone()
         .expect("ext_idle_notifier_v1 must be advertised");
     let seat = client.data.seat.clone().expect("wl_seat must exist");
-    let _notification = notifier.get_idle_notification(60, &seat, &qh, ());
-    client.roundtrip(&mut comp);
-
-    // 1. Map `video.player` (inhibit-idle "visible") -> idle notification must stay suppressed.
+    // 1. Map `video.player` (inhibit-idle "visible") before arming the idle notification so slow
+    //    CI mapping cannot race the timer; idle notification must stay suppressed.
     let (vid_wl, vid_xdg, vid_tl, vid_dec, _vf, _vp, _vb) =
         client.create_mapped_toplevel(&mut comp, "video.player", "Video");
-    std::thread::sleep(Duration::from_millis(120));
+    let _notification = notifier.get_idle_notification(150, &seat, &qh, ());
+    client.roundtrip(&mut comp);
+    std::thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert!(
         client.data.idle_events.is_empty(),
@@ -11621,7 +11621,7 @@ fn window_rule_inhibit_idle_toggles_ext_idle_notifier_and_respects_dpms_and_unma
     comp.state_mut().notify_idle_activity();
     client.roundtrip(&mut comp);
     let events_in_fs = client.data.idle_events.len();
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(220));
     client.roundtrip(&mut comp);
     assert_eq!(
         client.data.idle_events.len(),

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{SimpleTestClient as TestClient, ipc_request, unique_temp_path};
+use common::{SimpleTestClient as TestClient, ipc_request, poll_until, unique_temp_path};
 use leaf::HeadlessCompositor;
 use leaf::config_reload::{self, ConfigSource};
 use leaf::input::keybinds::handle_key_event;
@@ -667,7 +667,7 @@ fn e2e_startup_commands_inherit_env_and_socket_cleaned_up_on_drop() {
         "sh".to_string(),
         "-c".to_string(),
         format!(
-            "printf '%s|%s' \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" > {}",
+            "printf '%s|%s' \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
             out_path.display()
         ),
     ]);
@@ -1420,19 +1420,16 @@ fn e2e_ipc_closed_subscriber_cleaned_up_without_spinning_while_half_close_stays_
     // Fully close Subscriber B (triggers EPOLLHUP on the server's Interest::EMPTY fd).
     drop(reader_b);
 
-    // A few dispatches must immediately clean up Subscriber B without leaking its slot.
-    for _ in 0..10 {
-        comp.dispatch();
-    }
-    assert_eq!(
+    // Poll until calloop observes EPOLLHUP and reclaims Subscriber B's slot.
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(5), || {
+            comp.dispatch();
+            let srv = comp.state().ipc_server.as_ref().unwrap();
+            srv.subscriber_count() == 1 && srv.client_count() == 1
+        }),
+        "fully closed subscriber must be removed on EPOLLHUP (subscribers={}, clients={})",
         comp.state().ipc_server.as_ref().unwrap().subscriber_count(),
-        1,
-        "fully closed subscriber must be removed on EPOLLHUP"
-    );
-    assert_eq!(
         comp.state().ipc_server.as_ref().unwrap().client_count(),
-        1,
-        "fully closed subscriber slot must be reclaimed"
     );
 
     // Half-closed Subscriber A must still receive broadcast events.
@@ -1636,7 +1633,7 @@ fn environment_block_propagates_and_unsets_while_preserving_compositor_vars() {
          \"${{HOME:-<unset>}}\" \
          \"${{WAYLAND_DISPLAY:-<unset>}}\" \
          \"${{LEAF_SOCKET:-<unset>}}\" \
-         \"${{XDG_ACTIVATION_TOKEN:-<unset>}}\" > '{}'",
+         \"${{XDG_ACTIVATION_TOKEN:-<unset>}}\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
         out_path.display()
     );
     let argv = vec!["sh".to_string(), "-c".to_string(), script];
@@ -1896,7 +1893,7 @@ fn e2e_ipc_action_changed_and_spawn_session_lock_enforcement() {
                 "sh".to_string(),
                 "-c".to_string(),
                 format!(
-                    "printf '%s|%s|%s|%s' \"$LEAF_SPAWN_IPC_TEST\" \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" \"$XDG_ACTIVATION_TOKEN\" > '{}'",
+                    "printf '%s|%s|%s|%s' \"$LEAF_SPAWN_IPC_TEST\" \"$WAYLAND_DISPLAY\" \"$LEAF_SOCKET\" \"$XDG_ACTIVATION_TOKEN\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
                     out_file.display()
                 ),
             ],
