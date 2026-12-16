@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.5.2
+Version:        0.5.3
 Release:        1%{?dist}
 Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
@@ -87,6 +87,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Wed Dec 16 2026 jtdubs <jtdubs@gmail.com> - 0.5.3-1
+- Release leaf 0.5.3 (third-party license compliance bundling, cargo-deny enforcement, and test race hardening)
+
 * Tue Dec 15 2026 jtdubs <jtdubs@gmail.com> - 0.5.2-1
 - Release leaf 0.5.2 (Wayland/input/XWayland compatibility and DRM/S3 resume recovery fixes)
 

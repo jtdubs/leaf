@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-16
+
+### Changed
+- **Third-Party License Bundling & Enforcement**: Added `deny.toml` (`cargo-deny` permissive license allowlist enforced in CI and release workflows) and `scripts/generate-third-party-licenses.py` to generate and bundle `THIRD_PARTY_LICENSES.txt` (including full crate inventory, Apache-2.0 `NOTICE` files, and deduplicated license texts) inside GitHub Release `.tar.gz` archives and `.deb` packages (`/usr/share/doc/leaf/THIRD_PARTY_LICENSES.txt`).
+
+### Fixed
+- **Integration Test Reliability**: Hardened timing, X11 event-drain, and IPC `EPOLLHUP` race conditions in the integration test suite.
+
 ## [0.5.2] - 2026-12-15
 
 ### Fixed
