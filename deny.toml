@@ -1,0 +1,44 @@
+# cargo-deny configuration for leaf.
+# Enforces that all workspace and transitive crate dependencies use licenses
+# compatible with leaf's MIT-0 license and binary redistribution policy.
+#
+# Run locally (if cargo-deny is installed):
+#   cargo deny check licenses
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Permissive licenses compatible with leaf's MIT-0 license and static binary
+# redistribution (with attribution bundled in THIRD_PARTY_LICENSES.txt).
+# Any copyleft (GPL/LGPL/AGPL/MPL/EPL/CDDL) or non-commercial license is
+# denied by default.
+allow = [
+    "MIT-0",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+# Workspace crates have publish = false and use MIT-0 (listed above).
+ignore = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/Smithay/smithay.git"]

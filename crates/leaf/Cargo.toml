@@ -74,4 +74,5 @@ assets = [
     ["target/release/man/leaf.1", "usr/share/man/man1/leaf.1", "644"],
     ["target/release/man/leafctl.1", "usr/share/man/man1/leafctl.1", "644"],
     ["../../docs/man/leaf-config.5", "usr/share/man/man5/leaf-config.5", "644"],
+    ["target/release/THIRD_PARTY_LICENSES.txt", "usr/share/doc/leaf/THIRD_PARTY_LICENSES.txt", "644"],
 ]

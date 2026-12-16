@@ -82,8 +82,10 @@ jobs:
         with:
           prefix-key: release-${{ matrix.target }}
 
-      - name: Install cargo-deb
-        uses: taiki-e/install-action@cargo-deb
+      - name: Install cargo-deb and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-deny
 
       - name: Run pre-release verification suite
         env:
@@ -93,10 +95,11 @@ jobs:
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
           cargo fmt --all -- --check
+          cargo deny check licenses
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binaries, shell completions, and man pages
+      - name: Build release binaries, completions, man pages, and third-party licenses
         run: |
           cargo build --release --bin leaf --bin leafctl
           mkdir -p target/release/completions target/release/man
@@ -105,6 +108,9 @@ jobs:
           target/release/leafctl completions fish > target/release/completions/leafctl.fish
           target/release/leaf --generate-man target/release/man
           target/release/leafctl man target/release/man
+          python3 scripts/generate-third-party-licenses.py \
+            --target "${{ matrix.target }}" \
+            -o target/release/THIRD_PARTY_LICENSES.txt
 
       - name: Build and verify .deb package
         run: |
@@ -130,7 +136,8 @@ jobs:
             "./usr/share/fish/vendor_completions.d/leafctl.fish" \
             "./usr/share/man/man1/leaf.1" \
             "./usr/share/man/man1/leafctl.1" \
-            "./usr/share/man/man5/leaf-config.5"
+            "./usr/share/man/man5/leaf-config.5" \
+            "./usr/share/doc/leaf/THIRD_PARTY_LICENSES.txt"
           do
             if ! grep -Fq "$expected" <<< "$CONTENTS"; then
               echo "error: missing expected file in .deb: $expected" >&2
@@ -154,6 +161,7 @@ jobs:
           mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/completions" "$STAGE_DIR/man/man1" "$STAGE_DIR/man/man5"
           cp target/release/leaf target/release/leafctl "$STAGE_DIR/bin/"
           cp LICENSE "$STAGE_DIR/"
+          cp target/release/THIRD_PARTY_LICENSES.txt "$STAGE_DIR/"
           cp -r contrib "$STAGE_DIR/contrib"
           cp target/release/completions/* "$STAGE_DIR/completions/"
           cp target/release/man/leaf.1 target/release/man/leafctl.1 "$STAGE_DIR/man/man1/"

@@ -49,8 +49,14 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check dependency licenses
+        run: cargo deny check licenses
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -99,7 +105,7 @@ jobs:
       - name: Install cargo-deb
         uses: taiki-e/install-action@cargo-deb
 
-      - name: Build release binaries, shell completions, and man pages
+      - name: Build release binaries, completions, man pages, and third-party licenses
         run: |
           cargo build --release --bin leaf --bin leafctl
           mkdir -p target/release/completions target/release/man
@@ -108,6 +114,9 @@ jobs:
           target/release/leafctl completions fish > target/release/completions/leafctl.fish
           target/release/leaf --generate-man target/release/man
           target/release/leafctl man target/release/man
+          python3 scripts/generate-third-party-licenses.py \
+            --target x86_64-unknown-linux-gnu \
+            -o target/release/THIRD_PARTY_LICENSES.txt
 
       - name: Build .deb package
         run: cargo deb -p leaf --no-build
@@ -135,7 +144,8 @@ jobs:
             "./usr/share/fish/vendor_completions.d/leafctl.fish" \
             "./usr/share/man/man1/leaf.1" \
             "./usr/share/man/man1/leafctl.1" \
-            "./usr/share/man/man5/leaf-config.5"
+            "./usr/share/man/man5/leaf-config.5" \
+            "./usr/share/doc/leaf/THIRD_PARTY_LICENSES.txt"
           do
             if ! grep -Fq "$expected" <<< "$CONTENTS"; then
               echo "error: missing expected file in .deb: $expected" >&2

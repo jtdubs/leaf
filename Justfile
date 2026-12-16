@@ -14,7 +14,25 @@ clippy:
 test:
     env -u WAYLAND_DISPLAY -u DISPLAY -u LEAF_SOCKET -u XDG_ACTIVATION_TOKEN cargo test --workspace
 
-presubmit: fmt-check clippy test
+# Check dependency licenses against the permissive allowlist (uses cargo-deny if installed,
+# otherwise validates linked crate SPDX tokens offline via scripts/generate-third-party-licenses.py).
+license-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+    if command -v cargo-deny >/dev/null 2>&1; then
+        cargo deny check licenses
+    fi
+    python3 scripts/generate-third-party-licenses.py --offline --check --target "$HOST_TARGET"
+
+# Generate THIRD_PARTY_LICENSES.txt for the host target into `target/release/` (or a custom path).
+licenses out_file="target/release/THIRD_PARTY_LICENSES.txt":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+    python3 scripts/generate-third-party-licenses.py --target "$HOST_TARGET" -o "{{out_file}}"
+
+presubmit: fmt-check clippy license-check test
 
 run-nested config="contrib/config.kdl":
     cargo run --bin leaf -- --config {{config}} --nested-mod alt 2>&1 | tee leaf.log
@@ -140,11 +158,12 @@ manpages out_dir="target/release/man":
     target/release/leafctl man "{{out_dir}}"
     cp docs/man/leaf-config.5 "{{out_dir}}/leaf-config.5"
 
-# Build release binaries, generate shell completions & man pages, and package a Debian/Ubuntu `.deb` via `cargo-deb`.
+# Build release binaries, generate shell completions, man pages, & third-party licenses, and package a `.deb` via `cargo-deb`.
 package-deb:
     cargo build --release --bin leaf --bin leafctl
     just completions
     just manpages
+    just licenses
     cargo deb -p leaf --no-build
 
 # Save current layout+apps, exit running leaf, rebuild binaries, relaunch leaf, and restore.
