@@ -14,6 +14,7 @@
         runtimeLibs = with pkgs; [
           libGL
           libdrm
+          libgbm
           libinput
           libxkbcommon
           mesa
@@ -74,6 +75,8 @@
           postFixup = ''
             patchelf --add-rpath "${pkgs.lib.makeLibraryPath runtimeLibs}" "$out/bin/leaf"
           '';
+
+          passthru.providedSessions = [ "leaf" ];
 
           meta = with pkgs.lib; {
             description = "A Wayland tiling compositor inspired by bspwm and Vim";
