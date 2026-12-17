@@ -35,11 +35,12 @@ sudo apt install xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
   ```bash
   cd packaging/aur && makepkg -si
   ```
-- **Nix / NixOS:** Build or enter a dev shell via `flake.nix`:
+- **Nix / NixOS:** Build, enter a dev shell, or enable the NixOS module via `flake.nix`:
   ```bash
   nix build       # builds leaf + leafctl + session files + completions + man pages
   nix develop     # dev shell with Rust toolchain and native Wayland/DRM deps
   ```
+  On NixOS, import `inputs.leaf.nixosModules.default` and set `programs.leaf.enable = true;` to automatically install `leaf` + `leafctl`, register `leaf.desktop` and `leaf-session.target`, link `xdg-desktop-portal` routing (`wlr` + `gtk`), and enable XWayland.
 - **Fedora (Copr / RPM):** Build from `packaging/fedora/leaf.spec` via `rpmbuild` or Copr.
 
 ---

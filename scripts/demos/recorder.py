@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -524,7 +525,6 @@ class DemoSession:
     def _start_waybar(self) -> None:
         waybar_cfg = self.cfg_dir / "waybar.jsonc"
         waybar_css = self.cfg_dir / "waybar.css"
-        waybar_script = self.repo_root / "contrib" / "waybar" / "leaf-waybar.sh"
 
         cfg_obj = {
             "layer": "top",
@@ -537,7 +537,7 @@ class DemoSession:
                 "sort-by-name": True,
             },
             "custom/leaf": {
-                "exec": str(waybar_script),
+                "exec": f"{shlex.quote(str(self.leafctl_bin))} waybar",
                 "return-type": "json",
                 "restart-interval": 2,
             },

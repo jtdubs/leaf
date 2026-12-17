@@ -113,6 +113,9 @@ leafctl exit
 # Stream NDJSON events (`all`, `monitor`, `workspace`, `focus`, `window`, `mode`)
 leafctl subscribe workspace focus mode
 
+# Stream Waybar `custom/leaf` JSON status (mode + monocle badge)
+leafctl waybar
+
 # Offline tools (no running compositor required)
 leafctl validate [--config <path>]
 leafctl version [--json]

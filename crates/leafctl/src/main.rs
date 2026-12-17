@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod format;
+mod waybar;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +99,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 writeln!(handle, "{line}")?;
                 handle.flush()
             })?;
+            Ok(())
+        }
+        Command::Waybar => {
+            waybar::run(cli.socket.as_deref())?;
             Ok(())
         }
         Command::Query(args) => {

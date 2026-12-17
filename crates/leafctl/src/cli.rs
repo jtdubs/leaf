@@ -59,6 +59,8 @@ pub enum Command {
     Exit,
     /// Subscribe to a live stream of compositor events.
     Subscribe(SubscribeArgs),
+    /// Stream Waybar custom-module JSON for keybinding mode and monocle layout status.
+    Waybar,
     /// Validate a KDL configuration file offline (no running compositor needed).
     Validate(ValidateArgs),
     /// Print `leafctl` and running `leaf` compositor versions.

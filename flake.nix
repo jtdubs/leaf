@@ -7,7 +7,8 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
+    let
+      perSystem = flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
@@ -42,7 +43,12 @@
 
           inherit nativeBuildInputs buildInputs;
 
-          cargoBuildFlags = [ "--bin" "leaf" "--bin" "leafctl" ];
+          cargoBuildFlags = [
+            "--bin" "leaf"
+            "--bin" "leafctl"
+            # Allow building against nixpkgs-unstable rustc slightly behind Cargo.toml's rust-version.
+            "--ignore-rust-version"
+          ];
           # Headless Wayland / GLES tests run in CI; skip during sandboxed Nix build.
           doCheck = false;
 
@@ -102,6 +108,7 @@
             cargo
             clippy
             just
+            python3
             rustc
             rustfmt
           ]);
@@ -111,4 +118,69 @@
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
         };
       });
+
+      nixosModule =
+        { config, lib, pkgs, ... }:
+        let
+          cfg = config.programs.leaf;
+        in
+        {
+          options.programs.leaf = {
+            enable = lib.mkEnableOption "leaf Wayland tiling compositor";
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.leaf;
+              defaultText = lib.literalExpression "inputs.leaf.packages.\${pkgs.stdenv.hostPlatform.system}.leaf";
+              description = "The leaf package to install.";
+            };
+
+            xwayland.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Whether to install XWayland for legacy X11 application support.";
+            };
+
+            portal.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Whether to enable xdg-desktop-portal with wlr and gtk backends for leaf.";
+            };
+          };
+
+          config = lib.mkIf cfg.enable {
+            hardware.graphics.enable = lib.mkDefault true;
+
+            environment.systemPackages = [ cfg.package ]
+              ++ lib.optional cfg.xwayland.enable pkgs.xwayland;
+
+            environment.pathsToLink = [
+              "/share/wayland-sessions"
+              "/share/xdg-desktop-portal"
+            ];
+
+            services.displayManager.sessionPackages = [ cfg.package ];
+            systemd.packages = [ cfg.package ];
+
+            security.polkit.enable = lib.mkDefault true;
+
+            xdg.portal = lib.mkIf cfg.portal.enable {
+              enable = lib.mkDefault true;
+              wlr.enable = lib.mkDefault true;
+              extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
+              config.leaf = {
+                default = lib.mkDefault [ "gtk" ];
+                "org.freedesktop.impl.portal.Screencast" = lib.mkDefault [ "wlr" ];
+                "org.freedesktop.impl.portal.Screenshot" = lib.mkDefault [ "wlr" ];
+              };
+            };
+          };
+        };
+    in
+    perSystem // {
+      nixosModules = {
+        default = nixosModule;
+        leaf = nixosModule;
+      };
+    };
 }

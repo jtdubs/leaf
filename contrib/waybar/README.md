@@ -5,9 +5,10 @@ Waybar (>= 0.12) renders clickable per-workspace buttons via its built-in
 `ext/workspaces` module — matching `sway/workspaces` in appearance and behavior with
 zero polling scripts.
 
-Pair it with `leaf-waybar.sh` (`custom/leaf`) for an optional `sway/mode`-style badge
+Pair it with `leafctl waybar` (`custom/leaf`) for an optional `sway/mode`-style badge
 that stays hidden during normal tiled operation and appears only in monocle layout or
-non-default keybinding modes (`layout`, `visual`, `resize`).
+non-default keybinding modes (`layout`, `visual`, `resize`)—with no external scripts or
+extra runtime dependencies.
 
 ## Waybar Configuration (`~/.config/waybar/config`)
 
@@ -26,7 +27,7 @@ non-default keybinding modes (`layout`, `visual`, `resize`).
   },
   "custom/leaf": {
     "exec-if": "test -n \"$LEAF_SOCKET\"",
-    "exec": "/path/to/leaf/contrib/waybar/leaf-waybar.sh",
+    "exec": "leafctl waybar",
     "return-type": "json",
     "format": "<span style=\"italic\">{}</span>",
     "restart-interval": 2

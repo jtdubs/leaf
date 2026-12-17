@@ -44,7 +44,7 @@ window-rule {
 
 ## Optional `systemd --user` Session (`leaf-session.target`)
 
-On bare-metal (`drm`) startup, `leaf` exports the session environment (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) to `dbus-update-activation-environment` and `systemctl --user import-environment`, then starts `leaf-session.target` (and stops it on clean exit). Nested `winit` sessions leave the host's D-Bus and `systemd --user` session untouched, and on non-systemd systems this is silently skipped.
+On bare-metal (`drm`) startup, `leaf` exports the session environment (`WAYLAND_DISPLAY`, `LEAF_SOCKET`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) to `dbus-update-activation-environment` and `systemctl --user import-environment`, then starts `leaf-session.target` (and stops it on clean exit). Nested `winit` sessions leave the host's D-Bus and `systemd --user` session untouched, and on non-systemd systems this is silently skipped.
 
 To run companion daemons (`waybar`, `mako`, `gammastep`, `hyprpolkitagent`) as user services instead of `spawn-at-startup`, add a drop-in or unit containing:
 

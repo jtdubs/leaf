@@ -8,7 +8,7 @@
 
 `leaf` implements **`ext-workspace-v1`** natively, so Waybar renders clickable per-workspace buttons via its built-in `ext/workspaces` module with zero polling scripts (and supports `wlr/taskbar` via `zwlr_foreign_toplevel_management_v1`).
 
-Pair it with `contrib/waybar/leaf-waybar.sh` (`custom/leaf`) for an optional mode/monocle badge that stays hidden during normal tiled operation and appears only in Monocle layout or non-default modes (`layout`, `visual`, `resize`):
+Pair it with `leafctl waybar` (`custom/leaf`) for an optional mode/monocle badge that stays hidden during normal tiled operation and appears only in Monocle layout or non-default modes (`layout`, `visual`, `resize`), with no external scripts or `jq` dependency:
 
 ```jsonc
 {
@@ -25,7 +25,7 @@ Pair it with `contrib/waybar/leaf-waybar.sh` (`custom/leaf`) for an optional mod
   },
   "custom/leaf": {
     "exec-if": "test -n \"$LEAF_SOCKET\"",
-    "exec": "/path/to/leaf/contrib/waybar/leaf-waybar.sh",
+    "exec": "leafctl waybar",
     "return-type": "json",
     "format": "<span style=\"italic\">{}</span>",
     "restart-interval": 2

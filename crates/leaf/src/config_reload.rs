@@ -303,11 +303,11 @@ fn is_compositor_managed_env(key: &str) -> bool {
     )
 }
 
-/// Export `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XCURSOR_THEME`/`XCURSOR_SIZE`,
-/// (when XWayland is active) `DISPLAY=:<n>`, and user-configured `environment { ... }` variables
-/// to the D-Bus and systemd user activation environments on bare-metal (`udev`) startup
-/// (best-effort, non-blocking) so companion services like `hyprpolkitagent` and
-/// `xdg-desktop-portal-*` connect cleanly.
+/// Export `WAYLAND_DISPLAY`, `LEAF_SOCKET`, `XDG_CURRENT_DESKTOP=leaf`,
+/// `XCURSOR_THEME`/`XCURSOR_SIZE`, (when XWayland is active) `DISPLAY=:<n>`, and user-configured
+/// `environment { ... }` variables to the D-Bus and systemd user activation environments on
+/// bare-metal (`udev`) startup (best-effort, non-blocking) so companion services like
+/// `hyprpolkitagent`, `waybar`, and `xdg-desktop-portal-*` connect cleanly.
 ///
 /// Also unsets any `environment { KEY #null }` variables (and stale `DISPLAY` when XWayland is
 /// inactive and `DISPLAY` is unset in `leaf`'s own environment) via
@@ -324,6 +324,7 @@ pub fn export_session_environment(state: &LeafState) {
     };
 
     let x11_display = state.xwayland_display.map(|n| format!(":{n}"));
+    let leaf_socket = state.leaf_socket.as_deref();
     let clear_stale_display = x11_display.is_none()
         && env::var_os("DISPLAY").is_none()
         && !matches!(state.config.environment.get("DISPLAY"), Some(Some(_)));
@@ -341,6 +342,9 @@ pub fn export_session_environment(state: &LeafState) {
     }
     if x11_display.is_some() {
         vars.push("DISPLAY".to_string());
+    }
+    if leaf_socket.is_some() {
+        vars.push("LEAF_SOCKET".to_string());
     }
 
     let mut unset_vars: Vec<String> = Vec::new();
@@ -381,8 +385,11 @@ pub fn export_session_environment(state: &LeafState) {
         }
     }
 
-    // Keep compositor-managed `WAYLAND_DISPLAY` authoritative.
+    // Keep compositor-managed `WAYLAND_DISPLAY` and `LEAF_SOCKET` authoritative.
     cmd.env("WAYLAND_DISPLAY", wayland_display);
+    if let Some(socket) = leaf_socket {
+        cmd.env("LEAF_SOCKET", socket);
+    }
     cmd.arg("--systemd").args(&vars);
     crate::state::reset_child_signals(&mut cmd);
 
@@ -390,8 +397,8 @@ pub fn export_session_environment(state: &LeafState) {
         Ok(mut child) => {
             info!(
                 "exported session environment via dbus-update-activation-environment \
-                 (WAYLAND_DISPLAY={wayland_display}, XDG_CURRENT_DESKTOP=leaf, \
-                 XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
+                 (WAYLAND_DISPLAY={wayland_display}, LEAF_SOCKET={leaf_socket:?}, \
+                 XDG_CURRENT_DESKTOP=leaf, XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
                  XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
             );
             let should_start_session_services =
