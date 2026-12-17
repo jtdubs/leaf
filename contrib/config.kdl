@@ -40,7 +40,7 @@ input {
     }
     touchpad {
         tap #true
-        dwt #false
+        // dwt #true  // Omit to use libinput's default (enabled on internal touchpads)
     }
 }
 

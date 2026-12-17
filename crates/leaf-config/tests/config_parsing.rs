@@ -172,7 +172,7 @@ fn parses_all_top_level_blocks_and_options() {
     assert_eq!(cfg.input.keyboard.repeat_delay, 250);
     assert_eq!(cfg.input.keyboard.repeat_rate, 45);
     assert!(cfg.input.touchpad.tap);
-    assert!(!cfg.input.touchpad.dwt);
+    assert_eq!(cfg.input.touchpad.dwt, Some(false));
     assert!(cfg.input.touchpad.natural_scroll);
     assert_eq!(cfg.input.touchpad.accel_speed, Some(0.35));
     assert!(cfg.input.touchpad.middle_emulation);
@@ -1075,7 +1075,7 @@ fn parses_expanded_libinput_sections_device_rules_and_switch_xkb_layout() {
     // Touchpad fields
     let tp = &cfg.input.touchpad;
     assert!(tp.tap);
-    assert!(tp.dwt);
+    assert_eq!(tp.dwt, Some(true));
     assert_eq!(tp.disable_while_trackpointing, Some(true));
     assert_eq!(tp.tap_button_map, Some(TapButtonMap::Lmr));
     assert_eq!(tp.drag, Some(true));
@@ -1163,6 +1163,44 @@ fn parses_expanded_libinput_sections_device_rules_and_switch_xkb_layout() {
         ShellAction::SwitchXkbLayout {
             target: XkbLayoutTarget::Index(1)
         }
+    );
+}
+
+#[test]
+fn touchpad_dwt_defaults_to_none_deferring_to_libinput() {
+    let default_cfg = Config::default();
+    assert_eq!(default_cfg.input.touchpad.dwt, None);
+    let resolved = default_cfg
+        .input
+        .resolve_device("SYNA32B7:00 Touchpad", InputDeviceType::Touchpad);
+    assert_eq!(resolved.dwt, None);
+
+    let per_device_cfg = parse_and_validate(
+        "dwt-override.kdl",
+        r#"
+        input {
+            device {
+                match name="SYNA.*" type="touchpad"
+                dwt #false
+            }
+        }
+        "#,
+    )
+    .expect("valid config");
+    assert_eq!(per_device_cfg.input.touchpad.dwt, None);
+    assert_eq!(
+        per_device_cfg
+            .input
+            .resolve_device("SYNA32B7:00 Touchpad", InputDeviceType::Touchpad)
+            .dwt,
+        Some(false)
+    );
+    assert_eq!(
+        per_device_cfg
+            .input
+            .resolve_device("ELAN Touchpad", InputDeviceType::Touchpad)
+            .dwt,
+        None
     );
 }
 

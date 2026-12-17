@@ -466,7 +466,7 @@ pub struct TouchpadConfig {
     pub disabled_on_external_mouse: bool,
     pub calibration_matrix: Option<[f32; 6]>,
     pub tap: bool,
-    pub dwt: bool,
+    pub dwt: Option<bool>,
     pub disable_while_trackpointing: Option<bool>,
     pub tap_button_map: Option<TapButtonMap>,
     pub drag: Option<bool>,
@@ -490,7 +490,7 @@ impl Default for TouchpadConfig {
             disabled_on_external_mouse: false,
             calibration_matrix: None,
             tap: true,
-            dwt: false,
+            dwt: None,
             disable_while_trackpointing: None,
             tap_button_map: None,
             drag: None,
@@ -692,7 +692,7 @@ impl InputConfig {
                 disabled_on_external_mouse: self.touchpad.disabled_on_external_mouse,
                 calibration_matrix: self.touchpad.calibration_matrix,
                 tap: Some(self.touchpad.tap),
-                dwt: Some(self.touchpad.dwt),
+                dwt: self.touchpad.dwt,
                 disable_while_trackpointing: self.touchpad.disable_while_trackpointing,
                 tap_button_map: self.touchpad.tap_button_map,
                 drag: self.touchpad.drag,
@@ -1405,7 +1405,6 @@ input {
     }
     touchpad {
         tap #true
-        dwt #false
     }
 }
 

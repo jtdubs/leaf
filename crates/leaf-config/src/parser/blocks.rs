@@ -595,7 +595,7 @@ fn parse_touchpad(node: &KdlNode, tp: &mut TouchpadConfig, ctx: &mut ParseCtx) {
             }
             "dwt" => {
                 if let Some(v) = expect_single_bool(child, ctx) {
-                    tp.dwt = v;
+                    tp.dwt = Some(v);
                 }
             }
             "disable-while-trackpointing" => {

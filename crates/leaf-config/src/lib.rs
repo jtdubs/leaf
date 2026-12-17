@@ -127,7 +127,7 @@ mod tests {
         );
         assert!(cfg.input.keyboard.numlock);
         assert!(cfg.input.touchpad.tap);
-        assert!(!cfg.input.touchpad.dwt);
+        assert_eq!(cfg.input.touchpad.dwt, Some(false));
         assert_eq!(cfg.input.tablet.output.as_deref(), Some("DP-1"));
         assert_eq!(cfg.gestures.swipe_threshold, 120.0);
         assert_eq!(cfg.gestures.swipes.len(), 2);

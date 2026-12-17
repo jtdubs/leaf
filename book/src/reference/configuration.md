@@ -79,7 +79,7 @@ input {
         off #false                       // Disable all events from this device class
         disabled-on-external-mouse #false // Disable touchpad automatically when an external mouse is connected
         tap #true
-        dwt #false
+        dwt #true                        // Omit to use libinput's default (enabled on internal touchpads)
         disable-while-trackpointing #true
         click-method "clickfinger"       // "button-areas" or "clickfinger"
         tap-button-map "lrm"             // "lrm" or "lmr"

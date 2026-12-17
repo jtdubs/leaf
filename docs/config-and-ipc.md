@@ -81,7 +81,7 @@ input {
     }
     touchpad {
         tap #true
-        dwt #false
+        dwt #true                        // Omit to use libinput's default (enabled on internal touchpads)
         disable-while-trackpointing #true
         click-method "clickfinger"       // "button-areas" or "clickfinger"
         tap-button-map "lrm"             // "lrm" or "lmr"
