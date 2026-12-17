@@ -1,4 +1,5 @@
 /target
+.direnv/
 .worktrees/
 **/*.rs.bk
 *.swp

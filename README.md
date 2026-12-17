@@ -8,7 +8,7 @@
     <a href="https://jtdubs.github.io/leaf/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-81A1C1.svg" alt="Docs" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT--0-blue.svg" alt="License: MIT-0" /></a>
     <a href="https://github.com/jtdubs/leaf/releases"><img src="https://img.shields.io/github/v/release/jtdubs/leaf" alt="Release" /></a>
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.100%2B-orange.svg" alt="Rust 1.100+" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.99%2B-orange.svg" alt="Rust 1.99+" /></a>
   </p>
 </div>
 
@@ -37,7 +37,7 @@ Hold `Mod4` for quick everyday chords, or latch into a modifier-free Layout mode
 
 - **Debian / Ubuntu:** Download the latest `.deb` from [GitHub Releases](https://github.com/jtdubs/leaf/releases) and run `sudo apt install ./leaf_<version>-1_amd64.deb`.
 - **Arch Linux / Nix / Fedora:** See [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD), [`flake.nix`](flake.nix), and [`packaging/fedora/leaf.spec`](packaging/fedora/leaf.spec).
-- **From Source:** Requires Rust 1.100+ and Smithay native libraries; install with `just install`.
+- **From Source:** Requires Rust 1.99+ and Smithay native libraries; install with `just install`.
 
 ### Try It Nested (No Logout Required)
 

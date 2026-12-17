@@ -46,8 +46,6 @@
           cargoBuildFlags = [
             "--bin" "leaf"
             "--bin" "leafctl"
-            # Allow building against nixpkgs-unstable rustc slightly behind Cargo.toml's rust-version.
-            "--ignore-rust-version"
           ];
           # Headless Wayland / GLES tests run in CI; skip during sandboxed Nix build.
           doCheck = false;
@@ -106,9 +104,13 @@
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = nativeBuildInputs ++ (with pkgs; [
             cargo
+            cargo-deb
+            cargo-deny
             clippy
             just
+            mdbook
             python3
+            rust-analyzer
             rustc
             rustfmt
           ]);
@@ -116,6 +118,7 @@
             xwayland
           ]);
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
       });
 

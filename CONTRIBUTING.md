@@ -27,7 +27,7 @@ See [docs/architecture.md](docs/architecture.md) and [docs/tiling-model.md](docs
 
 ### Prerequisites
 
-- Rust 1.100+ (edition 2024)
+- Rust 1.99+ (edition 2024)
 - Native Wayland/DRM/input libraries:
   - **Debian / Ubuntu:**
     ```bash
