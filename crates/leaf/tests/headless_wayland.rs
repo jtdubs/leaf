@@ -368,6 +368,8 @@ struct ClientData {
     idle_events: Vec<&'static str>,
     ext_workspace_groups: Vec<ExtWorkspaceGroupHandleV1>,
     ext_workspace_group_outputs: usize,
+    ext_workspace_group_members: HashMap<u32, Vec<u32>>,
+    ext_workspace_group_removed: HashSet<u32>,
     ext_workspaces: HashMap<u32, (ExtWorkspaceHandleV1, String, ExtWorkspaceState, bool)>,
     ext_workspace_ids: HashMap<u32, String>,
     ext_workspace_done_count: usize,
@@ -3751,12 +3753,13 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for ClientData {
 impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for ClientData {
     fn event(
         state: &mut Self,
-        _proxy: &ExtWorkspaceGroupHandleV1,
+        proxy: &ExtWorkspaceGroupHandleV1,
         event: ext_workspace_group_handle_v1::Event,
         _: &(),
         _: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let gid = proxy.id().protocol_id();
         match event {
             ext_workspace_group_handle_v1::Event::OutputEnter { .. } => {
                 state.ext_workspace_group_outputs += 1;
@@ -3764,6 +3767,22 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for ClientData {
             ext_workspace_group_handle_v1::Event::OutputLeave { .. } => {
                 state.ext_workspace_group_outputs =
                     state.ext_workspace_group_outputs.saturating_sub(1);
+            }
+            ext_workspace_group_handle_v1::Event::WorkspaceEnter { workspace } => {
+                state
+                    .ext_workspace_group_members
+                    .entry(gid)
+                    .or_default()
+                    .push(workspace.id().protocol_id());
+            }
+            ext_workspace_group_handle_v1::Event::WorkspaceLeave { workspace } => {
+                let wid = workspace.id().protocol_id();
+                if let Some(members) = state.ext_workspace_group_members.get_mut(&gid) {
+                    members.retain(|&id| id != wid);
+                }
+            }
+            ext_workspace_group_handle_v1::Event::Removed => {
+                state.ext_workspace_group_removed.insert(gid);
             }
             _ => {}
         }
@@ -6848,49 +6867,71 @@ fn pointer_constraints_live_set_region_reclamps_pointer_immediately() {
 #[test]
 fn ext_workspace_v1_multi_monitor_active_and_immutable_id_across_rename() {
     let mut comp = HeadlessCompositor::new(Config::default());
-    let _dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
-    let _dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
+    let dp1 = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let dp2 = comp.add_output("DP-2", (1920, 1080), 1.0, (1920, 0));
 
     let mut bar = TestClient::connect(&mut comp);
     bar.roundtrip(&mut comp);
 
-    // Both DP-1's workspace ("1") and DP-2's workspace ("2") must be marked Active!
-    let live_states: HashMap<String, ExtWorkspaceState> = bar
-        .data
-        .ext_workspaces
-        .values()
-        .filter(|(_, _, _, removed)| !removed)
-        .map(|(_, name, st, _)| (name.clone(), *st))
-        .collect();
+    // Each connected monitor gets its own workspace group bound to that output.
     assert_eq!(
-        live_states.get("1"),
-        Some(&ExtWorkspaceState::Active),
-        "workspace on DP-1 must be Active"
+        bar.data.ext_workspace_groups.len(),
+        2,
+        "each monitor must have its own ext_workspace_group_handle_v1"
     );
-    assert_eq!(
-        live_states.get("2"),
-        Some(&ExtWorkspaceState::Active),
-        "workspace on DP-2 must also be Active"
-    );
+    assert_eq!(bar.data.ext_workspace_group_outputs, 2);
 
-    // Find handle protocol ID for workspace "1" and capture its immutable `id` string.
-    let ws1_proto_id = bar
-        .data
-        .ext_workspaces
-        .iter()
-        .find(|(_, (_, name, _, removed))| !removed && name == "1")
-        .map(|(&pid, _)| pid)
-        .expect("workspace 1 handle must exist");
-    let initial_id = bar
-        .data
-        .ext_workspace_ids
-        .get(&ws1_proto_id)
-        .cloned()
-        .expect("ext_workspace_handle_v1.id must be sent");
-    assert!(
-        initial_id.starts_with("ws-"),
-        "workspace id must use stable 'ws-<ffi>' format, got '{initial_id}'"
+    let g1_id = bar.data.ext_workspace_groups[0].id().protocol_id();
+    let g2_id = bar.data.ext_workspace_groups[1].id().protocol_id();
+
+    let group_states = |bar: &TestClient, gid: u32| -> HashMap<String, ExtWorkspaceState> {
+        bar.data
+            .ext_workspace_group_members
+            .get(&gid)
+            .into_iter()
+            .flatten()
+            .filter_map(|pid| bar.data.ext_workspaces.get(pid))
+            .filter(|(_, _, _, removed)| !removed)
+            .map(|(_, name, st, _)| (name.clone(), *st))
+            .collect()
+    };
+
+    // DP-1's group marks only "1" as Active; DP-2's group marks only "2" as Active.
+    let g1_states = group_states(&bar, g1_id);
+    assert_eq!(g1_states.get("1"), Some(&ExtWorkspaceState::Active));
+    assert_eq!(g1_states.get("2"), Some(&ExtWorkspaceState::empty()));
+
+    let g2_states = group_states(&bar, g2_id);
+    assert_eq!(g2_states.get("1"), Some(&ExtWorkspaceState::empty()));
+    assert_eq!(g2_states.get("2"), Some(&ExtWorkspaceState::Active));
+
+    // Every workspace handle across both groups must have a unique, stable 'ws-...' id.
+    let unique_ids: HashSet<String> = bar.data.ext_workspace_ids.values().cloned().collect();
+    assert_eq!(
+        unique_ids.len(),
+        4,
+        "each (monitor, workspace) handle must advertise a globally unique id"
     );
+    for id_str in &unique_ids {
+        assert!(
+            id_str.starts_with("ws-"),
+            "workspace id must use 'ws-<mon>-<ws>' format, got '{id_str}'"
+        );
+    }
+
+    let ws1_dp1_pid = bar.data.ext_workspace_group_members[&g1_id]
+        .iter()
+        .copied()
+        .find(|pid| bar.data.ext_workspaces[pid].1 == "1")
+        .expect("workspace 1 handle on DP-1 must exist");
+    let ws1_dp2_pid = bar.data.ext_workspace_group_members[&g2_id]
+        .iter()
+        .copied()
+        .find(|pid| bar.data.ext_workspaces[pid].1 == "1")
+        .expect("workspace 1 handle on DP-2 must exist");
+    let initial_id_dp1 = bar.data.ext_workspace_ids[&ws1_dp1_pid].clone();
+    let initial_id_dp2 = bar.data.ext_workspace_ids[&ws1_dp2_pid].clone();
+    assert_ne!(initial_id_dp1, initial_id_dp2);
 
     // Rename workspace "1" -> "code" and sync ext_workspace_v1.
     let ws1_core_id = comp
@@ -6905,15 +6946,46 @@ fn ext_workspace_v1_multi_monitor_active_and_immutable_id_across_rename() {
     leaf::handlers::ext_workspace::sync_ext_workspaces(comp.state_mut());
     bar.roundtrip(&mut comp);
 
+    assert_eq!(bar.data.ext_workspaces[&ws1_dp1_pid].1, "code");
+    assert_eq!(bar.data.ext_workspaces[&ws1_dp2_pid].1, "code");
     assert_eq!(
-        bar.data.ext_workspaces[&ws1_proto_id].1, "code",
-        "ext_workspace_handle_v1.name must update on rename"
-    );
-    assert_eq!(
-        bar.data.ext_workspace_ids.get(&ws1_proto_id),
-        Some(&initial_id),
+        bar.data.ext_workspace_ids.get(&ws1_dp1_pid),
+        Some(&initial_id_dp1),
         "ext_workspace_handle_v1.id must remain immutable across workspace rename"
     );
+    assert_eq!(
+        bar.data.ext_workspace_ids.get(&ws1_dp2_pid),
+        Some(&initial_id_dp2),
+        "ext_workspace_handle_v1.id must remain immutable across workspace rename"
+    );
+
+    // Clicking "code" on DP-2's bar while DP-1 is focused must focus DP-2 and swap "code" onto DP-2.
+    assert_eq!(comp.state().core.focused_monitor, Some(dp1));
+    let ws_code_dp2_handle = bar.data.ext_workspaces[&ws1_dp2_pid].0.clone();
+    ws_code_dp2_handle.activate();
+    bar.data.ext_workspace_manager.as_ref().unwrap().commit();
+    bar.roundtrip(&mut comp);
+
+    assert_eq!(comp.state().core.focused_monitor, Some(dp2));
+    let g1_after = group_states(&bar, g1_id);
+    assert_eq!(g1_after.get("2"), Some(&ExtWorkspaceState::Active));
+    assert_eq!(g1_after.get("code"), Some(&ExtWorkspaceState::empty()));
+    let g2_after = group_states(&bar, g2_id);
+    assert_eq!(g2_after.get("code"), Some(&ExtWorkspaceState::Active));
+    assert_eq!(g2_after.get("2"), Some(&ExtWorkspaceState::empty()));
+
+    // Disconnecting DP-2 must remove DP-2's group and handles cleanly.
+    comp.remove_output(dp2);
+    bar.roundtrip(&mut comp);
+    assert!(
+        bar.data.ext_workspace_group_removed.contains(&g2_id),
+        "disconnected monitor's workspace group must receive Removed"
+    );
+    assert!(
+        !bar.data.ext_workspace_group_removed.contains(&g1_id),
+        "remaining monitor's workspace group must stay live"
+    );
+    assert_eq!(bar.data.ext_workspace_group_outputs, 1);
 }
 
 #[test]
