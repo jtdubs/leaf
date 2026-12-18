@@ -7,6 +7,7 @@ pub mod surface;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::env;
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -61,6 +62,10 @@ pub enum UdevLoopEvent {
         crtc: crtc::Handle,
         metadata: Option<DrmEventMetadata>,
     },
+    RenderDeadline {
+        node: DrmNode,
+        crtc: crtc::Handle,
+    },
     InputDeviceAdded(libinput::Device),
     InputDeviceRemoved(libinput::Device),
     FallbackFrameTick,
@@ -76,7 +81,8 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
     let mut state = LeafState::new(display_handle, event_loop.handle(), config)?;
     state.config_source = config_source;
     state.udev_backend_active = true;
-    state.manages_user_session = true;
+    state.manages_user_session =
+        !env::var_os("LEAF_NO_SESSION_TARGET").is_some_and(|v| !v.is_empty() && v != "0");
 
     // 1. Open `libseat` session and register crash-safe TTY teardown callback.
     let (mut session, session_notifier) = LibSeatSession::new()?;
@@ -424,6 +430,13 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                         );
                     }
                 }
+                UdevLoopEvent::RenderDeadline { node, crtc } => {
+                    if session_active {
+                        drm_manager
+                            .borrow_mut()
+                            .handle_render_deadline(node, crtc, &mut state);
+                    }
+                }
                 UdevLoopEvent::InputDeviceAdded(device) => {
                     if device.has_capability(libinput::DeviceCapability::TabletTool) {
                         let desc = TabletDescriptor::from(&device);
@@ -575,7 +588,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
 
         if session_active {
             let elapsed = start_time.elapsed();
-            drm_manager.borrow_mut().flush_redraws(&mut state, elapsed);
+            drm_manager
+                .borrow_mut()
+                .flush_redraws(&mut state, &event_queue, elapsed);
             // Apply pending `zwlr_gamma_control_manager_v1` CRTC gamma LUT updates after
             // `flush_redraws` so newly enabled / DPMS-On / VT-activated CRTCs have an active
             // modeset committed before `drmModeCrtcSetGamma` is invoked.

@@ -56,9 +56,9 @@ use crate::backend::output_config::{
 };
 use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
-    DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
-    RenderQueueOutcome, VBlankState, VBlankThrottle, VrrPolicy, compute_vblank_throttle_delay,
-    vblank_timestamp_from_metadata,
+    DrmOutputSurface, FrameScheduler, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole,
+    OverlayScanoutPolicy, RenderQueueOutcome, RenderScheduleDecision, VBlankState, VBlankThrottle,
+    VrrPolicy, compute_vblank_throttle_delay, vblank_timestamp_from_metadata,
 };
 use crate::backend::virtual_output::VirtualOutputManager;
 use crate::handlers::{drm_lease, export_dmabuf, image_capture, screencopy};
@@ -764,6 +764,7 @@ impl DrmManager {
 
         for (crtc, mut surface) in gpu.surfaces.drain() {
             surface.vblank_throttle.cancel(&self.loop_handle);
+            surface.frame_scheduler.cancel(&self.loop_handle);
             surface.gamma_mode.destroy_active_blob(&gpu.drm);
             let _ = surface.compositor.clear();
             match surface.role {
@@ -812,6 +813,7 @@ impl DrmManager {
                 if let Some(rl_gpu) = self.devices.get_mut(&rl_node) {
                     for (crtc, mut surface) in rl_gpu.surfaces.drain() {
                         surface.vblank_throttle.cancel(&self.loop_handle);
+                        surface.frame_scheduler.cancel(&self.loop_handle);
                         surface.gamma_mode.destroy_active_blob(&rl_gpu.drm);
                         let _ = surface.compositor.clear();
                         match surface.role {
@@ -1018,6 +1020,13 @@ impl DrmManager {
                     &state.wlr_output_overrides,
                 );
                 let new_allow_tearing = output_cfg.is_some_and(|o| o.allow_tearing);
+                let new_max_render_time = output_config::resolve_output_max_render_time(
+                    &surface.connector_name,
+                    make,
+                    model,
+                    serial,
+                    &state.config.outputs,
+                );
                 let mut changed = false;
                 if surface.vrr.mode != new_vrr {
                     surface.vrr.mode = new_vrr;
@@ -1026,6 +1035,11 @@ impl DrmManager {
                 }
                 if surface.allow_tearing != new_allow_tearing {
                     surface.allow_tearing = new_allow_tearing;
+                    changed = true;
+                }
+                if surface.frame_scheduler.policy != new_max_render_time {
+                    surface.frame_scheduler.policy = new_max_render_time;
+                    surface.frame_scheduler.disarm_timer(&self.loop_handle);
                     changed = true;
                 }
                 if changed {
@@ -1075,6 +1089,7 @@ impl DrmManager {
         {
             info!("disabling output '{name}' (crtc={crtc:?})");
             surface.vblank_throttle.cancel(&self.loop_handle);
+            surface.frame_scheduler.cancel(&self.loop_handle);
             surface.gamma_mode.destroy_active_blob(&gpu.drm);
             if let Err(err) = surface.compositor.clear() {
                 debug!("clear CRTC on disable '{name}' returned: {err}");
@@ -1135,6 +1150,7 @@ impl DrmManager {
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
                     surface.vblank_throttle.cancel(&self.loop_handle);
+                    surface.frame_scheduler.cancel(&self.loop_handle);
                     surface.hw_cursor.reset();
                     surface.overlay_scanout.reset();
                     surface.vrr.support =
@@ -1417,6 +1433,13 @@ impl DrmManager {
             }
         }
 
+        let max_render_time = output_config::resolve_output_max_render_time(
+            &resolved.name,
+            make,
+            model,
+            serial,
+            &state.config.outputs,
+        );
         let surface = DrmOutputSurface {
             connector: conn.handle,
             connector_name: resolved.name.clone(),
@@ -1427,6 +1450,7 @@ impl DrmManager {
             compositor,
             vblank_state: VBlankState::Idle,
             vblank_throttle: VBlankThrottle::default(),
+            frame_scheduler: FrameScheduler::new(max_render_time),
             gamma_mode,
             snapshot: ActiveOutputSnapshot {
                 mode: resolved.mode,
@@ -1479,6 +1503,7 @@ impl DrmManager {
                     }
                     surface.vblank_state.reset();
                     surface.vblank_throttle.cancel(&self.loop_handle);
+                    surface.frame_scheduler.cancel(&self.loop_handle);
                     surface.mirror_cache = None;
                     surface.dpms_on = false;
                 } else {
@@ -1493,6 +1518,7 @@ impl DrmManager {
                     surface.compositor.reset_buffers();
                     surface.vblank_state.reset();
                     surface.vblank_throttle.cancel(&self.loop_handle);
+                    surface.frame_scheduler.cancel(&self.loop_handle);
                     surface.mirror_cache = None;
                     match surface.role {
                         OutputSurfaceRole::Independent { monitor_id } => {
@@ -1562,6 +1588,7 @@ impl DrmManager {
             for surface in gpu.surfaces.values_mut() {
                 surface.vblank_state.reset();
                 surface.vblank_throttle.cancel(&self.loop_handle);
+                surface.frame_scheduler.cancel(&self.loop_handle);
             }
         }
     }
@@ -1607,6 +1634,7 @@ impl DrmManager {
                 surface.compositor.reset_buffers();
                 surface.vblank_state.reset();
                 surface.vblank_throttle.cancel(&self.loop_handle);
+                surface.frame_scheduler.cancel(&self.loop_handle);
                 surface.mirror_cache = None;
                 surface.hw_cursor.reset();
                 surface.overlay_scanout.reset();
@@ -1829,11 +1857,13 @@ impl DrmManager {
                         self.loop_handle.remove(token);
                     }
                     let vblank_ts = vblank_timestamp_from_metadata(metadata.as_ref(), elapsed);
-                    if let Some(delay) = compute_vblank_throttle_delay(
-                        surface.vblank_throttle.last_vblank,
-                        vblank_ts,
-                        surface.snapshot.mode.refresh_mhz,
-                    ) {
+                    if !surface.compositor.vrr_enabled()
+                        && let Some(delay) = compute_vblank_throttle_delay(
+                            surface.vblank_throttle.last_vblank,
+                            vblank_ts,
+                            surface.snapshot.mode.refresh_mhz,
+                        )
+                    {
                         if let Some(monitor_id) = surface.monitor_id() {
                             state.perf_metrics.record_vblank_throttled(monitor_id);
                         }
@@ -1915,6 +1945,7 @@ impl DrmManager {
                     }
                     surface.vblank_state.reset();
                     surface.vblank_throttle.cancel(&self.loop_handle);
+                    surface.frame_scheduler.cancel(&self.loop_handle);
                     if let Err(reset_err) = surface.compositor.reset_state() {
                         debug!(
                             output = %surface.connector_name,
@@ -2058,11 +2089,114 @@ impl DrmManager {
         }
     }
 
-    /// Drain `state.redraw_requested` and render any idle CRTC immediately (marking busy
-    /// CRTCs `RedrawPending` so their independent vblank triggers the follow-up frame).
-    /// Mirror CRTCs are only enqueued when their source monitor actually rendered non-empty
-    /// damage or when session-lock state transitions.
-    pub fn flush_redraws(&mut self, state: &mut LeafState, elapsed: Duration) {
+    /// Handle a fired fixed-refresh late-latching deadline timer by latching `deadline_ready` and
+    /// re-enqueuing the CRTC for the normal `flush_redraws` pass (preserving early
+    /// `display.flush_clients()` ordering and `gpu_recovery` / `error_backoff` gates).
+    pub fn handle_render_deadline(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        state: &mut LeafState,
+    ) {
+        let Some(surface) = self
+            .devices
+            .get_mut(&node)
+            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        surface.frame_scheduler.mark_deadline_fired();
+        if !surface.dpms_on {
+            return;
+        }
+        match surface.role {
+            OutputSurfaceRole::Independent { monitor_id } => {
+                state.redraw_requested.insert(monitor_id);
+            }
+            OutputSurfaceRole::Mirror { .. } => {
+                self.mirror_redraw_pending.insert((node, crtc));
+            }
+        }
+    }
+
+    /// Decide whether a CRTC should render immediately during `flush_redraws` or arm a one-shot
+    /// late-latching `RenderDeadline` timer to coalesce further commits and cursor motion.
+    fn schedule_crtc_render(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        now: Instant,
+        event_queue: &Rc<RefCell<VecDeque<UdevLoopEvent>>>,
+    ) -> bool {
+        let Some(surface) = self
+            .devices
+            .get_mut(&node)
+            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
+        else {
+            return false;
+        };
+        if !surface.dpms_on {
+            return false;
+        }
+        if surface.vblank_state != VBlankState::Idle {
+            return surface.vblank_state.request_redraw();
+        }
+        if surface.frame_scheduler.take_deadline_ready() {
+            surface.frame_scheduler.disarm_timer(&self.loop_handle);
+            return surface.vblank_state.request_redraw();
+        }
+        match surface.frame_scheduler.plan_render(
+            now,
+            surface.snapshot.mode.refresh_mhz,
+            surface.compositor.vrr_enabled(),
+        ) {
+            RenderScheduleDecision::RenderNow => {
+                surface.frame_scheduler.disarm_timer(&self.loop_handle);
+                surface.vblank_state.request_redraw()
+            }
+            RenderScheduleDecision::WaitUntil(deadline) => {
+                if !surface.frame_scheduler.is_armed() {
+                    let delay = deadline.saturating_duration_since(now);
+                    let queue_clone = Rc::clone(event_queue);
+                    match self.loop_handle.insert_source(
+                        Timer::from_duration(delay),
+                        move |_, _, _| {
+                            queue_clone
+                                .borrow_mut()
+                                .push_back(UdevLoopEvent::RenderDeadline { node, crtc });
+                            TimeoutAction::Drop
+                        },
+                    ) {
+                        Ok(token) => {
+                            surface.frame_scheduler.timer_token = Some(token);
+                            false
+                        }
+                        Err(err) => {
+                            warn!(
+                                output = %surface.connector_name,
+                                "failed to arm late-latching render timer ({err}); rendering immediately"
+                            );
+                            surface.vblank_state.request_redraw()
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Drain `state.redraw_requested` and render any idle CRTC immediately (or arm a per-CRTC
+    /// fixed-refresh late-latching deadline timer so commits and cursor motions coalesce before
+    /// VBlank), marking busy CRTCs `RedrawPending` so their independent vblank triggers the
+    /// follow-up frame. Mirror CRTCs are only enqueued when their source monitor actually rendered
+    /// non-empty damage or when session-lock state transitions.
+    pub fn flush_redraws(
+        &mut self,
+        state: &mut LeafState,
+        event_queue: &Rc<RefCell<VecDeque<UdevLoopEvent>>>,
+        elapsed: Duration,
+    ) {
         let now = Instant::now();
         let lock_tag = SessionLockTag::from_state(&state.session_lock);
         if lock_tag != self.last_session_lock {
@@ -2113,13 +2247,7 @@ impl DrmManager {
                     }
                     gpu.error_backoff.clear_elapsed_backoff(now);
                 }
-                let should_render = self
-                    .devices
-                    .get_mut(&node)
-                    .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                    .is_some_and(|surface| {
-                        surface.dpms_on && surface.vblank_state.request_redraw()
-                    });
+                let should_render = self.schedule_crtc_render(node, crtc, now, event_queue);
 
                 if should_render
                     && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
@@ -2153,13 +2281,7 @@ impl DrmManager {
                     }
                     gpu.error_backoff.clear_elapsed_backoff(now);
                 }
-                let should_render = self
-                    .devices
-                    .get_mut(&node)
-                    .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-                    .is_some_and(|surface| {
-                        surface.dpms_on && surface.vblank_state.request_redraw()
-                    });
+                let should_render = self.schedule_crtc_render(node, crtc, now, event_queue);
 
                 if should_render
                     && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
@@ -2353,6 +2475,7 @@ impl DrmManager {
             && let Some(mut old_surface) = gpu.surfaces.remove(&crtc)
         {
             old_surface.vblank_throttle.cancel(&self.loop_handle);
+            old_surface.frame_scheduler.cancel(&self.loop_handle);
             old_surface.gamma_mode.destroy_active_blob(&gpu.drm);
             let role = old_surface.role.clone();
             drop(old_surface);
@@ -2559,6 +2682,7 @@ impl DrmManager {
                 device_node,
                 compositor: old_compositor,
                 vblank_throttle: mut old_vblank_throttle,
+                frame_scheduler: mut old_frame_scheduler,
                 gamma_mode: mut old_gamma_mode,
                 snapshot,
                 drm_mode,
@@ -2571,6 +2695,7 @@ impl DrmManager {
                 ..
             } = old_surface;
             old_vblank_throttle.cancel(&self.loop_handle);
+            old_frame_scheduler.cancel(&self.loop_handle);
             old_gamma_mode.destroy_active_blob(&gpu.drm);
             drop(old_compositor);
 
@@ -2633,6 +2758,7 @@ impl DrmManager {
                 compositor,
                 vblank_state: VBlankState::Idle,
                 vblank_throttle: VBlankThrottle::default(),
+                frame_scheduler: FrameScheduler::new(old_frame_scheduler.policy),
                 gamma_mode,
                 snapshot,
                 drm_mode,

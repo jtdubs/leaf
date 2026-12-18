@@ -604,6 +604,19 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                     ),
                 ));
             }
+            if out.max_render_time.is_some() {
+                issues.push(ValidationIssue::new(
+                    format!(
+                        "`max-render-time` is a hardware-only option and is not supported in `output-virtual` '{}'",
+                        out.name
+                    ),
+                    "not supported on virtual outputs",
+                    node_span,
+                    Some(
+                        "remove `max-render-time` from the `output-virtual` block".to_string(),
+                    ),
+                ));
+            }
             if out.mirror.is_some() {
                 issues.push(ValidationIssue::new(
                     format!(

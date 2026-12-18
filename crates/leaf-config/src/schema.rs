@@ -910,6 +910,22 @@ impl VrrMode {
     }
 }
 
+/// Fixed-refresh late-latching render deadline policy for an output.
+///
+/// Controls how far before the next VBlank `leaf` begins rendering a coalesced frame on
+/// fixed-refresh outputs (always bypassed when VRR is actively enabled on the CRTC):
+/// - [`MaxRenderTime::Auto`]: adaptively tracks recent compositor render+queue times with headroom.
+/// - [`MaxRenderTime::Off`]: disables late-latching and renders eagerly as soon as damage arrives.
+/// - [`MaxRenderTime::FixedMs`]: uses an explicit pre-VBlank render deadline in milliseconds (`1..=50`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaxRenderTime {
+    #[default]
+    Auto,
+    Off,
+    FixedMs(u32),
+}
+
 /// Declarative cursor theme, size, and auto-hide configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorConfig {
@@ -1015,6 +1031,9 @@ pub struct OutputConfig {
     /// Opt-in flag permitting DRM hardware overlay plane scanout (`FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT`)
     /// for eligible surfaces on this output. `None` defaults to `false`.
     pub allow_overlay_scanout: Option<bool>,
+    /// Optional fixed-refresh late-latching render deadline (`max-render-time "auto" | "off" | <ms>`).
+    /// `None` defaults to [`MaxRenderTime::Auto`].
+    pub max_render_time: Option<MaxRenderTime>,
     /// Optional source output reference (friendly `output-device` name or connector name) to
     /// mirror/clone instead of acting as an independent monitor viewport.
     pub mirror: Option<String>,
@@ -1035,6 +1054,7 @@ impl OutputConfig {
             vrr: VrrMode::Off,
             allow_tearing: false,
             allow_overlay_scanout: None,
+            max_render_time: None,
             mirror: None,
         }
     }
@@ -1053,6 +1073,7 @@ impl OutputConfig {
             vrr: VrrMode::Off,
             allow_tearing: false,
             allow_overlay_scanout: None,
+            max_render_time: None,
             mirror: None,
         }
     }
@@ -1071,6 +1092,7 @@ impl OutputConfig {
             vrr: VrrMode::Off,
             allow_tearing: false,
             allow_overlay_scanout: None,
+            max_render_time: None,
             mirror: None,
         }
     }

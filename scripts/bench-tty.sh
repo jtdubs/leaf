@@ -166,9 +166,9 @@ EOF
     echo ""
     echo ">>> Starting bare-metal leaf pass: vrr=${vrr_mode} (report: $report_txt)"
     if command -v direnv >/dev/null 2>&1; then
-        direnv exec "$REPO_ROOT" "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
+        LEAF_NO_SESSION_TARGET=1 direnv exec "$REPO_ROOT" "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
     else
-        "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
+        LEAF_NO_SESSION_TARGET=1 "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
     fi
 
     rm -rf "$tmp_dir"

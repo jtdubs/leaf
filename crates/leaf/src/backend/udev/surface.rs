@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::time::{Duration, Instant};
 
 use calloop::{LoopHandle, RegistrationToken};
-use leaf_config::VrrMode;
+use leaf_config::{MaxRenderTime, VrrMode};
 use leaf_core::{LeafContent, MonitorId, Rect, WorkspaceLayout};
 use smithay::backend::SwapBuffersError;
 use smithay::backend::allocator::gbm::GbmAllocator;
@@ -882,6 +882,227 @@ where
     }
 }
 
+/// Scheduling decision produced by [`FrameScheduler::plan_render`] for an idle CRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderScheduleDecision {
+    /// Render and submit the frame immediately on this event-loop iteration.
+    RenderNow,
+    /// Defer rendering until `deadline` (`now < deadline`) so additional client commits and
+    /// cursor motions coalesce into a single pre-VBlank flip.
+    WaitUntil(Instant),
+}
+
+/// Default initial compositor render+queue time estimate before samples accumulate.
+const INITIAL_ESTIMATED_RENDER: Duration = Duration::from_millis(2);
+/// Safety headroom added above the smoothed render+queue estimate in `MaxRenderTime::Auto`.
+const DEADLINE_SAFETY_MARGIN: Duration = Duration::from_micros(750);
+/// Minimum pre-VBlank render deadline in `MaxRenderTime::Auto`.
+const MIN_AUTO_DEADLINE: Duration = Duration::from_millis(1);
+/// Minimum coalescing window preserved when clamping the render deadline against `refresh_period`.
+const MIN_COALESCE_WINDOW: Duration = Duration::from_micros(500);
+/// Extra headroom added after a missed VBlank deadline.
+const MISSED_DEADLINE_PENALTY_STEP: Duration = Duration::from_micros(500);
+/// Upper bound on accumulated missed-deadline penalty.
+const MAX_MISSED_DEADLINE_PENALTY: Duration = Duration::from_millis(4);
+/// Number of consecutive clean frames before decaying `missed_deadline_penalty` by 100 us.
+const CLEAN_FRAMES_PER_DECAY: u32 = 30;
+const PENALTY_DECAY_STEP: Duration = Duration::from_micros(100);
+
+/// Per-CRTC fixed-refresh late-latching frame scheduler.
+///
+/// On fixed-refresh outputs (`!vrr_enabled`), coalesces incoming client commits and cursor
+/// motions until `next_vblank - render_deadline`, preventing early commits or cursor-only flips
+/// from locking out subsequent same-frame updates for an entire refresh period.
+/// When VRR is actively enabled (`vrr_enabled == true`), late-latching is bypassed immediately so
+/// client commits flip with zero artificial wait.
+#[derive(Debug)]
+pub struct FrameScheduler {
+    pub policy: MaxRenderTime,
+    last_vblank: Option<Instant>,
+    estimated_render: Duration,
+    missed_deadline_penalty: Duration,
+    clean_frames_since_miss: u32,
+    expected_vblank_for_in_flight: Option<Instant>,
+    pub timer_token: Option<RegistrationToken>,
+    deadline_ready: bool,
+}
+
+impl FrameScheduler {
+    #[must_use]
+    pub const fn new(policy: MaxRenderTime) -> Self {
+        Self {
+            policy,
+            last_vblank: None,
+            estimated_render: INITIAL_ESTIMATED_RENDER,
+            missed_deadline_penalty: Duration::ZERO,
+            clean_frames_since_miss: 0,
+            expected_vblank_for_in_flight: None,
+            timer_token: None,
+            deadline_ready: false,
+        }
+    }
+
+    /// Mark that this CRTC's armed `RenderDeadline` timer has fired and the next `flush_redraws`
+    /// pass should render immediately (even if the OS timer woke slightly early).
+    pub fn mark_deadline_fired(&mut self) {
+        self.timer_token = None;
+        self.deadline_ready = true;
+    }
+
+    /// Consume the latched `deadline_ready` flag, returning `true` if a fired deadline timer is
+    /// awaiting immediate rendering.
+    pub fn take_deadline_ready(&mut self) -> bool {
+        std::mem::take(&mut self.deadline_ready)
+    }
+
+    /// Returns `true` when a one-shot render deadline timer is already armed for this CRTC.
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.timer_token.is_some()
+    }
+
+    /// Compute the effective pre-VBlank render deadline for `refresh_period`.
+    #[must_use]
+    pub fn effective_deadline(&self, refresh_period: Duration) -> Duration {
+        let raw = match self.policy {
+            MaxRenderTime::Off => return Duration::ZERO,
+            MaxRenderTime::FixedMs(ms) => Duration::from_millis(u64::from(ms)),
+            MaxRenderTime::Auto => {
+                (self.estimated_render + DEADLINE_SAFETY_MARGIN + self.missed_deadline_penalty)
+                    .max(MIN_AUTO_DEADLINE)
+            }
+        };
+        let max_allowed = refresh_period.saturating_sub(MIN_COALESCE_WINDOW);
+        if max_allowed.is_zero() {
+            refresh_period
+        } else {
+            raw.min(max_allowed)
+        }
+    }
+
+    /// Decide whether an idle CRTC should render immediately or wait until a pre-VBlank deadline.
+    #[must_use]
+    pub fn plan_render(
+        &self,
+        now: Instant,
+        refresh_mhz: i32,
+        vrr_enabled: bool,
+    ) -> RenderScheduleDecision {
+        if vrr_enabled || self.policy == MaxRenderTime::Off || refresh_mhz <= 0 {
+            return RenderScheduleDecision::RenderNow;
+        }
+        let Some(last_vblank) = self.last_vblank else {
+            return RenderScheduleDecision::RenderNow;
+        };
+        let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
+        if refresh_period.is_zero() {
+            return RenderScheduleDecision::RenderNow;
+        }
+
+        let next_vblank = Self::next_vblank_after(last_vblank, now, refresh_period);
+        let deadline = self.effective_deadline(refresh_period);
+        let target = next_vblank.checked_sub(deadline).unwrap_or(now);
+        if now >= target {
+            RenderScheduleDecision::RenderNow
+        } else {
+            RenderScheduleDecision::WaitUntil(target)
+        }
+    }
+
+    /// Record that a frame was rendered and queued to DRM at `queue_done` taking `cpu_render_time`.
+    pub fn on_frame_queued(
+        &mut self,
+        queue_done: Instant,
+        cpu_render_time: Duration,
+        refresh_mhz: i32,
+        vrr_enabled: bool,
+    ) {
+        self.deadline_ready = false;
+        // Fast-rise, slow-decay smoothed render time estimate.
+        if cpu_render_time > self.estimated_render {
+            self.estimated_render = cpu_render_time;
+        } else {
+            self.estimated_render = (self.estimated_render * 15 + cpu_render_time) / 16;
+        }
+
+        if !vrr_enabled
+            && refresh_mhz > 0
+            && let Some(last_vblank) = self.last_vblank
+        {
+            let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
+            if !refresh_period.is_zero() {
+                self.expected_vblank_for_in_flight = Some(Self::next_vblank_after(
+                    last_vblank,
+                    queue_done,
+                    refresh_period,
+                ));
+            }
+        } else {
+            self.expected_vblank_for_in_flight = None;
+        }
+    }
+
+    /// Record a VBlank completion at `now`. Returns `true` if a fixed-refresh frame missed its
+    /// expected VBlank deadline (causing the auto headroom penalty to widen).
+    pub fn on_vblank(&mut self, now: Instant, refresh_mhz: i32, vrr_enabled: bool) -> bool {
+        let mut missed = false;
+        if !vrr_enabled
+            && refresh_mhz > 0
+            && let Some(expected) = self.expected_vblank_for_in_flight.take()
+        {
+            let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
+            let tolerance = refresh_period / 2;
+            if now > expected + tolerance {
+                missed = true;
+                self.clean_frames_since_miss = 0;
+                self.missed_deadline_penalty = (self.missed_deadline_penalty
+                    + MISSED_DEADLINE_PENALTY_STEP)
+                    .min(MAX_MISSED_DEADLINE_PENALTY);
+            } else {
+                self.clean_frames_since_miss = self.clean_frames_since_miss.saturating_add(1);
+                if self.clean_frames_since_miss >= CLEAN_FRAMES_PER_DECAY
+                    && !self.missed_deadline_penalty.is_zero()
+                {
+                    self.clean_frames_since_miss = 0;
+                    self.missed_deadline_penalty = self
+                        .missed_deadline_penalty
+                        .saturating_sub(PENALTY_DECAY_STEP);
+                }
+            }
+        } else {
+            self.expected_vblank_for_in_flight = None;
+        }
+        self.last_vblank = Some(now);
+        missed
+    }
+
+    /// Disarm the deadline timer handle without clearing VBlank phase (e.g. when the timer fires
+    /// or a render is triggered immediately).
+    pub fn disarm_timer(&mut self, loop_handle: &LoopHandle<'static, LeafState>) {
+        if let Some(token) = self.timer_token.take() {
+            loop_handle.remove(token);
+        }
+        self.deadline_ready = false;
+    }
+
+    /// Cancel any armed deadline timer and clear VBlank phase tracking (e.g. on session pause,
+    /// DPMS Off, output disable, mode change, or device removal).
+    pub fn cancel(&mut self, loop_handle: &LoopHandle<'static, LeafState>) {
+        self.disarm_timer(loop_handle);
+        self.last_vblank = None;
+        self.expected_vblank_for_in_flight = None;
+    }
+
+    fn next_vblank_after(last_vblank: Instant, now: Instant, refresh_period: Duration) -> Instant {
+        let since_last = now.saturating_duration_since(last_vblank);
+        let period_ns = refresh_period.as_nanos().max(1);
+        let periods = u32::try_from(since_last.as_nanos() / period_ns)
+            .unwrap_or(u32::MAX - 1)
+            .saturating_add(1);
+        last_vblank + refresh_period * periods
+    }
+}
+
 /// Active per-CRTC scanout surface and scheduling metadata.
 pub struct DrmOutputSurface {
     pub connector: connector::Handle,
@@ -894,6 +1115,8 @@ pub struct DrmOutputSurface {
     pub vblank_state: VBlankState,
     /// Per-CRTC throttle state for deferring early/spurious VBlanks.
     pub vblank_throttle: VBlankThrottle,
+    /// Per-CRTC fixed-refresh late-latching frame scheduler.
+    pub frame_scheduler: FrameScheduler,
     /// Per-CRTC gamma LUT mode (atomic `GAMMA_LUT` property blob or legacy `set_gamma`).
     pub gamma_mode: GammaMode,
     pub snapshot: ActiveOutputSnapshot,
@@ -1203,6 +1426,14 @@ impl DrmOutputSurface {
                 let queue_frame_dur = queue_done.saturating_duration_since(queue_start);
                 self.consecutive_context_lost = 0;
                 self.vblank_state.on_frame_queued();
+                let total_cpu_render =
+                    scene_assembly_dur + render_frame_dur + sync_wait_dur + queue_frame_dur;
+                self.frame_scheduler.on_frame_queued(
+                    queue_done,
+                    total_cpu_render,
+                    self.snapshot.mode.refresh_mhz,
+                    self.compositor.vrr_enabled(),
+                );
                 state.perf_metrics.record_frame_queued(
                     monitor_id,
                     QueuedFrameSample {
@@ -1460,8 +1691,17 @@ impl DrmOutputSurface {
         }
 
         let needs_redraw = self.vblank_state.on_vblank();
+        let now_instant = Instant::now();
+        let missed_deadline = self.frame_scheduler.on_vblank(
+            now_instant,
+            self.snapshot.mode.refresh_mhz,
+            self.compositor.vrr_enabled(),
+        );
         if let Some(monitor_id) = self.monitor_id() {
-            state.perf_metrics.record_vblank(monitor_id, Instant::now());
+            state.perf_metrics.record_vblank(monitor_id, now_instant);
+            if missed_deadline {
+                state.perf_metrics.record_missed_deadline(monitor_id);
+            }
         }
         if self.dpms_on
             && let Some(monitor_id) = self.monitor_id()
@@ -2187,5 +2427,93 @@ mod tests {
             compute_vblank_throttle_delay(Some(last), last, -60_000),
             None
         );
+    }
+
+    #[test]
+    fn frame_scheduler_late_latches_fixed_refresh_and_bypasses_vrr() {
+        let refresh_120hz = 120_000;
+        let period = Duration::from_nanos(1_000_000_000_000u64 / 120_000);
+        let t0 = Instant::now();
+
+        let mut sched = FrameScheduler::new(MaxRenderTime::Auto);
+        // Before first VBlank, renders immediately to establish phase.
+        assert_eq!(
+            sched.plan_render(t0, refresh_120hz, false),
+            RenderScheduleDecision::RenderNow
+        );
+
+        // Record VBlank at t0.
+        assert!(!sched.on_vblank(t0, refresh_120hz, false));
+
+        // 1 ms after VBlank on fixed refresh -> waits until next_vblank - effective_deadline.
+        let early = t0 + Duration::from_millis(1);
+        let decision = sched.plan_render(early, refresh_120hz, false);
+        let RenderScheduleDecision::WaitUntil(deadline) = decision else {
+            panic!("expected WaitUntil on early fixed-refresh commit, got {decision:?}");
+        };
+        let expected_deadline = t0 + period - sched.effective_deadline(period);
+        assert_eq!(deadline, expected_deadline);
+
+        // Once inside the render window (at or past deadline), renders immediately.
+        assert_eq!(
+            sched.plan_render(deadline, refresh_120hz, false),
+            RenderScheduleDecision::RenderNow
+        );
+
+        // Under VRR, late-latching is bypassed completely (renders immediately even 100us after VBlank).
+        assert_eq!(
+            sched.plan_render(t0 + Duration::from_micros(100), refresh_120hz, true),
+            RenderScheduleDecision::RenderNow
+        );
+
+        // MaxRenderTime::Off disables late-latching on fixed refresh too.
+        sched.policy = MaxRenderTime::Off;
+        assert_eq!(
+            sched.plan_render(early, refresh_120hz, false),
+            RenderScheduleDecision::RenderNow
+        );
+
+        // MaxRenderTime::FixedMs(3) schedules exactly 3 ms before next VBlank.
+        sched.policy = MaxRenderTime::FixedMs(3);
+        assert_eq!(
+            sched.plan_render(early, refresh_120hz, false),
+            RenderScheduleDecision::WaitUntil(t0 + period - Duration::from_millis(3))
+        );
+    }
+
+    #[test]
+    fn frame_scheduler_widens_headroom_on_missed_deadline_and_decays() {
+        let refresh_120hz = 120_000;
+        let period = Duration::from_nanos(1_000_000_000_000u64 / 120_000);
+        let t0 = Instant::now();
+
+        let mut sched = FrameScheduler::new(MaxRenderTime::Auto);
+        sched.on_vblank(t0, refresh_120hz, false);
+        let base_deadline = sched.effective_deadline(period);
+
+        // Queue a frame expecting VBlank at t0 + period, but VBlank arrives 2 periods late -> missed!
+        sched.on_frame_queued(
+            t0 + Duration::from_millis(6),
+            Duration::from_millis(2),
+            refresh_120hz,
+            false,
+        );
+        assert!(sched.on_vblank(t0 + period * 2, refresh_120hz, false));
+        let widened = sched.effective_deadline(period);
+        assert!(widened > base_deadline);
+
+        // 30 consecutive clean frames decay the penalty step back down.
+        let mut cursor = t0 + period * 2;
+        for _ in 0..CLEAN_FRAMES_PER_DECAY {
+            sched.on_frame_queued(
+                cursor + Duration::from_millis(5),
+                Duration::from_millis(2),
+                refresh_120hz,
+                false,
+            );
+            cursor += period;
+            assert!(!sched.on_vblank(cursor, refresh_120hz, false));
+        }
+        assert!(sched.effective_deadline(period) < widened);
     }
 }

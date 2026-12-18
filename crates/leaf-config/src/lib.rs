@@ -17,7 +17,7 @@ pub use schema::{
     AccelProfile, ClickMethod, Color, ColorParseError, Config, CursorConfig,
     DEFAULT_SWIPE_THRESHOLD, DeviceInputMatcher, DeviceInputOverrides, DeviceInputRule,
     EffectiveDeviceConfig, GeneralConfig, GesturesConfig, InputConfig, InputDeviceType, KeyChord,
-    KeyChordParseError, Keybind, KeyboardConfig, ModeConfig, Modifier, OutputConfig,
+    KeyChordParseError, Keybind, KeyboardConfig, MaxRenderTime, ModeConfig, Modifier, OutputConfig,
     OutputDeviceMatch, OutputMode, OutputModeParseError, OutputTarget, OutputTransform,
     PointerConfig, ScrollMethod, SwipeBinding, SwipeDirection, SwitchConfig, TabletConfig,
     TapButtonMap, ThemeConfig, TouchConfig, TouchpadConfig, VrrMode, WarpCursorMode,
@@ -429,6 +429,50 @@ mod tests {
         assert_eq!(cfg.outputs[1].vrr, VrrMode::On);
         assert_eq!(cfg.outputs[2].vrr, VrrMode::Off);
         assert_eq!(cfg.outputs[3].vrr, VrrMode::Off);
+    }
+
+    #[test]
+    fn parse_and_validate_max_render_time_options() {
+        let cfg = parse_and_validate(
+            "max-render-time.kdl",
+            r#"
+            output-port "DP-1" {
+                max-render-time "auto"
+            }
+            output-port "DP-2" {
+                max-render-time "off"
+            }
+            output-port "HDMI-A-1" {
+                max-render-time 3
+            }
+            "#,
+        )
+        .expect("valid max-render-time config should parse");
+        assert_eq!(cfg.outputs[0].max_render_time, Some(MaxRenderTime::Auto));
+        assert_eq!(cfg.outputs[1].max_render_time, Some(MaxRenderTime::Off));
+        assert_eq!(
+            cfg.outputs[2].max_render_time,
+            Some(MaxRenderTime::FixedMs(3))
+        );
+
+        let err = parse_and_validate(
+            "bad-max-render-time.kdl",
+            r#"
+            output-port "DP-1" {
+                max-render-time 0
+            }
+            output-virtual "VIRTUAL-1" {
+                max-render-time "off"
+            }
+            "#,
+        )
+        .unwrap_err();
+        let ConfigError::Validation { errors, .. } = err else {
+            panic!("expected validation error, got {err:?}");
+        };
+        let msgs: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
+        assert!(msgs.iter().any(|m| m.contains("out of range")));
+        assert!(msgs.iter().any(|m| m.contains("output-virtual")));
     }
 
     #[test]

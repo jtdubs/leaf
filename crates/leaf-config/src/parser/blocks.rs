@@ -978,7 +978,11 @@ pub(super) fn parse_output_virtual(
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "vrr" | "allow-tearing" | "allow-overlay-scanout" | "mirror" => {
+                "vrr"
+                | "allow-tearing"
+                | "allow-overlay-scanout"
+                | "max-render-time"
+                | "mirror" => {
                     let opt = child.name().value();
                     ctx.error_with_help(
                         format!(
@@ -1166,6 +1170,49 @@ fn parse_output_option(
         "allow-overlay-scanout" => {
             if let Some(v) = expect_single_bool(child, ctx) {
                 cfg.allow_overlay_scanout = Some(v);
+            }
+        }
+        "max-render-time" => {
+            let mut entries = child.entries().iter().filter(|e| e.name().is_none());
+            match (entries.next(), entries.next()) {
+                (Some(entry), None) => {
+                    if let Some(s) = entry.value().as_string() {
+                        match s {
+                            "auto" => cfg.max_render_time = Some(crate::MaxRenderTime::Auto),
+                            "off" => cfg.max_render_time = Some(crate::MaxRenderTime::Off),
+                            _ => ctx.error_with_help(
+                                format!("unknown max-render-time mode '{s}'"),
+                                "invalid max-render-time",
+                                entry.span(),
+                                "expected \"auto\", \"off\", or an integer millisecond value (1..=50)",
+                            ),
+                        }
+                    } else if let Some(n) = entry.value().as_integer() {
+                        if (1..=50).contains(&n) {
+                            cfg.max_render_time = Some(crate::MaxRenderTime::FixedMs(n as u32));
+                        } else {
+                            ctx.error_with_help(
+                                format!("max-render-time {n}ms is out of range"),
+                                "out-of-range max-render-time",
+                                entry.span(),
+                                "expected an integer between 1 and 50 milliseconds (or \"auto\" / \"off\")",
+                            );
+                        }
+                    } else {
+                        ctx.error_with_help(
+                            "`max-render-time` expects \"auto\", \"off\", or an integer in 1..=50"
+                                .to_string(),
+                            "invalid max-render-time",
+                            entry.span(),
+                            "example: max-render-time \"auto\", max-render-time \"off\", or max-render-time 3",
+                        );
+                    }
+                }
+                _ => ctx.error(
+                    "`max-render-time` expects exactly one positional argument".to_string(),
+                    "invalid argument count",
+                    child.span(),
+                ),
             }
         }
         "mirror" => {

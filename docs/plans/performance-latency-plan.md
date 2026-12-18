@@ -32,7 +32,7 @@ Data-driven instrumentation and high-ROI latency/throughput optimizations for `l
   - **Verification Tier**: Tier 3: Bare-Metal TTY Hardware Gate.
   - **Suggested Worktree Name**: `.worktrees/perf-flush-and-vblank`
 
-- [ ] **Batch 3: Per-CRTC Fixed-Refresh Late-Latching Scheduler & Cursor-Contention Elimination**
+- [x] **Batch 3: Per-CRTC Fixed-Refresh Late-Latching Scheduler & Cursor-Contention Elimination**
   - **Scope & Primary Files**:
     - `crates/leaf-config/src/`: Optional per-output `max-render-time` (`"auto"` | `"off"` | `<ms>`) KDL setting for live A/B toggling via `leafctl reload`.
     - `crates/leaf/src/backend/udev/surface.rs`, `crates/leaf/src/backend/udev/drm/mod.rs`, `crates/leaf/src/backend/udev/mod.rs`: Per-CRTC adaptive late-latching deadline scheduler (`next_vblank - estimated_render_time`) for fixed-refresh outputs, coalescing client commits and cursor motion into a single pre-VBlank flip; bypassed immediately when `vrr_enabled` is true.

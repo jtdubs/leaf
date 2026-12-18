@@ -143,6 +143,21 @@ pub fn resolve_output_vrr(
         .unwrap_or(VrrMode::Off)
 }
 
+/// Resolve the effective [`leaf_config::MaxRenderTime`] for a discovered output, defaulting to
+/// [`leaf_config::MaxRenderTime::Auto`].
+#[must_use]
+pub fn resolve_output_max_render_time(
+    name: &str,
+    make: Option<&str>,
+    model: Option<&str>,
+    serial: Option<&str>,
+    config_outputs: &[OutputConfig],
+) -> leaf_config::MaxRenderTime {
+    leaf_config::resolve_output_config(config_outputs, name, make, model, serial, false)
+        .and_then(|o| o.max_render_time)
+        .unwrap_or(leaf_config::MaxRenderTime::Auto)
+}
+
 /// Concrete change required to reconcile live outputs against the target configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputChange {
