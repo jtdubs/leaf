@@ -12,7 +12,9 @@ use smithay::backend::drm::compositor::{
     DrmCompositor, FrameFlags, PrimaryPlaneElement, RenderFrameError,
 };
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode};
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode, VrrSupport,
+};
 use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::damage::Error as OutputDamageTrackerError;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -219,13 +221,13 @@ impl OverlayScanoutPolicy {
 
 /// Resilience policy for DRM Variable Refresh Rate (`use_vrr`) transitions.
 ///
-/// Never clears `capable` on transient errors; instead tolerates up to
+/// Preserves the connector's [`VrrSupport`] across transient errors; instead tolerates up to
 /// [`VRR_MAX_CONSECUTIVE_FAILURES`] consecutive failures before backing off for
 /// [`VRR_RETRY_BACKOFF`]. Backoff is cleared immediately on config change, DRM mode switch,
 /// or VT activate.
 #[derive(Debug, Clone)]
 pub struct VrrPolicy {
-    pub capable: bool,
+    pub support: VrrSupport,
     pub mode: VrrMode,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
@@ -233,13 +235,22 @@ pub struct VrrPolicy {
 
 impl VrrPolicy {
     #[must_use]
-    pub const fn new(capable: bool, mode: VrrMode) -> Self {
+    pub const fn new(support: VrrSupport, mode: VrrMode) -> Self {
         Self {
-            capable,
+            support,
             mode,
             consecutive_failures: 0,
             backoff_until: None,
         }
+    }
+
+    /// Returns `true` when the connector advertises VRR support (either seamless or modeset).
+    #[must_use]
+    pub const fn is_capable(&self) -> bool {
+        matches!(
+            self.support,
+            VrrSupport::Supported | VrrSupport::RequiresModeset
+        )
     }
 
     /// Returns `true` if a `use_vrr` call is currently permitted (not in retry backoff).
@@ -479,23 +490,24 @@ impl OutputScanoutState {
 
 /// Compute whether DRM Variable Refresh Rate (VRR) should be enabled for the next frame.
 ///
-/// Under [`VrrMode::OnDemand`], VRR is enabled when unlocked and either:
+/// Under [`VrrMode::On`], both seamless (`VrrSupport::Supported`) and modeset-requiring
+/// (`VrrSupport::RequiresModeset`) connectors enable VRR because the user opted in explicitly.
+/// Under [`VrrMode::OnDemand`], only seamless (`VrrSupport::Supported`) connectors toggle VRR
+/// dynamically (avoiding jarring blanking modesets when popups/overlays appear over fullscreen
+/// windows), enabled when unlocked and either:
 /// - a visible surface on the output advertises `Game` or `Video` content type, or
 /// - the output displays an unoccluded fullscreen window whose content type is not `Photo`.
 #[must_use]
 pub const fn desired_vrr_enabled(
     mode: VrrMode,
-    vrr_capable: bool,
+    support: VrrSupport,
     scanout: OutputScanoutState,
 ) -> bool {
-    if !vrr_capable {
-        return false;
-    }
     match mode {
         VrrMode::Off => false,
-        VrrMode::On => true,
+        VrrMode::On => matches!(support, VrrSupport::Supported | VrrSupport::RequiresModeset),
         VrrMode::OnDemand => {
-            if scanout.session_locked {
+            if !matches!(support, VrrSupport::Supported) || scanout.session_locked {
                 false
             } else {
                 matches!(
@@ -722,25 +734,55 @@ impl VBlankState {
     }
 }
 
+/// Clock domain for a recorded VBlank timestamp in [`VBlankThrottle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VBlankTimestamp {
+    /// Hardware monotonic timestamp from `DrmEventMetadata::time` (`CLOCK_MONOTONIC`).
+    Hardware(Duration),
+    /// Fallback CPU dispatch timestamp (`start_time.elapsed()`) when kernel timestamps are absent.
+    Cpu(Duration),
+}
+
+/// Extract a [`VBlankTimestamp`] from kernel `DrmEventMetadata`, preferring a non-zero
+/// `DrmEventTime::Monotonic` hardware timestamp and falling back to `cpu_elapsed`.
+#[must_use]
+pub fn vblank_timestamp_from_metadata(
+    metadata: Option<&DrmEventMetadata>,
+    cpu_elapsed: Duration,
+) -> VBlankTimestamp {
+    match metadata {
+        Some(DrmEventMetadata {
+            time: DrmEventTime::Monotonic(tp),
+            ..
+        }) if !tp.is_zero() => VBlankTimestamp::Hardware(*tp),
+        _ => VBlankTimestamp::Cpu(cpu_elapsed),
+    }
+}
+
 /// Compute the throttle delay for an incoming `DrmEvent::VBlank` at `timestamp` given
 /// `last_vblank` and the output's `refresh_mhz`.
 ///
 /// Some drivers emit early/spurious VBlanks well before the refresh interval elapses.
-/// When `elapsed < refresh_period / 2`, returns `Some((refresh_period / 2) - elapsed)` so the
-/// caller can defer delivery via a one-shot calloop timer; otherwise returns `None`.
+/// When both timestamps share the same clock domain and `elapsed < refresh_period / 2`, returns
+/// `Some((refresh_period / 2) - elapsed)` so the caller can defer delivery via a one-shot
+/// calloop timer; otherwise returns `None`.
 #[must_use]
 pub fn compute_vblank_throttle_delay(
-    last_vblank: Option<Duration>,
-    timestamp: Duration,
+    last_vblank: Option<VBlankTimestamp>,
+    timestamp: VBlankTimestamp,
     refresh_mhz: i32,
 ) -> Option<Duration> {
     if refresh_mhz <= 0 {
         return None;
     }
-    let last = last_vblank?;
+    let elapsed = match (last_vblank?, timestamp) {
+        (VBlankTimestamp::Hardware(last), VBlankTimestamp::Hardware(now))
+        | (VBlankTimestamp::Cpu(last), VBlankTimestamp::Cpu(now)) => now.saturating_sub(last),
+        // Never compare mismatched clock domains.
+        _ => return None,
+    };
     let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
     let half_period = refresh_period / 2;
-    let elapsed = timestamp.saturating_sub(last);
     if elapsed < half_period {
         Some(half_period - elapsed)
     } else {
@@ -751,7 +793,7 @@ pub fn compute_vblank_throttle_delay(
 /// Per-CRTC throttle state for deferring early/spurious `DrmEvent::VBlank` deliveries.
 #[derive(Debug, Default)]
 pub struct VBlankThrottle {
-    pub last_vblank: Option<Duration>,
+    pub last_vblank: Option<VBlankTimestamp>,
     pub timer_token: Option<RegistrationToken>,
     pub warned: bool,
 }
@@ -999,7 +1041,7 @@ impl DrmOutputSurface {
             }
         }
         let vrr_mode = self.vrr.mode;
-        let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr.capable, scanout_state);
+        let want_vrr = desired_vrr_enabled(vrr_mode, self.vrr.support, scanout_state);
         if want_vrr != self.compositor.vrr_enabled() {
             let now = Instant::now();
             if self.vrr.can_attempt(now) {
@@ -1491,7 +1533,11 @@ mod tests {
             ..unoccluded_fs
         };
         assert!(!locked.is_unoccluded_fullscreen());
-        assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, locked));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::Supported,
+            locked
+        ));
 
         // Any occlusion (overlay layer, popup, above-fullscreen floating, override-redirect)
         // disables direct scanout and VRR on-demand.
@@ -1523,21 +1569,47 @@ mod tests {
             OutputScanoutState::default(),
         ] {
             assert!(!occluded.is_unoccluded_fullscreen());
-            assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, occluded));
+            assert!(!desired_vrr_enabled(
+                VrrMode::OnDemand,
+                VrrSupport::Supported,
+                occluded
+            ));
         }
 
-        // VRR policy matrix.
-        assert!(!desired_vrr_enabled(VrrMode::Off, true, unoccluded_fs));
+        // VRR policy matrix (including RequiresModeset guard on OnDemand).
+        assert!(!desired_vrr_enabled(
+            VrrMode::Off,
+            VrrSupport::Supported,
+            unoccluded_fs
+        ));
         assert!(desired_vrr_enabled(
             VrrMode::On,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState::default()
         ));
-        assert!(!desired_vrr_enabled(VrrMode::On, false, unoccluded_fs));
-        assert!(desired_vrr_enabled(VrrMode::OnDemand, true, unoccluded_fs));
+        assert!(desired_vrr_enabled(
+            VrrMode::On,
+            VrrSupport::RequiresModeset,
+            OutputScanoutState::default()
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::On,
+            VrrSupport::NotSupported,
+            unoccluded_fs
+        ));
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::Supported,
+            unoccluded_fs
+        ));
         assert!(!desired_vrr_enabled(
             VrrMode::OnDemand,
-            false,
+            VrrSupport::RequiresModeset,
+            unoccluded_fs
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::NotSupported,
             unoccluded_fs
         ));
 
@@ -1630,16 +1702,16 @@ mod tests {
     #[test]
     fn vrr_policy_tolerates_transient_failures_and_backs_off_without_clearing_capable() {
         let t0 = Instant::now();
-        let mut vrr = VrrPolicy::new(true, VrrMode::OnDemand);
-        assert!(vrr.capable);
+        let mut vrr = VrrPolicy::new(VrrSupport::Supported, VrrMode::OnDemand);
+        assert!(vrr.is_capable());
         assert!(vrr.can_attempt(t0));
 
         // First two transient failures do not enter backoff and never clear `capable`.
         assert!(!vrr.on_failure(t0));
-        assert!(vrr.capable);
+        assert!(vrr.is_capable());
         assert!(vrr.can_attempt(t0));
         assert!(!vrr.on_failure(t0));
-        assert!(vrr.capable);
+        assert!(vrr.is_capable());
         assert!(vrr.can_attempt(t0));
 
         // Success resets failure counter.
@@ -1650,7 +1722,7 @@ mod tests {
 
         // Third consecutive failure enters backoff for VRR_RETRY_BACKOFF, keeping `capable = true`.
         assert!(vrr.on_failure(t0));
-        assert!(vrr.capable);
+        assert!(vrr.is_capable());
         assert!(!vrr.can_attempt(t0));
         assert!(!vrr.can_attempt(t0 + Duration::from_secs(4)));
         assert!(vrr.can_attempt(t0 + VRR_RETRY_BACKOFF));
@@ -1659,7 +1731,7 @@ mod tests {
         assert!(vrr.on_failure(t0) || vrr.on_failure(t0) || vrr.on_failure(t0));
         assert!(!vrr.can_attempt(t0));
         vrr.reset_backoff();
-        assert!(vrr.capable);
+        assert!(vrr.is_capable());
         assert!(vrr.can_attempt(t0));
     }
 
@@ -1867,10 +1939,14 @@ mod tests {
         let windowed = OutputScanoutState::default();
 
         // Fullscreen unoccluded enables VRR for None/Game/Video, but suppresses VRR for Photo.
-        assert!(desired_vrr_enabled(VrrMode::OnDemand, true, fullscreen));
         assert!(desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
+            fullscreen
+        ));
+        assert!(desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Game,
                 ..fullscreen
@@ -1878,7 +1954,7 @@ mod tests {
         ));
         assert!(desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Video,
                 ..fullscreen
@@ -1886,7 +1962,7 @@ mod tests {
         ));
         assert!(!desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Photo,
                 ..fullscreen
@@ -1897,7 +1973,7 @@ mod tests {
         // and stay off for Photo or None.
         assert!(desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Game,
                 ..windowed
@@ -1905,7 +1981,7 @@ mod tests {
         ));
         assert!(desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Video,
                 ..windowed
@@ -1913,18 +1989,22 @@ mod tests {
         ));
         assert!(!desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
             OutputScanoutState {
                 content_type: Type::Photo,
                 ..windowed
             }
         ));
-        assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, windowed));
-
-        // Session lock and non-VRR-capable outputs always disable VRR under OnDemand.
         assert!(!desired_vrr_enabled(
             VrrMode::OnDemand,
-            true,
+            VrrSupport::Supported,
+            windowed
+        ));
+
+        // Session lock and non-seamless/non-VRR-capable outputs always disable VRR under OnDemand.
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::Supported,
             OutputScanoutState {
                 session_locked: true,
                 content_type: Type::Game,
@@ -1933,7 +2013,15 @@ mod tests {
         ));
         assert!(!desired_vrr_enabled(
             VrrMode::OnDemand,
-            false,
+            VrrSupport::RequiresModeset,
+            OutputScanoutState {
+                content_type: Type::Game,
+                ..fullscreen
+            }
+        ));
+        assert!(!desired_vrr_enabled(
+            VrrMode::OnDemand,
+            VrrSupport::NotSupported,
             OutputScanoutState {
                 content_type: Type::Game,
                 ..fullscreen
@@ -2017,15 +2105,23 @@ mod tests {
 
         // First VBlank (no previous timestamp) fires immediately.
         assert_eq!(
-            compute_vblank_throttle_delay(None, Duration::from_millis(100), refresh_60hz),
+            compute_vblank_throttle_delay(
+                None,
+                VBlankTimestamp::Hardware(Duration::from_millis(100)),
+                refresh_60hz
+            ),
             None
         );
 
         // Sub-half-period VBlank defers by `refresh / 2 - elapsed`.
-        let last = Duration::from_millis(100);
+        let last = VBlankTimestamp::Hardware(Duration::from_millis(100));
         let elapsed = Duration::from_millis(2);
         assert_eq!(
-            compute_vblank_throttle_delay(Some(last), last + elapsed, refresh_60hz),
+            compute_vblank_throttle_delay(
+                Some(last),
+                VBlankTimestamp::Hardware(Duration::from_millis(100) + elapsed),
+                refresh_60hz
+            ),
             Some(expected_half - elapsed)
         );
 
@@ -2037,11 +2133,51 @@ mod tests {
 
         // Exactly half-period or normal period fires immediately.
         assert_eq!(
-            compute_vblank_throttle_delay(Some(last), last + expected_half, refresh_60hz),
+            compute_vblank_throttle_delay(
+                Some(last),
+                VBlankTimestamp::Hardware(Duration::from_millis(100) + expected_half),
+                refresh_60hz
+            ),
             None
         );
         assert_eq!(
-            compute_vblank_throttle_delay(Some(last), last + expected_period, refresh_60hz),
+            compute_vblank_throttle_delay(
+                Some(last),
+                VBlankTimestamp::Hardware(Duration::from_millis(100) + expected_period),
+                refresh_60hz
+            ),
+            None
+        );
+
+        // Simulated main-thread stall: CPU dispatch of VBlank N is delayed by 12 ms so CPU
+        // elapsed between N and N+1 is only 4.6 ms (< 8.33 ms half-period), but hardware
+        // timestamps are a full 16.67 ms apart -> must NOT falsely throttle!
+        let hw_n = vblank_timestamp_from_metadata(
+            Some(&DrmEventMetadata {
+                sequence: 1,
+                time: DrmEventTime::Monotonic(Duration::from_millis(1000)),
+            }),
+            Duration::from_millis(1012),
+        );
+        let hw_n1 = vblank_timestamp_from_metadata(
+            Some(&DrmEventMetadata {
+                sequence: 2,
+                time: DrmEventTime::Monotonic(Duration::from_millis(1000) + expected_period),
+            }),
+            Duration::from_millis(1016),
+        );
+        assert_eq!(
+            compute_vblank_throttle_delay(Some(hw_n), hw_n1, refresh_60hz),
+            None
+        );
+
+        // Mismatched clock domains (Hardware vs Cpu) never spuriously throttle.
+        assert_eq!(
+            compute_vblank_throttle_delay(
+                Some(VBlankTimestamp::Hardware(Duration::from_millis(1000))),
+                VBlankTimestamp::Cpu(Duration::from_millis(100)),
+                refresh_60hz
+            ),
             None
         );
 

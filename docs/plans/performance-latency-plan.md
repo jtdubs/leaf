@@ -20,7 +20,7 @@ Data-driven instrumentation and high-ROI latency/throughput optimizations for `l
   - **Verification Tier**: Tier 2: Headless/Nested Wayland (+ bare-metal baseline capture).
   - **Suggested Worktree Name**: `.worktrees/perf-instrumentation`
 
-- [ ] **Batch 2: Early `flush_clients()`, Hardware-Timestamp `VBlankThrottle`, and VRR `RequiresModeset` Guard**
+- [x] **Batch 2: Early `flush_clients()`, Hardware-Timestamp `VBlankThrottle`, and VRR `RequiresModeset` Guard**
   - **Scope & Primary Files**:
     - `crates/leaf/src/backend/udev/mod.rs`: Call `display.flush_clients()` right after `event_loop.dispatch` + `event_queue` drain (before `flush_redraws` and `process_pending_screencopies`), keeping end-of-loop flush for events generated during render/capture.
     - `crates/leaf/src/backend/udev/drm/mod.rs`, `crates/leaf/src/backend/udev/surface.rs`: Use kernel hardware VBlank timestamps (`DrmEventMetadata::time`) in `VBlankThrottle` (with CPU fallback when absent) so main-thread stalls do not trigger spurious throttle deferrals.

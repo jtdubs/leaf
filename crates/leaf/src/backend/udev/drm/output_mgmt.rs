@@ -30,7 +30,7 @@ impl DrmManager {
                     surface.connector_name.as_str(),
                     (
                         surface.snapshot.clone(),
-                        surface.vrr.capable,
+                        surface.vrr.is_capable(),
                         surface.vrr.mode,
                     ),
                 );
@@ -171,7 +171,7 @@ impl DrmManager {
                         gpu.surfaces
                             .values()
                             .find(|s| s.connector_name == head.name)
-                            .map(|s| s.vrr.capable)
+                            .map(|s| s.vrr.is_capable())
                     })
                     .unwrap_or(conn.vrr_capable);
                 if !live_vrr_capable {
@@ -242,7 +242,7 @@ impl DrmManager {
                                 && s.snapshot.mode.height == m.height
                                 && s.snapshot.mode.refresh_mhz == m.refresh_mhz
                         })
-                        && (h.adaptive_sync != Some(true) || s.vrr.capable)
+                        && (h.adaptive_sync != Some(true) || s.vrr.is_capable())
                 })
             })
         });

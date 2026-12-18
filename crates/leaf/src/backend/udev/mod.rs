@@ -565,6 +565,14 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         state.flush_ipc_events();
         drm_manager.borrow_mut().process_dmabuf_imports(&mut state);
 
+        // Flush input events, wl_surface.frame callbacks, and wp_presentation feedback to
+        // clients before GPU rendering / DRM commits / screencopies so client CPU/GPU work
+        // overlaps with compositor rendering rather than waiting behind it.
+        display.flush_clients()?;
+        state
+            .perf_metrics
+            .record_event_to_flush(post_dispatch_wake.elapsed());
+
         if session_active {
             let elapsed = start_time.elapsed();
             drm_manager.borrow_mut().flush_redraws(&mut state, elapsed);
@@ -645,10 +653,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             _ => {}
         }
 
+        // Flush any events generated during `flush_redraws` or `process_pending_screencopies`
+        // (e.g., empty-damage frame callbacks or screencopy ready notifications).
         display.flush_clients()?;
-        state
-            .perf_metrics
-            .record_event_to_flush(post_dispatch_wake.elapsed());
     }
 
     state.drm_lease_backend = None;

@@ -58,6 +58,7 @@ use crate::backend::udev::UdevLoopEvent;
 use crate::backend::udev::surface::{
     DrmOutputSurface, HwCursorPolicy, LeafDrmCompositor, OutputSurfaceRole, OverlayScanoutPolicy,
     RenderQueueOutcome, VBlankState, VBlankThrottle, VrrPolicy, compute_vblank_throttle_delay,
+    vblank_timestamp_from_metadata,
 };
 use crate::backend::virtual_output::VirtualOutputManager;
 use crate::handlers::{drm_lease, export_dmabuf, image_capture, screencopy};
@@ -1136,8 +1137,8 @@ impl DrmManager {
                     surface.vblank_throttle.cancel(&self.loop_handle);
                     surface.hw_cursor.reset();
                     surface.overlay_scanout.reset();
-                    surface.vrr.capable =
-                        query_vrr_capable(&surface.compositor, surface.connector, &resolved.name);
+                    surface.vrr.support =
+                        query_vrr_support(&surface.compositor, surface.connector, &resolved.name);
                     surface.vrr.reset_backoff();
                     applied_mode = resolved.mode;
                     mode_changed = true;
@@ -1361,7 +1362,7 @@ impl DrmManager {
             state.set_output_gamma_size(monitor_id, gamma_size);
         }
 
-        let vrr_capable = query_vrr_capable(&compositor, conn.handle, &resolved.name);
+        let vrr_support = query_vrr_support(&compositor, conn.handle, &resolved.name);
         // Explicitly disable VRR on output enable even when `!vrr_capable` so a stale kernel
         // `VRR_ENABLED=1` from a prior session/modeset never persists.
         let _ = compositor.use_vrr(false);
@@ -1391,7 +1392,7 @@ impl DrmManager {
             OutputSurfaceRole::Independent { monitor_id } => {
                 info!(
                     "enabled output '{}' ({}x{}@{}mHz, scale={}, pos={:?}, crtc={crtc:?}, \
-                     vrr_capable={vrr_capable}, allow_tearing={allow_tearing}, \
+                     vrr_support={vrr_support:?}, allow_tearing={allow_tearing}, \
                      async_flip_capable={async_page_flip_capable}, gamma_size={gamma_size})",
                     resolved.name,
                     resolved.mode.width,
@@ -1442,7 +1443,7 @@ impl DrmManager {
                 env::var_os("LEAF_NO_OVERLAY_SCANOUT").is_some(),
                 resolved.allow_overlay_scanout,
             ),
-            vrr: VrrPolicy::new(vrr_capable, vrr_mode),
+            vrr: VrrPolicy::new(vrr_support, vrr_mode),
             allow_tearing,
             async_page_flip_capable,
             tearing_eligible: false,
@@ -1827,9 +1828,10 @@ impl DrmManager {
                     if let Some(token) = surface.vblank_throttle.timer_token.take() {
                         self.loop_handle.remove(token);
                     }
+                    let vblank_ts = vblank_timestamp_from_metadata(metadata.as_ref(), elapsed);
                     if let Some(delay) = compute_vblank_throttle_delay(
                         surface.vblank_throttle.last_vblank,
-                        elapsed,
+                        vblank_ts,
                         surface.snapshot.mode.refresh_mhz,
                     ) {
                         if let Some(monitor_id) = surface.monitor_id() {
@@ -1872,7 +1874,7 @@ impl DrmManager {
                             }
                         }
                     }
-                    surface.vblank_throttle.last_vblank = Some(elapsed);
+                    surface.vblank_throttle.last_vblank = Some(vblank_ts);
                 }
 
                 self.deliver_vblank(node, crtc, metadata, state, elapsed);
@@ -1952,7 +1954,8 @@ impl DrmManager {
             .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
         {
             surface.vblank_throttle.timer_token = None;
-            surface.vblank_throttle.last_vblank = Some(elapsed);
+            surface.vblank_throttle.last_vblank =
+                Some(vblank_timestamp_from_metadata(metadata.as_ref(), elapsed));
         }
         self.deliver_vblank(node, crtc, metadata, state, elapsed);
     }
@@ -2612,7 +2615,7 @@ impl DrmManager {
             };
 
             let gamma_mode = GammaMode::probe(&gpu.drm, crtc, &connector_name);
-            let vrr_capable = query_vrr_capable(&compositor, connector, &connector_name);
+            let vrr_support = query_vrr_support(&compositor, connector, &connector_name);
             let _ = compositor.use_vrr(false);
             if !dpms_on && let Err(err) = compositor.clear() {
                 debug!(
@@ -2639,7 +2642,7 @@ impl DrmManager {
                     env::var_os("LEAF_NO_OVERLAY_SCANOUT").is_some(),
                     old_overlay_policy.is_configured(),
                 ),
-                vrr: VrrPolicy::new(vrr_capable, old_vrr.mode),
+                vrr: VrrPolicy::new(vrr_support, old_vrr.mode),
                 allow_tearing,
                 async_page_flip_capable,
                 tearing_eligible: false,
@@ -2949,12 +2952,12 @@ fn init_egl_render_node(
     Ok(render_node)
 }
 
-/// Query whether a DRM connector advertises VRR (`vrr_capable`) on `compositor`.
-fn query_vrr_capable(
+/// Query a DRM connector's [`VrrSupport`] (`Supported`, `RequiresModeset`, or `NotSupported`).
+fn query_vrr_support(
     compositor: &LeafDrmCompositor,
     connector: drm_connector::Handle,
     output_name: &str,
-) -> bool {
+) -> VrrSupport {
     match compositor.vrr_supported(connector) {
         Ok(support @ (VrrSupport::Supported | VrrSupport::RequiresModeset)) => {
             debug!(
@@ -2962,15 +2965,15 @@ fn query_vrr_capable(
                 ?support,
                 "DRM connector supports Variable Refresh Rate"
             );
-            true
+            support
         }
-        Ok(VrrSupport::NotSupported) => false,
+        Ok(VrrSupport::NotSupported) => VrrSupport::NotSupported,
         Err(err) => {
             debug!(
                 output = %output_name,
                 "vrr_supported query failed (treating as unsupported): {err}"
             );
-            false
+            VrrSupport::NotSupported
         }
     }
 }

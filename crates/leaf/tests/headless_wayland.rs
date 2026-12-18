@@ -4748,6 +4748,7 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     use leaf::state::SessionLockState;
     use leaf_config::{CursorConfig, VrrMode};
     use leaf_core::CoreAction;
+    use smithay::backend::drm::VrrSupport;
 
     let mut comp = HeadlessCompositor::new(Config::default());
     let mon = comp.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
@@ -4758,7 +4759,11 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     // Tiled (non-fullscreen): direct scanout and VRR on-demand must be inactive.
     let tiled_scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert!(!tiled_scanout.is_unoccluded_fullscreen());
-    assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, tiled_scanout));
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        tiled_scanout
+    ));
 
     // Toggle fullscreen: unoccluded fullscreen enables direct scanout and VRR on-demand.
     comp.state_mut()
@@ -4766,9 +4771,26 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
         .unwrap();
     let fs_scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert!(fs_scanout.is_unoccluded_fullscreen());
-    assert!(desired_vrr_enabled(VrrMode::OnDemand, true, fs_scanout));
-    assert!(!desired_vrr_enabled(VrrMode::Off, true, fs_scanout));
-    assert!(!desired_vrr_enabled(VrrMode::OnDemand, false, fs_scanout));
+    assert!(desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        fs_scanout
+    ));
+    assert!(!desired_vrr_enabled(
+        VrrMode::Off,
+        VrrSupport::Supported,
+        fs_scanout
+    ));
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::RequiresModeset,
+        fs_scanout
+    ));
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::NotSupported,
+        fs_scanout
+    ));
 
     // Session lock: immediately disables direct scanout and VRR on-demand.
     comp.state_mut().session_lock = SessionLockState::LockedClientDied;
@@ -4777,7 +4799,7 @@ fn fullscreen_scanout_state_from_live_leaf_state_and_cursor_reload() {
     assert!(!locked_scanout.is_unoccluded_fullscreen());
     assert!(!desired_vrr_enabled(
         VrrMode::OnDemand,
-        true,
+        VrrSupport::Supported,
         locked_scanout
     ));
     comp.state_mut().session_lock = SessionLockState::Unlocked;

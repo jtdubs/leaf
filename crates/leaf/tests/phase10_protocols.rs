@@ -14,6 +14,7 @@ use leaf::backend::udev::surface::{OutputScanoutState, desired_vrr_enabled};
 use leaf::input::pointer::{self, ActivePointerGrab, BTN_LEFT, PointerGrab};
 use leaf_config::{Config, VrrMode};
 use leaf_core::{CoreAction, NodeSelector};
+use smithay::backend::drm::VrrSupport;
 use smithay::backend::input::{ButtonState, InputTime};
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1 as server_content_type;
 use smithay::utils::Point;
@@ -473,7 +474,11 @@ fn wp_content_type_v1_updates_cached_state_scanout_and_vrr_heuristics() {
     // Default content type is None -> windowed VRR OnDemand stays off.
     let scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert_eq!(scanout.content_type, server_content_type::Type::None);
-    assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, scanout));
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        scanout
+    ));
 
     // Set Game on the root surface and commit.
     ct.set_content_type(ClientContentType::Game);
@@ -498,7 +503,11 @@ fn wp_content_type_v1_updates_cached_state_scanout_and_vrr_heuristics() {
 
     let scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert_eq!(scanout.content_type, server_content_type::Type::Game);
-    assert!(desired_vrr_enabled(VrrMode::OnDemand, true, scanout));
+    assert!(desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        scanout
+    ));
 
     // Switch root to Photo and enter fullscreen -> VRR OnDemand suppressed for static fullscreen Photo.
     ct.set_content_type(ClientContentType::Photo);
@@ -513,7 +522,11 @@ fn wp_content_type_v1_updates_cached_state_scanout_and_vrr_heuristics() {
     let scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert!(scanout.is_unoccluded_fullscreen());
     assert_eq!(scanout.content_type, server_content_type::Type::Photo);
-    assert!(!desired_vrr_enabled(VrrMode::OnDemand, true, scanout));
+    assert!(!desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        scanout
+    ));
 
     // Attach a subsurface advertising Video -> subsurface precedence beats Photo (Video > Photo).
     let sub_surface = data
@@ -536,7 +549,11 @@ fn wp_content_type_v1_updates_cached_state_scanout_and_vrr_heuristics() {
 
     let scanout = OutputScanoutState::from_leaf_state(comp.state(), mon);
     assert_eq!(scanout.content_type, server_content_type::Type::Video);
-    assert!(desired_vrr_enabled(VrrMode::OnDemand, true, scanout));
+    assert!(desired_vrr_enabled(
+        VrrMode::OnDemand,
+        VrrSupport::Supported,
+        scanout
+    ));
 }
 
 #[test]
