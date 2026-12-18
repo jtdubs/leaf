@@ -7,6 +7,7 @@ use leaf_core::CoreAction;
 use smithay::backend::renderer::utils;
 use smithay::desktop;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -17,6 +18,7 @@ use smithay::wayland::compositor::{
     self, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
     SurfaceAttributes,
 };
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::dmabuf;
 use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
 use smithay::wayland::fifo::FifoBarrierCachedState;
@@ -55,6 +57,7 @@ impl CompositorHandler for LeafState {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         compositor::add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             let mut acquire_point = None;
             let mut has_commit_timer = false;
@@ -137,41 +140,54 @@ impl CompositorHandler for LeafState {
         // Detect whether a new non-null buffer, a buffer removal, a `wl_surface.offset` delta,
         // or a `wl_surface.frame` callback is being committed before `on_commit_buffer_handler`
         // consumes `SurfaceAttributes`.
-        let (buffer_commit, needs_redraw) = compositor::with_states(surface, |states| {
-            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-            let current = attrs.current();
-            let commit = match current.buffer {
-                Some(BufferAssignment::NewBuffer(_)) => xdg_shell::BufferCommit::NewBuffer,
-                Some(BufferAssignment::Removed) => xdg_shell::BufferCommit::Removed,
-                None => xdg_shell::BufferCommit::None,
-            };
-            let alpha = states
-                .cached_state
-                .get::<AlphaModifierSurfaceCachedState>()
-                .current()
-                .multiplier();
-            let encoded_alpha = alpha.map_or(u64::MAX, u64::from);
-            states
-                .data_map
-                .insert_if_missing(LastAlphaMultiplier::default);
-            let alpha_changed = states
-                .data_map
-                .get::<LastAlphaMultiplier>()
-                .is_some_and(|last| last.0.swap(encoded_alpha, Ordering::AcqRel) != encoded_alpha);
-            let has_fifo_barrier = states
-                .cached_state
-                .get::<FifoBarrierCachedState>()
-                .current()
-                .barrier
-                .as_ref()
-                .is_some_and(|b| !b.is_signaled());
-            let redraw = current.buffer.is_some()
-                || current.buffer_delta.is_some()
-                || !current.frame_callbacks.is_empty()
-                || alpha_changed
-                || has_fifo_barrier;
-            (commit, redraw)
-        });
+        let (buffer_commit, needs_redraw, has_content_type) =
+            compositor::with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let current = attrs.current();
+                let commit = match current.buffer {
+                    Some(BufferAssignment::NewBuffer(_)) => xdg_shell::BufferCommit::NewBuffer,
+                    Some(BufferAssignment::Removed) => xdg_shell::BufferCommit::Removed,
+                    None => xdg_shell::BufferCommit::None,
+                };
+                let alpha = states
+                    .cached_state
+                    .get::<AlphaModifierSurfaceCachedState>()
+                    .current()
+                    .multiplier();
+                let encoded_alpha = alpha.map_or(u64::MAX, u64::from);
+                states
+                    .data_map
+                    .insert_if_missing(LastAlphaMultiplier::default);
+                let alpha_changed =
+                    states
+                        .data_map
+                        .get::<LastAlphaMultiplier>()
+                        .is_some_and(|last| {
+                            last.0.swap(encoded_alpha, Ordering::AcqRel) != encoded_alpha
+                        });
+                let has_fifo_barrier = states
+                    .cached_state
+                    .get::<FifoBarrierCachedState>()
+                    .current()
+                    .barrier
+                    .as_ref()
+                    .is_some_and(|b| !b.is_signaled());
+                let content_type_non_default = *states
+                    .cached_state
+                    .get::<ContentTypeSurfaceCachedState>()
+                    .current()
+                    .content_type()
+                    != wp_content_type_v1::Type::None;
+                let redraw = current.buffer.is_some()
+                    || current.buffer_delta.is_some()
+                    || !current.frame_callbacks.is_empty()
+                    || alpha_changed
+                    || has_fifo_barrier;
+                (commit, redraw, content_type_non_default)
+            });
+        if has_content_type {
+            self.has_content_type_surfaces = true;
+        }
 
         utils::on_commit_buffer_handler::<Self>(surface);
         if self.has_active_popups() {
@@ -208,6 +224,7 @@ impl CompositorHandler for LeafState {
                 return;
             }
             let cached = desktop_layer.cached_state();
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
             self.layer_surface_to_monitor.insert(
                 surface_id,
                 LayerSurfaceMeta {
@@ -354,6 +371,7 @@ impl CompositorHandler for LeafState {
         }
     }
     fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         if let Some(mid) = self.monitor_for_surface(parent) {
             self.sync_surface_output(surface, Some(mid));
         }

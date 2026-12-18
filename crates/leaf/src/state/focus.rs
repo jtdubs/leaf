@@ -309,7 +309,7 @@ impl LeafState {
 
     /// Returns `true` if `monitor_id` corresponds to a connected output whose DPMS mode is On.
     #[must_use]
-    fn is_monitor_powered_on(&self, monitor_id: MonitorId) -> bool {
+    pub(super) fn is_monitor_powered_on(&self, monitor_id: MonitorId) -> bool {
         self.outputs
             .get(&monitor_id)
             .is_some_and(|output| self.is_output_powered_on(&output.name()))

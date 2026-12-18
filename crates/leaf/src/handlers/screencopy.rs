@@ -88,6 +88,24 @@ impl ScreencopyManagerState {
     pub fn clear_cache(&mut self) {
         self.cache.clear();
     }
+
+    /// Returns `true` when no screencopy renderbuffers are cached.
+    #[must_use]
+    pub fn is_cache_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
+    /// Evict cached screencopy renderbuffers older than [`SCREENCOPY_CACHE_TTL`].
+    ///
+    /// Fast-paths to O(1) when the cache is empty so idle sessions pay zero overhead.
+    pub fn evict_stale(&mut self, now: Instant) {
+        if self.cache.is_empty() {
+            return;
+        }
+        self.cache.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_used) <= SCREENCOPY_CACHE_TTL
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -400,11 +418,7 @@ pub fn process_pending_screencopies(
     timestamp: Duration,
     damaged: bool,
 ) {
-    let now = Instant::now();
-    state
-        .screencopy_manager_state
-        .cache
-        .retain(|_, entry| now.saturating_duration_since(entry.last_used) <= SCREENCOPY_CACHE_TTL);
+    state.screencopy_manager_state.evict_stale(Instant::now());
 
     let mut matching = Vec::new();
     let mut remaining = Vec::new();
@@ -579,11 +593,91 @@ fn render_and_fulfill_group(
         }
     };
 
-    if age > 0 {
-        // Probe-bind cached renderbuffer; if the GL handle is stale, recreate fresh with age=0.
-        let cached_bind_ok = renderer.bind(&mut target.renderbuffer).is_ok();
-        if !cached_bind_ok {
-            warn!("screencopy bind of cached renderbuffer failed; recreating");
+    let bind_ok = loop {
+        let bind_err = match renderer.bind(&mut target.renderbuffer) {
+            Ok(mut fb) => {
+                if let Err(err) = target.damage_tracker.render_output(
+                    renderer,
+                    &mut fb,
+                    age,
+                    &elements,
+                    clear_color,
+                ) {
+                    warn!("screencopy render_output failed: {err}");
+                    for req in requests {
+                        req.frame.failed();
+                    }
+                    return;
+                }
+                target.last_clear_color = Some(clear_color);
+
+                let secs = timestamp.as_secs();
+                let tv_sec_hi = (secs >> 32) as u32;
+                let tv_sec_lo = (secs & 0xffff_ffff) as u32;
+                let tv_nsec = timestamp.subsec_nanos();
+
+                let phys_bounds = Rectangle::from_size(phys_size);
+                for req in requests {
+                    if req.phys_rect.loc.x < 0
+                        || req.phys_rect.loc.y < 0
+                        || req.phys_rect.size.w <= 0
+                        || req.phys_rect.size.h <= 0
+                        || req.phys_rect.loc.x.saturating_add(req.phys_rect.size.w)
+                            > phys_bounds.size.w
+                        || req.phys_rect.loc.y.saturating_add(req.phys_rect.size.h)
+                            > phys_bounds.size.h
+                    {
+                        warn!("screencopy region out of current output bounds; failing frame");
+                        req.frame.failed();
+                        continue;
+                    }
+                    let region: Rectangle<i32, Buffer> = Rectangle::new(
+                        Point::from((req.phys_rect.loc.x, req.phys_rect.loc.y)),
+                        Size::from((req.phys_rect.size.w, req.phys_rect.size.h)),
+                    );
+                    let mapping = match renderer.copy_framebuffer(&fb, region, Fourcc::Abgr8888) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            warn!("screencopy copy_framebuffer failed: {err}");
+                            req.frame.failed();
+                            continue;
+                        }
+                    };
+                    let rgba_bytes = match renderer.map_texture(&mapping) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            warn!("screencopy map_texture failed: {err}");
+                            req.frame.failed();
+                            continue;
+                        }
+                    };
+
+                    let write_ok = write_rgba_to_shm_buffer(&req.buffer, rgba_bytes);
+
+                    if !write_ok {
+                        warn!("screencopy failed to write pixels into client wl_shm buffer");
+                        req.frame.failed();
+                        continue;
+                    }
+
+                    req.frame.flags(ScreencopyFlags::empty());
+                    if req.with_damage && req.frame.version() >= 2 {
+                        req.frame.damage(
+                            0,
+                            0,
+                            req.phys_rect.size.w as u32,
+                            req.phys_rect.size.h as u32,
+                        );
+                    }
+                    req.frame.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
+                }
+                break true;
+            }
+            Err(err) => err,
+        };
+
+        if age > 0 {
+            warn!("screencopy bind of cached renderbuffer failed ({bind_err}); recreating");
             let renderbuffer: GlesRenderbuffer =
                 match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
                     Ok(rb) => rb,
@@ -600,93 +694,13 @@ fn render_and_fulfill_group(
                 OutputDamageTracker::new(phys_size, Scale::from(scale), output_transform);
             target.last_clear_color = None;
             age = 0;
-        }
-    }
-
-    let bind_ok = {
-        let mut fb = match renderer.bind(&mut target.renderbuffer) {
-            Ok(fb) => fb,
-            Err(err) => {
-                warn!("screencopy bind failed: {err}");
-                for req in requests {
-                    req.frame.failed();
-                }
-                return;
-            }
-        };
-
-        if let Err(err) =
-            target
-                .damage_tracker
-                .render_output(renderer, &mut fb, age, &elements, clear_color)
-        {
-            warn!("screencopy render_output failed: {err}");
+        } else {
+            warn!("screencopy bind failed: {bind_err}");
             for req in requests {
                 req.frame.failed();
             }
             return;
         }
-        target.last_clear_color = Some(clear_color);
-
-        let secs = timestamp.as_secs();
-        let tv_sec_hi = (secs >> 32) as u32;
-        let tv_sec_lo = (secs & 0xffff_ffff) as u32;
-        let tv_nsec = timestamp.subsec_nanos();
-
-        let phys_bounds = Rectangle::from_size(phys_size);
-        for req in requests {
-            if req.phys_rect.loc.x < 0
-                || req.phys_rect.loc.y < 0
-                || req.phys_rect.size.w <= 0
-                || req.phys_rect.size.h <= 0
-                || req.phys_rect.loc.x.saturating_add(req.phys_rect.size.w) > phys_bounds.size.w
-                || req.phys_rect.loc.y.saturating_add(req.phys_rect.size.h) > phys_bounds.size.h
-            {
-                warn!("screencopy region out of current output bounds; failing frame");
-                req.frame.failed();
-                continue;
-            }
-            let region: Rectangle<i32, Buffer> = Rectangle::new(
-                Point::from((req.phys_rect.loc.x, req.phys_rect.loc.y)),
-                Size::from((req.phys_rect.size.w, req.phys_rect.size.h)),
-            );
-            let mapping = match renderer.copy_framebuffer(&fb, region, Fourcc::Abgr8888) {
-                Ok(m) => m,
-                Err(err) => {
-                    warn!("screencopy copy_framebuffer failed: {err}");
-                    req.frame.failed();
-                    continue;
-                }
-            };
-            let rgba_bytes = match renderer.map_texture(&mapping) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warn!("screencopy map_texture failed: {err}");
-                    req.frame.failed();
-                    continue;
-                }
-            };
-
-            let write_ok = write_rgba_to_shm_buffer(&req.buffer, rgba_bytes);
-
-            if !write_ok {
-                warn!("screencopy failed to write pixels into client wl_shm buffer");
-                req.frame.failed();
-                continue;
-            }
-
-            req.frame.flags(ScreencopyFlags::empty());
-            if req.with_damage && req.frame.version() >= 2 {
-                req.frame.damage(
-                    0,
-                    0,
-                    req.phys_rect.size.w as u32,
-                    req.phys_rect.size.h as u32,
-                );
-            }
-            req.frame.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
-        }
-        true
     };
 
     if bind_ok {

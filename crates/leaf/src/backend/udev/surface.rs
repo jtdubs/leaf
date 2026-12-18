@@ -386,6 +386,9 @@ impl OutputScanoutState {
         };
 
         let window_content_type = |wid: leaf_core::WindowId| -> wp_content_type_v1::Type {
+            if !state.has_content_type_surfaces {
+                return wp_content_type_v1::Type::None;
+            }
             state
                 .mapped_windows
                 .get(&wid)
@@ -1030,12 +1033,19 @@ impl FrameScheduler {
             && let Some(last_vblank) = self.last_vblank
         {
             let refresh_period = Duration::from_nanos(1_000_000_000_000u64 / (refresh_mhz as u64));
-            if !refresh_period.is_zero() {
+            // Only track missed deadlines during continuous rendering (when `last_vblank` is
+            // recent); after a multi-period idle gap, CPU `Instant` phase projection can drift
+            // slightly relative to hardware VBlank and falsely penalize sporadic commits.
+            if !refresh_period.is_zero()
+                && queue_done.saturating_duration_since(last_vblank) < refresh_period * 2
+            {
                 self.expected_vblank_for_in_flight = Some(Self::next_vblank_after(
                     last_vblank,
                     queue_done,
                     refresh_period,
                 ));
+            } else {
+                self.expected_vblank_for_in_flight = None;
             }
         } else {
             self.expected_vblank_for_in_flight = None;
@@ -1144,6 +1154,9 @@ pub struct DrmOutputSurface {
     pub content_type_prop: Option<ConnectorContentTypeProp>,
     /// Last-sent DRM `"content type"` property enum value (cached to avoid redundant ioctls).
     pub last_content_type: Option<u64>,
+    /// Cached `(layout_generation, surface_topology_generation, session_locked)` key from the
+    /// last `send_output_dmabuf_feedback` pass so steady-state frames skip redundant tree walks.
+    pub last_dmabuf_feedback_key: Option<(u64, u64, bool)>,
     /// Current DPMS power state (`true` = On, `false` = Off via `zwlr_output_power_management_v1`).
     pub dpms_on: bool,
     /// Consecutive `ContextLost` errors encountered on `queue_frame` before escalating to full
@@ -1237,7 +1250,15 @@ impl DrmOutputSurface {
             .flatten();
 
         if let Some(feedback) = surface_dmabuf_feedback {
-            render::send_output_dmabuf_feedback(state, monitor_id, layout.as_deref(), feedback);
+            let feedback_key = (
+                state.core.layout_generation(),
+                state.surface_topology_generation,
+                state.is_session_locked(),
+            );
+            if self.last_dmabuf_feedback_key != Some(feedback_key) {
+                render::send_output_dmabuf_feedback(state, monitor_id, layout.as_deref(), feedback);
+                self.last_dmabuf_feedback_key = Some(feedback_key);
+            }
         }
 
         let scanout_state = OutputScanoutState::from_layout(state, monitor_id, layout.as_deref());
@@ -2515,5 +2536,11 @@ mod tests {
             assert!(!sched.on_vblank(cursor, refresh_120hz, false));
         }
         assert!(sched.effective_deadline(period) < widened);
+
+        // Sporadic commit arriving after a multi-period idle gap (e.g. 37 ms at 120 Hz) must not
+        // falsely count as a missed deadline due to projected CPU phase drift.
+        let idle_queue = cursor + period * 4 + Duration::from_millis(2);
+        sched.on_frame_queued(idle_queue, Duration::from_millis(2), refresh_120hz, false);
+        assert!(!sched.on_vblank(idle_queue + period, refresh_120hz, false));
     }
 }

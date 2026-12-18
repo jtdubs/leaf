@@ -856,6 +856,7 @@ impl XwmHandler for LeafState {
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if window.is_override_redirect() {
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
             return;
         }
 
@@ -999,6 +1000,7 @@ impl XwmHandler for LeafState {
             .any(|w| w.window_id() == xid)
         {
             self.override_redirect_windows.push(window.clone());
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         }
         let geo = window.last_configure();
         let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
@@ -1025,6 +1027,7 @@ impl XwmHandler for LeafState {
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let xid = window.window_id();
         if window.is_override_redirect() {
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
             let prev_rect = self.override_redirect_rects.remove(&xid);
             self.override_redirect_windows
                 .retain(|w| w.window_id() != xid);
@@ -1187,6 +1190,7 @@ impl XwmHandler for LeafState {
         above: Option<u32>,
     ) {
         if window.is_override_redirect() {
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
             let xid = window.window_id();
             if let Some(pos) = self
                 .override_redirect_windows
@@ -1247,6 +1251,7 @@ impl XwmHandler for LeafState {
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if window.is_override_redirect() {
+            self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
             if property == WmWindowProperty::Opacity {
                 let xid = window.window_id();
                 let rect = self

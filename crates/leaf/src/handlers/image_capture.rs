@@ -90,6 +90,7 @@ struct SessionCaptureState {
     last_clear_color: Option<Color32F>,
     has_captured: bool,
     last_buffer_id: Option<ObjectId>,
+    shm_renderbuffer: Option<(Size<i32, BufferCoords>, GlesRenderbuffer)>,
 }
 
 impl SessionCaptureState {
@@ -98,6 +99,7 @@ impl SessionCaptureState {
         self.last_clear_color = None;
         self.has_captured = false;
         self.last_buffer_id = None;
+        self.shm_renderbuffer = None;
     }
 
     const fn has_tracker(&self) -> bool {
@@ -905,8 +907,9 @@ fn fulfill_frame(
             }
         }
         ValidatedTarget::Shm => {
-            let mut renderbuffer: GlesRenderbuffer =
-                match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
+            let mut renderbuffer: GlesRenderbuffer = match session_state.shm_renderbuffer.take() {
+                Some((sz, rb)) if sz == buf_size => rb,
+                _ => match renderer.create_buffer(Fourcc::Abgr8888, buf_size) {
                     Ok(rb) => rb,
                     Err(err) => {
                         warn!("ext-image-copy-capture create_buffer failed: {err}");
@@ -914,57 +917,52 @@ fn fulfill_frame(
                         req.frame.fail(CaptureFailureReason::Unknown);
                         return;
                     }
-                };
-            let mut fb = match renderer.bind(&mut renderbuffer) {
-                Ok(fb) => fb,
-                Err(err) => {
+                },
+            };
+            let copy_res = (|| -> Result<(), CaptureFailureReason> {
+                let mut fb = renderer.bind(&mut renderbuffer).map_err(|err| {
                     warn!("ext-image-copy-capture bind failed: {err}");
-                    session_state.reset();
-                    req.frame.fail(CaptureFailureReason::Unknown);
-                    return;
-                }
-            };
-            let tracker = session_state
-                .tracker
-                .as_mut()
-                .expect("session OutputDamageTracker must be initialized");
-            if let Err(err) = tracker.render_output_with_states(
-                renderer,
-                &mut fb,
-                render_age,
-                &elements,
-                clear_color,
-                element_states,
-            ) {
-                warn!("ext-image-copy-capture render_output failed: {err}");
-                session_state.reset();
-                req.frame.fail(CaptureFailureReason::Unknown);
-                return;
-            }
-            let mapping = match renderer.copy_framebuffer(&fb, full_damage, Fourcc::Abgr8888) {
-                Ok(m) => m,
-                Err(err) => {
-                    warn!("ext-image-copy-capture copy_framebuffer failed: {err}");
-                    session_state.reset();
-                    req.frame.fail(CaptureFailureReason::Unknown);
-                    return;
-                }
-            };
-            let rgba_bytes = match renderer.map_texture(&mapping) {
-                Ok(bytes) => bytes,
-                Err(err) => {
+                    CaptureFailureReason::Unknown
+                })?;
+                let tracker = session_state
+                    .tracker
+                    .as_mut()
+                    .expect("session OutputDamageTracker must be initialized");
+                tracker
+                    .render_output_with_states(
+                        renderer,
+                        &mut fb,
+                        render_age,
+                        &elements,
+                        clear_color,
+                        element_states,
+                    )
+                    .map_err(|err| {
+                        warn!("ext-image-copy-capture render_output failed: {err}");
+                        CaptureFailureReason::Unknown
+                    })?;
+                let mapping = renderer
+                    .copy_framebuffer(&fb, full_damage, Fourcc::Abgr8888)
+                    .map_err(|err| {
+                        warn!("ext-image-copy-capture copy_framebuffer failed: {err}");
+                        CaptureFailureReason::Unknown
+                    })?;
+                let rgba_bytes = renderer.map_texture(&mapping).map_err(|err| {
                     warn!("ext-image-copy-capture map_texture failed: {err}");
-                    session_state.reset();
-                    req.frame.fail(CaptureFailureReason::Unknown);
-                    return;
+                    CaptureFailureReason::Unknown
+                })?;
+                if !screencopy::write_rgba_to_shm_buffer(&buffer, rgba_bytes) {
+                    warn!("ext-image-copy-capture failed to write pixels into wl_shm buffer");
+                    return Err(CaptureFailureReason::BufferConstraints);
                 }
-            };
-            if !screencopy::write_rgba_to_shm_buffer(&buffer, rgba_bytes) {
-                warn!("ext-image-copy-capture failed to write pixels into wl_shm buffer");
+                Ok(())
+            })();
+            if let Err(reason) = copy_res {
                 session_state.reset();
-                req.frame.fail(CaptureFailureReason::BufferConstraints);
+                req.frame.fail(reason);
                 return;
             }
+            session_state.shm_renderbuffer = Some((buf_size, renderbuffer));
             session_state.has_captured = true;
             session_state.last_clear_color = Some(clear_color);
             session_state.last_buffer_id = Some(buffer_id);

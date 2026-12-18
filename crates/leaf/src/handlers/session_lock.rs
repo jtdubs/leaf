@@ -115,6 +115,7 @@ impl SessionLockHandler for LeafState {
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         self.reconcile_session_lock();
 
         let is_owning_lock = match &self.session_lock {

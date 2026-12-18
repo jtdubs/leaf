@@ -578,6 +578,14 @@ pub struct LeafState {
     pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
     pub perf_metrics: PerfMetrics,
+    /// Monotonic counter bumped whenever surface/GPU feedback topology changes (new surfaces,
+    /// layer/popup maps, dmabuf feedback refreshes) so steady-state frames skip redundant
+    /// per-frame `send_output_dmabuf_feedback` surface-tree traversals.
+    pub surface_topology_generation: u64,
+    /// Latched to `true` once any Wayland surface commits a non-`None` `wp_content_type_v1`
+    /// hint, allowing `OutputScanoutState::from_layout` to skip per-frame subsurface walks when
+    /// no client uses `wp_content_type_v1`.
+    pub has_content_type_surfaces: bool,
     pub ipc_events: Vec<IpcEvent>,
     pub ipc_server: Option<IpcServer>,
     pub wayland_display: Option<String>,
@@ -953,6 +961,8 @@ impl LeafState {
             solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
             perf_metrics: PerfMetrics::new(),
+            surface_topology_generation: 0,
+            has_content_type_surfaces: false,
             ipc_events: Vec::new(),
             ipc_server: None,
             wayland_display: None,

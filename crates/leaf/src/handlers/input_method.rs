@@ -36,6 +36,7 @@ impl TextInputActivation for LeafState {}
 
 impl InputMethodHandler for LeafState {
     fn new_popup(&mut self, surface: ImePopupSurface) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         self.ime_popups.retain(|p| p.alive() && p != &surface);
 
         let monitor_id = surface

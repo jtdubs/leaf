@@ -572,7 +572,10 @@ pub fn assemble_mirror_output_elements(
         Some(1.0),
         None,
         Some(Size::from((dest.size.w, dest.size.h))),
-        None,
+        Some(vec![Rectangle::from_size(Size::from((
+            dest.size.w,
+            dest.size.h,
+        )))]),
         damage_snapshot,
         Kind::Unspecified,
     );
@@ -868,7 +871,10 @@ pub fn assemble_mirror_output_elements_multigpu<'a, 'b>(
         Some(1.0),
         None,
         Some(Size::from((dest.size.w, dest.size.h))),
-        None,
+        Some(vec![Rectangle::from_size(Size::from((
+            dest.size.w,
+            dest.size.h,
+        )))]),
         damage_snapshot,
         Kind::Unspecified,
     );
@@ -962,12 +968,6 @@ fn push_output_elements<R>(
 
     // Case A: Fullscreen window active on this workspace.
     if let Some((fs_wid, fs_rect)) = layout.fullscreen {
-        let above_fs: Vec<_> = layout
-            .floating
-            .iter()
-            .filter(|f| f.above_fullscreen)
-            .collect();
-
         // 1. `Overlay` layer surfaces and their popups (above fullscreen & transients).
         let has_popups = state.has_active_popups();
         push_layer_elements(
@@ -983,27 +983,29 @@ fn push_output_elements<R>(
         push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
 
         // 2. Unclipped popups for `above_fullscreen` transient dialogs (topmost first).
-        for fl in above_fs.iter().rev() {
-            let frame = PhysicalWindowFrame::from_logical(
-                fl.frame_rect,
-                output_origin,
-                output_phys_bounds,
-                fl.border_width,
-                scale,
-                false,
-            );
-            push_window_popups(
-                renderer,
-                state,
-                fl.window_id,
-                frame.content_phys.loc,
-                scale,
-                elements,
-            );
+        if has_popups {
+            for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+                let frame = PhysicalWindowFrame::from_logical(
+                    fl.frame_rect,
+                    output_origin,
+                    output_phys_bounds,
+                    fl.border_width,
+                    scale,
+                    false,
+                );
+                push_window_popups(
+                    renderer,
+                    state,
+                    fl.window_id,
+                    frame.content_phys.loc,
+                    scale,
+                    elements,
+                );
+            }
         }
 
         // 3. `above_fullscreen` transient dialogs (topmost first).
-        for fl in above_fs.iter().rev() {
+        for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
             let frame = PhysicalWindowFrame::from_logical(
                 fl.frame_rect,
                 output_origin,
@@ -1096,23 +1098,25 @@ fn push_output_elements<R>(
     push_override_redirect_elements(renderer, state, monitor_geometry, scale, elements);
 
     // 1.5 `above_fullscreen` floating windows (The Ring) render above `Top` layer-shell surfaces.
-    for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
-        let frame = PhysicalWindowFrame::from_logical(
-            fl.frame_rect,
-            output_origin,
-            output_phys_bounds,
-            fl.border_width,
-            scale,
-            false,
-        );
-        push_window_popups(
-            renderer,
-            state,
-            fl.window_id,
-            frame.content_phys.loc,
-            scale,
-            elements,
-        );
+    if has_popups {
+        for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
+            let frame = PhysicalWindowFrame::from_logical(
+                fl.frame_rect,
+                output_origin,
+                output_phys_bounds,
+                fl.border_width,
+                scale,
+                false,
+            );
+            push_window_popups(
+                renderer,
+                state,
+                fl.window_id,
+                frame.content_phys.loc,
+                scale,
+                elements,
+            );
+        }
     }
     for fl in layout.floating.iter().rev().filter(|f| f.above_fullscreen) {
         let frame = PhysicalWindowFrame::from_logical(
@@ -1176,23 +1180,25 @@ fn push_output_elements<R>(
     );
 
     // 2.5 Unclipped popups for HUD and workspace floating windows (topmost first).
-    for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
-        let frame = PhysicalWindowFrame::from_logical(
-            fl.frame_rect,
-            output_origin,
-            output_phys_bounds,
-            fl.border_width,
-            scale,
-            false,
-        );
-        push_window_popups(
-            renderer,
-            state,
-            fl.window_id,
-            frame.content_phys.loc,
-            scale,
-            elements,
-        );
+    if has_popups {
+        for fl in layout.floating.iter().rev().filter(|f| !f.above_fullscreen) {
+            let frame = PhysicalWindowFrame::from_logical(
+                fl.frame_rect,
+                output_origin,
+                output_phys_bounds,
+                fl.border_width,
+                scale,
+                false,
+            );
+            push_window_popups(
+                renderer,
+                state,
+                fl.window_id,
+                frame.content_phys.loc,
+                scale,
+                elements,
+            );
+        }
     }
 
     // 2.6 Active Resize edge highlight bar for a focused FLOATING window (rendered above floating windows).
@@ -1441,24 +1447,26 @@ fn push_output_elements<R>(
         );
     } else {
         // Dedicated unclipped popup pass for all tiled windows (above sibling tiled windows).
-        for leaf in &layout.leaves {
-            if let LeafContent::Window(wid) = leaf.content {
-                let frame = PhysicalWindowFrame::from_logical(
-                    leaf.frame_rect,
-                    output_origin,
-                    output_phys_bounds,
-                    leaf.border_width,
-                    scale,
-                    true,
-                );
-                push_window_popups(
-                    renderer,
-                    state,
-                    wid,
-                    frame.content_phys.loc,
-                    scale,
-                    elements,
-                );
+        if has_popups {
+            for leaf in &layout.leaves {
+                if let LeafContent::Window(wid) = leaf.content {
+                    let frame = PhysicalWindowFrame::from_logical(
+                        leaf.frame_rect,
+                        output_origin,
+                        output_phys_bounds,
+                        leaf.border_width,
+                        scale,
+                        true,
+                    );
+                    push_window_popups(
+                        renderer,
+                        state,
+                        wid,
+                        frame.content_phys.loc,
+                        scale,
+                        elements,
+                    );
+                }
             }
         }
 

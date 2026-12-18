@@ -594,6 +594,7 @@ impl DrmManager {
     /// (never mismatched `cardN` dev IDs) so NVIDIA's `libnvidia-egl-wayland2.so.1` never hits
     /// its `wl_array_release` double-free.
     fn refresh_dmabuf_feedback(&mut self, state: &mut LeafState) {
+        state.surface_topology_generation = state.surface_topology_generation.wrapping_add(1);
         let Some(primary_rn) = self.primary_render_node else {
             for gpu in self.devices.values_mut() {
                 gpu.surface_dmabuf_feedback = None;
@@ -1474,6 +1475,7 @@ impl DrmManager {
             direct_scanout_active: false,
             content_type_prop: conn.content_type_prop,
             last_content_type: None,
+            last_dmabuf_feedback_key: None,
             dpms_on: true,
             consecutive_context_lost: 0,
         };
@@ -2025,6 +2027,9 @@ impl DrmManager {
     /// Enqueue all active (DPMS-On) mirror CRTCs cloning `source_monitor_id` into
     /// `self.mirror_redraw_pending`.
     fn enqueue_mirrors_for_monitor(&mut self, source_monitor_id: MonitorId, state: &LeafState) {
+        if state.active_mirrors.is_empty() {
+            return;
+        }
         let Some(source_name) = state.outputs.get(&source_monitor_id).map(|o| o.name()) else {
             return;
         };
@@ -2775,6 +2780,7 @@ impl DrmManager {
                 direct_scanout_active: false,
                 content_type_prop,
                 last_content_type: None,
+                last_dmabuf_feedback_key: None,
                 dpms_on,
                 consecutive_context_lost: 0,
             };
@@ -2813,7 +2819,11 @@ impl DrmManager {
             .pending_export_dmabufs
             .retain(|req| req.frame.is_alive());
 
-        if !state.pending_screencopies.is_empty() {
+        if state.pending_screencopies.is_empty() {
+            if !state.screencopy_manager_state.is_cache_empty() {
+                state.screencopy_manager_state.evict_stale(Instant::now());
+            }
+        } else {
             let monitor_ids: Vec<MonitorId> = state
                 .pending_screencopies
                 .iter()

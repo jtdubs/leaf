@@ -77,6 +77,7 @@ impl XdgShellHandler for LeafState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         constrain_popup_geometry(self, &surface, positioner);
         // Layer-shell popups arrive here first with `parent = None` before
         // `zwlr_layer_surface_v1.get_popup` assigns the layer parent and dispatches

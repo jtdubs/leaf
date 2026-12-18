@@ -389,10 +389,45 @@ impl LeafState {
     /// Reconcile `xdg_toplevel::State::Suspended` for all mapped `xdg_toplevel` v6+ windows
     /// whose visibility changed since their last sent configure.
     ///
-    /// Pre-v6 (`version() < 6`) clients are skipped so `has_pending_changes()` never emits
-    /// redundant no-op configures, and windows that have not yet received their initial configure
-    /// are never sent an early configure.
+    /// Computes the set of visible managed windows once in O(N) across active powered-on monitors
+    /// rather than scanning layouts per window. Pre-v6 (`version() < 6`) clients are skipped so
+    /// `has_pending_changes()` never emits redundant no-op configures, and windows that have not
+    /// yet received their initial configure are never sent an early configure.
     pub fn reconcile_suspended_states(&mut self) {
+        let mut visible_windows: HashSet<WindowId> = HashSet::new();
+        if !self.is_session_locked() {
+            for &mid in self.outputs.keys() {
+                if !self.is_monitor_powered_on(mid) {
+                    continue;
+                }
+                let Some(layout) = self.cached_layout(mid) else {
+                    continue;
+                };
+                if let Some((fs_wid, _)) = layout.fullscreen {
+                    visible_windows.insert(fs_wid);
+                    for fl in &layout.floating {
+                        if fl.above_fullscreen {
+                            visible_windows.insert(fl.window_id);
+                        }
+                    }
+                } else if let Some(monocle) = layout.monocle_window {
+                    visible_windows.insert(monocle.window_id);
+                    for fl in &layout.floating {
+                        visible_windows.insert(fl.window_id);
+                    }
+                } else {
+                    for leaf in &layout.leaves {
+                        if let LeafContent::Window(wid) = leaf.content {
+                            visible_windows.insert(wid);
+                        }
+                    }
+                    for fl in &layout.floating {
+                        visible_windows.insert(fl.window_id);
+                    }
+                }
+            }
+        }
+
         let candidates: Vec<(WindowId, ToplevelSurface, bool)> = self
             .mapped_windows
             .iter()
@@ -403,7 +438,8 @@ impl LeafState {
                 if !toplevel.is_initial_configure_sent() || toplevel.xdg_toplevel().version() < 6 {
                     return None;
                 }
-                let suspended = !self.is_surface_visible(toplevel.wl_surface());
+                let visible = toplevel.wl_surface().is_alive() && visible_windows.contains(&id);
+                let suspended = !visible;
                 if self.window_suspended_state.get(&id) == Some(&suspended) {
                     return None;
                 }

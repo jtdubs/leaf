@@ -51,6 +51,7 @@ impl WlrLayerShellHandler for LeafState {
             }
         }
         let cached = desktop_layer.cached_state();
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         self.layer_surface_to_monitor.insert(
             wl_surface.id(),
             LayerSurfaceMeta {
@@ -96,6 +97,7 @@ impl WlrLayerShellHandler for LeafState {
     }
 
     fn new_popup(&mut self, parent: LayerSurface, popup: PopupSurface) {
+        self.surface_topology_generation = self.surface_topology_generation.wrapping_add(1);
         let positioner = popup.with_pending_state(|state| state.positioner);
         xdg_shell::constrain_popup_geometry(self, &popup, positioner);
         let popup_surface = popup.wl_surface().clone();

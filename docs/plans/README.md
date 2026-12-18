@@ -6,4 +6,4 @@ Once 100% of a plan's batches are checked off (`- [x]`) and landed on `main`, th
 
 | Plan | Target Phase / Scope | Status |
 | :--- | :--- | :--- |
-| [performance-latency-plan.md](performance-latency-plan.md) | Frame telemetry, latency probe & High-ROI latency/CPU optimizations | In Progress (Batch 3) |
+| *(None — all active plans have landed)* | | |
