@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Automated bare-metal TTY latency benchmark runner for `leaf`.
+#
+# Run from a spare TTY (e.g. Ctrl+Alt+F3) after building release binaries:
+#   cargo build --release --bin leaf --bin leafctl --example latency_probe
+#   ./scripts/bench-tty.sh baseline
+#
+# Launches a clean, isolated `./target/release/leaf --backend drm` session for
+# VRR=off and VRR=on (or a single mode via --vrr off|on|on-demand), runs all 4
+# `latency_probe` modes + `./target/release/leafctl query perf`, saves reports
+# under `target/bench/`, and exits cleanly back to the TTY.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LABEL="run-$(date +%Y%m%d-%H%M%S)"
+VRR_MODES="both"
+FRAMES=300
+SPORADIC_FRAMES=100
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/bench-tty.sh [LABEL] [--vrr both|off|on|on-demand] [--frames N] [--sporadic-frames N]
+
+Examples:
+  ./scripts/bench-tty.sh baseline
+  ./scripts/bench-tty.sh batch3-late-latch --vrr both --frames 300
+  ./scripts/bench-tty.sh quick --vrr off --frames 120
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --vrr)
+            VRR_MODES="${2:?missing value for --vrr}"
+            shift 2
+            ;;
+        --frames)
+            FRAMES="${2:?missing value for --frames}"
+            shift 2
+            ;;
+        --sporadic-frames)
+            SPORADIC_FRAMES="${2:?missing value for --sporadic-frames}"
+            shift 2
+            ;;
+        -*)
+            echo "error: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            LABEL="$1"
+            shift
+            ;;
+    esac
+done
+
+LEAF_BIN="$REPO_ROOT/target/release/leaf"
+LEAFCTL_BIN="$REPO_ROOT/target/release/leafctl"
+PROBE_BIN="$REPO_ROOT/target/release/examples/latency_probe"
+
+for bin in "$LEAF_BIN" "$LEAFCTL_BIN" "$PROBE_BIN"; do
+    if [[ ! -x "$bin" ]]; then
+        echo "error: missing release binary: $bin" >&2
+        echo "Build them first in your main session:" >&2
+        echo "  cd $REPO_ROOT && direnv exec . cargo build --release --bin leaf --bin leafctl --example latency_probe" >&2
+        exit 1
+    fi
+done
+
+if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
+    echo "warning: WAYLAND_DISPLAY/DISPLAY is set; this script is meant for a bare-metal TTY (e.g. Ctrl+Alt+F3)." >&2
+    echo "Unsetting WAYLAND_DISPLAY and DISPLAY for this run..." >&2
+    unset WAYLAND_DISPLAY DISPLAY
+fi
+
+# Discover connected DRM connector names (e.g. DP-1, HDMI-A-1, eDP-1).
+CONNECTORS=()
+for status_file in /sys/class/drm/card*-*/status; do
+    [[ -f "$status_file" ]] || continue
+    if [[ "$(cat "$status_file" 2>/dev/null || true)" == "connected" ]]; then
+        dir_name="$(basename "$(dirname "$status_file")")"
+        conn_name="${dir_name#card*-}"
+        CONNECTORS+=("$conn_name")
+    fi
+done
+
+if [[ ${#CONNECTORS[@]} -eq 0 ]]; then
+    echo "warning: no connected DRM connectors detected in /sys/class/drm; proceeding without explicit output-port blocks." >&2
+else
+    echo "Detected connected DRM outputs: ${CONNECTORS[*]}"
+fi
+
+OUT_DIR="$REPO_ROOT/target/bench"
+mkdir -p "$OUT_DIR"
+
+case "$VRR_MODES" in
+    both)      PASSES=("off" "on") ;;
+    off|on|on-demand) PASSES=("$VRR_MODES") ;;
+    *)
+        echo "error: invalid --vrr '$VRR_MODES' (expected both|off|on|on-demand)" >&2
+        exit 2
+        ;;
+esac
+
+run_pass() {
+    local vrr_mode="$1"
+    local tmp_dir
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/leaf-bench-XXXXXX")"
+    local cfg_file="$tmp_dir/bench.kdl"
+    local runner_file="$tmp_dir/run_probes.sh"
+    local report_txt="$OUT_DIR/${LABEL}-vrr-${vrr_mode}.txt"
+    local log_file="$OUT_DIR/${LABEL}-vrr-${vrr_mode}.leaf.log"
+
+    cat > "$runner_file" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+sleep 1
+{
+    echo "=== leaf TTY benchmark: label=${LABEL} vrr=${vrr_mode} date=\$(date -Iseconds) ==="
+    echo "WAYLAND_DISPLAY=\${WAYLAND_DISPLAY:-<unset>} LEAF_SOCKET=\${LEAF_SOCKET:-<unset>}"
+    echo ""
+    echo "--- Monitors ---"
+    "$LEAFCTL_BIN" query monitors || true
+    echo ""
+    echo "--- [1/4] paced (frames=${FRAMES}) ---"
+    "$PROBE_BIN" --mode paced --frames "$FRAMES"
+    "$LEAFCTL_BIN" query perf || true
+    echo ""
+    echo "--- [2/4] cursor-contention (frames=${FRAMES}) ---"
+    "$PROBE_BIN" --mode cursor-contention --frames "$FRAMES"
+    "$LEAFCTL_BIN" query perf || true
+    echo ""
+    echo "--- [3/4] sporadic (frames=${SPORADIC_FRAMES}) ---"
+    "$PROBE_BIN" --mode sporadic --frames "$SPORADIC_FRAMES"
+    "$LEAFCTL_BIN" query perf || true
+    echo ""
+    echo "--- [4/4] fullscreen-vrr (frames=${FRAMES}) ---"
+    "$PROBE_BIN" --mode fullscreen-vrr --frames "$FRAMES"
+    "$LEAFCTL_BIN" query perf || true
+    echo ""
+    echo "--- Final perf JSON ---"
+    "$LEAFCTL_BIN" query perf --json || true
+} > "$report_txt" 2>&1 || true
+"$LEAFCTL_BIN" exit || true
+EOF
+    chmod +x "$runner_file"
+
+    {
+        echo "// Ephemeral benchmark config generated by scripts/bench-tty.sh"
+        echo "spawn-at-startup \"$runner_file\""
+        for conn in "${CONNECTORS[@]}"; do
+            echo "output-port \"$conn\" {"
+            echo "    vrr \"$vrr_mode\""
+            echo "}"
+        done
+        echo "binds {"
+        echo "    Mod4+Shift+q { exit }"
+        echo "}"
+    } > "$cfg_file"
+
+    echo ""
+    echo ">>> Starting bare-metal leaf pass: vrr=${vrr_mode} (report: $report_txt)"
+    if command -v direnv >/dev/null 2>&1; then
+        direnv exec "$REPO_ROOT" "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
+    else
+        "$LEAF_BIN" --backend drm --config "$cfg_file" >"$log_file" 2>&1 || true
+    fi
+
+    rm -rf "$tmp_dir"
+    echo "<<< Completed vrr=${vrr_mode}. Report saved to: $report_txt"
+}
+
+for pass in "${PASSES[@]}"; do
+    run_pass "$pass"
+done
+
+echo ""
+echo "All benchmark passes complete! Reports:"
+for pass in "${PASSES[@]}"; do
+    echo "  $OUT_DIR/${LABEL}-vrr-${pass}.txt"
+done
