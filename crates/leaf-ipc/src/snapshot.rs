@@ -202,6 +202,47 @@ pub struct VersionSnapshot {
     pub full: String,
 }
 
+/// Summary latency percentiles (in microseconds) over a rolling window of recent samples.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyStatsSnapshot {
+    pub samples: u32,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// Per-output rolling performance and frame-pacing telemetry snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputPerfSnapshot {
+    pub output_name: String,
+    pub refresh_mhz: u32,
+    pub vrr_active: bool,
+    pub frames_presented: u64,
+    pub empty_damage_frames: u64,
+    pub primary_scanout_frames: u64,
+    pub overlay_scanout_frames: u64,
+    pub cursor_only_flips: u64,
+    pub cursor_locked_out_commits: u64,
+    pub vblank_throttled: u64,
+    pub missed_deadlines: u64,
+    pub scene_assembly: LatencyStatsSnapshot,
+    pub render_frame: LatencyStatsSnapshot,
+    pub queue_frame: LatencyStatsSnapshot,
+    pub sync_wait: LatencyStatsSnapshot,
+    pub commit_to_render: LatencyStatsSnapshot,
+    pub render_to_vblank: LatencyStatsSnapshot,
+    pub commit_to_vblank: LatencyStatsSnapshot,
+}
+
+/// Compositor-wide rolling performance and frame-pacing telemetry snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfSnapshot {
+    pub window_capacity: u32,
+    pub event_to_flush: LatencyStatsSnapshot,
+    pub outputs: Vec<OutputPerfSnapshot>,
+}
+
 #[inline]
 const fn is_false(value: &bool) -> bool {
     !*value

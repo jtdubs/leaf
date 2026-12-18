@@ -372,6 +372,14 @@ impl LeafState {
         };
         self.outputs.insert(monitor_id, output);
         self.output_globals.insert(monitor_id, global_id);
+        let output_name = self
+            .outputs
+            .get(&monitor_id)
+            .map(Output::name)
+            .unwrap_or_default();
+        let refresh_mhz = u32::try_from(mode.refresh).unwrap_or(0);
+        self.perf_metrics
+            .ensure_output(monitor_id, &output_name, refresh_mhz);
         self.execute_effects(effects);
         if self.is_session_locked() {
             // New output has no lock surface yet; ensure it renders opaque black immediately.
@@ -880,6 +888,7 @@ impl LeafState {
     /// tracked (used when a head is disabled rather than physically unplugged).
     pub(crate) fn remove_output_keep_head(&mut self, monitor_id: MonitorId) -> bool {
         self.redraw_requested.remove(&monitor_id);
+        self.perf_metrics.remove_output(monitor_id);
         let removed_output = self.outputs.remove(&monitor_id);
         if let Some(global_id) = self.output_globals.remove(&monitor_id) {
             self.display_handle.remove_global::<Self>(global_id);

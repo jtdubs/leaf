@@ -7,6 +7,7 @@ pub mod handlers;
 pub mod input;
 pub mod ipc;
 pub mod logging;
+pub mod metrics;
 pub mod render;
 pub mod state;
 

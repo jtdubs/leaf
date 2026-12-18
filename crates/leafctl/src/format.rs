@@ -7,9 +7,9 @@ use leaf_core::{
     WindowType,
 };
 use leaf_ipc::{
-    FocusedSnapshot, HudSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, MonitorSnapshot,
-    ResponseData, RulesSnapshot, TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot,
-    VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    FocusedSnapshot, HudSnapshot, InputsSnapshot, IpcEvent, KeybindsSnapshot, LatencyStatsSnapshot,
+    MonitorSnapshot, PerfSnapshot, ResponseData, RulesSnapshot, TreeNodeKindSnapshot,
+    TreeNodeSnapshot, TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Format a query [`ResponseData`] payload as either pretty JSON or human-readable text.
@@ -27,6 +27,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
             ResponseData::Inputs(v) => serde_json::to_string_pretty(v),
             ResponseData::Version(v) => serde_json::to_string_pretty(v),
             ResponseData::Keybinds(v) => serde_json::to_string_pretty(v),
+            ResponseData::Perf(v) => serde_json::to_string_pretty(v),
             ResponseData::Layout(v) => serde_json::to_string_pretty(v),
         };
     }
@@ -43,6 +44,7 @@ pub fn format_response_data(data: &ResponseData, json: bool) -> Result<String, s
         ResponseData::Inputs(inputs) => format_inputs(inputs),
         ResponseData::Version(version) => format_compositor_version(version),
         ResponseData::Keybinds(keybinds) => format_keybinds(keybinds),
+        ResponseData::Perf(perf) => format_perf(perf),
         ResponseData::Layout(layout) => serde_json::to_string_pretty(layout)?,
     })
 }
@@ -518,6 +520,99 @@ fn format_compositor_version(version: &VersionSnapshot) -> String {
     format!("leaf {}", version.full)
 }
 
+fn format_latency_stats(label: &str, stats: &LatencyStatsSnapshot) -> String {
+    if stats.samples == 0 {
+        format!("  {label:<18} (no samples)")
+    } else {
+        format!(
+            "  {label:<18} p50={:>6}us  p95={:>6}us  p99={:>6}us  max={:>6}us  (n={})",
+            stats.p50_us, stats.p95_us, stats.p99_us, stats.max_us, stats.samples
+        )
+    }
+}
+
+fn format_perf(perf: &PerfSnapshot) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Perf telemetry (rolling window={})",
+        perf.window_capacity
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        format_latency_stats("event->flush", &perf.event_to_flush)
+    );
+
+    if perf.outputs.is_empty() {
+        out.push_str("(no outputs recorded yet)");
+        return out;
+    }
+
+    for output in &perf.outputs {
+        let hz = f64::from(output.refresh_mhz) / 1000.0;
+        let _ = writeln!(
+            out,
+            "\nOutput {} ({hz:.2} Hz, vrr={})",
+            output.output_name,
+            if output.vrr_active { "on" } else { "off" }
+        );
+        let _ = writeln!(
+            out,
+            "  frames={}  empty={}  primary_scanout={}  overlay_scanout={}",
+            output.frames_presented,
+            output.empty_damage_frames,
+            output.primary_scanout_frames,
+            output.overlay_scanout_frames
+        );
+        let _ = writeln!(
+            out,
+            "  cursor_only={}  cursor_locked_commits={}  vblank_throttled={}  missed_deadlines={}",
+            output.cursor_only_flips,
+            output.cursor_locked_out_commits,
+            output.vblank_throttled,
+            output.missed_deadlines
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("scene_assembly", &output.scene_assembly)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("render_frame", &output.render_frame)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("queue_frame", &output.queue_frame)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("sync_wait", &output.sync_wait)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("commit->render", &output.commit_to_render)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("render->vblank", &output.render_to_vblank)
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            format_latency_stats("commit->vblank", &output.commit_to_vblank)
+        );
+    }
+
+    out.trim_end().to_string()
+}
+
 fn format_keybinds(keybinds: &KeybindsSnapshot) -> String {
     let mut out = String::new();
     let _ = write!(out, "Active mode: {}", keybinds.active_mode);
@@ -764,6 +859,30 @@ mod tests {
             format_event(&ev, true).unwrap(),
             "{\"event\":\"mode_changed\",\"mode\":\"leader\"}"
         );
+
+        let perf_data = ResponseData::Perf(PerfSnapshot {
+            window_capacity: 512,
+            event_to_flush: LatencyStatsSnapshot {
+                samples: 4,
+                p50_us: 120,
+                p95_us: 250,
+                p99_us: 300,
+                max_us: 310,
+            },
+            outputs: vec![leaf_ipc::OutputPerfSnapshot {
+                output_name: "DP-1".to_string(),
+                refresh_mhz: 144_000,
+                vrr_active: true,
+                frames_presented: 100,
+                ..Default::default()
+            }],
+        });
+        let perf_human = format_response_data(&perf_data, false).unwrap();
+        assert!(perf_human.contains("Output DP-1 (144.00 Hz, vrr=on)"));
+        assert!(perf_human.contains("event->flush"));
+        let perf_json = format_response_data(&perf_data, true).unwrap();
+        let parsed_perf: PerfSnapshot = serde_json::from_str(&perf_json).unwrap();
+        assert_eq!(parsed_perf.outputs[0].output_name, "DP-1");
 
         let inputs_data = ResponseData::Inputs(InputsSnapshot {
             keyboard: leaf_ipc::KeyboardInputSnapshot {

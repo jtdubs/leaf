@@ -807,6 +807,9 @@ fn process_request_line(state: &mut LeafState, client_id: IpcClientId, line: &st
         Request::Query(Query::Version) => {
             Response::ok(ResponseData::Version(leaf_ipc::current_version_snapshot()))
         }
+        Request::Query(Query::Perf) => {
+            Response::ok(ResponseData::Perf(state.perf_metrics.snapshot()))
+        }
         Request::Query(Query::Keybinds { mode }) => {
             match input::keybinds::snapshot_keybinds(state, mode.as_deref()) {
                 Ok(snap) => Response::ok(ResponseData::Keybinds(snap)),

@@ -1159,6 +1159,8 @@ dependencies = [
  "leaf-ipc",
  "libc",
  "miette",
+ "serde",
+ "serde_json",
  "smithay",
  "tracing",
  "tracing-subscriber",

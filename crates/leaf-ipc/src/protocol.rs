@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::action::ShellAction;
 use crate::snapshot::{
     self, FocusedSnapshot, HudSnapshot, InputsSnapshot, KeybindsSnapshot, MonitorSnapshot,
-    RulesSnapshot, TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
+    PerfSnapshot, RulesSnapshot, TreeSnapshot, VersionSnapshot, WindowSnapshot, WorkspaceSnapshot,
 };
 
 /// Errors produced when encoding or decoding NDJSON IPC frames.
@@ -58,6 +58,7 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
+    Perf,
 }
 
 /// Subscription event categories requested by `leafctl subscribe`.
@@ -145,6 +146,7 @@ pub enum ResponseData {
     Inputs(InputsSnapshot),
     Version(VersionSnapshot),
     Keybinds(KeybindsSnapshot),
+    Perf(PerfSnapshot),
     Layout(LayoutTemplate),
 }
 
@@ -312,6 +314,7 @@ pub fn execute_query(state: &State, query: &Query) -> Response {
         Query::Keybinds { .. } => {
             Response::err("keybinds query must be populated by the compositor shell")
         }
+        Query::Perf => Response::err("perf query must be populated by the compositor shell"),
     }
 }
 

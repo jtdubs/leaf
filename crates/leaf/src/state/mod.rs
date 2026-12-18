@@ -132,6 +132,7 @@ use crate::input::keybinds::{self, KeybindEngine};
 use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::input::tablet;
 use crate::ipc::{self, IpcServer};
+use crate::metrics::PerfMetrics;
 use crate::render::{SolidElementCache, geometry};
 
 pub use self::focus::{
@@ -576,6 +577,7 @@ pub struct LeafState {
     pub dnd_grab_active: bool,
     pub solid_elements: SolidElementCache,
     pub redraw_requested: HashSet<MonitorId>,
+    pub perf_metrics: PerfMetrics,
     pub ipc_events: Vec<IpcEvent>,
     pub ipc_server: Option<IpcServer>,
     pub wayland_display: Option<String>,
@@ -950,6 +952,7 @@ impl LeafState {
             dnd_grab_active: false,
             solid_elements: SolidElementCache::default(),
             redraw_requested: HashSet::new(),
+            perf_metrics: PerfMetrics::new(),
             ipc_events: Vec::new(),
             ipc_server: None,
             wayland_display: None,
@@ -1556,6 +1559,7 @@ impl LeafState {
             return;
         }
         self.redraw_requested.insert(mid);
+        self.perf_metrics.record_client_commit(mid, Instant::now());
     }
 
     /// Request a redraw for a layer-shell surface on `monitor_id`, skipping non-`Overlay`
@@ -1569,6 +1573,8 @@ impl LeafState {
             return;
         }
         self.redraw_requested.insert(monitor_id);
+        self.perf_metrics
+            .record_client_commit(monitor_id, Instant::now());
     }
 
     /// Look up a mapped layer-shell surface by `surface_id` and request a redraw on its host
@@ -1708,14 +1714,17 @@ impl LeafState {
             && Some(prev) != current
         {
             self.redraw_requested.insert(prev);
+            self.perf_metrics.record_cursor_redraw(prev);
         }
         if let Some(mid) = current {
             self.redraw_requested.insert(mid);
+            self.perf_metrics.record_cursor_redraw(mid);
             self.pointer.last_cursor_monitor = Some(mid);
         } else {
             self.pointer.last_cursor_monitor = None;
             for &mid in self.outputs.keys() {
                 self.redraw_requested.insert(mid);
+                self.perf_metrics.record_cursor_redraw(mid);
             }
         }
     }

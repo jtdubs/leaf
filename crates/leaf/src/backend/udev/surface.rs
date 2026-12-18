@@ -36,6 +36,7 @@ use crate::backend::output_config::{self, ActiveOutputSnapshot};
 use crate::backend::udev::drm::ConnectorContentTypeProp;
 use crate::backend::udev::drm::gamma::GammaMode;
 use crate::handlers::{desktop_protocols, input_method, tearing};
+use crate::metrics::QueuedFrameSample;
 use crate::render::cursor::{self, CursorThemeCache};
 use crate::render::geometry::rects_intersect;
 use crate::render::{self, LeafMultiRenderer, MirrorRenderCache};
@@ -1037,6 +1038,7 @@ impl DrmOutputSurface {
         self.hw_cursor.sync_cursor_status(&effective_cursor);
         let use_hw_cursor = self.hw_cursor.is_enabled();
 
+        let assembly_start = Instant::now();
         let elements = render::assemble_output_elements_with_cursor(
             renderer,
             state,
@@ -1044,6 +1046,7 @@ impl DrmOutputSurface {
             layout.as_deref(),
             cursor_cache,
         );
+        let scene_assembly_dur = assembly_start.elapsed();
         let fullscreen_black =
             !state.is_session_locked() && layout.as_deref().is_some_and(|l| l.fullscreen.is_some());
         let clear_color = render::output_clear_color(&state.config.general, fullscreen_black);
@@ -1052,6 +1055,7 @@ impl DrmOutputSurface {
         let skip_cursor_only_updates = state.config.general.skip_cursor_only_updates_during_vrr
             && self.compositor.vrr_enabled();
 
+        let render_start = Instant::now();
         let attempt = run_frame_fallback_ladder(
             &self.connector_name,
             &mut self.overlay_scanout,
@@ -1065,6 +1069,7 @@ impl DrmOutputSurface {
                     .render_frame(renderer, &elements, clear_color, flags)
             },
         );
+        let render_frame_dur = render_start.elapsed();
 
         let render_result = match attempt {
             Ok(res) => res,
@@ -1096,6 +1101,13 @@ impl DrmOutputSurface {
         };
 
         if render_result.is_empty {
+            state.perf_metrics.record_empty_damage(
+                monitor_id,
+                scene_assembly_dur,
+                render_frame_dur,
+                self.compositor.vrr_enabled(),
+                u32::try_from(self.snapshot.mode.refresh_mhz).unwrap_or(0),
+            );
             // No damage to scan out, so no VBlank will fire; deliver pending frame callbacks
             // and signal FIFO / commit-timing barriers now so clients never stall.
             render::send_output_frame_callbacks(state, monitor_id, layout.as_deref(), elapsed);
@@ -1109,6 +1121,7 @@ impl DrmOutputSurface {
             render_result.primary_element,
             PrimaryPlaneElement::Element(_)
         );
+        let overlay_scanned_out = !render_result.overlay_elements.is_empty();
         if scanned_out != self.direct_scanout_active {
             self.direct_scanout_active = scanned_out;
             info!(
@@ -1127,20 +1140,42 @@ impl DrmOutputSurface {
 
         // Wait on the primary swapchain sync fence when Smithay indicates explicit sync is
         // required (e.g. multi-GPU or drivers lacking implicit dma-buf synchronization).
+        let sync_start = Instant::now();
+        let mut sync_wait_dur = Duration::ZERO;
         if render_result.needs_sync()
             && let PrimaryPlaneElement::Swapchain(ref element) = render_result.primary_element
-            && let Err(err) = element.sync.wait()
         {
-            warn!(
-                output = %self.connector_name,
-                "primary swapchain sync wait interrupted: {err}"
-            );
+            if let Err(err) = element.sync.wait() {
+                warn!(
+                    output = %self.connector_name,
+                    "primary swapchain sync wait interrupted: {err}"
+                );
+            }
+            sync_wait_dur = sync_start.elapsed();
         }
 
+        let queue_start = Instant::now();
         match self.compositor.queue_frame(feedback) {
             Ok(()) => {
+                let queue_done = Instant::now();
+                let queue_frame_dur = queue_done.saturating_duration_since(queue_start);
                 self.consecutive_context_lost = 0;
                 self.vblank_state.on_frame_queued();
+                state.perf_metrics.record_frame_queued(
+                    monitor_id,
+                    QueuedFrameSample {
+                        render_start: assembly_start,
+                        queue_done,
+                        scene_assembly: scene_assembly_dur,
+                        render_frame: render_frame_dur,
+                        queue_frame: queue_frame_dur,
+                        sync_wait: sync_wait_dur,
+                        primary_scanout: scanned_out,
+                        overlay_scanout: overlay_scanned_out,
+                        vrr_active: self.compositor.vrr_enabled(),
+                        refresh_mhz: u32::try_from(self.snapshot.mode.refresh_mhz).unwrap_or(0),
+                    },
+                );
                 RenderQueueOutcome::Queued
             }
             Err(err) => {
@@ -1173,6 +1208,9 @@ impl DrmOutputSurface {
                         };
                         self.compositor.reset_buffers();
                         self.vblank_state.reset();
+                        if let Some(mid) = self.monitor_id() {
+                            state.perf_metrics.reset_in_flight(mid);
+                        }
                         if reset_failed
                             || self.consecutive_context_lost >= CONSECUTIVE_CONTEXT_LOST_ESCALATION
                         {
@@ -1314,6 +1352,9 @@ impl DrmOutputSurface {
                         };
                         self.compositor.reset_buffers();
                         self.vblank_state.reset();
+                        if let Some(mid) = self.monitor_id() {
+                            state.perf_metrics.reset_in_flight(mid);
+                        }
                         self.mirror_cache = None;
                         if reset_failed
                             || self.consecutive_context_lost >= CONSECUTIVE_CONTEXT_LOST_ESCALATION
@@ -1377,6 +1418,9 @@ impl DrmOutputSurface {
         }
 
         let needs_redraw = self.vblank_state.on_vblank();
+        if let Some(monitor_id) = self.monitor_id() {
+            state.perf_metrics.record_vblank(monitor_id, Instant::now());
+        }
         if self.dpms_on
             && let Some(monitor_id) = self.monitor_id()
         {

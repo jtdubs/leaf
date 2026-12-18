@@ -271,6 +271,7 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             render::commit_timer_timeout(&state),
         );
         event_loop.dispatch(dispatch_timeout, &mut state)?;
+        let post_dispatch_wake = Instant::now();
         display.dispatch_clients(&mut state)?;
         if session_active && render::commit_timer_timeout(&state) == Some(Duration::ZERO) {
             let now = state.clock.now().into();
@@ -645,6 +646,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
         }
 
         display.flush_clients()?;
+        state
+            .perf_metrics
+            .record_event_to_flush(post_dispatch_wake.elapsed());
     }
 
     state.drm_lease_backend = None;

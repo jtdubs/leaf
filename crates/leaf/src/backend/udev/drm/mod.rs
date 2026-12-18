@@ -1832,6 +1832,9 @@ impl DrmManager {
                         elapsed,
                         surface.snapshot.mode.refresh_mhz,
                     ) {
+                        if let Some(monitor_id) = surface.monitor_id() {
+                            state.perf_metrics.record_vblank_throttled(monitor_id);
+                        }
                         if !surface.vblank_throttle.warned {
                             surface.vblank_throttle.warned = true;
                             warn!(

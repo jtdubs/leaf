@@ -14,10 +14,11 @@ pub use protocol::{
 };
 pub use snapshot::{
     FocusedSnapshot, HudSnapshot, InputDeviceSnapshot, InputsSnapshot, KeybindEntrySnapshot,
-    KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, MonitorSnapshot, RulesSnapshot,
-    TreeNodeKindSnapshot, TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot,
-    WindowSnapshot, WorkspaceSnapshot, snapshot_focused, snapshot_hud, snapshot_monitors,
-    snapshot_rules, snapshot_tree, snapshot_windows, snapshot_workspaces,
+    KeybindModeSnapshot, KeybindsSnapshot, KeyboardInputSnapshot, LatencyStatsSnapshot,
+    MonitorSnapshot, OutputPerfSnapshot, PerfSnapshot, RulesSnapshot, TreeNodeKindSnapshot,
+    TreeNodeSnapshot, TreeSnapshot, TreeSplitChildSnapshot, VersionSnapshot, WindowSnapshot,
+    WorkspaceSnapshot, snapshot_focused, snapshot_hud, snapshot_monitors, snapshot_rules,
+    snapshot_tree, snapshot_windows, snapshot_workspaces,
 };
 
 /// Cargo package version (SemVer).

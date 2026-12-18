@@ -36,6 +36,8 @@ xcursor.workspace = true
 zbus = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-misc.workspace = true

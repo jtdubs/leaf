@@ -130,6 +130,8 @@ pub enum QueryCommand {
         #[arg(long, value_name = "NAME")]
         mode: Option<String>,
     },
+    /// Show rolling compositor frame-pacing and latency telemetry.
+    Perf,
 }
 
 /// Optional explicit target override (`--node <id>` or `--window <id>`).
@@ -789,6 +791,7 @@ pub fn query_from_command(cmd: QueryCommand) -> Query {
         QueryCommand::Inputs => Query::Inputs,
         QueryCommand::Version => Query::Version,
         QueryCommand::Keybinds { mode } => Query::Keybinds { mode },
+        QueryCommand::Perf => Query::Perf,
     }
 }
 
@@ -1646,6 +1649,12 @@ mod tests {
             panic!("expected query command");
         };
         assert_eq!(query_from_command(q_ver_args.target), Query::Version);
+
+        let q_perf = Cli::try_parse_from(["leafctl", "query", "perf"]).unwrap();
+        let Command::Query(q_perf_args) = q_perf.command else {
+            panic!("expected query command");
+        };
+        assert_eq!(query_from_command(q_perf_args.target), Query::Perf);
 
         let q_kb =
             Cli::try_parse_from(["leafctl", "query", "keybinds", "--mode", "layout"]).unwrap();
