@@ -2582,8 +2582,55 @@ fn xwayland_or_popup_keyboard_focus_and_restore() {
         Some(KeyboardFocusTarget::Wayland(wl_surface.clone()))
     );
 
-    // 4. Focusable OR popup menu acquires keyboard focus without changing `leaf-core`'s focus.
-    let menu_xid = conn.generate_id().expect("alloc menu xid");
+    // 3.5. OR popup menu (`_NET_WM_WINDOW_TYPE_POPUP_MENU`, e.g. Chrome `<select>` under X11
+    //      Ozone) must NOT steal keyboard focus from the parent window (otherwise toolkits
+    //      interpret `FocusOut` on the parent as deactivation and immediately close the menu).
+    let popup_menu_xid = conn.generate_id().expect("alloc popup_menu xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        popup_menu_xid,
+        root,
+        160,
+        240,
+        200,
+        120,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().override_redirect(1),
+    )
+    .expect("create OR popup_menu");
+    conn.change_property32(
+        PropMode::REPLACE,
+        popup_menu_xid,
+        wm_window_type_atom,
+        AtomEnum::ATOM,
+        &[popup_menu_atom],
+    )
+    .expect("set popup_menu type");
+    conn.map_window(popup_menu_xid).expect("map OR popup_menu");
+    conn.flush().expect("flush");
+    wait_or_mapped(&mut compositor, popup_menu_xid);
+    assert!(
+        compositor
+            .state()
+            .focus_arbiter
+            .or_keyboard_focus_stack
+            .is_empty(),
+        "OR popup_menu must not enter or_keyboard_focus_stack"
+    );
+    assert_eq!(
+        current_kbd_focus(&compositor),
+        Some(KeyboardFocusTarget::Wayland(wl_surface.clone())),
+        "OR popup_menu must not steal keyboard focus from parent"
+    );
+    conn.unmap_window(popup_menu_xid)
+        .expect("unmap OR popup_menu");
+    conn.flush().expect("flush");
+
+    // 4. Focusable untyped OR window (e.g. `dmenu`/launcher) acquires keyboard focus once its
+    //    `wl_surface` is associated, without changing `leaf-core`'s focused tiling window.
+    let menu_xid = conn.generate_id().expect("alloc focusable OR xid");
     conn.create_window(
         x11rb::COPY_DEPTH_FROM_PARENT,
         menu_xid,
@@ -2599,35 +2646,13 @@ fn xwayland_or_popup_keyboard_focus_and_restore() {
             .override_redirect(1)
             .event_mask(EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE),
     )
-    .expect("create OR popup menu");
-    conn.change_property32(
-        PropMode::REPLACE,
-        menu_xid,
-        wm_window_type_atom,
-        AtomEnum::ATOM,
-        &[popup_menu_atom],
-    )
-    .expect("set popup_menu type");
-    conn.map_window(menu_xid).expect("map OR menu");
+    .expect("create focusable OR window");
+    conn.map_window(menu_xid).expect("map focusable OR window");
     conn.flush().expect("flush");
     wait_or_mapped(&mut compositor, menu_xid);
 
-    assert_eq!(
-        compositor.state().core.derived_focused_window(),
-        Some(wl_wid),
-        "mapping an OR popup must not change leaf-core's focused tiling window"
-    );
-    assert!(
-        matches!(
-            current_kbd_focus(&compositor),
-            Some(KeyboardFocusTarget::X11(ref x11)) if x11.window_id() == menu_xid
-        ),
-        "focusable OR popup must hold Wayland/X11 keyboard focus, got {:?}",
-        current_kbd_focus(&compositor)
-    );
-
-    // 5. Clicking on the Wayland window clears `or_keyboard_focus_stack` and restores focus,
-    //    and clicking back on the OR menu re-pushes it.
+    // Wait for XWayland `surface_associated` so `wl_surface()` is present before keyboard focus
+    // is entered (preventing a dropped `wl_keyboard.enter`).
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         compositor.dispatch();
@@ -2641,6 +2666,24 @@ fn xwayland_or_popup_keyboard_focus_and_restore() {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+
+    assert_eq!(
+        compositor.state().core.derived_focused_window(),
+        Some(wl_wid),
+        "mapping an OR popup must not change leaf-core's focused tiling window"
+    );
+    assert!(
+        matches!(
+            current_kbd_focus(&compositor),
+            Some(KeyboardFocusTarget::X11(ref x11))
+                if x11.window_id() == menu_xid && x11.wl_surface().is_some()
+        ),
+        "focusable OR popup must hold Wayland/X11 keyboard focus with an associated wl_surface, got {:?}",
+        current_kbd_focus(&compositor)
+    );
+
+    // 5. Clicking on the Wayland window clears `or_keyboard_focus_stack` and restores focus,
+    //    and clicking back on the OR menu re-pushes it.
     compositor.state_mut().pointer.location = Point::from((50.0, 50.0));
     pointer::handle_pointer_button_raw(
         compositor.state_mut(),

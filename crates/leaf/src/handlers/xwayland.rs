@@ -681,8 +681,12 @@ pub fn start_xwayland(state: &mut LeafState) -> io::Result<u32> {
 }
 
 /// Determine whether an X11 override-redirect window wants keyboard focus based on its
-/// ICCCM input model, opacity, and EWMH `_NET_WM_WINDOW_TYPE` (matching `sway`'s
-/// `or_wants_focus` policy).
+/// ICCCM input model, opacity, and EWMH `_NET_WM_WINDOW_TYPE` (matching `wlroots`/`sway`'s
+/// `wlr_xwayland_surface_override_redirect_wants_focus` policy).
+///
+/// Menu/dropdown/combo/utility OR popups (such as Chrome `<select>` menus under X11 Ozone)
+/// must NOT steal X11 keyboard focus from their parent window, or the toolkit interprets
+/// `FocusOut` on the parent as a deactivation and immediately dismisses the popup.
 #[must_use]
 pub(crate) fn or_window_wants_focus(
     input_model: WmInputModel,
@@ -695,12 +699,17 @@ pub(crate) fn or_window_wants_focus(
     !matches!(
         window_type,
         Some(
-            WmWindowType::Tooltip
-                | WmWindowType::Dnd
-                | WmWindowType::Notification
-                | WmWindowType::Splash
+            WmWindowType::Combo
                 | WmWindowType::Desktop
+                | WmWindowType::Dnd
                 | WmWindowType::Dock
+                | WmWindowType::DropdownMenu
+                | WmWindowType::Menu
+                | WmWindowType::Notification
+                | WmWindowType::PopupMenu
+                | WmWindowType::Splash
+                | WmWindowType::Tooltip
+                | WmWindowType::Utility
         )
     )
 }
@@ -2584,13 +2593,8 @@ mod tests {
         ] {
             for win_type in [
                 None,
-                Some(WmWindowType::PopupMenu),
-                Some(WmWindowType::DropdownMenu),
-                Some(WmWindowType::Combo),
-                Some(WmWindowType::Menu),
                 Some(WmWindowType::Dialog),
                 Some(WmWindowType::Normal),
-                Some(WmWindowType::Utility),
                 Some(WmWindowType::Toolbar),
             ] {
                 assert!(
@@ -2613,17 +2617,23 @@ mod tests {
         assert!(!or_window_wants_focus(
             WmInputModel::None,
             Some(u32::MAX),
-            Some(WmWindowType::PopupMenu)
+            Some(WmWindowType::Normal)
         ));
 
-        // Non-interactive overlay window types must never steal keyboard focus.
+        // Non-focusable overlay and menu/dropdown/combo OR window types must never steal
+        // keyboard focus from their parent window (matching wlroots/sway policy).
         for blocked_type in [
-            WmWindowType::Tooltip,
-            WmWindowType::Dnd,
-            WmWindowType::Notification,
-            WmWindowType::Splash,
+            WmWindowType::Combo,
             WmWindowType::Desktop,
+            WmWindowType::Dnd,
             WmWindowType::Dock,
+            WmWindowType::DropdownMenu,
+            WmWindowType::Menu,
+            WmWindowType::Notification,
+            WmWindowType::PopupMenu,
+            WmWindowType::Splash,
+            WmWindowType::Tooltip,
+            WmWindowType::Utility,
         ] {
             assert!(
                 !or_window_wants_focus(WmInputModel::Passive, None, Some(blocked_type)),

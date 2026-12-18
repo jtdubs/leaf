@@ -105,13 +105,18 @@ impl ShellFocusArbiter {
             .map(|entry| entry.popup.wl_surface().clone())
     }
 
-    /// Return the topmost alive X11 override-redirect window wanting keyboard focus.
+    /// Return the topmost alive X11 override-redirect window wanting keyboard focus whose
+    /// `WlSurface` has already been associated by XWayland.
+    ///
+    /// Deferring focus until `wl_surface().is_some()` prevents `keyboard.set_focus` from
+    /// entering the X11 target before its Wayland surface exists (which would skip
+    /// `wl_keyboard.enter` on `surface_associated` because `current_focus() == target`).
     #[must_use]
     pub fn top_or_keyboard_focus(&self) -> Option<X11Surface> {
         self.or_keyboard_focus_stack
             .iter()
             .rev()
-            .find(|w| w.alive())
+            .find(|w| w.alive() && w.wl_surface().is_some())
             .cloned()
     }
 
@@ -263,11 +268,14 @@ impl LeafState {
                 .core
                 .derived_focused_window()
                 .and_then(|wid| self.mapped_windows.get(&wid))
-                .map(|window| match window {
+                .and_then(|window| match window {
                     ManagedWindow::Wayland(toplevel) => {
-                        KeyboardFocusTarget::Wayland(toplevel.wl_surface().clone())
+                        Some(KeyboardFocusTarget::Wayland(toplevel.wl_surface().clone()))
                     }
-                    ManagedWindow::X11(x11) => KeyboardFocusTarget::X11(x11.clone()),
+                    ManagedWindow::X11(x11) => x11
+                        .wl_surface()
+                        .is_some()
+                        .then(|| KeyboardFocusTarget::X11(x11.clone())),
                 });
 
             self.focus_arbiter.resolve(core_focused_target)
