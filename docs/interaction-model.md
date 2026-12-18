@@ -78,6 +78,8 @@ Rather than forcing a choice between modifier chords (`Mod4+Ctrl+Alt+...`) and f
 | | `\` (`backslash`) | Toggle HUD visibility | Shows or hides the entire HUD across monitors without stealing keyboard focus |
 | **Workspaces** | `1..9` | Focus workspace | Brings workspace onto focused monitor (swapping if viewed elsewhere) |
 | | `Shift+1..9` | Send to workspace | Moves focused selection to target workspace |
+| **Monitors** | `,` / `.` | Focus monitor prev / next | Explicitly moves `focused_monitor` across connected displays |
+| | `Shift+,` / `Shift+.` | Move workspace to output | Swaps active workspace onto prev / next monitor and follows focus |
 | **Launch** | `Return` | Spawn terminal | New window lands directly in focused receptacle if one is selected |
 | | `r` / `R` | App / command launcher | `r` launches `tofi-drun`; `R` launches `tofi-run` |
 | **Mode** | `Esc` | Latch / step back | In Quasi-Layout: latch Layout; in latched submode: back to Layout; in latched Layout: exit to Passthrough |

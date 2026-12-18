@@ -1495,6 +1495,11 @@ mode "layout" {
     "0" { workspace "10" }
     Shift+0 { move-to-workspace "10" }
 
+    comma        { focus-monitor "prev" }
+    period       { focus-monitor "next" }
+    Shift+comma  { move-workspace-to-output "prev" }
+    Shift+period { move-workspace-to-output "next" }
+
     Return { spawn "sh" "-c" "if [ -n \"${TERMINAL:-}\" ] && command -v \"$TERMINAL\" >/dev/null 2>&1; then exec \"$TERMINAL\"; fi; for t in alacritty foot kitty wezterm ghostty gnome-terminal xterm; do if command -v \"$t\" >/dev/null 2>&1; then exec \"$t\"; fi; done" }
     Shift+c { reload-config }
     Shift+q { exit }

@@ -33,6 +33,8 @@ Active while holding <kbd>Mod4</kbd> (Quasi-Layout), or modifier-free after <kbd
 | | <kbd>\\</kbd> (`backslash`) | Toggle HUD visibility across monitors without stealing focus |
 | **Workspaces** | <kbd>1</kbd>.. <kbd>9</kbd>, <kbd>0</kbd> | Focus workspace `1`..`10` (swaps if viewed on another monitor) |
 | | <kbd>Shift</kbd>+<kbd>1</kbd>.. <kbd>9</kbd>, <kbd>Shift</kbd>+<kbd>0</kbd> | Move focused window to workspace `1`..`10` |
+| **Monitors** | <kbd>,</kbd> / <kbd>.</kbd> | Focus previous / next monitor |
+| | <kbd>Shift</kbd>+<kbd>,</kbd> / <kbd>Shift</kbd>+<kbd>.</kbd> | Move active workspace to previous / next monitor (swaps and follows focus) |
 | **Launch & Session** | <kbd>Return</kbd> | Spawn terminal (`alacritty`) |
 | | <kbd>r</kbd> / <kbd>R</kbd> | App launcher (`tofi-drun`) / command runner (`tofi-run`) |
 | | <kbd>Shift</kbd>+<kbd>c</kbd> | Atomically reload `config.kdl` |
