@@ -43,7 +43,7 @@ include "local.kdl" optional=#true
 - **Display Manager (GDM, SDDM, greetd):** Select **leaf** from the session menu (`/usr/share/wayland-sessions/leaf.desktop`).
 - **TTY:** Run `leaf --backend drm` (or simply `leaf` when neither `WAYLAND_DISPLAY` nor `DISPLAY` is set).
 
-On startup, `leaf` exports `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY` (when XWayland is active), `XCURSOR_THEME`, and `XCURSOR_SIZE` to `dbus-update-activation-environment` and `systemctl --user import-environment`.
+On startup, `leaf` exports `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XDG_SESSION_TYPE=wayland`, `XDG_SESSION_ID` (when set), `DISPLAY` (when XWayland is active), `XCURSOR_THEME`, and `XCURSOR_SIZE` to `dbus-update-activation-environment` and `systemctl --user import-environment`.
 
 ---
 

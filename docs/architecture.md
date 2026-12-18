@@ -143,7 +143,7 @@ Wayland keyboard focus is determined by a single shell-level arbiter evaluated w
   - `zwlr_data_control_manager_v1` (`wl-copy`/`wl-paste` clipboard persistence)
   - `zwp_primary_selection_device_manager_v1`, `xdg_activation_v1` (with `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID` export for spawned apps), `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1`
   - `zwp_pointer_constraints_v1` & `zwp_relative_pointer_manager_v1` (pointer lock/confine and relative motion for games/3D apps)
-  - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for `hyprpolkitagent` and portals.
+  - Startup environment export (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=leaf`, `XDG_SESSION_TYPE=wayland`, `XDG_SESSION_ID` when set, `DISPLAY`, `XCURSOR_THEME`, `XCURSOR_SIZE`) via `dbus-update-activation-environment` / `systemctl --user import-environment` for polkit agents (`polkit-soteria`, `hyprpolkitagent`) and portals.
 - **XWayland (Phase 4)**: `xwayland_shell_v1` (Smithay `XWayland` + `X11Wm` surface adapter).
 - **Public Release Readiness (Phase 5)**:
   - `zwp_keyboard_shortcuts_inhibit_v1`: Allows focused VM/remote-desktop/nested-compositor clients to inhibit compositor keybinds and quasi-mode while preserving DRM VT switching (`Ctrl+Alt+F1..F12`) and session-lock override.

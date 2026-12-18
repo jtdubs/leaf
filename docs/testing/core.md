@@ -13,13 +13,13 @@ Run this plan together with a hardware profile in [profiles/](README.md#layout) 
   - **Pass Criteria**: Zero warnings/errors from `cargo fmt --check`, `clippy`, and `cargo test`.
 - **`BASE-02` — Display Manager Login, Environment, Process Limits & Systemd Target Activation**
   - **Steps**: Log in to `leaf` via the display manager (e.g., GDM) or TTY. Check `env`, `systemctl --user status leaf-session.target`, `leafctl query monitors`, `cat /proc/$(pidof leaf)/limits | grep 'Max open files'` vs a spawned terminal's `ulimit -n`, and (if `wayland-info` is installed) `wayland-info | grep ^interface:`.
-  - **Pass Criteria**: `XDG_CURRENT_DESKTOP=leaf`, `WAYLAND_DISPLAY`, and `DISPLAY=:0` are exported to systemd/D-Bus; `leaf` runs with raised soft `RLIMIT_NOFILE` equal to its hard limit while spawned child terminals inherit the original soft limit; active outputs report expected geometry; desktop daemons (`waybar`, `mako`, `xdg-desktop-portal`) are running; `$XDG_RUNTIME_DIR/leaf.log` has no error-level entries.
+  - **Pass Criteria**: `XDG_CURRENT_DESKTOP=leaf`, `XDG_SESSION_TYPE=wayland`, `XDG_SESSION_ID` (when set by logind/DM), `WAYLAND_DISPLAY`, and `DISPLAY=:0` are exported to systemd/D-Bus; `leaf` runs with raised soft `RLIMIT_NOFILE` equal to its hard limit while spawned child terminals inherit the original soft limit; active outputs report expected geometry; desktop daemons (`waybar`, `mako`, `xdg-desktop-portal`) are running; `$XDG_RUNTIME_DIR/leaf.log` has no error-level entries.
 - **`BASE-03` — VT Switching & Session Pause/Resume**
   - **Steps**: Press `Ctrl+Alt+F3` to switch to TTY3 (optionally while holding a mouse button, mid-drag, or after switching from an HDR session such as Gamescope/KDE), wait 3 seconds, then switch back to the active `leaf` VT.
   - **Pass Criteria**: Clean DRM drop on leave and immediate atomic modeset restore on return (`reset_buffer_ages` prevents dropped/stale frames after transient `EBUSY`); `HDR_OUTPUT_METADATA` and `Colorspace` reset cleanly to SDR default (no washed-out colors); keyboard and mouse resume without stuck keys, stuck buttons, or accidental DnD drops; active gamma LUT (if any) re-applies; no black screen, freeze, or `ContextLost` backoff CPU spin in `$XDG_RUNTIME_DIR/leaf.log`.
 - **`BASE-04` — Graceful Session Exit**
   - **Steps**: Run `leafctl exit` (execute last in the test session), then check `systemctl --user show-environment` from a TTY or subsequent login.
-  - **Pass Criteria**: `leaf-session.target` and `graphical-session.target` stop cleanly, `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_CURRENT_DESKTOP`/`XDG_SESSION_TYPE`/`LEAF_SOCKET` are unset from `systemd --user`, `Xwayland` terminates, and the display manager or TTY prompt returns cleanly without zombie processes.
+  - **Pass Criteria**: `leaf-session.target` and `graphical-session.target` stop cleanly, `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_CURRENT_DESKTOP`/`XDG_SESSION_TYPE`/`XDG_SESSION_ID`/`LEAF_SOCKET` are unset from `systemd --user`, `Xwayland` terminates, and the display manager or TTY prompt returns cleanly without zombie processes.
 
 ---
 

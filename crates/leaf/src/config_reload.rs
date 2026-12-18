@@ -303,11 +303,109 @@ fn is_compositor_managed_env(key: &str) -> bool {
     )
 }
 
+/// Environment variables unset from `systemd --user` on clean compositor exit.
+const SESSION_EXIT_UNSET_VARS: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_ID",
+    "LEAF_SOCKET",
+];
+
+#[derive(Debug, Default)]
+struct SessionEnvExport {
+    vars: Vec<String>,
+    env: BTreeMap<String, String>,
+    unset_vars: Vec<String>,
+}
+
+fn build_session_env_export(
+    state: &LeafState,
+    wayland_display: &str,
+    process_display_set: bool,
+    xdg_session_id: Option<&str>,
+) -> SessionEnvExport {
+    let x11_display = state.xwayland_display.map(|n| format!(":{n}"));
+    let leaf_socket = state.leaf_socket.as_deref();
+    let clear_stale_display = x11_display.is_none()
+        && !process_display_set
+        && !matches!(state.config.environment.get("DISPLAY"), Some(Some(_)));
+    let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
+    let xdg_session_id = xdg_session_id.filter(|v| !v.is_empty());
+
+    let mut vars: Vec<String> = vec![
+        "WAYLAND_DISPLAY".to_string(),
+        "XDG_CURRENT_DESKTOP".to_string(),
+        "XDG_SESSION_TYPE".to_string(),
+        "XCURSOR_SIZE".to_string(),
+    ];
+    let mut env_map = BTreeMap::new();
+    env_map.insert("XDG_CURRENT_DESKTOP".to_string(), "leaf".to_string());
+    env_map.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+    env_map.insert("XCURSOR_SIZE".to_string(), cursor_size.to_string());
+
+    if let Some(session_id) = xdg_session_id {
+        vars.push("XDG_SESSION_ID".to_string());
+        env_map.insert("XDG_SESSION_ID".to_string(), session_id.to_string());
+    }
+    if let Some(theme) = cursor_theme {
+        vars.push("XCURSOR_THEME".to_string());
+        env_map.insert("XCURSOR_THEME".to_string(), theme);
+    }
+    if let Some(display) = x11_display {
+        vars.push("DISPLAY".to_string());
+        env_map.insert("DISPLAY".to_string(), display);
+    }
+    if leaf_socket.is_some() {
+        vars.push("LEAF_SOCKET".to_string());
+    }
+
+    let mut unset_vars: Vec<String> = Vec::new();
+    if clear_stale_display {
+        unset_vars.push("DISPLAY".to_string());
+    }
+
+    for (key, value) in &state.config.environment {
+        if is_compositor_managed_env(key) {
+            continue;
+        }
+        match value {
+            Some(val) => {
+                if !vars.iter().any(|v| v == key) {
+                    vars.push(key.clone());
+                }
+                env_map.insert(key.clone(), val.clone());
+            }
+            None => {
+                vars.retain(|v| v != key);
+                env_map.remove(key);
+                if !unset_vars.iter().any(|v| v == key) {
+                    unset_vars.push(key.clone());
+                }
+            }
+        }
+    }
+
+    // Keep compositor-managed `WAYLAND_DISPLAY` and `LEAF_SOCKET` authoritative.
+    env_map.insert("WAYLAND_DISPLAY".to_string(), wayland_display.to_string());
+    if let Some(socket) = leaf_socket {
+        env_map.insert("LEAF_SOCKET".to_string(), socket.to_string());
+    }
+
+    SessionEnvExport {
+        vars,
+        env: env_map,
+        unset_vars,
+    }
+}
+
 /// Export `WAYLAND_DISPLAY`, `LEAF_SOCKET`, `XDG_CURRENT_DESKTOP=leaf`,
+/// `XDG_SESSION_TYPE=wayland`, `XDG_SESSION_ID` (when set in the compositor's environment),
 /// `XCURSOR_THEME`/`XCURSOR_SIZE`, (when XWayland is active) `DISPLAY=:<n>`, and user-configured
 /// `environment { ... }` variables to the D-Bus and systemd user activation environments on
 /// bare-metal (`udev`) startup (best-effort, non-blocking) so companion services like
-/// `hyprpolkitagent`, `waybar`, and `xdg-desktop-portal-*` connect cleanly.
+/// `polkit-soteria`, `hyprpolkitagent`, `waybar`, and `xdg-desktop-portal-*` connect cleanly.
 ///
 /// Also unsets any `environment { KEY #null }` variables (and stale `DISPLAY` when XWayland is
 /// inactive and `DISPLAY` is unset in `leaf`'s own environment) via
@@ -323,83 +421,37 @@ pub fn export_session_environment(state: &LeafState) {
         return;
     };
 
-    let x11_display = state.xwayland_display.map(|n| format!(":{n}"));
-    let leaf_socket = state.leaf_socket.as_deref();
-    let clear_stale_display = x11_display.is_none()
-        && env::var_os("DISPLAY").is_none()
-        && !matches!(state.config.environment.get("DISPLAY"), Some(Some(_)));
-    let (cursor_theme, cursor_size) = cursor::effective_cursor_env(&state.config.cursor);
+    let xdg_session_id = env::var("XDG_SESSION_ID").ok().filter(|v| !v.is_empty());
+    let export = build_session_env_export(
+        state,
+        wayland_display,
+        env::var_os("DISPLAY").is_some(),
+        xdg_session_id.as_deref(),
+    );
+    let unset_vars = export.unset_vars;
 
     let mut cmd = Command::new("dbus-update-activation-environment");
-    let mut vars: Vec<String> = vec![
-        "WAYLAND_DISPLAY".to_string(),
-        "XDG_CURRENT_DESKTOP".to_string(),
-        "XDG_SESSION_TYPE".to_string(),
-        "XCURSOR_SIZE".to_string(),
-    ];
-    if cursor_theme.is_some() {
-        vars.push("XCURSOR_THEME".to_string());
-    }
-    if x11_display.is_some() {
-        vars.push("DISPLAY".to_string());
-    }
-    if leaf_socket.is_some() {
-        vars.push("LEAF_SOCKET".to_string());
-    }
-
-    let mut unset_vars: Vec<String> = Vec::new();
-    if clear_stale_display {
-        unset_vars.push("DISPLAY".to_string());
-    }
-
-    cmd.env("XDG_CURRENT_DESKTOP", "leaf")
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("XCURSOR_SIZE", cursor_size.to_string())
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(ref theme) = cursor_theme {
-        cmd.env("XCURSOR_THEME", theme);
+    for (key, val) in &export.env {
+        cmd.env(key, val);
     }
-    if let Some(ref display) = x11_display {
-        cmd.env("DISPLAY", display);
-    }
-
-    for (key, value) in &state.config.environment {
-        if is_compositor_managed_env(key) {
-            continue;
-        }
-        match value {
-            Some(val) => {
-                if !vars.iter().any(|v| v == key) {
-                    vars.push(key.clone());
-                }
-                cmd.env(key, val);
-            }
-            None => {
-                vars.retain(|v| v != key);
-                if !unset_vars.iter().any(|v| v == key) {
-                    unset_vars.push(key.clone());
-                }
-            }
-        }
-    }
-
-    // Keep compositor-managed `WAYLAND_DISPLAY` and `LEAF_SOCKET` authoritative.
-    cmd.env("WAYLAND_DISPLAY", wayland_display);
-    if let Some(socket) = leaf_socket {
-        cmd.env("LEAF_SOCKET", socket);
-    }
-    cmd.arg("--systemd").args(&vars);
+    cmd.arg("--systemd").args(&export.vars);
     crate::state::reset_child_signals(&mut cmd);
 
     match cmd.spawn() {
         Ok(mut child) => {
+            let leaf_socket = state.leaf_socket.as_deref();
+            let x11_display = export.env.get("DISPLAY");
+            let cursor_theme = export.env.get("XCURSOR_THEME");
+            let cursor_size = export.env.get("XCURSOR_SIZE");
             info!(
                 "exported session environment via dbus-update-activation-environment \
                  (WAYLAND_DISPLAY={wayland_display}, LEAF_SOCKET={leaf_socket:?}, \
-                 XDG_CURRENT_DESKTOP=leaf, XDG_SESSION_TYPE=wayland, DISPLAY={x11_display:?}, \
-                 XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size})"
+                 XDG_CURRENT_DESKTOP=leaf, XDG_SESSION_TYPE=wayland, \
+                 XDG_SESSION_ID={xdg_session_id:?}, DISPLAY={x11_display:?}, \
+                 XCURSOR_THEME={cursor_theme:?}, XCURSOR_SIZE={cursor_size:?})"
             );
             let should_start_session_services =
                 !SESSION_SERVICES_STARTED.swap(true, Ordering::AcqRel);
@@ -565,15 +617,8 @@ pub fn stop_session_target() {
     );
     let mut unset_cmd = Command::new("systemctl");
     unset_cmd
-        .args([
-            "--user",
-            "unset-environment",
-            "WAYLAND_DISPLAY",
-            "DISPLAY",
-            "XDG_CURRENT_DESKTOP",
-            "XDG_SESSION_TYPE",
-            "LEAF_SOCKET",
-        ])
+        .args(["--user", "unset-environment"])
+        .args(SESSION_EXIT_UNSET_VARS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -802,5 +847,68 @@ mod tests {
             state.pending_children.is_empty(),
             "nested session must not spawn dbus-update-activation-environment or systemctl"
         );
+    }
+
+    #[test]
+    fn session_env_export_forwards_xdg_session_id_when_set() {
+        let event_loop: EventLoop<'static, LeafState> = EventLoop::try_new().unwrap();
+        let display: Display<LeafState> = Display::new().unwrap();
+        let mut state = LeafState::new(display.handle(), event_loop.handle(), Config::default())
+            .expect("LeafState::new should succeed");
+        state.leaf_socket = Some("/run/user/1000/leaf.sock".to_string());
+
+        let with_id = build_session_env_export(&state, "wayland-1", false, Some("42"));
+        assert!(with_id.vars.iter().any(|v| v == "XDG_SESSION_ID"));
+        assert_eq!(
+            with_id.env.get("XDG_SESSION_ID").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            with_id.env.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("wayland-1")
+        );
+        assert_eq!(
+            with_id.env.get("LEAF_SOCKET").map(String::as_str),
+            Some("/run/user/1000/leaf.sock")
+        );
+
+        let without_id = build_session_env_export(&state, "wayland-1", false, None);
+        assert!(!without_id.vars.iter().any(|v| v == "XDG_SESSION_ID"));
+        assert!(!without_id.env.contains_key("XDG_SESSION_ID"));
+
+        let empty_id = build_session_env_export(&state, "wayland-1", false, Some(""));
+        assert!(!empty_id.vars.iter().any(|v| v == "XDG_SESSION_ID"));
+        assert!(!empty_id.env.contains_key("XDG_SESSION_ID"));
+
+        state
+            .config
+            .environment
+            .insert("XDG_SESSION_ID".to_string(), None);
+        let unset_by_config = build_session_env_export(&state, "wayland-1", false, Some("42"));
+        assert!(!unset_by_config.vars.iter().any(|v| v == "XDG_SESSION_ID"));
+        assert!(!unset_by_config.env.contains_key("XDG_SESSION_ID"));
+        assert!(
+            unset_by_config
+                .unset_vars
+                .iter()
+                .any(|v| v == "XDG_SESSION_ID")
+        );
+    }
+
+    #[test]
+    fn session_exit_unset_vars_includes_xdg_session_id() {
+        for var in [
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "XDG_SESSION_ID",
+            "LEAF_SOCKET",
+        ] {
+            assert!(
+                SESSION_EXIT_UNSET_VARS.contains(&var),
+                "SESSION_EXIT_UNSET_VARS must include {var}"
+            );
+        }
     }
 }
