@@ -271,6 +271,25 @@ impl PerfMetrics {
         }
     }
 
+    /// Clear `pending_cursor_only` when a non-cursor compositor redraw (e.g. focus/layout change)
+    /// is scheduled for `monitor_id`.
+    #[inline]
+    pub fn clear_cursor_only_pending(&mut self, monitor_id: MonitorId) {
+        if let Some(out) = self.outputs.get_mut(&monitor_id) {
+            out.pending_cursor_only = false;
+        }
+    }
+
+    /// Returns `true` when the only pending redraw recorded for `monitor_id` is a cursor-only
+    /// motion update (with no uncommitted client surface damage).
+    #[must_use]
+    #[inline]
+    pub fn is_cursor_only_pending(&self, monitor_id: MonitorId) -> bool {
+        self.outputs
+            .get(&monitor_id)
+            .is_some_and(|out| out.pending_cursor_only && out.pending_client_commit.is_none())
+    }
+
     /// Record an empty-damage frame (no page-flip queued).
     #[inline]
     pub fn record_empty_damage(

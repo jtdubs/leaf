@@ -138,6 +138,7 @@ impl LeafState {
                 }
                 Effect::RequestRedraw { monitor_id } => {
                     self.redraw_requested.insert(monitor_id);
+                    self.perf_metrics.clear_cursor_only_pending(monitor_id);
                 }
             }
         }

@@ -984,14 +984,21 @@ impl FrameScheduler {
     }
 
     /// Decide whether an idle CRTC should render immediately or wait until a pre-VBlank deadline.
+    ///
+    /// When `vrr_enabled` is `true`, client/scene redraws (`!is_cursor_only`) bypass late-latching
+    /// immediately for minimum VRR latency, whereas cursor-only redraws (`is_cursor_only`) still
+    /// coalesce until `next_vblank - effective_deadline` so pointer motion never steals the flip
+    /// slot from an actively pacing client while still moving smoothly at full refresh on idle.
     #[must_use]
     pub fn plan_render(
         &self,
         now: Instant,
         refresh_mhz: i32,
         vrr_enabled: bool,
+        is_cursor_only: bool,
     ) -> RenderScheduleDecision {
-        if vrr_enabled || self.policy == MaxRenderTime::Off || refresh_mhz <= 0 {
+        if (vrr_enabled && !is_cursor_only) || self.policy == MaxRenderTime::Off || refresh_mhz <= 0
+        {
             return RenderScheduleDecision::RenderNow;
         }
         let Some(last_vblank) = self.last_vblank else {
@@ -2459,7 +2466,7 @@ mod tests {
         let mut sched = FrameScheduler::new(MaxRenderTime::Auto);
         // Before first VBlank, renders immediately to establish phase.
         assert_eq!(
-            sched.plan_render(t0, refresh_120hz, false),
+            sched.plan_render(t0, refresh_120hz, false, false),
             RenderScheduleDecision::RenderNow
         );
 
@@ -2468,7 +2475,7 @@ mod tests {
 
         // 1 ms after VBlank on fixed refresh -> waits until next_vblank - effective_deadline.
         let early = t0 + Duration::from_millis(1);
-        let decision = sched.plan_render(early, refresh_120hz, false);
+        let decision = sched.plan_render(early, refresh_120hz, false, false);
         let RenderScheduleDecision::WaitUntil(deadline) = decision else {
             panic!("expected WaitUntil on early fixed-refresh commit, got {decision:?}");
         };
@@ -2477,27 +2484,41 @@ mod tests {
 
         // Once inside the render window (at or past deadline), renders immediately.
         assert_eq!(
-            sched.plan_render(deadline, refresh_120hz, false),
+            sched.plan_render(deadline, refresh_120hz, false, false),
             RenderScheduleDecision::RenderNow
         );
 
-        // Under VRR, late-latching is bypassed completely (renders immediately even 100us after VBlank).
+        // Under VRR, client/scene commits bypass late-latching completely (render immediately even
+        // 100us after VBlank), while cursor-only redraws coalesce until the pre-VBlank deadline so
+        // pointer motion does not lock out an actively pacing client.
         assert_eq!(
-            sched.plan_render(t0 + Duration::from_micros(100), refresh_120hz, true),
+            sched.plan_render(t0 + Duration::from_micros(100), refresh_120hz, true, false),
+            RenderScheduleDecision::RenderNow
+        );
+        assert_eq!(
+            sched.plan_render(t0 + Duration::from_micros(100), refresh_120hz, true, true),
+            RenderScheduleDecision::WaitUntil(expected_deadline)
+        );
+        assert_eq!(
+            sched.plan_render(deadline, refresh_120hz, true, true),
             RenderScheduleDecision::RenderNow
         );
 
-        // MaxRenderTime::Off disables late-latching on fixed refresh too.
+        // MaxRenderTime::Off disables late-latching on fixed refresh and VRR cursor updates too.
         sched.policy = MaxRenderTime::Off;
         assert_eq!(
-            sched.plan_render(early, refresh_120hz, false),
+            sched.plan_render(early, refresh_120hz, false, false),
+            RenderScheduleDecision::RenderNow
+        );
+        assert_eq!(
+            sched.plan_render(early, refresh_120hz, true, true),
             RenderScheduleDecision::RenderNow
         );
 
         // MaxRenderTime::FixedMs(3) schedules exactly 3 ms before next VBlank.
         sched.policy = MaxRenderTime::FixedMs(3);
         assert_eq!(
-            sched.plan_render(early, refresh_120hz, false),
+            sched.plan_render(early, refresh_120hz, false, false),
             RenderScheduleDecision::WaitUntil(t0 + period - Duration::from_millis(3))
         );
     }

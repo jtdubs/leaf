@@ -2131,6 +2131,7 @@ impl DrmManager {
         node: DrmNode,
         crtc: crtc::Handle,
         now: Instant,
+        is_cursor_only: bool,
         event_queue: &Rc<RefCell<VecDeque<UdevLoopEvent>>>,
     ) -> bool {
         let Some(surface) = self
@@ -2154,6 +2155,7 @@ impl DrmManager {
             now,
             surface.snapshot.mode.refresh_mhz,
             surface.compositor.vrr_enabled(),
+            is_cursor_only,
         ) {
             RenderScheduleDecision::RenderNow => {
                 surface.frame_scheduler.disarm_timer(&self.loop_handle);
@@ -2252,7 +2254,9 @@ impl DrmManager {
                     }
                     gpu.error_backoff.clear_elapsed_backoff(now);
                 }
-                let should_render = self.schedule_crtc_render(node, crtc, now, event_queue);
+                let is_cursor_only = state.perf_metrics.is_cursor_only_pending(mid);
+                let should_render =
+                    self.schedule_crtc_render(node, crtc, now, is_cursor_only, event_queue);
 
                 if should_render
                     && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
@@ -2286,7 +2290,7 @@ impl DrmManager {
                     }
                     gpu.error_backoff.clear_elapsed_backoff(now);
                 }
-                let should_render = self.schedule_crtc_render(node, crtc, now, event_queue);
+                let should_render = self.schedule_crtc_render(node, crtc, now, false, event_queue);
 
                 if should_render
                     && let Some(recovery) = self.render_crtc(node, crtc, state, elapsed)
