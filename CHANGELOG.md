@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
+### Added
+- **Native Waybar Integration (`leafctl waybar`)**: Added `leafctl waybar` to stream deduplicated Waybar custom-module JSON for active mode, monocle state, and workspace status (replacing the legacy shell script) and exported `LEAF_SOCKET` into the `systemd --user` / D-Bus session environment so companion services discover the IPC socket automatically.
+- **NixOS Module & Flake Packaging**: Added `nixosModules.default` (`programs.leaf.enable`) in `flake.nix` to install `leaf` and `leafctl`, register `leaf.desktop` and `leaf-session.target`, configure `xdg-desktop-portal` routing (`wlr` + `gtk`), and enable XWayland, along with `libgbm` and `passthru.providedSessions` in the flake package.
+
+### Changed
+- **Dev Environment & MSRV**: Added `nix-direnv` `.envrc` support (guarded by `has nix`) and set the workspace Rust MSRV to `1.99`.
+
+### Fixed
+- **Polkit / Logind Session Export (`XDG_SESSION_ID`)**: Forwarded `XDG_SESSION_ID` (when set in the compositor environment) to `dbus-update-activation-environment --systemd` before starting `leaf-session.target` so `polkit-soteria` and similar session services start cleanly, and unset `XDG_SESSION_ID` alongside the other session variables on clean compositor exit.
+- **Touchpad `dwt` Default**: Deferred touchpad disable-while-typing (`dwt`) to libinput's hardware default when unset in `config.kdl` instead of forcing it off.
+
 ## [0.5.3] - 2026-12-16
 
 ### Changed

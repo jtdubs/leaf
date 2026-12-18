@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.5.3
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
@@ -87,6 +87,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Thu Dec 17 2026 jtdubs <jtdubs@gmail.com> - 0.6.0-1
+- Release leaf 0.6.0 (leafctl waybar subcommand, NixOS module, LEAF_SOCKET & XDG_SESSION_ID session export/cleanup, and touchpad dwt default fix)
+
 * Wed Dec 16 2026 jtdubs <jtdubs@gmail.com> - 0.5.3-1
 - Release leaf 0.5.3 (third-party license compliance bundling, cargo-deny enforcement, and test race hardening)
 
