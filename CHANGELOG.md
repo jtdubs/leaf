@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
+### Added
+- **Frame Telemetry & Latency Tooling (`leafctl query perf`)**: Added zero-alloc per-output frame latency telemetry, the `leafctl query perf` IPC/CLI subcommand, a standalone `latency_probe` example, and `scripts/bench-tty.sh` for bare-metal VT latency benchmarking.
+- **Per-CRTC Late-Latching Scheduler & `max-render-time` Config**: Added a fixed-refresh late-latching frame scheduler in the DRM/udev backend alongside a configurable per-output `max-render-time` KDL directive.
+- **Default Multi-Monitor Keybindings**: Added default multi-monitor keybindings to the starter config and expanded multi-monitor coverage in the user tutorial and keymap reference.
+
+### Changed
+- **DRM/Render & VRR Latency Optimizations**: Flushed Wayland clients before rendering, adopted hardware VBlank timestamps, guarded VRR `RequiresModeset` transitions, coalesced cursor-only redraws under VRR while keeping client commits immediate, gated per-frame tree walks, eliminated an `O(N^2)` suspend reconciliation path, and trimmed screencopy/image-capture/render hot paths.
+
+### Fixed
+- **Per-Monitor `ext-workspace-v1` Groups**: Emitted separate `ext-workspace-v1` workspace groups per monitor with accurate per-output active state.
+- **XWayland Override-Redirect Menu Focus**: Prevented X11 override-redirect menus from stealing keyboard focus and deferred X11 focus assignment until the corresponding `wl_surface` is ready.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
