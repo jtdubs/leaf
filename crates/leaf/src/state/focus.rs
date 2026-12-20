@@ -310,6 +310,30 @@ impl LeafState {
         xwayland::sync_xwayland_primary_output(self);
     }
 
+    /// Temporarily drop keyboard focus (sending `wl_keyboard::leave`) when an ungrabbed focused
+    /// surface has pressed keys right before a potentially blocking DRM modeset.
+    ///
+    /// Returns `true` if keyboard focus was temporarily cleared (the caller should flush Wayland
+    /// clients before entering the blocking DRM ioctl, then restore focus via
+    /// [`Self::reevaluate_focus`] afterward). Cancelling client-side key repeat before a
+    /// synchronous `ALLOW_MODESET` commit prevents a focused client (e.g. a terminal running
+    /// `leafctl output toggle` on `Return` key-down) from repeating held keys while `libinput`
+    /// key-release events wait behind the modeset.
+    pub fn suspend_keyboard_focus_for_modeset(&mut self) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return false;
+        };
+        if keyboard.is_grabbed()
+            || keyboard.current_focus().is_none()
+            || keyboard.pressed_keys().is_empty()
+        {
+            return false;
+        }
+        self.cancel_keybind_repeat();
+        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        true
+    }
+
     /// Notify `ext_idle_notifier_v1` listeners that user input activity occurred on the seat.
     pub fn notify_idle_activity(&mut self) {
         self.idle_notifier_state.notify_activity(&self.seat);

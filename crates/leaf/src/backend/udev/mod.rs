@@ -536,6 +536,22 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
                 .rebuild_cursor_cache(&state.config.cursor);
         }
 
+        // Suspend keyboard focus (and flush `wl_keyboard::leave` to clients) before any
+        // potentially blocking DRM modeset / DPMS transition so client-side key repeat cannot
+        // fire while `libinput` key-release events are queued behind a slow `ALLOW_MODESET` ioctl.
+        let needs_drm_reconcile = session_active
+            && (state.pending_system_resume
+                || state.output_config_dirty
+                || !state.pending_output_configs.is_empty()
+                || state.output_power_dirty);
+        let suspended_kb_focus =
+            if needs_drm_reconcile && state.suspend_keyboard_focus_for_modeset() {
+                let _ = display.flush_clients();
+                true
+            } else {
+                false
+            };
+
         // Recover DRM surfaces, connectors, and gamma LUTs after system resume
         // (`org.freedesktop.login1` `PrepareForSleep(false)`) when resuming directly onto our
         // active VT without a `libseat` `PauseSession`/`ActivateSession` cycle.
@@ -552,8 +568,9 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             }
         }
 
-        // Reconcile outputs on live reload or `OutputEnable` / `OutputDisable` (e.g. lid switch)
-        // when the DRM session is active; while paused, `ActivateSession` will re-scan & reconcile.
+        // Reconcile outputs on live reload or `OutputEnable` / `OutputDisable` / `OutputToggle`
+        // (e.g. lid switch or hotkey/IPC) when the DRM session is active; while paused,
+        // `ActivateSession` will re-scan & reconcile.
         if session_active && state.output_config_dirty {
             state.output_config_dirty = false;
             drm_manager.borrow_mut().reconcile_outputs(&mut state);
@@ -573,6 +590,10 @@ pub fn run_udev(config: Config, config_source: Option<ConfigSource>) -> Result<(
             state.output_power_dirty = false;
             drm_manager.borrow_mut().reconcile_output_power(&mut state);
             fallback_topology_dirty = true;
+        }
+
+        if suspended_kb_focus {
+            state.reevaluate_focus();
         }
 
         state.flush_ipc_events();

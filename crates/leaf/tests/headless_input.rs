@@ -159,6 +159,8 @@ struct InputClientData {
     toplevel_close_count: usize,
     received_keys: Vec<(u32, wl_keyboard::KeyState)>,
     received_modifier_groups: Vec<u32>,
+    keyboard_enters: usize,
+    keyboard_leaves: usize,
     pointer_enter_serial: Option<u32>,
     pointer_enter_coords: Vec<(f64, f64)>,
     pointer_motion_coords: Vec<(f64, f64)>,
@@ -300,6 +302,12 @@ impl Dispatch<WlKeyboard, ()> for InputClientData {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Enter { .. } => {
+                state.keyboard_enters += 1;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_leaves += 1;
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(kstate),
@@ -6879,4 +6887,72 @@ fn swipe_uses_unaccelerated_delta_for_binding_threshold_and_accelerated_for_clie
         "client must receive accelerated swipe delta, got {:?}",
         client.data.swipe_updates[0]
     );
+}
+
+#[test]
+fn suspend_keyboard_focus_for_modeset_sends_leave_only_when_keys_are_held() {
+    let mut comp = HeadlessCompositor::new(Config::default());
+    comp.add_output("eDP-1", (1920, 1080), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let (_surf, _xs, _tl, _pool, _buf) = client.spawn_mapped_window(&mut comp, None);
+    client.roundtrip(&mut comp);
+
+    assert!(client.data.keyboard_enters >= 1);
+    let leaves_before = client.data.keyboard_leaves;
+    let enters_before = client.data.keyboard_enters;
+
+    // 1. With no keys held, suspending keyboard focus for a modeset is a no-op.
+    assert!(!comp.state_mut().suspend_keyboard_focus_for_modeset());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.keyboard_leaves, leaves_before);
+
+    // 2. Press Return (simulating a terminal running `leafctl output toggle` on key-down).
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ENTER),
+        KeyState::Pressed,
+        ts(10),
+    );
+    client.roundtrip(&mut comp);
+    assert!(
+        client
+            .data
+            .received_keys
+            .contains(&(KEY_ENTER - 8, wl_keyboard::KeyState::Pressed))
+    );
+
+    // 3. Suspending before a blocking DRM modeset clears focus and delivers `wl_keyboard::leave`
+    //    so client-side key repeat is cancelled before the ioctl stalls the event loop.
+    assert!(comp.state_mut().suspend_keyboard_focus_for_modeset());
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.keyboard_leaves, leaves_before + 1);
+    assert!(
+        comp.state()
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .is_none()
+    );
+
+    // 4. Restoring focus after the modeset delivers `wl_keyboard::enter`.
+    comp.state_mut().reevaluate_focus();
+    client.roundtrip(&mut comp);
+    assert_eq!(client.data.keyboard_enters, enters_before + 1);
+    assert!(
+        comp.state()
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .is_some()
+    );
+
+    // Release Return cleanly.
+    handle_key_event(
+        comp.state_mut(),
+        Keycode::new(KEY_ENTER),
+        KeyState::Released,
+        ts(20),
+    );
+    client.roundtrip(&mut comp);
 }
