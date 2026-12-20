@@ -618,7 +618,7 @@ fn eligible_surface_geometry_in_global(
     }
     let (win_id, content_rect) = visible_window_content_rect(state, &root)?;
     let window = state.mapped_windows.get(&win_id)?;
-    let (root_origin, geo_loc) = pointer::window_surface_origin(window, &root, content_rect);
+    let (root_origin, geo_loc) = pointer::window_surface_origin(window, content_rect);
 
     let origin = Point::from((
         root_origin.x + f64::from(sub_offset.x),
@@ -644,7 +644,7 @@ pub(crate) fn surface_geometry_in_global(
     }
     let (win_id, content_rect) = visible_window_content_rect(state, &root)?;
     let window = state.mapped_windows.get(&win_id)?;
-    let (root_origin, geo_loc) = pointer::window_surface_origin(window, &root, content_rect);
+    let (root_origin, geo_loc) = pointer::window_surface_origin(window, content_rect);
 
     let origin = Point::from((
         root_origin.x + f64::from(sub_offset.x),

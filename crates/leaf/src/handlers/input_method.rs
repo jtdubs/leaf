@@ -10,8 +10,7 @@ use smithay::wayland::input_method::{InputMethodHandler, PopupSurface as ImePopu
 use smithay::wayland::text_input::TextInputActivation;
 use tracing::debug;
 
-use crate::render;
-use crate::state::{LeafState, root_surface_of};
+use crate::state::{LeafState, ManagedWindow, root_surface_of};
 
 /// Walk up subsurface parents to find the root `WlSurface` and accumulate
 /// `SubsurfaceCachedState::location` offsets from `surface` up to the root.
@@ -92,11 +91,11 @@ impl InputMethodHandler for LeafState {
         else {
             return Rectangle::default();
         };
-        let win_geo_loc = if self.surface_to_window.contains_key(&root.id()) {
-            render::window_geometry_loc(&root)
-        } else {
-            Point::from((0, 0))
-        };
+        let win_geo_loc = self
+            .surface_to_window
+            .get(&root.id())
+            .and_then(|wid| self.mapped_windows.get(wid))
+            .map_or(Point::from((0, 0)), ManagedWindow::geometry_loc);
         Rectangle::new(
             Point::from((
                 content_rect.x - win_geo_loc.x + sub_offset.x,
@@ -185,11 +184,11 @@ pub fn resolve_ime_popup_placement(
     let (root, sub_offset) = root_and_subsurface_offset(&parent.surface);
     let (monitor_geo, parent_origin) =
         if let Some((mon_geo, content_rect)) = state.monitor_and_window_rect_for_surface(&root) {
-            let win_geo_loc = if state.surface_to_window.contains_key(&root.id()) {
-                render::window_geometry_loc(&root)
-            } else {
-                Point::from((0, 0))
-            };
+            let win_geo_loc = state
+                .surface_to_window
+                .get(&root.id())
+                .and_then(|wid| state.mapped_windows.get(wid))
+                .map_or(Point::from((0, 0)), ManagedWindow::geometry_loc);
             (
                 mon_geo,
                 (

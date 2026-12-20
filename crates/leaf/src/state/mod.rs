@@ -133,7 +133,7 @@ use crate::input::pointer::{self, ActivePointerGrab, PointerGrab, PointerState};
 use crate::input::tablet;
 use crate::ipc::{self, IpcServer};
 use crate::metrics::PerfMetrics;
-use crate::render::{SolidElementCache, geometry};
+use crate::render::{self, SolidElementCache, geometry};
 
 pub use self::focus::{
     GrabbedPopup, KeyboardFocusTarget, PointerFocusTarget, ShellFocusArbiter, root_surface_of,
@@ -276,20 +276,38 @@ impl ManagedWindow {
 
     /// Return committed `(min_size, max_size)` client content hints in logical pixels
     /// (`0` in an axis means unconstrained), shared across Wayland `xdg_toplevel` and
-    /// XWayland `WM_NORMAL_HINTS`.
+    /// XWayland `WM_NORMAL_HINTS` (with `_GTK_FRAME_EXTENTS` stripped).
     #[must_use]
     pub fn size_hints(&self) -> (Size<i32, Logical>, Size<i32, Logical>) {
         match self {
             Self::Wayland(toplevel) => xdg_shell::toplevel_size_hints(toplevel),
             Self::X11(x11) => {
-                let min_size = x11
-                    .min_size()
-                    .map_or(Size::from((0, 0)), |s| Size::from((s.w.max(0), s.h.max(0))));
-                let max_size = x11
-                    .max_size()
-                    .map_or(Size::from((0, 0)), |s| Size::from((s.w.max(0), s.h.max(0))));
+                let extents = x11.frame_extents();
+                let min_size = x11.min_size().map_or(Size::from((0, 0)), |s| {
+                    xwayland::x11_size_hint_from_outer(
+                        Size::from((s.w.max(0), s.h.max(0))),
+                        extents,
+                    )
+                });
+                let max_size = x11.max_size().map_or(Size::from((0, 0)), |s| {
+                    xwayland::x11_size_hint_from_outer(
+                        Size::from((s.w.max(0), s.h.max(0))),
+                        extents,
+                    )
+                });
                 (min_size, max_size)
             }
+        }
+    }
+
+    /// Return the logical top-left content offset inside the root `wl_surface` buffer:
+    /// `xdg_surface.window_geometry.loc` for Wayland toplevels, or `_GTK_FRAME_EXTENTS`
+    /// `(left, top)` for XWayland windows.
+    #[must_use]
+    pub fn geometry_loc(&self) -> Point<i32, Logical> {
+        match self {
+            Self::Wayland(toplevel) => render::window_geometry_loc(toplevel.wl_surface()),
+            Self::X11(x11) => xwayland::x11_frame_extents_offset(x11.frame_extents()),
         }
     }
 

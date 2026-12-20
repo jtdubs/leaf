@@ -12,13 +12,13 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Rectangle, Transform};
+use smithay::utils::Transform;
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::{Configure, SurfaceCachedState, ToplevelSurface};
 use smithay::xwayland::X11Surface;
 use tracing::warn;
 
-use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell};
+use crate::handlers::{ext_workspace, foreign_toplevel, xdg_shell, xwayland};
 use crate::input::pointer;
 use crate::state::{LeafState, ManagedWindow, PendingConfigure};
 
@@ -602,10 +602,10 @@ impl LeafState {
                     self.window_synced_output.insert(id, sync_key);
                 }
 
-                // Pass global logical coordinates so X11 popups/menus (e.g. Steam dropdowns)
-                // anchor accurately relative to their parent window.
-                let x11_rect =
-                    Rectangle::new((clamped.x, clamped.y).into(), (target_w, target_h).into());
+                // Pass global logical coordinates expanded by `_GTK_FRAME_EXTENTS` so X11 CSD
+                // content aligns flush with the slot and X11 popups/menus anchor accurately.
+                let content_rect = Rect::new(clamped.x, clamped.y, target_w, target_h);
+                let x11_rect = xwayland::x11_configure_rect(content_rect, x11.frame_extents());
                 if let Err(err) = x11.configure(x11_rect) {
                     warn!("failed to configure X11 window {}: {err}", x11.window_id());
                 }

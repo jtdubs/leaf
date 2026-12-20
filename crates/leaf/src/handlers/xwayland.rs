@@ -18,7 +18,7 @@ use smithay::input::pointer::CursorIcon;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle};
+use smithay::utils::{FrameExtents, Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::selection::{SelectionTarget, data_device, primary_selection};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -155,6 +155,106 @@ pub fn extract_x11_window_meta(state: &LeafState, surface: &X11Surface) -> Windo
         transient_for,
         is_fixed_size,
     })
+}
+
+/// Convert X11 `_GTK_FRAME_EXTENTS` into the logical top-left content offset `(left, top)`
+/// inside the X11 surface buffer, matching Wayland `xdg_surface.window_geometry.loc`.
+#[must_use]
+pub fn x11_frame_extents_offset(extents: FrameExtents<i32, Logical>) -> Point<i32, Logical> {
+    Point::from((extents.left.max(0), extents.top.max(0)))
+}
+
+/// Expand a logical visible `content_rect` outward by X11 `_GTK_FRAME_EXTENTS` so the
+/// client's visible content area aligns flush with `content_rect` while transparent CSD
+/// drop shadows extend outside the slot and are clipped during rendering.
+#[must_use]
+pub fn x11_configure_rect(
+    content_rect: Rect,
+    extents: FrameExtents<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let left = extents.left.max(0);
+    let right = extents.right.max(0);
+    let top = extents.top.max(0);
+    let bottom = extents.bottom.max(0);
+    Rectangle::new(
+        Point::from((
+            content_rect.x.saturating_sub(left),
+            content_rect.y.saturating_sub(top),
+        )),
+        Size::from((
+            content_rect
+                .width
+                .saturating_add(left)
+                .saturating_add(right)
+                .max(1),
+            content_rect
+                .height
+                .saturating_add(top)
+                .saturating_add(bottom)
+                .max(1),
+        )),
+    )
+}
+
+/// Strip X11 `_GTK_FRAME_EXTENTS` from an outer X11 window `ConfigureNotify` size to recover
+/// the logical visible content size for `leaf-core`.
+#[must_use]
+pub fn x11_content_size_from_outer(
+    outer_size: Size<i32, Logical>,
+    extents: FrameExtents<i32, Logical>,
+) -> CoreSize {
+    let h_pad = extents.left.max(0).saturating_add(extents.right.max(0));
+    let v_pad = extents.top.max(0).saturating_add(extents.bottom.max(0));
+    CoreSize::new(
+        outer_size.w.saturating_sub(h_pad).max(1),
+        outer_size.h.saturating_sub(v_pad).max(1),
+    )
+}
+
+/// Strip X11 `_GTK_FRAME_EXTENTS` from an outer `WM_NORMAL_HINTS` `min_size`/`max_size` hint.
+/// Preserves `0` (unconstrained) on each axis and clamps positive hints to `>= 1`.
+#[must_use]
+pub fn x11_size_hint_from_outer(
+    outer_hint: Size<i32, Logical>,
+    extents: FrameExtents<i32, Logical>,
+) -> Size<i32, Logical> {
+    let h_pad = extents.left.max(0).saturating_add(extents.right.max(0));
+    let v_pad = extents.top.max(0).saturating_add(extents.bottom.max(0));
+    let w = if outer_hint.w > 0 {
+        outer_hint.w.saturating_sub(h_pad).max(1)
+    } else {
+        0
+    };
+    let h = if outer_hint.h > 0 {
+        outer_hint.h.saturating_sub(v_pad).max(1)
+    } else {
+        0
+    };
+    Size::from((w, h))
+}
+
+/// Convert an incoming X11 outer-window `ConfigureRequest` `(x, y, w, h)` into visible
+/// content coordinates by stripping `_GTK_FRAME_EXTENTS`.
+#[must_use]
+pub fn x11_strip_frame_extents_from_request(
+    x: Option<i32>,
+    y: Option<i32>,
+    w: Option<u32>,
+    h: Option<u32>,
+    extents: FrameExtents<i32, Logical>,
+) -> (Option<i32>, Option<i32>, Option<u32>, Option<u32>) {
+    let left = extents.left.max(0);
+    let right = extents.right.max(0);
+    let top = extents.top.max(0);
+    let bottom = extents.bottom.max(0);
+    let h_pad = u32::try_from(left.saturating_add(right)).unwrap_or(0);
+    let v_pad = u32::try_from(top.saturating_add(bottom)).unwrap_or(0);
+    (
+        x.map(|gx| gx.saturating_add(left)),
+        y.map(|gy| gy.saturating_add(top)),
+        w.map(|gw| gw.saturating_sub(h_pad).max(1)),
+        h.map(|gh| gh.saturating_sub(v_pad).max(1)),
+    )
 }
 
 /// Convert an incoming global X11 content `ConfigureRequest` `(x, y, w, h)` into a
@@ -479,10 +579,7 @@ pub fn sync_xwayland_scale_and_dpi(state: &mut LeafState, force: bool) {
             .collect();
         for (wid, x11) in x11_windows {
             if let Some((_, rect)) = state.window_content_rect(wid) {
-                let _ = x11.configure(Rectangle::new(
-                    (rect.x, rect.y).into(),
-                    (rect.width, rect.height).into(),
-                ));
+                let _ = x11.configure(x11_configure_rect(rect, x11.frame_extents()));
             }
         }
         request_redraw_all(state);
@@ -887,10 +984,7 @@ impl XwmHandler for LeafState {
 
         if let Some(&existing_id) = self.x11_window_to_window.get(&xid) {
             if let Some(rect) = current_window_slot_rect(self, existing_id) {
-                let _ = window.configure(Rectangle::new(
-                    (rect.x, rect.y).into(),
-                    (rect.width, rect.height).into(),
-                ));
+                let _ = window.configure(x11_configure_rect(rect, window.frame_extents()));
             }
             self.sync_x11_stacking_order();
             return;
@@ -941,12 +1035,13 @@ impl XwmHandler for LeafState {
             })
         {
             let border = self.core.effective_floating_border_width(win_id);
+            let extents = window.frame_extents();
             let positioned = x11_initial_floating_rect(
                 current_frame,
                 workarea,
                 border,
-                initial_geo.loc.x,
-                initial_geo.loc.y,
+                initial_geo.loc.x.saturating_add(extents.left.max(0)),
+                initial_geo.loc.y.saturating_add(extents.top.max(0)),
             );
             if positioned != current_frame {
                 let _ = self.apply_core_action(CoreAction::SetFloatingRect {
@@ -1123,15 +1218,17 @@ impl XwmHandler for LeafState {
                         .and_then(|mid| self.core.monitors.get(mid))
                         .map(|m| m.workarea);
                     let border = self.core.effective_floating_border_width(win_id);
+                    let (cx, cy, cw, ch) =
+                        x11_strip_frame_extents_from_request(x, y, w, h, window.frame_extents());
                     let new_rect = match workarea {
                         Some(workarea) => x11_configure_request_to_local_floating_rect(
                             current_local,
                             workarea,
                             border,
-                            x,
-                            y,
-                            w,
-                            h,
+                            cx,
+                            cy,
+                            cw,
+                            ch,
                         ),
                         None => x11_configure_request_to_local_floating_rect(
                             current_local,
@@ -1139,8 +1236,8 @@ impl XwmHandler for LeafState {
                             border,
                             None,
                             None,
-                            w,
-                            h,
+                            cw,
+                            ch,
                         ),
                     };
                     if let Ok(effects) = self.core.apply(CoreAction::SetFloatingRect {
@@ -1163,10 +1260,7 @@ impl XwmHandler for LeafState {
                 // Tiled/fullscreen windows stay locked to their compositor-assigned slot;
                 // send synthetic ConfigureNotify with the authoritative geometry.
                 if let Some(slot) = current_window_slot_rect(self, win_id) {
-                    let _ = window.configure(Rectangle::new(
-                        (slot.x, slot.y).into(),
-                        (slot.width, slot.height).into(),
-                    ));
+                    let _ = window.configure(x11_configure_rect(slot, window.frame_extents()));
                 } else {
                     let _ = window.configure(None);
                 }
@@ -1253,7 +1347,7 @@ impl XwmHandler for LeafState {
         {
             self.apply_core_event(CoreEvent::FloatingSizeCommitted {
                 window_id: win_id,
-                content_size: CoreSize::new(geometry.size.w, geometry.size.h),
+                content_size: x11_content_size_from_outer(geometry.size, window.frame_extents()),
             });
         }
     }
@@ -1338,6 +1432,23 @@ impl XwmHandler for LeafState {
                     self.sync_window_size_hints(win_id);
                 }
             }
+            WmWindowProperty::FrameExtents => {
+                if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id()) {
+                    self.sync_window_size_hints(win_id);
+                    if let Some(slot) = current_window_slot_rect(self, win_id)
+                        && let Err(err) =
+                            window.configure(x11_configure_rect(slot, window.frame_extents()))
+                    {
+                        warn!(
+                            "failed to reconfigure X11 window {} after _GTK_FRAME_EXTENTS update: {err}",
+                            window.window_id()
+                        );
+                    }
+                    if let Some(mid) = self.core.monitor_for_window(win_id) {
+                        self.redraw_requested.insert(mid);
+                    }
+                }
+            }
             WmWindowProperty::Title
             | WmWindowProperty::Class
             | WmWindowProperty::WindowType
@@ -1405,10 +1516,7 @@ impl XwmHandler for LeafState {
         if let Some(&win_id) = self.x11_window_to_window.get(&window.window_id())
             && let Some(slot) = current_window_slot_rect(self, win_id)
         {
-            let _ = window.configure(Rectangle::new(
-                (slot.x, slot.y).into(),
-                (slot.width, slot.height).into(),
-            ));
+            let _ = window.configure(x11_configure_rect(slot, window.frame_extents()));
         }
     }
 
@@ -2640,5 +2748,60 @@ mod tests {
                 "OR window of type {blocked_type:?} must not want keyboard focus"
             );
         }
+    }
+
+    #[test]
+    fn x11_frame_extents_math_round_trips_and_clamps() {
+        let zero = FrameExtents::<i32, Logical>::default();
+        let slot = Rect::new(2, 29, 1276, 523);
+        assert_eq!(x11_frame_extents_offset(zero), Point::from((0, 0)));
+        assert_eq!(
+            x11_configure_rect(slot, zero),
+            Rectangle::new((2, 29).into(), (1276, 523).into())
+        );
+
+        // Asymmetric Electron/Chromium extents (left=24, right=24, top=15, bottom=48).
+        let extents = FrameExtents::<i32, Logical>::new(24, 24, 15, 48);
+        assert_eq!(x11_frame_extents_offset(extents), Point::from((24, 15)));
+        let configured = x11_configure_rect(slot, extents);
+        assert_eq!(
+            configured,
+            Rectangle::new((-22, 14).into(), (1324, 586).into())
+        );
+
+        // ConfigureNotify outer size strips back to exact content size (no floating growth loop).
+        assert_eq!(
+            x11_content_size_from_outer(configured.size, extents),
+            CoreSize::new(1276, 523)
+        );
+        // Oversized extents clamp content size to at least 1x1.
+        assert_eq!(
+            x11_content_size_from_outer(Size::from((10, 10)), extents),
+            CoreSize::new(1, 1)
+        );
+
+        // WM_NORMAL_HINTS outer hints preserve 0 (unconstrained) and strip extents from positive axes.
+        assert_eq!(
+            x11_size_hint_from_outer(Size::from((0, 0)), extents),
+            Size::from((0, 0))
+        );
+        assert_eq!(
+            x11_size_hint_from_outer(Size::from((432, 312)), extents),
+            Size::from((384, 249))
+        );
+        assert_eq!(
+            x11_size_hint_from_outer(Size::from((0, 20)), extents),
+            Size::from((0, 1))
+        );
+
+        // Incoming floating ConfigureRequest outer coordinates strip cleanly to content coordinates.
+        let (cx, cy, cw, ch) = x11_strip_frame_extents_from_request(
+            Some(configured.loc.x),
+            Some(configured.loc.y),
+            Some(configured.size.w as u32),
+            Some(configured.size.h as u32),
+            extents,
+        );
+        assert_eq!((cx, cy, cw, ch), (Some(2), Some(29), Some(1276), Some(523)));
     }
 }

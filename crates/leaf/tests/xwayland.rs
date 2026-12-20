@@ -3039,3 +3039,195 @@ fn xwayland_internal_stacking_order_sync() {
 
     compositor.state_mut().xwayland_enabled = false;
 }
+
+#[test]
+fn xwayland_gtk_frame_extents_configure_and_update() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    if !Path::new("/usr/bin/Xwayland").exists() {
+        eprintln!(
+            "skipping xwayland_gtk_frame_extents_configure_and_update: /usr/bin/Xwayland not found"
+        );
+        return;
+    }
+
+    let mut compositor = HeadlessCompositor::new(leaf_config::Config::default());
+    compositor.add_output("DP-1", (1920, 1080), 1.0, (0, 0));
+    let display_num = compositor
+        .state_mut()
+        .start_xwayland()
+        .expect("XWayland::spawn must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while compositor.state().xwm.is_none() && Instant::now() < deadline {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compositor.state().xwm.is_some());
+
+    let (conn, screen_num) = x11rb::connect(Some(&format!(":{display_num}")))
+        .expect("connect X11 test client to XWayland");
+    let root = conn.setup().roots[screen_num].root;
+    let frame_extents_atom = conn
+        .intern_atom(false, b"_GTK_FRAME_EXTENTS")
+        .expect("intern _GTK_FRAME_EXTENTS")
+        .reply()
+        .expect("reply")
+        .atom;
+
+    let xid = conn.generate_id().expect("alloc xid");
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        xid,
+        root,
+        100,
+        100,
+        600,
+        400,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .expect("create_window");
+    // Set Electron-style `_GTK_FRAME_EXTENTS = [left=24, right=24, top=15, bottom=48]` before map.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        frame_extents_atom,
+        AtomEnum::CARDINAL,
+        &[24, 24, 15, 48],
+    )
+    .expect("set initial _GTK_FRAME_EXTENTS");
+    conn.map_window(xid).expect("map_window");
+    conn.flush().expect("flush");
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    let wid = loop {
+        compositor.dispatch();
+        if let Some(&wid) = compositor.state().x11_window_to_window.get(&xid) {
+            break wid;
+        }
+        assert!(Instant::now() < dl, "timed out waiting for X11 window map");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let (_, slot) = compositor
+        .state()
+        .window_content_rect(wid)
+        .expect("mapped tiled X11 window must have content rect");
+
+    let wait_configure = |comp: &mut HeadlessCompositor,
+                          expected_loc: (i32, i32),
+                          expected_size: (i32, i32),
+                          expected_geo_loc: (i32, i32),
+                          desc: &str| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            comp.dispatch();
+            if let Some(ManagedWindow::X11(x11)) = comp.state().mapped_windows.get(&wid) {
+                let cfg = x11.last_configure();
+                let geo_loc = comp.state().mapped_windows[&wid].geometry_loc();
+                if (cfg.loc.x, cfg.loc.y) == expected_loc
+                    && (cfg.size.w, cfg.size.h) == expected_size
+                    && (geo_loc.x, geo_loc.y) == expected_geo_loc
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let managed = &comp.state().mapped_windows[&wid];
+        let cfg = managed.x11_surface().unwrap().last_configure();
+        panic!(
+            "timed out waiting for {desc}: expected loc={expected_loc:?} size={expected_size:?} geo_loc={expected_geo_loc:?}, got cfg={cfg:?} geo_loc={:?}",
+            managed.geometry_loc()
+        );
+    };
+
+    // 1. Initial tiled configure expands outward by [24, 24, 15, 48].
+    wait_configure(
+        &mut compositor,
+        (slot.x - 24, slot.y - 15),
+        (slot.width + 48, slot.height + 63),
+        (24, 15),
+        "initial _GTK_FRAME_EXTENTS [24, 24, 15, 48]",
+    );
+
+    // 2. Dynamic `_GTK_FRAME_EXTENTS` update re-configures immediately.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        frame_extents_atom,
+        AtomEnum::CARDINAL,
+        &[16, 16, 10, 32],
+    )
+    .expect("update _GTK_FRAME_EXTENTS");
+    conn.flush().expect("flush");
+    wait_configure(
+        &mut compositor,
+        (slot.x - 16, slot.y - 10),
+        (slot.width + 32, slot.height + 42),
+        (16, 10),
+        "updated _GTK_FRAME_EXTENTS [16, 16, 10, 32]",
+    );
+
+    // 3. Clearing `_GTK_FRAME_EXTENTS` to [0, 0, 0, 0] restores exact slot rect.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        frame_extents_atom,
+        AtomEnum::CARDINAL,
+        &[0, 0, 0, 0],
+    )
+    .expect("clear _GTK_FRAME_EXTENTS");
+    conn.flush().expect("flush");
+    wait_configure(
+        &mut compositor,
+        (slot.x, slot.y),
+        (slot.width, slot.height),
+        (0, 0),
+        "cleared _GTK_FRAME_EXTENTS [0, 0, 0, 0]",
+    );
+
+    // 4. Floating window with non-zero `_GTK_FRAME_EXTENTS` must not grow on ConfigureNotify.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        frame_extents_atom,
+        AtomEnum::CARDINAL,
+        &[16, 16, 10, 32],
+    )
+    .expect("restore _GTK_FRAME_EXTENTS before floating");
+    conn.flush().expect("flush");
+    wait_configure(
+        &mut compositor,
+        (slot.x - 16, slot.y - 10),
+        (slot.width + 32, slot.height + 42),
+        (16, 10),
+        "restored _GTK_FRAME_EXTENTS before floating",
+    );
+
+    compositor
+        .state_mut()
+        .apply_core_action(CoreAction::ToggleFloating {
+            target: Some(NodeSelector::Window(wid)),
+        })
+        .expect("float X11 window");
+    let expected_floating = compositor.state().core.windows[wid].floating_rect;
+    for _ in 0..20 {
+        compositor.dispatch();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        compositor.state().core.windows[wid].floating_rect,
+        expected_floating,
+        "floating_rect must remain stable across ConfigureNotify when _GTK_FRAME_EXTENTS is non-zero"
+    );
+
+    compositor.state_mut().xwayland_enabled = false;
+}

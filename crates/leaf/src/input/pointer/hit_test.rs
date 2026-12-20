@@ -13,7 +13,6 @@ use smithay::wayland::compositor;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer as WlrLayer};
 
 use crate::handlers::input_method;
-use crate::render;
 use crate::state::{LeafState, ManagedWindow, PointerFocusTarget};
 
 use super::clamp::rect_contains_f64;
@@ -46,19 +45,15 @@ impl HitTestResult {
     }
 }
 
-/// Compute the global logical surface origin and `xdg_surface.window_geometry.loc` offset
+/// Compute the global logical surface origin and content geometry offset
+/// (`xdg_surface.window_geometry.loc` for Wayland, `_GTK_FRAME_EXTENTS` `(left, top)` for X11)
 /// for a managed window positioned at `content_rect`.
 #[must_use]
 pub(crate) fn window_surface_origin(
     window: &ManagedWindow,
-    surface: &WlSurface,
     content_rect: Rect,
 ) -> (Point<f64, Logical>, Point<i32, Logical>) {
-    let geo_loc = if window.is_x11() {
-        Point::from((0, 0))
-    } else {
-        render::window_geometry_loc(surface)
-    };
+    let geo_loc = window.geometry_loc();
     let origin = Point::<f64, Logical>::from((
         f64::from(content_rect.x - geo_loc.x),
         f64::from(content_rect.y - geo_loc.y),
@@ -607,7 +602,7 @@ fn hit_test_window_surface(
     }
     let window = state.mapped_windows.get(&window_id)?;
     let surface = window.wl_surface()?;
-    let (surface_origin, _geo_loc) = window_surface_origin(window, &surface, content_rect);
+    let (surface_origin, _geo_loc) = window_surface_origin(window, content_rect);
     let rel = pos - surface_origin;
     let target_for = |s: WlSurface| match window {
         ManagedWindow::Wayland(_) => PointerFocusTarget::Wayland(s),

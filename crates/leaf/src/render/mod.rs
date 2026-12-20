@@ -227,11 +227,7 @@ fn push_toplevel_surface_elements<R>(
         return;
     }
 
-    let geo_loc = if window.is_x11() {
-        Point::from((0, 0))
-    } else {
-        window_geometry_loc(&surface)
-    };
+    let geo_loc = window.geometry_loc();
     let render_loc = surface_render_location(Point::from((0, 0)), geo_loc, scale);
     let clip_rect = Rectangle::from_size(phys_size);
 
@@ -1746,11 +1742,7 @@ fn push_window_elements<R>(
         return;
     }
 
-    let geo_loc = if window.is_x11() {
-        Point::from((0, 0))
-    } else {
-        window_geometry_loc(&surface)
-    };
+    let geo_loc = window.geometry_loc();
     let render_loc = surface_render_location(frame.content_phys.loc, geo_loc, scale);
 
     let surface_elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
