@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-19
+
+### Fixed
+- **XWayland CSD `_GTK_FRAME_EXTENTS` Support**: Honored X11 `_GTK_FRAME_EXTENTS` for client-side decorated XWayland windows so visible content aligns flush with layout slots (clipping transparent drop shadows) across configure, rendering, pointer hit-testing, pointer constraints, and IME popup placement.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added
