@@ -2196,6 +2196,31 @@ fn e2e_output_device_edid_ipc_and_reload() {
             .output_enabled_overrides
             .contains_key("living-room-tv")
     );
+    // Toggle by device name while disabled -> enables DP-3; toggle by connector -> disables DP-3.
+    let toggle_on = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputToggle {
+            name: "living-room-tv".to_string(),
+        }),
+    );
+    assert!(toggle_on.is_ok());
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("DP-3"),
+        Some(&true)
+    );
+    let toggle_off = ipc_request(
+        &mut comp,
+        &socket_path,
+        &Request::Action(ShellAction::OutputToggle {
+            name: "DP-3".to_string(),
+        }),
+    );
+    assert!(toggle_off.is_ok());
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("DP-3"),
+        Some(&false)
+    );
     // Also verify clear_output_enabled_override clears both connector and any offline device alias.
     comp.state_mut()
         .output_enabled_overrides

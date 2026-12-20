@@ -1192,6 +1192,28 @@ fn nested_mod_alt_remapping_and_shell_actions() {
         comp.state().output_enabled_overrides.get("eDP-1"),
         Some(&true)
     );
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::OutputToggle {
+            name: "eDP-1".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("eDP-1"),
+        Some(&false)
+    );
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::OutputToggle {
+            name: "eDP-1".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        comp.state().output_enabled_overrides.get("eDP-1"),
+        Some(&true)
+    );
 
     let probe_path = unique_temp_path("spawn-probe", "txt");
     let probe_tmp = unique_temp_path("spawn-probe", "tmp");

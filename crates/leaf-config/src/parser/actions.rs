@@ -267,6 +267,16 @@ fn parse_action_node(node: &KdlNode, ctx: &mut ParseCtx) -> Option<ShellAction> 
                 name: name.to_string(),
             })
         }
+        "output-toggle" => {
+            let (name, span) = expect_single_str(node, ctx)?;
+            let loc = ctx.loc(span);
+            ctx.spans
+                .non_empty_action_args
+                .push(("output-toggle", name.to_string(), loc));
+            Some(ShellAction::OutputToggle {
+                name: name.to_string(),
+            })
+        }
         "output-mirror" => {
             let pos = positional_entries(node, ctx);
             if pos.len() != 2 {

@@ -1214,6 +1214,16 @@ pub fn validate_config(config: &Config, spans: &SpanTable) -> Vec<ValidationIssu
                         None,
                     ));
                 }
+                ShellAction::OutputToggle { name }
+                    if check_non_empty_args_fallback && name.trim().is_empty() =>
+                {
+                    issues.push(ValidationIssue::new(
+                        "output-toggle requires a non-empty argument",
+                        "empty argument",
+                        fallback_span,
+                        None,
+                    ));
+                }
                 ShellAction::OutputMirror { output, source } if check_non_empty_args_fallback => {
                     if output.trim().is_empty() {
                         issues.push(ValidationIssue::new(

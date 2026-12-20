@@ -276,6 +276,7 @@ fn parses_all_shell_action_bind_syntaxes() {
             Mod4+5 { enter-mode "resize"; }
             Mod4+6 { output-enable "DP-1"; }
             Mod4+7 { output-disable "DP-1"; }
+            XF86Display { output-toggle "DP-1"; }
             Mod4+8 { focus-direction "north"; }
             Mod4+9 { focus "next"; }
             Mod4+0 { select-extend "east"; }
@@ -519,6 +520,7 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
             Mod4+e { move-to-workspace ""; }
             Mod4+f { output-enable ""; }
             Mod4+g { output-disable " "; }
+            Mod4+h { output-toggle ""; }
         }
     "##;
 
@@ -554,6 +556,7 @@ fn rejects_semantic_validation_errors_across_all_blocks() {
         "move-to-workspace requires a non-empty argument",
         "output-enable requires a non-empty argument",
         "output-disable requires a non-empty argument",
+        "output-toggle requires a non-empty argument",
     ];
     for needle in expected_substrings {
         assert!(

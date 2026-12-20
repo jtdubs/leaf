@@ -68,6 +68,9 @@ leafctl hud toggle
 leafctl hud toggle-window [--node <id> | --window <id>]
 
 leafctl monitor focus <west|south|north|east|next|prev|name>
+leafctl output enable <name>
+leafctl output disable <name>
+leafctl output toggle <name>
 leafctl output create [--name <name>] [--mode <WxH[@Hz]>] [--scale <factor>] [--pos <X,Y>]
 leafctl output destroy <name>
 leafctl output mirror <output> <source|off|--off>

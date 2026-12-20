@@ -44,6 +44,8 @@ pub enum ShellAction {
     OutputEnable { name: String },
     /// Disable a named output (e.g. `"eDP-1"` on lid close).
     OutputDisable { name: String },
+    /// Toggle a named output between enabled and disabled.
+    OutputToggle { name: String },
     /// Mirror `output` from `source` (`Some(source_name)`), or stop mirroring (`None`).
     OutputMirror {
         output: String,
@@ -79,6 +81,7 @@ pub fn format_shell_action(action: &ShellAction) -> String {
         ShellAction::StepBackMode => "step-back-mode".to_string(),
         ShellAction::OutputEnable { name } => format!("output-enable {name}"),
         ShellAction::OutputDisable { name } => format!("output-disable {name}"),
+        ShellAction::OutputToggle { name } => format!("output-toggle {name}"),
         ShellAction::OutputMirror { output, source } => match source {
             Some(src) => format!("output-mirror {output} {src}"),
             None => format!("output-mirror {output} off"),

@@ -204,6 +204,9 @@ mod tests {
             ShellAction::OutputDisable {
                 name: "eDP-1".to_string(),
             },
+            ShellAction::OutputToggle {
+                name: "DP-1".to_string(),
+            },
             ShellAction::SwitchXkbLayout {
                 target: XkbLayoutTarget::Next,
             },

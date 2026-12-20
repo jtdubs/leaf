@@ -43,7 +43,7 @@ pub enum Command {
     Hud(HudArgs),
     /// Manage monitor focus.
     Monitor(MonitorArgs),
-    /// Manage physical outputs (mirroring/cloning).
+    /// Manage outputs (enable/disable/toggle, mirroring/cloning, and virtual outputs).
     Output(OutputArgs),
     /// Manage input devices and XKB keyboard layouts.
     Input(InputArgs),
@@ -317,6 +317,21 @@ pub struct OutputArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum OutputCommand {
+    /// Enable a named output (connector name, `output-device` friendly name, or virtual output).
+    Enable {
+        /// Output name to enable (e.g. `DP-1`, `desk-4k`, or `VIRTUAL-1`).
+        name: String,
+    },
+    /// Disable a named output (detaching its viewport while keeping its workspace in the pool).
+    Disable {
+        /// Output name to disable (e.g. `DP-1`, `desk-4k`, or `VIRTUAL-1`).
+        name: String,
+    },
+    /// Toggle a named output between enabled and disabled.
+    Toggle {
+        /// Output name to toggle (e.g. `DP-1`, `desk-4k`, or `VIRTUAL-1`).
+        name: String,
+    },
     /// Mirror `output` from `source`, or stop mirroring with `off` / `--off`.
     Mirror {
         /// Output connector name to configure as a mirror (e.g. `HDMI-A-1`).
@@ -971,6 +986,9 @@ pub fn request_from_monitor(cmd: MonitorCommand) -> Request {
 #[must_use]
 pub fn request_from_output(cmd: OutputCommand) -> Request {
     match cmd {
+        OutputCommand::Enable { name } => Request::Action(ShellAction::OutputEnable { name }),
+        OutputCommand::Disable { name } => Request::Action(ShellAction::OutputDisable { name }),
+        OutputCommand::Toggle { name } => Request::Action(ShellAction::OutputToggle { name }),
         OutputCommand::Mirror {
             output,
             source,
@@ -1500,6 +1518,45 @@ mod tests {
             Request::Action(ShellAction::OutputMirror {
                 output: "HDMI-A-1".to_string(),
                 source: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_output_enable_disable_toggle_commands() {
+        let enable = Cli::try_parse_from(["leafctl", "output", "enable", "DP-1"])
+            .expect("parse output enable");
+        let Command::Output(args) = enable.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputEnable {
+                name: "DP-1".to_string(),
+            })
+        );
+
+        let disable = Cli::try_parse_from(["leafctl", "output", "disable", "desk-4k"])
+            .expect("parse output disable");
+        let Command::Output(args) = disable.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputDisable {
+                name: "desk-4k".to_string(),
+            })
+        );
+
+        let toggle = Cli::try_parse_from(["leafctl", "output", "toggle", "DP-1"])
+            .expect("parse output toggle");
+        let Command::Output(args) = toggle.command else {
+            panic!("expected output command");
+        };
+        assert_eq!(
+            request_from_output(args.command),
+            Request::Action(ShellAction::OutputToggle {
+                name: "DP-1".to_string(),
             })
         );
     }

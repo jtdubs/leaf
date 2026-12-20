@@ -237,6 +237,62 @@ impl LeafState {
         }
     }
 
+    /// Return whether `name` (friendly `output-device` name, connector name, or virtual output
+    /// name) is currently enabled, matching the reconciliation precedence:
+    /// `output_enabled_overrides` > `wlr_output_overrides` > live head/monitor state >
+    /// `config.kdl` > `true`.
+    #[must_use]
+    pub fn is_output_enabled(&self, name: &str) -> bool {
+        let resolved = self
+            .resolve_output_connector(name)
+            .unwrap_or_else(|| name.to_string());
+        let matched_dev = self.matched_device_name_for_connector(&resolved);
+
+        if let Some(&enabled) = matched_dev
+            .as_deref()
+            .and_then(|dev| self.output_enabled_overrides.get(dev))
+            .or_else(|| self.output_enabled_overrides.get(&resolved))
+            .or_else(|| self.output_enabled_overrides.get(name))
+        {
+            return enabled;
+        }
+        if let Some(wlr) = self.wlr_output_overrides.get(&resolved) {
+            return wlr.enabled;
+        }
+        if let Some(head) = self.output_management_state.head(&resolved) {
+            return head.enabled;
+        }
+        if self
+            .core
+            .monitors
+            .values()
+            .any(|m| m.output_name == resolved)
+            || self.active_mirrors.contains_key(&resolved)
+        {
+            return true;
+        }
+        let is_virtual = self.virtual_outputs.contains_key(&resolved);
+        let cfg = if is_virtual {
+            leaf_config::resolve_virtual_output_config(&self.config.outputs, &resolved)
+        } else {
+            leaf_config::resolve_output_config(
+                &self.config.outputs,
+                &resolved,
+                None,
+                None,
+                None,
+                false,
+            )
+            .or_else(|| {
+                self.config
+                    .outputs
+                    .iter()
+                    .find(|c| c.device_name() == Some(name))
+            })
+        };
+        cfg.is_none_or(|c| c.enabled)
+    }
+
     /// Set a runtime `output-enable` / `output-disable` override for `name` (friendly device name
     /// or connector name), clearing any conflicting alias so device and connector commands never
     /// shadow each other.
@@ -248,6 +304,14 @@ impl LeafState {
         self.output_enabled_overrides.remove(name);
         self.output_enabled_overrides.insert(resolved, enabled);
         self.output_config_dirty = true;
+    }
+
+    /// Toggle the runtime enabled state of `name` (friendly device name, connector name, or
+    /// virtual output name), returning the newly requested `enabled` state.
+    pub fn toggle_output_enabled_override(&mut self, name: &str) -> bool {
+        let next = !self.is_output_enabled(name);
+        self.set_output_enabled_override(name, next);
+        next
     }
 
     /// Re-evaluate matched `output-device` friendly names for all connected monitors against the

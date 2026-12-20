@@ -136,6 +136,11 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
             state.set_output_enabled_override(&name, false);
             Ok(true)
         }
+        ShellAction::OutputToggle { name } => {
+            let next = state.toggle_output_enabled_override(&name);
+            info!("output-toggle requested for '{name}' -> enabled={next}");
+            Ok(true)
+        }
         ShellAction::OutputMirror { output, source } => {
             handle_output_mirror(state, output, source).map(|()| true)
         }
