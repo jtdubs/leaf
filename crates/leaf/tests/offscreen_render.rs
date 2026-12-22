@@ -2566,6 +2566,82 @@ fn interaction_overlays_mark_border_mode_accent_and_resize_edge_highlight() {
 }
 
 #[test]
+fn interaction_mode_overlay_border_respects_nonzero_border_width_and_falls_back_for_zero() {
+    let mut renderer = create_offscreen_renderer();
+
+    let mut config = Config::default();
+    config.general.background = Color::from_rgba(0, 0, 0, 255);
+    config.general.inner_gap = 0;
+    config.general.outer_gap = 0;
+    config.general.smart_gaps = false;
+    config.general.smart_borders = true;
+    config.theme.border_width = 1;
+    config.theme.mode_layout_border = Color::from_rgba(0, 0, 255, 255);
+
+    let mut comp = HeadlessCompositor::new(config);
+    let mid = comp.add_output("DP-1", (200, 100), 1.0, (0, 0));
+
+    let mut c1 = TestClient::connect(&mut comp);
+    let mut w1 = c1.map_solid_window(&mut comp, [120, 120, 120, 255]);
+    c1.roundtrip(&mut comp);
+    let cfg = c1.data.last_configure.clone();
+    c1.reattach_solid(
+        &mut comp,
+        &mut w1,
+        cfg.width,
+        cfg.height,
+        [120, 120, 120, 255],
+    );
+
+    // 1. Default mode with smart_borders=true: borderless (0px).
+    let img_default = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_default.pixel(0, 50),
+        [120, 120, 120],
+        2,
+        "default mode with smart_borders must not draw a border at x=0",
+    );
+
+    // 2. Layout mode with border_width=1 and smart_borders=true: overlay must be strictly 1px.
+    comp.state_mut().set_keybind_mode("layout".to_string());
+    let img_layout_1px = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_layout_1px.pixel(0, 50),
+        [0, 0, 255],
+        2,
+        "layout mode with border_width=1 must draw mode_layout_border at x=0",
+    );
+    assert_rgb_near(
+        img_layout_1px.pixel(1, 50),
+        [120, 120, 120],
+        2,
+        "layout mode with border_width=1 must NOT inflate overlay border to 2px at x=1",
+    );
+
+    // 3. Layout mode with border_width=0: falls back to 2px so mode state stays visible.
+    comp.state_mut().config.theme.border_width = 0;
+    let img_layout_0px_fallback = render_output_to_rgba(&mut renderer, &mut comp, mid);
+    assert_rgb_near(
+        img_layout_0px_fallback.pixel(0, 50),
+        [0, 0, 255],
+        2,
+        "layout mode with border_width=0 must draw 2px fallback border at x=0",
+    );
+    assert_rgb_near(
+        img_layout_0px_fallback.pixel(1, 50),
+        [0, 0, 255],
+        2,
+        "layout mode with border_width=0 must draw 2px fallback border at x=1",
+    );
+    assert_rgb_near(
+        img_layout_0px_fallback.pixel(2, 50),
+        [120, 120, 120],
+        2,
+        "layout mode with border_width=0 fallback border must end before x=2",
+    );
+}
+
+#[test]
 fn idle_frame_zero_damage_with_borders_and_overlays() {
     let mut cfg = Config::default();
     cfg.general.inner_gap = 0;

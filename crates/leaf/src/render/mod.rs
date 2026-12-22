@@ -1080,7 +1080,11 @@ fn push_output_elements<R>(
     let has_popups = state.has_active_popups();
     let active_mode = state.keybinds.current_mode();
     let in_interaction_mode = active_mode != "default";
-    let mode_overlay_bw = state.config.theme.border_width.max(2);
+    let mode_overlay_bw = if state.config.theme.border_width > 0 {
+        state.config.theme.border_width
+    } else {
+        2
+    };
 
     // 1. `Overlay` layer and X11 override-redirect popups/menus.
     push_layer_elements(
