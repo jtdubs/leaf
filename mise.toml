@@ -1,0 +1,6 @@
+[tools]
+rust = { version = "stable", components = "clippy,rustfmt,rust-analyzer,rust-src" }
+just = "latest"
+mdbook = "latest"
+"cargo:cargo-deb" = "latest"
+"cargo:cargo-deny" = "latest"
