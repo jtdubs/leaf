@@ -1,0 +1,55 @@
+name: Deploy Documentation
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "book/**"
+      - ".forgejo/workflows/docs.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: "pages-leaf"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: archlinux
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download demo media from rolling docs-media release (if present)
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p book/src/assets/demos
+          ASSET_URL="$(curl -fsSL -H "Authorization: token ${FORGEJO_TOKEN}" \
+            "http://10.42.0.30:3000/api/v1/repos/jtdubs/leaf/releases/tags/docs-media" 2>/dev/null \
+            | jq -r '.assets[]? | select(.name == "demos-media.tar.gz") | .browser_download_url' \
+            | head -n 1 || true)"
+          if [[ -n "${ASSET_URL}" ]]; then
+            # Route download over internal OVN
+            INTERNAL_URL="${ASSET_URL/https:\/\/git.dubs.zone/http:\/\/10.42.0.30:3000}"
+            curl -fsSL -H "Authorization: token ${FORGEJO_TOKEN}" "${INTERNAL_URL}" -o /tmp/demos-media.tar.gz \
+              && tar -xzf /tmp/demos-media.tar.gz -C book/src/assets/demos || true
+          else
+            echo "No 'docs-media' release found; building docs without demo slide decks."
+          fi
+
+      - name: Build mdBook
+        run: mdbook build book
+
+      - name: Deploy to git-pages
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tar -czf - -C book/book . \
+            | curl --fail-with-body -sS -X PUT \
+              -H "Host: jtdubs.pages.dubs.zone" \
+              -H "Content-Type: application/x-tar+gzip" \
+              -H "Forge-Authorization: token ${FORGEJO_TOKEN}" \
+              --data-binary @- \
+              "http://10.42.0.41:3000/leaf/"

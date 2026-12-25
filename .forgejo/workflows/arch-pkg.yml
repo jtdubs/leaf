@@ -1,0 +1,92 @@
+name: Build & Publish Arch Package
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    # Weekly rebuild to stay linked cleanly against Arch rolling-release libraries
+    - cron: "0 9 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: "arch-pkg-leaf"
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: archlinux
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refresh Arch build environment
+        run: sudo pacman -Syu --noconfirm
+
+      - name: Build Arch package with makepkg
+        id: build
+        run: |
+          set -euo pipefail
+          PKGNAME="leaf"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          REV_COUNT="$(git rev-list --count HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          PKGVER="${CARGO_VER}.r${REV_COUNT}.g${SHORT_SHA}"
+          echo "pkgver=${PKGVER}" >> "$GITHUB_OUTPUT"
+
+          WORK_DIR="$(mktemp -d /var/cache/builder/makepkg/leaf-XXXXXX)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          git archive --format=tar --prefix="${PKGNAME}-${PKGVER}/" HEAD > "${WORK_DIR}/src.tar"
+          cp packaging/aur/PKGBUILD "${WORK_DIR}/PKGBUILD"
+
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "${WORK_DIR}/PKGBUILD"
+          sed -i 's|^source=.*|source=("src.tar")|' "${WORK_DIR}/PKGBUILD"
+          # Symlink target/ to persistent local NVMe Cargo target cache
+          mkdir -p "/var/cache/builder/target/${PKGNAME}"
+          sed -i "/^prepare()/a\\    ln -sfn /var/cache/builder/target/${PKGNAME} \"\${srcdir}/${PKGNAME}-${PKGVER}/target\"" "${WORK_DIR}/PKGBUILD"
+
+          (cd "${WORK_DIR}" && makepkg -s --noconfirm)
+
+          PKG_FILE="$(find "${WORK_DIR}" -maxdepth 1 -name "${PKGNAME}-${PKGVER}-*.pkg.tar.zst" -print -quit)"
+          if [[ -z "${PKG_FILE}" ]]; then
+            echo "ERROR: built package not found" >&2
+            exit 1
+          fi
+          cp "${PKG_FILE}" "${GITHUB_WORKSPACE}/$(basename "${PKG_FILE}")"
+          echo "pkg_file=${GITHUB_WORKSPACE}/$(basename "${PKG_FILE}")" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Forgejo Arch registry and prune older versions
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PACKAGE_PUBLISH_TOKEN || github.token }}
+          PKG_FILE: ${{ steps.build.outputs.pkg_file }}
+          PKGVER: ${{ steps.build.outputs.pkgver }}
+        run: |
+          set -euo pipefail
+          FORGEJO_URL="http://10.42.0.30:3000"
+          OWNER="jtdubs"
+          GROUP="dubs"
+          PKGNAME="leaf"
+          NEW_VERSION="${PKGVER}-1"
+
+          echo "==> Uploading $(basename "${PKG_FILE}") to ${FORGEJO_URL}/api/packages/${OWNER}/arch/${GROUP}"
+          curl --fail-with-body -sS -X PUT \
+            -u "${OWNER}:${PUBLISH_TOKEN}" \
+            --header "Content-Type: application/octet-stream" \
+            --data-binary "@${PKG_FILE}" \
+            "${FORGEJO_URL}/api/packages/${OWNER}/arch/${GROUP}"
+
+          echo "==> Pruning older ${PKGNAME} versions (keeping ${NEW_VERSION})..."
+          OLD_VERSIONS="$(curl -fsSL \
+            -H "Authorization: token ${PUBLISH_TOKEN}" \
+            "${FORGEJO_URL}/api/v1/packages/${OWNER}?type=arch&q=${PKGNAME}" \
+            | jq -r --arg name "${PKGNAME}" --arg keep "${NEW_VERSION}" \
+              '.[] | select(.name == $name and .version != $keep) | .version')"
+
+          for ver in ${OLD_VERSIONS}; do
+            echo "    Deleting old version: ${ver}"
+            curl -fsSL -X DELETE \
+              -H "Authorization: token ${PUBLISH_TOKEN}" \
+              "${FORGEJO_URL}/api/v1/packages/${OWNER}/arch/${PKGNAME}/${ver}" || true
+          done
