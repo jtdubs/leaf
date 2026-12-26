@@ -127,7 +127,9 @@ In priority order on the target workspace:
    - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place.
 2. **Focused receptacle** (when `focused_target == Some(TiledNode(nid))` and `nid` is a `Receptacle`):
    - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place.
-3. **Automatic insertion** (when no receptacle applies):
+3. **First unclaimed workspace receptacle** (in canonical tree order, DFS left-to-right / top-to-bottom, skipping any receptacle currently reserved by a pending one-shot rule's `target_receptacle`):
+   - Replace `LeafContent::Receptacle` with `LeafContent::Window(new_id)` in place.
+4. **Automatic insertion** (when no unclaimed receptacle exists on the workspace):
    - Choose target (`focused_target` if tiled, else `root`).
    - Pick split axis via `automatic_scheme`:
      - **`LongestSide`** (default): `Horizontal` if `rect.width >= rect.height`, else `Vertical`.

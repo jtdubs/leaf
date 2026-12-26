@@ -2,7 +2,7 @@
 //! session-lock isolation, and `TouchHandle` event delivery.
 
 use leaf_config::InputDeviceType;
-use leaf_core::{CoreAction, CoreEvent, MonitorId, MonitorTarget};
+use leaf_core::{CoreAction, MonitorId, MonitorTarget};
 use smithay::backend::input::{
     AbsolutePositionEvent, Device, Event, InputBackend, InputTime, TouchEvent, TouchSlot,
 };
@@ -228,11 +228,7 @@ pub fn handle_touch_down_raw(
                 if state.focus_arbiter.clear_ephemeral_focus() {
                     state.reevaluate_focus();
                 }
-                if let Some(wid) = hit.window_id {
-                    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-                } else {
-                    focus_monitor_if_changed(state, hit.monitor_id);
-                }
+                pointer::focus_hit_target_or_monitor(state, hit);
             }
         }
     }

@@ -4003,3 +4003,153 @@ fn window_size_hints_changed_clamps_floating_rect_and_preserves_center() {
 
     state.check_invariants().unwrap();
 }
+
+#[test]
+fn unfocused_receptacle_tree_order_consumption_and_pointer_focus() {
+    let mut state = State::new(CoreConfig::default());
+    let (mid1, _) = state.on_monitor_added(
+        "DP-1".to_string(),
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+    );
+    let (mid2, _) = state.on_monitor_added(
+        "DP-2".to_string(),
+        Rect::new(1920, 0, 1920, 1080),
+        Rect::new(1920, 0, 1920, 1080),
+    );
+    let ws1 = state.monitors[mid1].active_workspace;
+
+    // Focus DP-1 and open a window + two receptacles:
+    // H([rec_west, w1, rec_east])
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-1".to_string()),
+        })
+        .unwrap();
+    let w1 = map_active_window(&mut state, "w1");
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::West,
+        })
+        .unwrap();
+    let rec_west = state
+        .focused_receptacle()
+        .expect("rec_west should be focused");
+
+    // Re-focus w1 and open rec_east to its east.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let rec_east = state
+        .focused_receptacle()
+        .expect("rec_east should be focused");
+
+    // 1. Focused receptacle (rec_east) still takes priority over earlier-in-tree rec_west.
+    let w2 = map_active_window(&mut state, "w2");
+    assert_eq!(state.window_node(w2), Some(rec_east));
+    assert!(state.nodes[rec_west].is_receptacle());
+
+    // 2. Now focus w1 (no receptacle focused) and open a second receptacle east of w2.
+    //    Tree order of receptacles is [rec_west, rec_far_east].
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w2 });
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let rec_far_east = state
+        .focused_receptacle()
+        .expect("rec_far_east should be focused");
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    assert_eq!(state.focused_receptacle(), None);
+
+    // Reserve rec_west via a one-shot rule for "reserved-app".
+    state
+        .apply_action(CoreAction::AddOneShotRule {
+            rule: WindowRule {
+                matcher: RuleMatcher {
+                    app_id: Some("^reserved-app$".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction {
+                    target_receptacle: Some(rec_west),
+                    ..Default::default()
+                },
+                one_shot: true,
+            },
+        })
+        .unwrap();
+
+    // Mapping an unrelated window must skip the reserved rec_west and consume rec_far_east.
+    let w3 = map_active_window(&mut state, "unrelated-app");
+    assert_eq!(state.window_node(w3), Some(rec_far_east));
+    assert!(
+        state.nodes[rec_west].is_receptacle(),
+        "reserved receptacle must remain untouched for its one-shot rule"
+    );
+
+    // Mapping a second unrelated window while only the reserved rec_west remains must auto-split
+    // instead of stealing the reserved receptacle.
+    let w4 = map_active_window(&mut state, "another-unrelated");
+    assert_ne!(state.window_node(w4), Some(rec_west));
+    assert!(state.nodes[rec_west].is_receptacle());
+
+    // Now the reserved app arrives and claims rec_west via Priority 1.
+    let w5 = map_active_window(&mut state, "reserved-app");
+    assert_eq!(state.window_node(w5), Some(rec_west));
+
+    // 3. Unclaimed tree-order consumption: open rec_a west of w1 and rec_b east of w4,
+    //    focus w1, then launch two windows -> they consume rec_a then rec_b in tree order.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::West,
+        })
+        .unwrap();
+    let rec_a = state.focused_receptacle().unwrap();
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w4 });
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::East,
+        })
+        .unwrap();
+    let rec_b = state.focused_receptacle().unwrap();
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+
+    let w6 = map_active_window(&mut state, "fill-1");
+    assert_eq!(state.window_node(w6), Some(rec_a));
+    // Focus w1 again so rec_b is not focused, then launch fill-2 -> consumes rec_b.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    let w7 = map_active_window(&mut state, "fill-2");
+    assert_eq!(state.window_node(w7), Some(rec_b));
+
+    // 4. Cross-monitor PointerFocusReceptacle updates focused_monitor and clears focus cleanly.
+    state.apply_event(CoreEvent::PointerFocusWindow { window_id: w1 });
+    state
+        .apply(CoreAction::OpenReceptacle {
+            direction: Direction::West,
+        })
+        .unwrap();
+    let rec_cross = state.focused_receptacle().unwrap();
+    state
+        .apply(CoreAction::FocusMonitor {
+            target: MonitorTarget::Name("DP-2".to_string()),
+        })
+        .unwrap();
+    assert_eq!(state.focused_monitor, Some(mid2));
+    assert_eq!(state.focused_receptacle(), None);
+
+    let eff = state.apply_event(CoreEvent::PointerFocusReceptacle { node_id: rec_cross });
+    assert_eq!(state.focused_monitor, Some(mid1));
+    assert_eq!(state.focused_receptacle(), Some(rec_cross));
+    assert_eq!(
+        state.workspaces[ws1].focused_target,
+        Some(FocusTarget::TiledNode(rec_cross))
+    );
+    assert!(eff.iter().any(|e| matches!(e, Effect::ReevaluateFocus)));
+
+    state.check_invariants().unwrap();
+}

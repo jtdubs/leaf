@@ -1074,10 +1074,12 @@ impl State {
         }
     }
 
-    /// Insert a new tiled window into `ws_id` following the 3-priority insertion rules:
+    /// Insert a new tiled window into `ws_id` following the 4-priority insertion rules:
     /// 1. Explicit `target_receptacle` (if it still exists as a receptacle in `ws_id`),
     /// 2. Focused receptacle (when `focused_target == Some(TiledNode(nid))` and `nid` is a receptacle),
-    /// 3. Automatic insertion (`LongestSide` or `Spiral`) with auto-equalize, or `root` if empty.
+    /// 3. First unclaimed receptacle in `ws_id` in tree order (DFS left-to-right, top-to-bottom),
+    ///    skipping receptacles currently reserved by a pending one-shot rule's `target_receptacle`,
+    /// 4. Automatic insertion (`LongestSide` or `Spiral`) with auto-equalize, or `root` if empty.
     pub(crate) fn insert_window_into_tree(
         &mut self,
         ws_id: WorkspaceId,
@@ -1107,7 +1109,27 @@ impl State {
             return nid;
         }
 
-        // Priority 3: automatic insertion or empty root.
+        // Priority 3: first unclaimed receptacle on the workspace in tree order
+        // (skipping receptacles explicitly reserved by pending one-shot rules).
+        if let Some(root_id) = self.workspaces.get(ws_id).and_then(|ws| ws.root)
+            && let Some(rec_id) =
+                collect_receptacles(&self.nodes, root_id)
+                    .into_iter()
+                    .find(|&nid| {
+                        !self
+                            .one_shot_rules()
+                            .iter()
+                            .any(|rule| rule.action.target_receptacle == Some(nid))
+                    })
+        {
+            if let Some(node) = self.nodes.get_mut(rec_id) {
+                node.kind = NodeKind::Leaf(LeafContent::Window(win_id));
+            }
+            self.window_nodes.insert(win_id, rec_id);
+            return rec_id;
+        }
+
+        // Priority 4: automatic insertion or empty root.
         let new_leaf = self.nodes.insert(Node {
             parent: None,
             kind: NodeKind::Leaf(LeafContent::Window(win_id)),

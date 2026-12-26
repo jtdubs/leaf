@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use leaf_config::{InputDeviceType, Modifier};
 use leaf_core::{
-    CoreAction, CoreEvent, FocusDirection, FocusTarget, MonitorId, MonitorTarget, Rect, SplitAxis,
-    WindowId, WorkspaceLayout,
+    CoreAction, CoreEvent, FocusDirection, MonitorId, MonitorTarget, Rect, SplitAxis,
+    WorkspaceLayout,
 };
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device, Event,
@@ -29,15 +29,15 @@ use crate::handlers::{shortcuts_inhibit, toplevel_drag, xwayland};
 use crate::input::keybinds;
 use crate::state::{LeafState, PointerFocusTarget};
 
-pub(crate) use self::clamp::{
-    clamp_pointer_to_outputs, clamp_pointer_to_outputs_from, rect_contains_f64,
-};
+pub(crate) use self::clamp::{clamp_pointer_to_outputs, clamp_pointer_to_outputs_from};
 pub use self::grab::{
     DropPreview, PointerGrab, TiledAxisResize, cancel_active_grab,
     cancel_geometry_dependent_grab_for_monitor, cancel_grab_if_invalidated, compute_drop_placement,
 };
 pub(crate) use self::hit_test::window_surface_origin;
-pub use self::hit_test::{HitTestResult, hit_test, hit_test_divider, monitor_at};
+pub use self::hit_test::{
+    HitTestResult, PointerLeafTarget, hit_test, hit_test_divider, monitor_at,
+};
 
 use self::grab::{
     compute_marquee_preview, finish_active_grab, normalized_drag_rect, try_start_divider_drag,
@@ -134,8 +134,8 @@ pub struct PointerState {
     pub last_absolute_location: Option<Point<f64, Logical>>,
     /// Active compositor interactive grab, if any.
     pub grab: Option<ActivePointerGrab>,
-    /// Last hovered window (used to debounce `focus_follows_mouse`).
-    pub last_hovered_window: Option<WindowId>,
+    /// Last hovered window or receptacle (used to debounce `focus_follows_mouse`).
+    pub last_hovered_target: Option<PointerLeafTarget>,
     /// Last hovered monitor (used to debounce empty-monitor `focus_follows_mouse`).
     pub last_hovered_monitor: Option<MonitorId>,
     /// Whether the compositor is currently overriding the cursor shape (e.g. divider hover/grab).
@@ -164,7 +164,7 @@ impl Default for PointerState {
             location: Point::default(),
             last_absolute_location: None,
             grab: None,
-            last_hovered_window: None,
+            last_hovered_target: None,
             last_hovered_monitor: None,
             compositor_cursor_override: false,
             last_cursor_monitor: None,
@@ -411,17 +411,17 @@ fn handle_pointer_motion_inner(
     if !seat_pointer_grabbed {
         update_hover_cursor_with_hit(state, location, hit.as_ref(), layout.as_deref());
 
-        let hovered_window = hit.as_ref().and_then(|h| h.window_id);
-        let prev_hovered_window = state.pointer.last_hovered_window;
+        let hovered_target = hit.as_ref().and_then(HitTestResult::focus_target);
+        let prev_hovered_target = state.pointer.last_hovered_target;
         let prev_hovered_monitor = state.pointer.last_hovered_monitor;
-        state.pointer.last_hovered_window = hovered_window;
+        state.pointer.last_hovered_target = hovered_target;
         state.pointer.last_hovered_monitor = current_monitor;
 
         if state.config.general.focus_follows_mouse {
-            if let Some(wid) = hovered_window {
-                if prev_hovered_window != Some(wid) {
-                    if state.core.derived_focused_window() != Some(wid) {
-                        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
+            if let Some(target) = hovered_target {
+                if prev_hovered_target != Some(target) {
+                    if current_focus_leaf_target(state) != Some(target) {
+                        apply_pointer_focus_target(state, target);
                     } else if state.focus_arbiter.clear_ephemeral_focus() {
                         state.reevaluate_focus();
                     }
@@ -475,7 +475,7 @@ fn handle_pointer_motion_inner(
 /// Warp the compositor pointer to `target` (clamped to outputs) without triggering
 /// `focus-follows-mouse` loopback or un-hiding a typing-hidden cursor.
 ///
-/// Updates `last_hovered_window` and `last_hovered_monitor`, requests a cursor redraw,
+/// Updates `last_hovered_target` and `last_hovered_monitor`, requests a cursor redraw,
 /// delivers updated `wl_pointer.motion` to the surface under the warped coordinate, and
 /// synchronizes pointer constraints.
 pub fn warp_pointer_to(state: &mut LeafState, target: Point<f64, Logical>) {
@@ -492,7 +492,7 @@ pub fn warp_pointer_to(state: &mut LeafState, target: Point<f64, Logical>) {
     };
 
     // Update hover debounce state so `focus-follows-mouse` never bounces focus back.
-    state.pointer.last_hovered_window = hit.as_ref().and_then(|h| h.window_id);
+    state.pointer.last_hovered_target = hit.as_ref().and_then(HitTestResult::focus_target);
     state.pointer.last_hovered_monitor = current_monitor;
 
     let seat_pointer_grabbed = state
@@ -613,7 +613,8 @@ pub fn handle_pointer_button_raw(
         if interaction_active {
             if button == BTN_MIDDLE {
                 state.pointer.suppressed_buttons.insert(button);
-                if focus_tiled_or_window_at(state, pos, hit.as_ref(), layout.as_deref()) {
+                if let Some(target) = hit.as_ref().and_then(HitTestResult::focus_target) {
+                    apply_pointer_focus_target(state, target);
                     let _ = state.apply_core_action(CoreAction::ToggleMark);
                 }
                 return;
@@ -667,9 +668,11 @@ pub fn handle_pointer_button_raw(
                         if try_start_mod_drag(state, wid, hit.monitor_id, button, pos) {
                             pointer_constraints::deactivate_active_constraint(state, false);
                         }
-                    } else if button == BTN_LEFT {
+                    } else if button == BTN_LEFT
+                        && let Some(node_id) = hit.receptacle_id
+                    {
                         // Allow selecting an empty tiled receptacle in Normal / Quasi-Normal mode.
-                        let _ = focus_tiled_leaf_at(state, pos, Some(hit), layout.as_deref());
+                        state.apply_core_event(CoreEvent::PointerFocusReceptacle { node_id });
                     }
                 }
                 return;
@@ -726,19 +729,7 @@ pub fn handle_pointer_button_raw(
                 if state.focus_arbiter.clear_ephemeral_focus() {
                     state.reevaluate_focus();
                 }
-                if let Some(wid) = hit.window_id {
-                    state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-                } else if state.core.focused_monitor != Some(hit.monitor_id)
-                    && let Some(mon_name) = state
-                        .core
-                        .monitors
-                        .get(hit.monitor_id)
-                        .map(|m| m.output_name.clone())
-                {
-                    let _ = state.apply_core_action(CoreAction::FocusMonitor {
-                        target: MonitorTarget::Name(mon_name),
-                    });
-                }
+                focus_hit_target_or_monitor(state, &hit);
             }
         }
     }
@@ -961,65 +952,46 @@ fn is_shift_held(state: &LeafState) -> bool {
         .is_some_and(|kb| keybinds::modifier_is_active(&kb.modifier_state(), Modifier::Shift))
 }
 
-/// Focus the window or tiled leaf (including receptacles) under `pos`.
-fn focus_tiled_or_window_at(
-    state: &mut LeafState,
-    pos: Point<f64, Logical>,
-    hit: Option<&HitTestResult>,
-    layout: Option<&WorkspaceLayout>,
-) -> bool {
-    if let Some(hit) = hit
-        && let Some(wid) = hit.window_id
-    {
-        state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-        return true;
+/// Return the currently focused window or receptacle leaf in `leaf-core`.
+#[must_use]
+pub(crate) fn current_focus_leaf_target(state: &LeafState) -> Option<PointerLeafTarget> {
+    if let Some(wid) = state.core.derived_focused_window() {
+        Some(PointerLeafTarget::Window(wid))
+    } else {
+        state
+            .core
+            .focused_receptacle()
+            .map(PointerLeafTarget::Receptacle)
     }
-    focus_tiled_leaf_at(state, pos, hit, layout)
 }
 
-/// Focus any tiled leaf (window or receptacle) under `pos` on its monitor.
-fn focus_tiled_leaf_at(
-    state: &mut LeafState,
-    pos: Point<f64, Logical>,
-    hit: Option<&HitTestResult>,
-    layout: Option<&WorkspaceLayout>,
-) -> bool {
-    if hit.is_some_and(HitTestResult::is_above_workspace_layer) {
-        return false;
+/// Dispatch pointer focus for a window or tiled receptacle.
+pub(crate) fn apply_pointer_focus_target(state: &mut LeafState, target: PointerLeafTarget) {
+    match target {
+        PointerLeafTarget::Window(window_id) => {
+            state.apply_core_event(CoreEvent::PointerFocusWindow { window_id });
+        }
+        PointerLeafTarget::Receptacle(node_id) => {
+            state.apply_core_event(CoreEvent::PointerFocusReceptacle { node_id });
+        }
     }
-    let Some(monitor_id) = hit.map(|h| h.monitor_id) else {
-        return false;
-    };
-    let Some(layout) = layout else {
-        return false;
-    };
-    if layout.fullscreen.is_some() || layout.monocle_window.is_some() {
-        return false;
-    }
-    let Some(leaf_id) = layout
-        .leaves
-        .iter()
-        .find(|leaf| rect_contains_f64(leaf.raw_rect, pos))
-        .map(|leaf| leaf.node_id)
-    else {
-        return false;
-    };
-    if state.core.focused_monitor != Some(monitor_id)
+}
+
+/// Focus the window or tiled receptacle under `hit`, or fall back to focusing `hit.monitor_id`.
+pub(crate) fn focus_hit_target_or_monitor(state: &mut LeafState, hit: &HitTestResult) {
+    if let Some(target) = hit.focus_target() {
+        apply_pointer_focus_target(state, target);
+    } else if state.core.focused_monitor != Some(hit.monitor_id)
         && let Some(mon_name) = state
             .core
             .monitors
-            .get(monitor_id)
+            .get(hit.monitor_id)
             .map(|m| m.output_name.clone())
     {
         let _ = state.apply_core_action(CoreAction::FocusMonitor {
             target: MonitorTarget::Name(mon_name),
         });
     }
-    state
-        .apply_core_action(CoreAction::SetFocusTarget {
-            target: FocusTarget::TiledNode(leaf_id),
-        })
-        .is_ok()
 }
 
 /// Update `state.cursor_status` when hovering over (or leaving) a split divider.

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use leaf_config::WarpCursorMode;
-use leaf_core::{CoreAction, LeafContent, MonitorId, Rect, WindowId};
+use leaf_core::{CoreAction, LeafContent, MonitorId, Rect};
 use leaf_ipc::ShellAction;
 use smithay::backend::input::{InputBackend, InputEvent, Switch, SwitchState, SwitchToggleEvent};
 use smithay::utils::{Logical, Point};
@@ -20,6 +20,7 @@ use tracing::{info, warn};
 
 use crate::config_reload;
 use crate::handlers::{desktop_protocols, pointer_constraints};
+use crate::input::pointer::PointerLeafTarget;
 use crate::render::cursor;
 use crate::state::LeafState;
 
@@ -31,7 +32,7 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
         ShellAction::Core(core_action) => {
             let prev_focus = (
                 state.core.focused_monitor,
-                state.core.derived_focused_window(),
+                pointer::current_focus_leaf_target(state),
             );
             let prev_constrained = pointer_constraints::has_active_constraint(state);
             let res = state
@@ -156,7 +157,7 @@ pub fn dispatch_shell_action(state: &mut LeafState, action: ShellAction) -> Resu
 /// active compositor or Wayland seat pointer grabs, or active pointer constraints.
 fn maybe_warp_cursor_after_focus_change(
     state: &mut LeafState,
-    prev_focus: (Option<MonitorId>, Option<WindowId>),
+    prev_focus: (Option<MonitorId>, Option<PointerLeafTarget>),
 ) {
     let mode = state.config.general.warp_cursor;
     if mode == WarpCursorMode::None {
@@ -173,14 +174,14 @@ fn maybe_warp_cursor_after_focus_change(
         return;
     }
 
-    let (prev_monitor, prev_window) = prev_focus;
+    let (prev_monitor, prev_target) = prev_focus;
     let new_monitor = state.core.focused_monitor;
-    let new_window = state.core.derived_focused_window();
+    let new_target = pointer::current_focus_leaf_target(state);
 
     let should_warp = match mode {
         WarpCursorMode::None => false,
         WarpCursorMode::Monitor => new_monitor != prev_monitor,
-        WarpCursorMode::Window => new_monitor != prev_monitor || new_window != prev_window,
+        WarpCursorMode::Window => new_monitor != prev_monitor || new_target != prev_target,
     };
     if !should_warp {
         return;
@@ -188,7 +189,7 @@ fn maybe_warp_cursor_after_focus_change(
     let Some(target_monitor) = new_monitor else {
         return;
     };
-    let Some(target_rect) = warp_target_rect(state, target_monitor, new_window) else {
+    let Some(target_rect) = warp_target_rect(state, target_monitor, new_target) else {
         return;
     };
 
@@ -199,35 +200,49 @@ fn maybe_warp_cursor_after_focus_change(
     pointer::warp_pointer_to(state, center);
 }
 
-/// Resolve the target rectangle for cursor warping: the focused window's `content_rect` on
-/// `monitor_id` if present, otherwise `monitor_id`'s workarea (falling back to full geometry).
+/// Resolve the target rectangle for cursor warping: the focused window's or receptacle's
+/// `content_rect` on `monitor_id` if present, otherwise `monitor_id`'s workarea (falling back
+/// to full geometry).
 fn warp_target_rect(
     state: &LeafState,
     monitor_id: MonitorId,
-    focused_window: Option<WindowId>,
+    focused_target: Option<PointerLeafTarget>,
 ) -> Option<Rect> {
-    if let Some(wid) = focused_window
+    if let Some(target) = focused_target
         && let Some(layout) = state.cached_layout(monitor_id)
     {
-        if let Some((fs_wid, fs_rect)) = layout.fullscreen
-            && fs_wid == wid
-        {
-            return Some(fs_rect);
-        }
-        if let Some(monocle) = layout.monocle_window
-            && monocle.window_id == wid
-        {
-            return Some(monocle.content_rect);
-        }
-        if let Some(floating) = layout.floating.iter().find(|f| f.window_id == wid) {
-            return Some(floating.content_rect);
-        }
-        if let Some(leaf) = layout
-            .leaves
-            .iter()
-            .find(|l| matches!(l.content, LeafContent::Window(w) if w == wid))
-        {
-            return Some(leaf.content_rect);
+        match target {
+            PointerLeafTarget::Window(wid) => {
+                if let Some((fs_wid, fs_rect)) = layout.fullscreen
+                    && fs_wid == wid
+                {
+                    return Some(fs_rect);
+                }
+                if let Some(monocle) = layout.monocle_window
+                    && monocle.window_id == wid
+                {
+                    return Some(monocle.content_rect);
+                }
+                if let Some(floating) = layout.floating.iter().find(|f| f.window_id == wid) {
+                    return Some(floating.content_rect);
+                }
+                if let Some(leaf) = layout
+                    .leaves
+                    .iter()
+                    .find(|l| matches!(l.content, LeafContent::Window(w) if w == wid))
+                {
+                    return Some(leaf.content_rect);
+                }
+            }
+            PointerLeafTarget::Receptacle(nid) => {
+                if let Some(leaf) = layout
+                    .leaves
+                    .iter()
+                    .find(|l| l.node_id == nid && l.content == LeafContent::Receptacle)
+                {
+                    return Some(leaf.content_rect);
+                }
+            }
         }
     }
 

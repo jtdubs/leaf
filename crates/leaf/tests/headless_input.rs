@@ -16,8 +16,9 @@ use leaf::input::gestures::{
 };
 use leaf::input::keybinds::handle_key_event;
 use leaf::input::pointer::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, handle_pointer_axis_raw, handle_pointer_button_raw,
-    handle_pointer_motion_at, handle_pointer_motion_relative, handle_pointer_scroll, monitor_at,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerLeafTarget, handle_pointer_axis_raw,
+    handle_pointer_button_raw, handle_pointer_motion_at, handle_pointer_motion_relative,
+    handle_pointer_scroll, monitor_at,
 };
 use leaf::input::tablet::{
     handle_tablet_tool_axis_raw, handle_tablet_tool_button_raw, handle_tablet_tool_proximity_raw,
@@ -5197,7 +5198,10 @@ fn warp_cursor_on_keyboard_ipc_focus_and_suppressions() {
         f64::from(r1.y) + f64::from(r1.height) / 2.0,
     ));
     assert_eq!(comp.state().pointer.location, expected_r1_center);
-    assert_eq!(comp.state().pointer.last_hovered_window, Some(win1));
+    assert_eq!(
+        comp.state().pointer.last_hovered_target,
+        Some(PointerLeafTarget::Window(win1))
+    );
 
     client.data.pointer_enter_coords.clear();
     client.data.pointer_motion_coords.clear();
@@ -5215,7 +5219,10 @@ fn warp_cursor_on_keyboard_ipc_focus_and_suppressions() {
     ));
     assert_eq!(comp.state().core.derived_focused_window(), Some(win2));
     assert_eq!(comp.state().pointer.location, expected_r2_center);
-    assert_eq!(comp.state().pointer.last_hovered_window, Some(win2));
+    assert_eq!(
+        comp.state().pointer.last_hovered_target,
+        Some(PointerLeafTarget::Window(win2))
+    );
     assert!(
         !client.data.pointer_enter_coords.is_empty()
             || !client.data.pointer_motion_coords.is_empty(),
@@ -6955,4 +6962,128 @@ fn suspend_keyboard_focus_for_modeset_sends_leave_only_when_keys_are_held() {
         ts(20),
     );
     client.roundtrip(&mut comp);
+}
+
+#[test]
+fn receptacle_warp_cursor_ffm_and_bare_click() {
+    let mut cfg = Config::default();
+    cfg.general.focus_follows_mouse = true;
+    cfg.general.warp_cursor = WarpCursorMode::Window;
+
+    let mut comp = HeadlessCompositor::new(cfg);
+    let mon = comp.add_output("DP-1", (1000, 600), 1.0, (0, 0));
+
+    let mut client = TestClient::connect(&mut comp);
+    let _w1_handle = client.spawn_mapped_window(&mut comp, None);
+    let win1 = comp.state().core.derived_focused_window().expect("win1");
+
+    // 1. Open a receptacle west of win1 -> cursor must warp to the receptacle's center,
+    //    not the monitor/parent split center, and debounce state tracks the receptacle.
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::OpenReceptacle {
+            direction: Direction::West,
+        }),
+    )
+    .expect("open receptacle west");
+    let rec1 = comp
+        .state()
+        .core
+        .focused_receptacle()
+        .expect("new receptacle should be focused");
+    let layout = compute_layout(&comp.state().core, mon).unwrap();
+    let rec1_rect = layout
+        .leaves
+        .iter()
+        .find(|l| l.node_id == rec1)
+        .unwrap()
+        .content_rect;
+    let win1_rect = layout
+        .leaves
+        .iter()
+        .find(|l| l.content == LeafContent::Window(win1))
+        .unwrap()
+        .content_rect;
+    let expected_rec1_center = Point::from((
+        f64::from(rec1_rect.x) + f64::from(rec1_rect.width) / 2.0,
+        f64::from(rec1_rect.y) + f64::from(rec1_rect.height) / 2.0,
+    ));
+    assert_eq!(comp.state().pointer.location, expected_rec1_center);
+    assert_eq!(
+        comp.state().pointer.last_hovered_target,
+        Some(PointerLeafTarget::Receptacle(rec1))
+    );
+
+    // Nudging the mouse slightly inside the receptacle must keep focus on the receptacle.
+    handle_pointer_motion_at(
+        comp.state_mut(),
+        Point::from((expected_rec1_center.x + 5.0, expected_rec1_center.y)),
+        ts(10),
+    );
+    assert_eq!(comp.state().core.focused_receptacle(), Some(rec1));
+    assert_eq!(comp.state().core.derived_focused_window(), None);
+
+    // 2. Focus-follows-mouse: moving into win1 focuses win1, and moving back into rec1
+    //    focuses rec1 again.
+    let win1_pos = Point::from((
+        f64::from(win1_rect.x) + f64::from(win1_rect.width) / 2.0,
+        f64::from(win1_rect.y) + f64::from(win1_rect.height) / 2.0,
+    ));
+    handle_pointer_motion_at(comp.state_mut(), win1_pos, ts(20));
+    assert_eq!(comp.state().core.derived_focused_window(), Some(win1));
+    assert_eq!(comp.state().core.focused_receptacle(), None);
+
+    handle_pointer_motion_at(comp.state_mut(), expected_rec1_center, ts(30));
+    assert_eq!(comp.state().core.focused_receptacle(), Some(rec1));
+    assert_eq!(comp.state().core.derived_focused_window(), None);
+
+    // 3. Opening a second receptacle south of rec1 (receptacle -> receptacle transition)
+    //    must warp the cursor to rec2's center.
+    dispatch_shell_action(
+        comp.state_mut(),
+        ShellAction::Core(CoreAction::OpenReceptacle {
+            direction: Direction::South,
+        }),
+    )
+    .expect("open second receptacle south");
+    let rec2 = comp
+        .state()
+        .core
+        .focused_receptacle()
+        .expect("rec2 should be focused");
+    assert_ne!(rec1, rec2);
+    let layout2 = compute_layout(&comp.state().core, mon).unwrap();
+    let rec1_rect2 = layout2
+        .leaves
+        .iter()
+        .find(|l| l.node_id == rec1)
+        .unwrap()
+        .content_rect;
+    let rec2_rect = layout2
+        .leaves
+        .iter()
+        .find(|l| l.node_id == rec2)
+        .unwrap()
+        .content_rect;
+    let expected_rec2_center = Point::from((
+        f64::from(rec2_rect.x) + f64::from(rec2_rect.width) / 2.0,
+        f64::from(rec2_rect.y) + f64::from(rec2_rect.height) / 2.0,
+    ));
+    assert_eq!(comp.state().pointer.location, expected_rec2_center);
+    assert_eq!(
+        comp.state().pointer.last_hovered_target,
+        Some(PointerLeafTarget::Receptacle(rec2))
+    );
+
+    // 4. Bare left-click in Passthrough (with FFM disabled) focuses a receptacle directly.
+    comp.state_mut().config.general.focus_follows_mouse = false;
+    let rec1_center2 = Point::from((
+        f64::from(rec1_rect2.x) + f64::from(rec1_rect2.width) / 2.0,
+        f64::from(rec1_rect2.y) + f64::from(rec1_rect2.height) / 2.0,
+    ));
+    handle_pointer_motion_at(comp.state_mut(), rec1_center2, ts(40));
+    assert_eq!(comp.state().core.focused_receptacle(), Some(rec2));
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Pressed, ts(45));
+    handle_pointer_button_raw(comp.state_mut(), BTN_LEFT, ButtonState::Released, ts(50));
+    assert_eq!(comp.state().core.focused_receptacle(), Some(rec1));
 }

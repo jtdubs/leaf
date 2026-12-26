@@ -3,7 +3,9 @@
 
 use std::rc::Rc;
 
-use leaf_core::{LeafContent, MonitorId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout};
+use leaf_core::{
+    LeafContent, MonitorId, NodeId, Rect, SplitAxis, SplitDivider, WindowId, WorkspaceLayout,
+};
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::utils;
 use smithay::desktop::{self, PopupManager, WindowSurfaceType};
@@ -21,11 +23,19 @@ use super::clamp::rect_contains_f64;
 /// even zero-gap (`1px`) dividers are effortless to grab.
 const DIVIDER_HIT_HALF_WIDTH: i32 = 4;
 
+/// A focusable leaf target under the pointer: either a concrete window or a tiled receptacle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerLeafTarget {
+    Window(WindowId),
+    Receptacle(NodeId),
+}
+
 /// Result of hit-testing a point in global logical coordinates.
 #[derive(Debug, Clone)]
 pub struct HitTestResult {
     pub monitor_id: MonitorId,
     pub window_id: Option<WindowId>,
+    pub receptacle_id: Option<NodeId>,
     pub surface: Option<(PointerFocusTarget, Point<f64, Logical>)>,
     pub is_popup: bool,
     /// When the hit landed on a `wlr-layer-shell` surface (or its popup), the root layer
@@ -34,6 +44,14 @@ pub struct HitTestResult {
 }
 
 impl HitTestResult {
+    /// Return the focusable leaf target (window or tiled receptacle) under the hit, if any.
+    #[must_use]
+    pub fn focus_target(&self) -> Option<PointerLeafTarget> {
+        self.window_id
+            .map(PointerLeafTarget::Window)
+            .or_else(|| self.receptacle_id.map(PointerLeafTarget::Receptacle))
+    }
+
     /// Returns `true` when the hit landed on an `Overlay` or `Top` layer surface (above
     /// workspace windows and split dividers).
     #[must_use]
@@ -139,6 +157,7 @@ pub(super) fn hit_test_and_layout_on_monitor(
             HitTestResult {
                 monitor_id,
                 window_id: None,
+                receptacle_id: None,
                 surface,
                 is_popup: false,
                 layer_surface: None,
@@ -195,6 +214,7 @@ fn hit_test_with_layout(
                     return HitTestResult {
                         monitor_id,
                         window_id: Some(fl.window_id),
+                        receptacle_id: None,
                         surface: Some(hit),
                         is_popup: true,
                         layer_surface: None,
@@ -212,6 +232,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(fl.window_id),
+                    receptacle_id: None,
                     surface,
                     is_popup: false,
                     layer_surface: None,
@@ -224,6 +245,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(fs_wid),
+                    receptacle_id: None,
                     surface: Some(hit),
                     is_popup: true,
                     layer_surface: None,
@@ -235,6 +257,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(fs_wid),
+                    receptacle_id: None,
                     surface,
                     is_popup: false,
                     layer_surface: None,
@@ -245,6 +268,7 @@ fn hit_test_with_layout(
         return HitTestResult {
             monitor_id,
             window_id: None,
+            receptacle_id: None,
             surface: None,
             is_popup: false,
             layer_surface: None,
@@ -264,6 +288,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(fl.window_id),
+                    receptacle_id: None,
                     surface: Some(hit),
                     is_popup: true,
                     layer_surface: None,
@@ -280,6 +305,7 @@ fn hit_test_with_layout(
             return HitTestResult {
                 monitor_id,
                 window_id: Some(fl.window_id),
+                receptacle_id: None,
                 surface,
                 is_popup: false,
                 layer_surface: None,
@@ -302,6 +328,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(fl.window_id),
+                    receptacle_id: None,
                     surface: Some(hit),
                     is_popup: true,
                     layer_surface: None,
@@ -320,6 +347,7 @@ fn hit_test_with_layout(
             return HitTestResult {
                 monitor_id,
                 window_id: Some(fl.window_id),
+                receptacle_id: None,
                 surface,
                 is_popup: false,
                 layer_surface: None,
@@ -338,6 +366,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(monocle_wid),
+                    receptacle_id: None,
                     surface: Some(hit),
                     is_popup: true,
                     layer_surface: None,
@@ -350,6 +379,7 @@ fn hit_test_with_layout(
                 return HitTestResult {
                     monitor_id,
                     window_id: Some(monocle_wid),
+                    receptacle_id: None,
                     surface,
                     is_popup: false,
                     layer_surface: None,
@@ -367,6 +397,7 @@ fn hit_test_with_layout(
                     return HitTestResult {
                         monitor_id,
                         window_id: Some(wid),
+                        receptacle_id: None,
                         surface: Some(hit),
                         is_popup: true,
                         layer_surface: None,
@@ -375,20 +406,33 @@ fn hit_test_with_layout(
             }
         }
 
-        // Tiled windows.
+        // Tiled windows and receptacles.
         for leaf in &layout.leaves {
-            if let LeafContent::Window(wid) = leaf.content
-                && excluded_wid != Some(wid)
-                && rect_contains_f64(leaf.frame_rect, pos)
-            {
-                let surface = hit_test_window_surface(state, wid, leaf.content_rect, pos);
-                return HitTestResult {
-                    monitor_id,
-                    window_id: Some(wid),
-                    surface,
-                    is_popup: false,
-                    layer_surface: None,
-                };
+            match leaf.content {
+                LeafContent::Window(wid)
+                    if excluded_wid != Some(wid) && rect_contains_f64(leaf.frame_rect, pos) =>
+                {
+                    let surface = hit_test_window_surface(state, wid, leaf.content_rect, pos);
+                    return HitTestResult {
+                        monitor_id,
+                        window_id: Some(wid),
+                        receptacle_id: None,
+                        surface,
+                        is_popup: false,
+                        layer_surface: None,
+                    };
+                }
+                LeafContent::Receptacle if rect_contains_f64(leaf.frame_rect, pos) => {
+                    return HitTestResult {
+                        monitor_id,
+                        window_id: None,
+                        receptacle_id: Some(leaf.node_id),
+                        surface: None,
+                        is_popup: false,
+                        layer_surface: None,
+                    };
+                }
+                _ => {}
             }
         }
     }
@@ -404,6 +448,7 @@ fn hit_test_with_layout(
     HitTestResult {
         monitor_id,
         window_id: None,
+        receptacle_id: None,
         surface: None,
         is_popup: false,
         layer_surface: None,
@@ -450,6 +495,7 @@ fn hit_test_layer(
                 return Some(HitTestResult {
                     monitor_id,
                     window_id: None,
+                    receptacle_id: None,
                     surface: Some((PointerFocusTarget::Wayland(hit_surface), origin)),
                     is_popup: true,
                     layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
@@ -481,6 +527,7 @@ fn hit_test_layer(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
+                receptacle_id: None,
                 surface: Some((PointerFocusTarget::Wayland(hit_surface), origin)),
                 is_popup: false,
                 layer_surface: Some((layer.wl_surface().clone(), layer_kind, interactivity)),
@@ -521,6 +568,7 @@ fn hit_test_ime_popups(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
+                receptacle_id: None,
                 surface: Some((PointerFocusTarget::Wayland(hit_surface), hit_origin)),
                 is_popup: true,
                 layer_surface: None,
@@ -558,6 +606,7 @@ fn hit_test_override_redirect(
             return Some(HitTestResult {
                 monitor_id,
                 window_id: None,
+                receptacle_id: None,
                 surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), hit_origin)),
                 is_popup: true,
                 layer_surface: None,
@@ -579,6 +628,7 @@ fn hit_test_override_redirect(
                 return Some(HitTestResult {
                     monitor_id,
                     window_id: None,
+                    receptacle_id: None,
                     surface: Some((PointerFocusTarget::X11(Box::new(x11.clone())), origin)),
                     is_popup: true,
                     layer_surface: None,

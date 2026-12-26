@@ -1272,6 +1272,57 @@ impl State {
                     }
                 }
             }
+            CoreEvent::PointerFocusReceptacle { node_id } => {
+                if !self.nodes.get(node_id).is_some_and(Node::is_receptacle) {
+                    return effects;
+                }
+                let Some(ws_id) = self.workspace_for_node(node_id) else {
+                    return effects;
+                };
+                let prev_mon = self.focused_monitor;
+                let was_ring_focused = self.ring_focused;
+                self.ring_focused = false;
+                let was_hud_focused = self.clear_hud_focus(&mut effects);
+                if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                    self.focused_monitor = Some(mid);
+                }
+                let monitor_changed = prev_mon != self.focused_monitor;
+                let target = FocusTarget::TiledNode(node_id);
+                let prev_target = self.workspaces.get(ws_id).and_then(|ws| ws.focused_target);
+                let target_changed =
+                    prev_target != Some(target) && self.set_focus_target(ws_id, target);
+                if target_changed && let Some(ws) = self.workspaces.get_mut(ws_id) {
+                    ws.navigation_depth = None;
+                    ws.visual_anchor = None;
+                    ws.resize_edge = None;
+                }
+                if was_ring_focused || was_hud_focused || monitor_changed || target_changed {
+                    if was_ring_focused
+                        && let Some(rmid) = self.ring_monitor
+                        && let Some(rwid) = self.active_ring_window()
+                    {
+                        self.emit_ring_configure(rwid, rmid, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: rmid });
+                    }
+                    if monitor_changed
+                        && let Some(prev) = prev_mon
+                        && let Some(prev_ws) = self.monitors.get(prev).map(|m| m.active_workspace)
+                        && prev_ws != ws_id
+                    {
+                        self.emit_workspace_configures(prev_ws, &mut effects);
+                        effects.push(Effect::RequestRedraw { monitor_id: prev });
+                    }
+                    self.emit_workspace_configures(ws_id, &mut effects);
+                    effects.push(Effect::ReevaluateFocus);
+                    effects.push(self.focus_changed_event());
+                    if let Some(mid) = self.monitor_for_workspace(ws_id) {
+                        let redraw = Effect::RequestRedraw { monitor_id: mid };
+                        if !effects.contains(&redraw) {
+                            effects.push(redraw);
+                        }
+                    }
+                }
+            }
             CoreEvent::ConfigUpdated {
                 config,
                 static_rules,

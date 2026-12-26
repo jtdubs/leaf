@@ -38,6 +38,32 @@ impl State {
         self.derived_focused_window_in_workspace(ws_id)
     }
 
+    /// Return the currently focused [`Receptacle`](LeafContent::Receptacle) node on the
+    /// focused monitor's active workspace, or `None` if the Ring/HUD has focus or the active
+    /// workspace's `focused_target` is not a receptacle leaf.
+    #[must_use]
+    pub fn focused_receptacle(&self) -> Option<NodeId> {
+        let mon_id = self.focused_monitor?;
+        if self.ring_focused && self.ring_monitor == Some(mon_id) {
+            return None;
+        }
+        if self.hud_visible
+            && let Some(hud_wid) = self.hud_focused
+            && self.is_hud_window(hud_wid)
+            && self.effective_hud_monitor(hud_wid) == Some(mon_id)
+        {
+            return None;
+        }
+        let ws_id = self.monitors.get(mon_id)?.active_workspace;
+        let FocusTarget::TiledNode(nid) = self.workspaces.get(ws_id)?.focused_target? else {
+            return None;
+        };
+        self.nodes
+            .get(nid)
+            .is_some_and(Node::is_receptacle)
+            .then_some(nid)
+    }
+
     /// Derive the active concrete window for `ws_id`.
     #[must_use]
     pub fn derived_focused_window_in_workspace(&self, ws_id: WorkspaceId) -> Option<WindowId> {

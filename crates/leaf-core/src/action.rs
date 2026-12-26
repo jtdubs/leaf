@@ -260,6 +260,9 @@ pub enum CoreEvent {
     PointerFocusWindow {
         window_id: WindowId,
     },
+    PointerFocusReceptacle {
+        node_id: NodeId,
+    },
     ConfigUpdated {
         config: CoreConfig,
         static_rules: Vec<WindowRule>,

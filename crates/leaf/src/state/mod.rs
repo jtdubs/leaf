@@ -1252,7 +1252,7 @@ impl LeafState {
             );
             pointer.frame(self);
         }
-        self.pointer.last_hovered_window = None;
+        self.pointer.last_hovered_target = None;
         self.pointer.last_hovered_monitor = None;
         self.pointer.last_absolute_location = None;
     }

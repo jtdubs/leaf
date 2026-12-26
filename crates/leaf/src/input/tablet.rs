@@ -5,7 +5,7 @@
 //! Note: Pinned Smithay (`cb93115`) implements `zwp_tablet_v2` and `zwp_tablet_tool_v2`
 //! (stylus/pen/eraser/brush/pencil/airbrush/mouse/lens), not `zwp_tablet_pad_v2`.
 
-use leaf_core::{CoreAction, CoreEvent, MonitorId, MonitorTarget};
+use leaf_core::{CoreAction, MonitorId, MonitorTarget};
 use smithay::backend::input::{
     AbsolutePositionEvent, ButtonState, Device, Event, InputBackend, InputTime, ProximityState,
     TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
@@ -516,11 +516,7 @@ fn focus_hit_surface(state: &mut LeafState, hit: Option<&pointer::HitTestResult>
             if state.focus_arbiter.clear_ephemeral_focus() {
                 state.reevaluate_focus();
             }
-            if let Some(wid) = hit.window_id {
-                state.apply_core_event(CoreEvent::PointerFocusWindow { window_id: wid });
-            } else {
-                focus_monitor_if_changed(state, hit.monitor_id);
-            }
+            pointer::focus_hit_target_or_monitor(state, hit);
         }
     }
 }
