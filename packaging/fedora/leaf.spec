@@ -1,5 +1,5 @@
 Name:           leaf
-Version:        0.7.1
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        A Wayland tiling compositor inspired by bspwm and Vim
 
@@ -87,6 +87,9 @@ install -Dm644 docs/man/leaf-config.5 %{buildroot}%{_mandir}/man5/leaf-config.5
 %{_mandir}/man5/leaf-config.5*
 
 %changelog
+* Sun Dec 27 2026 jtdubs <jtdubs@gmail.com> - 0.8.0-1
+- Release leaf 0.8.0 (first-class focusable receptacles with tree-order auto-consumption, output-toggle action & leafctl output enable/disable/toggle, DRM modeset keyboard focus suspension, and interaction mode overlay border-width fix)
+
 * Sat Dec 19 2026 jtdubs <jtdubs@gmail.com> - 0.7.1-1
 - Release leaf 0.7.1 (support X11 _GTK_FRAME_EXTENTS for XWayland CSD windows)
 

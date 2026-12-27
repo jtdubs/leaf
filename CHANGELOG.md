@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **First-Class Focusable Receptacles**: Treated receptacles as first-class focus targets across keyboard, pointer, touch, and tablet input, and automatically consumed existing receptacles in tree order when new tiled windows map.
+- **Runtime Output Toggle (`output-toggle` & `leafctl output`)**: Added the `output-toggle` KDL/IPC action and `leafctl output enable` / `disable` / `toggle` CLI subcommands to dynamically enable or disable connected outputs at runtime.
+
+### Fixed
+- **DRM Modeset Key-Repeat Prevention**: Suspended keyboard focus before blocking DRM modesets to prevent stuck-key repeat spam during display reconfiguration.
+- **Interaction Mode Overlay Borders**: Respected non-zero `border-width` settings when rendering interaction mode overlay borders.
+
 ## [0.7.1] - 2026-12-19
 
 ### Fixed
