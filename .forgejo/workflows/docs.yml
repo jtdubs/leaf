@@ -17,7 +17,7 @@ jobs:
     runs-on: archlinux
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download demo media from rolling docs-media release (if present)
         env:
