@@ -19,9 +19,8 @@ use crate::state::{ClientState, LeafState};
 
 /// Per-DRM-node `wp_drm_lease_v1` state tracked on [`LeafState`].
 ///
-/// Entries are intentionally **never removed** from `LeafState::drm_lease_nodes` on
-/// `remove_device` because Smithay's [`DrmLeaseHandler::drm_lease_state`] is infallible and
-/// may be invoked during late client resource teardown after unplug.
+/// Entries are kept in `LeafState::drm_lease_nodes` (marked `disabled = true`) on
+/// `remove_device` so late client resource teardown after unplug is handled cleanly.
 #[derive(Debug)]
 pub struct DrmLeaseNodeEntry {
     pub state: DrmLeaseState,
@@ -330,8 +329,8 @@ pub fn resume_all_nodes_from_backend(state: &mut LeafState) {
 /// Disable a removed DRM node's lease global and drain all active leases and connector
 /// references **before** `session.close(fd)`.
 ///
-/// The entry is intentionally kept in `state.drm_lease_nodes` (marked `disabled = true`) so
-/// late client resource destruction never panics in [`DrmLeaseHandler::drm_lease_state`].
+/// The entry is kept in `state.drm_lease_nodes` (marked `disabled = true`) so
+/// late client resource destruction is handled cleanly.
 pub fn disable_node(state: &mut LeafState, node: DrmNode) {
     let Some(entry) = state.drm_lease_nodes.get_mut(&node) else {
         return;
@@ -428,12 +427,10 @@ fn apply_withdrawals(
 }
 
 impl DrmLeaseHandler for LeafState {
-    fn drm_lease_state(&mut self, node: DrmNode) -> &mut DrmLeaseState {
-        &mut self
-            .drm_lease_nodes
+    fn drm_lease_state(&mut self, node: DrmNode) -> Option<&mut DrmLeaseState> {
+        self.drm_lease_nodes
             .get_mut(&node)
-            .expect("DrmLeaseState entry must remain registered for node")
-            .state
+            .map(|entry| &mut entry.state)
     }
 
     fn lease_request(

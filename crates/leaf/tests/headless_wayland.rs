@@ -6109,6 +6109,9 @@ fn touchpad_finger_scroll_only_emits_axis_stop_on_explicit_zero_stop() {
         type TabletToolProximityEvent = UnusedEvent;
         type TabletToolTipEvent = UnusedEvent;
         type TabletToolButtonEvent = UnusedEvent;
+        type TabletPadButtonEvent = UnusedEvent;
+        type TabletPadRingEvent = UnusedEvent;
+        type TabletPadStripEvent = UnusedEvent;
         type SwitchToggleEvent = UnusedEvent;
         type SpecialEvent = UnusedEvent;
     }

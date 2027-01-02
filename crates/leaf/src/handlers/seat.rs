@@ -103,6 +103,24 @@ impl KeyboardTarget<LeafState> for KeyboardFocusTarget {
         }
     }
 
+    fn key_repeat(
+        &self,
+        seat: &Seat<LeafState>,
+        data: &mut LeafState,
+        key: KeysymHandle<'_>,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        match self {
+            Self::Wayland(surface) => {
+                KeyboardTarget::key_repeat(surface, seat, data, key, serial, time);
+            }
+            Self::X11(x11) => {
+                KeyboardTarget::key_repeat(x11.as_ref(), seat, data, key, serial, time);
+            }
+        }
+    }
+
     fn modifiers(
         &self,
         seat: &Seat<LeafState>,

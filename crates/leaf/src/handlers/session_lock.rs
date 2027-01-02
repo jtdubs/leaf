@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use leaf_core::MonitorId;
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols_wlr::export_dmabuf::v1::server::zwlr_export_dmabuf_frame_v1::CancelReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -166,6 +167,11 @@ impl SessionLockHandler for LeafState {
 
         self.reevaluate_focus();
         self.redraw_requested.insert(monitor_id);
+    }
+
+    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
+        // `lock()` confirms or rejects `SessionLocker` synchronously, so there is never a
+        // pending unconfirmed locker to drop here.
     }
 }
 
