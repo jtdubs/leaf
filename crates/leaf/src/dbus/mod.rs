@@ -214,7 +214,7 @@ mod imp {
             BusTarget::Session => Connection::session().await,
             BusTarget::System => Connection::system().await,
             #[cfg(test)]
-            BusTarget::Address(addr) => ConnectionBuilder::address(addr.as_str())?.build().await,
+            BusTarget::Address(addr) => ConnectionBuilder::address(addr.as_str()).build().await,
         }
     }
 

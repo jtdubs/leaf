@@ -262,7 +262,7 @@ pub async fn setup_screensaver(
 
     let bus_name = WellKnownName::from_static_str_unchecked(SCREENSAVER_BUS_NAME);
     match connection
-        .request_name_with_flags(bus_name, RequestNameFlags::DoNotQueue.into())
+        .request_name_with_flags(bus_name, RequestNameFlags::DO_NOT_QUEUE)
         .await
     {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {

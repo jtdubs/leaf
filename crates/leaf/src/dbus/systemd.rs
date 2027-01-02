@@ -5,8 +5,7 @@
 //! so `systemd-oomd` can reap a runaway client without terminating `leaf`.
 
 use tracing::{debug, warn};
-use zbus::zvariant::{OwnedObjectPath, Value};
-use zbus::{Connection, Error};
+use zbus::{Connection, Error, OwnedObjectPath, Variant};
 
 /// Systemd's maximum unit name length (`UNIT_NAME_MAX` / `NAME_MAX`).
 const SYSTEMD_UNIT_NAME_MAX: usize = 255;
@@ -87,12 +86,12 @@ pub fn format_scope_unit_name(app_name: &str, pid: u32) -> String {
 /// D-Bus processes the request) are logged and ignored so they never disrupt the worker.
 pub async fn start_transient_scope(connection: &Connection, pid: u32, app_name: &str) {
     let unit_name = format_scope_unit_name(app_name, pid);
-    let properties: Vec<(&str, Value<'_>)> = vec![
-        ("PIDs", Value::from(vec![pid])),
-        ("Slice", Value::from("app.slice")),
-        ("CollectMode", Value::from("inactive-or-failed")),
+    let properties: Vec<(&str, Variant<'_>)> = vec![
+        ("PIDs", Variant::from(vec![pid])),
+        ("Slice", Variant::from("app.slice")),
+        ("CollectMode", Variant::from("inactive-or-failed")),
     ];
-    let aux: &[(&str, Vec<(&str, Value<'_>)>)] = &[];
+    let aux: &[(&str, Vec<(&str, Variant<'_>)>)] = &[];
 
     match connection
         .call_method(

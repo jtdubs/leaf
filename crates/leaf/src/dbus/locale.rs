@@ -10,9 +10,7 @@ use std::collections::HashMap;
 #[cfg(feature = "dbus")]
 use tracing::{debug, warn};
 #[cfg(feature = "dbus")]
-use zbus::zvariant::OwnedValue;
-#[cfg(feature = "dbus")]
-use zbus::{Connection, Error};
+use zbus::{Connection, Error, OwnedVariant};
 
 /// System-wide XKB defaults read from `org.freedesktop.locale1`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -88,7 +86,7 @@ pub async fn read_locale1_xkb(connection: &Connection) -> Option<LocaleXkbDefaul
         }
     };
 
-    let props = match reply.body().deserialize::<HashMap<String, OwnedValue>>() {
+    let props = match reply.body().deserialize::<HashMap<String, OwnedVariant>>() {
         Ok(props) => props,
         Err(err) => {
             warn!("failed to decode org.freedesktop.locale1 properties: {err}");
